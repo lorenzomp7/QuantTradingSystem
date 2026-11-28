@@ -5,8 +5,10 @@ relative, soglia «in ritardo», testo degli errori) e lo script vero della pagi
 con un finto DOM e una fetch comandata dalla prova (errori per sezione, «Riprova», risposte
 fuori ordine, server lento, timeout). Nello stesso modo si prova la scheda del backtest
 (punti 2, 4, 6, 33 e 35 del Piano): periodo valutato, regola d'esecuzione, ordine in attesa,
-statistiche per trade, avviso di campione piccolo, tabella dei trade. Il browser vero lo
-provano tools/smoke_dashboard.sh e tools/smoke_static.sh.
+statistiche per trade, avviso di campione piccolo, tabella dei trade; e il modulo del backtest
+(punto 7): candele e periodo ammessi, opzioni avanzate, «Usa la configurazione del bot», date
+con l'ora in intraday, avviso dei dati simulati, tempo massimo. Il browser vero lo provano
+tools/smoke_dashboard.sh e tools/smoke_static.sh.
 """
 
 import json
@@ -226,14 +228,17 @@ def test_page_script_is_valid_javascript(tmp_path):
 HARNESS = r"""
 const vm = require("vm");
 const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
+// Valori e attributi scritti nell'HTML della pagina (value dei campi, aria-label del canvas).
+const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
-function makePage({ online = true, staticSite = false } = {}) {
+function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
   const net = { online };
   class El {
     constructor(tag, id = "") { Object.assign(this, { tagName: tag.toUpperCase(), id, children: [], _text: "", _html: "",
-      attrs: {}, dataset: {}, hidden: false, className: "", value: "", style: {}, listeners: {}, type: "" }); }
+      attrs: {}, dataset: {}, hidden: false, className: "", value: "", style: {}, listeners: {}, type: "", disabled: false }); }
+    get options() { return this.children; }   // <select>: le opzioni sono i figli aggiunti con append()
     get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._html ? this._html.replace(/<[^>]*>/g, "") : this._text; }
     set textContent(v) { this.children = []; this._html = ""; this._text = String(v); }
     get innerHTML() { return this._html; }
@@ -267,7 +272,7 @@ function makePage({ online = true, staticSite = false } = {}) {
   const charts = [];
   class FakeChart { constructor(canvas, config) { this.config = config; this.destroyed = false; charts.push(this); }
     destroy() { this.destroyed = true; } }
-  const ctx = { Chart: FakeChart, document: doc, navigator: { get onLine() { return net.online; } }, localStorage: store, sessionStorage: store,
+  const ctx = { ...(chartLib ? { Chart: FakeChart } : {}), document: doc, navigator: { get onLine() { return net.online; } }, localStorage: store, sessionStorage: store,
     console, URL, URLSearchParams, AbortController,
     addEventListener: (type, f) => { (winListeners[type] = winListeners[type] || []).push(f); },
     setInterval: (f, ms) => { interval = { f, ms }; return 1; },
@@ -283,6 +288,8 @@ function makePage({ online = true, staticSite = false } = {}) {
     __now: () => now };
   ctx.window = ctx;
   if (staticSite) ctx.QTS_STATIC = { pyodide: "http://pagina.test/pyodide/", actions_url: "" };
+  for (const [id, value] of Object.entries(DEFAULTS.values)) doc.getElementById(id).value = value;
+  for (const [id, attrs] of Object.entries(DEFAULTS.attrs)) Object.assign(doc.getElementById(id).attrs, attrs);
   vm.createContext(ctx);
   vm.runInContext("Date.now = () => __now();", ctx);
   vm.runInContext(SCRIPT, ctx);
@@ -324,9 +331,20 @@ function makePage({ online = true, staticSite = false } = {}) {
   });
   // La scheda del backtest: testo, markup e visibilità di ogni suo pezzo.
   const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
-                  "trades", "trades-summary", "trades-more", "costs", "bt-run"];
-  const bt = () => Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
-    busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded") }]));
+                  "trades", "trades-summary", "trades-more", "costs", "bt-run", "bt-mock", "bt-bot", "bt-bot-note"];
+  const bt = () => ({ ...Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
+    busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded"), cls: el(id).className }])),
+    cardBusy: el("metrics").closest().getAttribute("aria-busy") });
+  // Il modulo del backtest: valore di ogni campo e periodi non selezionabili.
+  const FORM = { symbol: "bt-symbol", interval: "bt-interval", period: "bt-period", short_window: "bt-short", long_window: "bt-long",
+                 initial_capital: "bt-capital", fee_bps: "bt-fee", slippage_bps: "bt-slippage", execution: "bt-exec" };
+  const form = () => ({ ...Object.fromEntries(Object.entries(FORM).map(([k, id]) => [k, el(id).value])),
+    disabled: el("bt-period").options.filter(o => o.disabled).map(o => o.value),
+    options: Object.fromEntries(["bt-interval", "bt-period", "bt-exec"].map(id => [id, el(id).options.map(o => [o.value, o.textContent])])) });
+  // Parametri della richiesta numero `nth` (tra tutte, anche quelle già chiuse) verso `part`.
+  const query = (part, nth = -1) => { const c = calls.filter(c => c.url.includes(part)).at(nth);
+    return c ? Object.fromEntries(new URL(c.url, "http://api.test").searchParams.entries()) : null; };
+  const change = (id, value) => { el(id).value = value; (el(id).listeners.change || []).forEach(f => f({})); };
   // Il grafico in pagina (l'ultimo non distrutto), letto dalla configurazione data a Chart.
   const chart = () => {
     const live = charts.filter(c => !c.destroyed);
@@ -338,6 +356,7 @@ function makePage({ online = true, staticSite = false } = {}) {
       line: each(i => i === 0 ? null : d.segment.borderColor({ p1DataIndex: i }) ?? "blu"),
       dash: each(i => i === 0 ? null : !!d.segment.borderDash({ p1DataIndex: i })),
       tips: each(i => o.plugins.tooltip.callbacks.afterBody([{ dataIndex: i }])),
+      hasTitle: "title" in o.plugins.tooltip.callbacks, xtick: o.scales.x.ticks.callback ? "callback" : "labels",
       label: o.plugins.tooltip.callbacks.label({ dataset: { label: "Strategia SPY" }, parsed: { y: 9589.57 } }),
       tick: o.scales.y.ticks.callback(13000), aria: el("chart").getAttribute("aria-label") };
   };
@@ -347,7 +366,8 @@ function makePage({ online = true, staticSite = false } = {}) {
     if (status === 200 && open("/api/backtest/costs").length) await respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
     return bt();
   };
-  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart,
+  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, form, query, change,
+    timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
     tick: async () => { interval.f(); await settle(); },
     intervalMs: () => interval.ms,
@@ -386,7 +406,7 @@ const BT = (metrics = {}, extra = {}) => ({
   trades: [{ date: "2025-03-04", side: "BUY", price: 86.6046 }, { date: "2025-03-05", side: "SELL", price: 83.1577 }],
   round_trips: [TRIP(), TRIP({ entry_time: "2025-11-18", exit_time: "2026-03-06", bars: 74, net_pct: 5.4905, pnl: 520.86 }),
                 TRIP({ entry_time: "2026-08-25", exit_time: "2026-11-27", bars: 68, net_pct: 5.3806, pnl: 516.02, status: "open" })],
-  symbol: "SPY", data_source: "mock", ...extra });
+  symbol: "SPY", interval: "1d", period: "2y", data_source: "mock", ...extra });
 
 // Pagina aperta con il primo caricamento già riuscito.
 async function loaded(options, status = STATUS(), logs = LOGS()) {
@@ -412,6 +432,9 @@ def page(tmp_path_factory):
     d = tmp_path_factory.mktemp("pagina")
     (d / "harness.js").write_text(HARNESS, encoding="utf-8")
     (d / "dashboard.js").write_text(SCRIPT, encoding="utf-8")
+    values = dict(re.findall(r'<input id="([\w-]+)"[^>]*\bvalue="([^"]*)"', HTML))
+    label = re.search(r'<canvas id="chart"[^>]*aria-label="([^"]*)"', HTML).group(1)
+    (d / "defaults.json").write_text(json.dumps({"values": values, "attrs": {"chart": {"aria-label": label}}}), encoding="utf-8")
 
     def run(scenario: str):
         out = subprocess.run(["node", str(d / "harness.js"), str(d / "dashboard.js"), scenario],
@@ -871,7 +894,7 @@ def test_page_retry_does_not_wait_for_the_periodic_request(page):
 
 
 # ------------------------------------------------- Scheda del backtest (Piano 2, 4, 6, 33, 35)
-BT_PARTS = ("metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
+BT_PARTS = ("bt-mock", "bt-bot-note", "metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
             "trades", "trades-summary", "trades-more", "costs", "bt-run")
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -915,9 +938,12 @@ def test_backtest_card_has_the_new_places_once():
         tag = re.search(rf'<div id="{box}"[^>]*>', HTML).group(0)
         assert 'class="scroll"' in tag and 'tabindex="0"' in tag and 'role="region"' in tag and "aria-label=" in tag, tag
     assert re.search(r"\.scroll\s*\{[^}]*overflow-x:\s*auto", HTML)
-    # «Mostra tutti» dice cosa comanda; le metriche si annunciano quando cambiano; il grafico ha un nome.
+    # «Mostra tutti» dice cosa comanda; il grafico ha un nome. Si annuncia una riga breve
+    # («Risultati per…» o l'errore), sempre in pagina, non tutte le metriche.
     assert re.search(r'<button id="trades-more"[^>]*aria-controls="trades"', HTML)
-    assert re.search(r'<div[^>]*id="metrics"[^>]*aria-live="polite"', HTML)
+    assert "aria-live" not in re.search(r'<div[^>]*id="metrics"[^>]*>', HTML).group(0)
+    row = re.search(r'<div[^>]*id="bt-params"[^>]*>', HTML).group(0)
+    assert 'role="status"' in row and 'aria-live="polite"' in row and "hidden" not in row, row
     assert re.search(r'<canvas id="chart"[^>]*role="img"[^>]*aria-label="[^"]+"', HTML)
 
 
@@ -932,7 +958,7 @@ def _contrast(a: str, b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def test_trade_table_colours_have_enough_contrast():
+def test_trade_and_cost_table_colours_have_enough_contrast():
     card = re.search(r"--card:(#[0-9a-f]{6})", HTML).group(1)
     # La riga del trade aperto ha uno sfondo azzurro all'8% sopra quello della scheda.
     tint = re.search(r"table\.trades tr\.open td \{ background:rgba\((\d+),(\d+),(\d+),\.08\)", HTML)
@@ -942,6 +968,13 @@ def test_trade_table_colours_have_enough_contrast():
         colour = re.search(rf"table\.trades td\.{tone} \{{ color:(#[0-9a-f]{{6}})", HTML).group(1)
         for background in (card, open_row):
             assert _contrast(colour, background) >= 4.5, (tone, colour, background, _contrast(colour, background))
+        # La tabella dei costi ha gli stessi colori, con le stesse classi (niente stile in linea).
+        cost = re.search(rf"table\.costs td\.{tone} \{{ color:(#[0-9a-f]{{6}})", HTML).group(1)
+        assert cost == colour and _contrast(cost, card) >= 4.5, (tone, cost, _contrast(cost, card))
+    assert "var(--red)" not in function_body("costs") and "style=" not in function_body("costs")
+    # Anche la riga dell'errore del backtest si legge sulla scheda.
+    error = re.search(r"#bt-params\.error \{ color:(#[0-9a-f]{6})", HTML).group(1)
+    assert _contrast(error, card) >= 4.5, (error, _contrast(error, card))
 
 
 def test_markers_and_legend_talk_about_the_execution_bar():
@@ -1040,20 +1073,26 @@ def test_backtest_shows_the_evaluated_period_and_the_execution_rule(page):
 
 
 def test_backtest_says_which_parameters_the_numbers_belong_to(page):
-    u, other = page("""
+    u, other, changed = page("""
       const p = await loaded();
-      p.el("bt-period").value = "2y";
-      p.run("backtest()"); await p.settle();
-      await p.respond("/api/backtest", 200, BT({}, { symbol: "QQQ" }));   // la richiesta dell'apertura, ormai superata
-      const first = await p.backtested(BT(), 200);
+      const first = await p.backtested(BT());
       // I campi cambiano dopo: la riga resta quella della risposta mostrata.
-      p.el("bt-period").value = "10y"; p.el("bt-symbol").value = "QQQ";
+      p.change("bt-interval", "1wk"); p.el("bt-period").value = "10y"; p.el("bt-symbol").value = "QQQ"; p.el("bt-capital").value = "1";
       const later = p.bt();
-      return [first, later];
+      // Il modulo cambia tra la richiesta e la risposta: valgono simbolo, candele e periodo
+      // della risposta (ciò che l'API ha usato), non ciò che c'è nel modulo quando arriva.
+      p.run("backtest()"); await p.settle();
+      p.change("bt-interval", "5m"); p.el("bt-symbol").value = "ALTRO";
+      const answer = BT({ params: { short_window: 10, long_window: 30, initial_capital: 2500.5, fee_bps: 7.5, slippage_bps: 5, execution: "next_open" } },
+                        { symbol: "QQQ", interval: "1wk", period: "10y" });
+      return [first, later, { ...(await p.backtested(answer)), form: p.form() }];
     """)
     assert not u["bt-params"]["hidden"]
-    assert u["bt-params"]["text"] == "Risultati per SPY · SMA 20/50 · periodo 2y."
+    assert u["bt-params"]["text"] == "Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 · capitale 10.000 · commissione 5 bps · slippage 0 bps."
     assert other["bt-params"]["text"] == u["bt-params"]["text"]
+    assert changed["form"]["interval"] == "5m" and changed["form"]["period"] == "60d" and changed["form"]["symbol"] == "ALTRO"
+    assert changed["bt-params"]["text"] == \
+        "Risultati per QQQ · candele 1wk · periodo 10y · SMA 10/30 · capitale 2.500,5 · commissione 7,5 bps · slippage 5 bps."
 
 
 def test_backtest_old_answer_never_replaces_a_newer_one(page):
@@ -1095,7 +1134,7 @@ def test_backtest_old_answer_never_replaces_a_newer_one(page):
       out.push(view(p));
       return out;
     """)
-    assert "Calcolo in corso" in waiting["metrics"]["text"] and waiting["bt-params"]["hidden"], \
+    assert "Calcolo in corso" in waiting["metrics"]["text"] and waiting["bt-params"]["text"] == "", \
         "la risposta della richiesta superata non si mostra"
     assert waiting["bt-run"]["busy"] and waiting["chart"]["live"] == 0
     for view in (new, late):
@@ -1103,8 +1142,10 @@ def test_backtest_old_answer_never_replaces_a_newer_one(page):
         assert tiles(view)["Rendimento %"][0] == "7,50"
         assert not view["bt-run"]["busy"] and view["chart"]["live"] == 1
     assert late["openCosts"] == 0, "la risposta superata non deve far partire la richiesta dei costi"
-    assert mixed["metrics"]["text"] == 'Errore: "parametri sbagliati"'
-    assert mixed["bt-params"]["hidden"] and mixed["trades"]["text"] == "—" and mixed["chart"]["live"] == 0
+    # Il «detail» del 422 è mostrato com'è, come testo (senza virgolette né markup), nella riga annunciata.
+    assert mixed["bt-params"]["text"] == "Errore: parametri sbagliati" and mixed["bt-params"]["html"] == ""
+    assert "error" in mixed["bt-params"]["cls"] and mixed["metrics"]["text"] == ""
+    assert mixed["trades"]["text"] == "—" and mixed["chart"]["live"] == 0
     assert not mixed["bt-run"]["busy"]
     assert "22,22" in costs["costs"]["text"] and "11,11" not in costs["costs"]["text"]
 
@@ -1146,11 +1187,12 @@ def test_backtest_error_leaves_nothing_of_the_previous_result(page):
     for view in (failed, down):
         assert view["chart"]["live"] == 0, "il grafico del backtest di prima va tolto"
         assert view["costs"]["text"] == "—" and view["trades"]["text"] == "—" and view["more-stats-body"]["text"] == "—"
-        for part in ("bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"):
+        for part in ("bt-mock", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"):
             assert view[part]["hidden"], part
-        assert not view["bt-run"]["busy"]
+        assert not view["bt-run"]["busy"] and view["metrics"]["text"] == ""
     assert failed["all"] is False, "«Mostra tutti» riparte chiuso al backtest dopo"
-    assert "non raggiungibil" in down["metrics"]["text"]
+    assert failed["bt-params"]["text"] == "Errore: no"
+    assert down["bt-params"]["text"] == "API non raggiungibile: rete o server non raggiungibili"
 
 
 def test_backtest_answer_with_an_unexpected_shape_is_an_error_not_an_endless_wait(page):
@@ -1172,9 +1214,9 @@ def test_backtest_answer_with_an_unexpected_shape_is_an_error_not_an_endless_wai
       return out;
     """)
     for view in views[:-1]:
-        assert view["metrics"]["text"] == "Errore: risposta non valida.", view["metrics"]["text"]
+        assert view["bt-params"]["text"] == "Errore: risposta non valida.", view["bt-params"]["text"]
         assert not view["bt-run"]["busy"] and view["chart"]["live"] == 0 and view["openCosts"] == 0
-        assert view["bt-params"]["hidden"] and view["trades"]["text"] == "—"
+        assert view["metrics"]["text"] == "" and view["trades"]["text"] == "—"
     last = views[-1]
     assert last["costs"]["text"] == "Errore: risposta non valida." and tiles(last)["Rendimento %"][0] == "1,06"
     assert last["chart"]["live"] == 1
@@ -1365,7 +1407,8 @@ def test_backtest_missing_values_are_dashes(page):
         for part in BT_PARTS:
             for word in ("null", "NaN", "undefined", "Infinity", "[object"):
                 assert word not in view[part]["text"], (part, view[part]["text"])
-    assert tiles(u)["Win rate %"] == ["—", ""] and tiles(u)["Trade"][0] == "0"
+    # open_trades manca: i trade aperti si contano dalla tabella (uno), i chiusi sono 0.
+    assert tiles(u)["Win rate %"] == ["—", ""] and tiles(u)["Trade"] == ["1", "1 aperto"]
     for field in ("expectancy_pct", "profit_factor", "fragility_ratio", "calmar_ratio", "max_consecutive_wins", "num_trades"):
         s = stat(u, field)
         assert "<b>—</b>" in s and "neg" not in s and "pos" not in s and "negativa" not in s, s
@@ -1378,7 +1421,7 @@ def test_backtest_missing_values_are_dashes(page):
     assert empty["trades"]["text"] == "Tabella dei trade non disponibile." and empty["trades-more"]["hidden"]
     assert empty["trades-summary"]["text"] == ""
     assert empty["bt-execution"]["hidden"] and empty["metrics"]["html"].count('class="metric"') == 8
-    assert empty["bt-params"]["text"] == "Risultati per — · SMA — · periodo —." or empty["bt-params"]["hidden"]
+    assert empty["bt-params"]["text"] == "Risultati per — · candele 1d · periodo 2y · SMA — · capitale — · commissione — bps · slippage — bps."
     assert none["trades"]["text"] == "Nessun trade nel periodo." and tiles(none)["Trade"] == ["0", ""]
 
 
@@ -1387,23 +1430,34 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
     u = page("""
       const evil = '<img src=x onerror="alert(1)">';
       const p = await loaded();
-      p.el("bt-period").value = evil;
+      p.el("bt-period").value = evil; p.el("bt-symbol").value = evil;
       p.run("backtest()"); await p.settle();
       await p.respond("/api/backtest", 200, BT(), { nth: 0 });           // la richiesta dell'apertura, ormai superata
       await p.respond("/api/backtest", 200, BT({ start: evil, end: evil, data_start: evil, pending_order: evil, warmup_bars: evil,
         bars: evil, round_trips: evil, open_trades: evil, expectancy_pct: evil, profit_factor: evil, win_rate_pct: evil, total_return_pct: evil,
         num_trades: evil, max_consecutive_wins: evil, expectancy_ci95_pct: [evil, evil], win_rate_ci95_pct: evil,
-        sample_warning: evil, params: { execution: evil, short_window: evil, long_window: evil } },
-        { symbol: evil, data_source: evil, data_as_of: evil,
+        sample_warning: evil, params: { execution: evil, short_window: evil, long_window: evil, initial_capital: evil, fee_bps: evil, slippage_bps: evil } },
+        { symbol: evil, interval: evil, period: evil, data_source: evil, data_as_of: evil,
+          equity_curve: [{ date: evil, equity: 1, benchmark: 1, in_market: 0 }], trades: [{ date: evil, side: evil }],
           round_trips: [TRIP({ entry_time: evil, exit_time: evil, status: evil, bars: evil, net_pct: evil, pnl: evil, fees: evil })] }));
       await p.respond("/api/backtest/costs", 200, { rows: [{ fee_multiplier: evil, slippage_bps: evil, total_return_pct: evil, sharpe_ratio: evil }],
         break_even_brackets: [{ fee_multiplier_interval: [evil, evil], slippage_bps: evil }] });
       const first = { ...p.bt(), aria: p.chart().aria };
       p.run("backtest()"); await p.settle();
       const failed = await p.backtested({ detail: evil }, 422);
-      return [first, failed, p.look().markup];
+      p.run("backtest()"); await p.settle();
+      const listed = await p.backtested({ detail: [{ loc: ["query", evil], msg: evil }] }, 422);   // l'elenco di FastAPI
+      // Anche lo stato del bot può portare testo qualsiasi nel modulo e nella riga sotto il pulsante.
+      const q = makePage(); await q.settle();
+      await q.respond("/api/status", 200, STATUS({ symbol: evil, params: { interval: evil, period: evil, short_window: 5, long_window: 9 } }));
+      await q.respond("/api/logs", 200, LOGS()); await q.backtested(BT());
+      q.el("bt-bot").click(); await q.settle();
+      return [first, failed, listed, q.bt(), p.look().markup + q.look().markup];
     """)
-    for view in u[:2]:
+    assert evil_text in u[1]["bt-params"]["text"] and evil_text in u[2]["bt-params"]["text"]
+    assert evil_text in u[3]["bt-bot-note"]["text"] and u[3]["bt-bot-note"]["html"] == ""
+    u = [*u[:2], u[4], u[2], u[3]]
+    for view in (u[0], u[1], u[3], u[4]):
         for part in BT_PARTS:
             assert "<img" not in view[part]["html"], (part, view[part]["html"])
     assert "<img" not in u[2]
@@ -1411,7 +1465,7 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
     # Le note sono scritte come testo (textContent): il campo si legge com'è, senza diventare markup.
     for part in ("bt-pending", "bt-period-note", "bt-execution", "bt-params"):
         assert u[0][part]["html"] == "" and evil_text in u[0][part]["text"], part
-    assert "Errore" in u[1]["metrics"]["text"]
+    assert u[1]["bt-params"]["text"].startswith("Errore: ") and u[1]["bt-params"]["html"] == ""
 
 
 def test_backtest_chart_marks_trades_on_the_execution_bar_and_keeps_the_exit_bar_blue(page):
@@ -1457,6 +1511,479 @@ def test_backtest_cost_table_shows_each_cell_in_its_place(page):
     assert [text_of(c).strip() for c in re.findall(r"<th[^>]*>.*?</th>", rows[0])] == ["Slippage \\ Commissioni", "×1", "×2"]
     assert [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[1])] == ["0 bps", "1.234,50", "0,61"]
     assert [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[2])] == ["5 bps", "-0,29", "—"]
-    assert re.findall(r'<td style="color:([^"]*)" title="([^"]*)"', rows[1]) == [("var(--green)", "Sharpe 1,18"), ("var(--green)", "Sharpe 0,07")]
-    assert re.findall(r'<td style="color:([^"]*)" title="([^"]*)"', rows[2]) == [("var(--red)", "Sharpe -0,03"), ("", "Sharpe —")]
+    tones = lambda row: re.findall(r'<td(?: class="(pos|neg)")? title="([^"]*)"', row)
+    assert tones(rows[1]) == [("pos", "Sharpe 1,18"), ("pos", "Sharpe 0,07")]
+    assert tones(rows[2]) == [("neg", "Sharpe -0,03"), ("", "Sharpe —")]
+    assert "style=" not in table
     assert "Il rendimento cambia segno tra ×1 e ×2 (slippage 5 bps)." in u["costs"]["text"]
+
+
+# ------------------------------------------- Modulo del backtest (punto 7 del Piano)
+def test_backtest_form_has_its_fields_and_the_advanced_block():
+    for element_id in ("bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-advanced", "bt-capital", "bt-fee",
+                       "bt-slippage", "bt-exec", "bt-exec-note", "bt-bot", "bt-bot-note", "bt-mock"):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    for select in ("bt-interval", "bt-period", "bt-exec"):
+        assert re.search(rf'<label>[^<]+<select id="{select}"', HTML), f"{select} deve essere un elenco con la sua etichetta"
+    # I campi meno usati stanno in un blocco richiudibile, chiuso all'apertura (sul telefono il modulo resta corto).
+    block = re.search(r'<details id="bt-advanced"[^>]*>(.*?)</details>', HTML, re.S)
+    assert block and "open" not in block.group(0).split(">")[0]
+    assert re.search(r"<summary>Opzioni avanzate</summary>", block.group(1))
+    for field in ("bt-capital", "bt-fee", "bt-slippage", "bt-exec", "bt-exec-note"):
+        assert f'id="{field}"' in block.group(1), field
+    for field in ("bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-run", "bt-bot"):
+        assert f'id="{field}"' not in block.group(1), field
+    # «close» è solo per confronto, e lo dice la riga legata al campo.
+    assert "solo per confronto" in re.search(r'<div[^>]*id="bt-exec-note"[^>]*>(.*?)</div>', HTML, re.S).group(1)
+    assert re.search(r'<select id="bt-exec"[^>]*aria-describedby="bt-exec-note"', HTML)
+    # All'apertura: SPY, candele giornaliere, 2 anni, con i costi di partenza del bot.
+    for field, value in (("bt-symbol", "SPY"), ("bt-short", "20"), ("bt-long", "50"), ("bt-capital", "10000"), ("bt-fee", "5"), ("bt-slippage", "0")):
+        assert re.search(rf'<input id="{field}"[^>]*value="{value}"', HTML), field
+    assert 'fillSelect("bt-interval", BT_INTERVALS, "1d")' in SCRIPT and 'fillSelect("bt-period", BT_PERIODS, "2y")' in SCRIPT
+    # Il pulsante del bot parte disattivato, con la spiegazione legata al pulsante.
+    assert re.search(r'<button id="bt-bot"[^>]*aria-describedby="bt-bot-note"[^>]*aria-disabled="true"[^>]*>Usa la configurazione del bot</button>', HTML)
+    assert "Dati simulati, non di mercato" in re.search(r'<div[^>]*id="bt-mock"[^>]*hidden>(.*?)</div>', HTML, re.S).group(1)
+
+
+@needs_node
+def test_backtest_intervals_and_periods_are_the_ones_the_api_accepts():
+    from utils.data_fetcher import BACKTEST_INTERVALS, BACKTEST_PERIODS, check_backtest_range
+
+    assert run_js("[Object.keys(BT_INTERVALS), Object.keys(BT_PERIODS)]") == [list(BACKTEST_INTERVALS), list(BACKTEST_PERIODS)]
+    allowed = run_js("Object.fromEntries(Object.keys(BT_INTERVALS).map(i => [i, Object.keys(BT_PERIODS).filter(p => periodAllowed(i, p))]))")
+    for interval in BACKTEST_INTERVALS:
+        for period in BACKTEST_PERIODS:
+            try:
+                check_backtest_range(period, interval)
+                ok = True
+            except ValueError:
+                ok = False
+            assert (period in allowed[interval]) == ok, (interval, period, ok)
+    assert allowed["1m"] == ["1d", "5d", "7d"] and allowed["5m"] == ["1d", "5d", "7d", "1mo", "60d"]
+    assert allowed["1h"] == [p for p in BACKTEST_PERIODS if p not in ("5y", "10y", "max")] and allowed["1d"] == list(BACKTEST_PERIODS)
+    assert run_js("Object.keys(BT_INTERVALS).map(longestPeriod)") == ["7d", "60d", "60d", "60d", "2y", "2y", "max", "max", "max"]
+    assert run_js("""[periodAllowed("90m", "5d"), periodAllowed("1d", "3d"), periodAllowed("toString", "1d"), periodAllowed("1d", "constructor"),
+      periodAllowed(null, undefined), longestPeriod("90m")]""") == [False, False, False, False, False, None]
+
+
+@needs_node
+def test_dates_with_the_time_are_readable_and_daily_ones_are_unchanged():
+    assert run_js("""[when("2025-03-03"), when("2026-11-27T13:35:00"), when("2026-11-27T09:05:00.123456"), when("2026-11-27T13:35:00+00:00"),
+      when("2026-11-27T13:35:00Z"), when("2026-11-27T13:35"), when(null), when(undefined), when(""), when("boh"), when(12), when("<b>T")]""") == \
+        ["2025-03-03", "2026-11-27 13:35", "2026-11-27 09:05", "2026-11-27 13:35", "2026-11-27 13:35", "2026-11-27 13:35",
+         "—", "—", "—", "boh", "12", "<b>T"]
+
+
+@needs_node
+def test_api_error_detail_is_plain_text():
+    assert run_js("""[detailText("Con candele da 5m la fonte dà al massimo 60 giorni di storico.", 422),
+      detailText([{ type: "less_than_equal", loc: ["query", "fee_bps"], msg: "Input should be less than or equal to 500", input: "900" }], 422),
+      detailText([{ loc: ["query", "a"], msg: "uno" }, { loc: ["query", "b"], msg: "due" }], 422),
+      detailText(undefined, 503), detailText(null, 500), detailText("", 500), detailText({ a: 1 }, 400), detailText([null, "x"], 422), detailText([], 422)]""") == [
+        "Con candele da 5m la fonte dà al massimo 60 giorni di storico.",
+        "fee_bps: Input should be less than or equal to 500", "a: uno; b: due",
+        "HTTP 503", "HTTP 500", "HTTP 500", '{"a":1}', "null; x", "HTTP 422"]
+
+
+@needs_node
+def test_bot_config_reads_the_status_with_fallbacks_for_an_old_state_file():
+    full = {"symbol": "BTC-USD", "params": {"short_window": 20, "long_window": 50, "fee_bps": 5.0, "slippage_bps": 0.0,
+            "initial_capital": 10000.0, "position_size_pct": 100.0, "interval": "5m", "period": "5d"},
+            "data_interval": "1h", "data_period": "1mo"}
+    got = run_js("botConfig(%s)" % json.dumps(full))
+    assert got == {"symbol": "BTC-USD", "short_window": 20, "long_window": 50, "initial_capital": 10000, "fee_bps": 5,
+                   "slippage_bps": 0, "interval": "5m", "period": "5d"}
+    assert "position_size_pct" not in got
+    # Stato scritto prima che esistessero i campi nuovi: candele e periodo dal primo livello.
+    old = {"symbol": "SPY", "params": {"short_window": 10, "long_window": 30, "fee_bps": 5}, "data_interval": "1d", "data_period": "2y"}
+    assert run_js("botConfig(%s)" % json.dumps(old)) == {"symbol": "SPY", "short_window": 10, "long_window": 30, "fee_bps": 5,
+                                                         "interval": "1d", "period": "2y"}
+    # Mancano anche quelli: restano i valori del modulo (nessuna chiave inventata).
+    assert run_js('botConfig({ symbol: "SPY", params: { short_window: 10 } })') == {"symbol": "SPY", "short_window": 10}
+    assert run_js('botConfig({ symbol: " ", params: { short_window: "10", fee_bps: null, interval: 5, period: "" } })') is None
+    assert run_js("[botConfig(null), botConfig(undefined), botConfig({}), botConfig([]), botConfig('x'), botConfig({ params: 3 })]") == [None] * 6
+
+
+FIRST_QUERY = {"symbol": "SPY", "interval": "1d", "period": "2y", "short_window": "20", "long_window": "50",
+               "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open"}
+
+
+def test_backtest_request_always_carries_interval_period_and_costs_and_costs_ask_the_same(page):
+    first, costs, form, later, later_costs, static = page("""
+      const p = await loaded();
+      const first = p.query("/api/backtest?"), form = p.form();
+      await p.respond("/api/backtest", 200, BT());
+      const costs = p.query("/api/backtest/costs");
+      await p.respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
+      // Modulo cambiato: tutto ciò che c'è nel modulo va nelle due richieste.
+      p.el("bt-symbol").value = "BTC-USD"; p.change("bt-interval", "5m"); p.el("bt-period").value = "5d";
+      p.el("bt-short").value = "5"; p.el("bt-long").value = "9"; p.el("bt-capital").value = "2500.5";
+      p.el("bt-fee").value = "7.5"; p.el("bt-slippage").value = "5"; p.el("bt-exec").value = "close";
+      p.el("bt-run").click(); await p.settle();
+      const later = p.query("/api/backtest?");
+      p.el("bt-symbol").value = "DOPO";          // cambiato durante il calcolo: i costi chiedono ciò che ha chiesto il backtest
+      await p.respond("/api/backtest", 200, BT());
+      const laterCosts = p.query("/api/backtest/costs");
+      // Senza server: gli stessi parametri arrivano al Python nel browser.
+      const s = makePage({ staticSite: true }); await s.settle();
+      let got = null;
+      s.ctx.__seen = (q) => { got = Object.fromEntries(q.entries()); };
+      s.run("staticGet = async (path, q) => { __seen(q); return new Promise(() => {}); }");
+      s.run("backtest()"); await s.settle();
+      return [first, costs, form, later, laterCosts, got];
+    """)
+    assert first == FIRST_QUERY, "all'apertura: SPY, giornaliero, 2 anni, con intervallo e periodo espliciti"
+    assert costs == first, "i costi si calcolano sugli stessi parametri del backtest"
+    assert {k: form[k] for k in FIRST_QUERY} == FIRST_QUERY
+    assert later == {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": "5", "long_window": "9",
+                     "initial_capital": "2500.5", "fee_bps": "7.5", "slippage_bps": "5", "execution": "close"}
+    assert later_costs == later
+    assert static == FIRST_QUERY
+    assert "position_size_pct" not in function_body("formQuery")
+    # Elenchi: ogni opzione ha il codice dell'API come valore e un nome leggibile.
+    assert form["options"]["bt-exec"][0][0] == "next_open" and form["options"]["bt-exec"][1][0] == "close"
+    assert "solo per confronto" in form["options"]["bt-exec"][1][1]
+    assert ["5m", "5 minuti (5m)"] in form["options"]["bt-interval"] and ["2y", "2 anni (2y)"] in form["options"]["bt-period"]
+
+
+def test_periods_not_allowed_for_the_interval_cannot_be_chosen(page):
+    daily, five, one, hour, back, kept, forced, picked = page("""
+      const p = await loaded();
+      const out = [p.form()];
+      p.change("bt-interval", "5m"); out.push(p.form());      // era 2y: non ammesso → il più lungo ammesso
+      p.change("bt-interval", "1m"); out.push(p.form());      // era 60d → 7d
+      p.el("bt-period").value = "5d";
+      p.change("bt-interval", "1h"); out.push(p.form());      // 5d resta: è ammesso
+      p.change("bt-interval", "1d"); p.el("bt-period").value = "10y";
+      p.change("bt-interval", "60m"); out.push(p.form());     // 10y → 2y
+      p.change("bt-interval", "1wk"); out.push(p.form());     // tutto ammesso, 2y resta
+      // Un periodo non ammesso messo nel modulo senza passare dall'elenco (valori rimessi dal
+      // browser dopo un ricaricamento): la richiesta non lo porta.
+      await p.backtested(BT());
+      p.change("bt-interval", "5m"); p.el("bt-period").value = "1y";
+      p.el("bt-run").click(); await p.settle();
+      out.push({ ...p.form(), query: p.query("/api/backtest?") });
+      p.change("bt-period", "max"); out.push(p.form());
+      return out;
+    """)
+
+    assert daily["disabled"] == [] and daily["period"] == "2y"
+    assert five["disabled"] == ["3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"] and five["period"] == "60d"
+    assert one["disabled"] == ["1mo", "60d", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"] and one["period"] == "7d"
+    assert hour["disabled"] == ["5y", "10y", "max"] and hour["period"] == "5d"
+    assert back["disabled"] == ["5y", "10y", "max"] and back["period"] == "2y"
+    assert kept["disabled"] == [] and kept["period"] == "2y"
+    assert forced["query"]["interval"] == "5m" and forced["query"]["period"] == "60d" and forced["period"] == "60d"
+    assert picked["period"] == "60d", "anche scelto a comando, un periodo disattivato non resta nel modulo"
+
+
+def test_use_bot_config_fills_the_form_and_runs_the_backtest(page):
+    before, after, old, partial = page("""
+      const bot = { symbol: "BTC-USD", data_interval: "5m", data_period: "5d", params: { short_window: 12, long_window: 26, fee_bps: 7.5,
+        slippage_bps: 5, initial_capital: 2500, position_size_pct: 50, interval: "5m", period: "5d" } };
+      const p = await loaded({}, STATUS(bot));
+      await p.backtested(BT());
+      p.el("bt-exec").value = "close";
+      const before = { ...p.bt(), form: p.form(), sent: p.open("/api/backtest").length };
+      p.el("bt-bot").click(); await p.settle();
+      const after = { ...p.bt(), form: p.form(), query: p.query("/api/backtest?"), sent: p.open("/api/backtest?").length };
+      // Stato scritto da una versione precedente: senza interval e period in params.
+      const q = await loaded({}, STATUS({ symbol: "QQQ", data_interval: "1h", data_period: "1mo", params: { short_window: 10, long_window: 30, fee_bps: 5 } }));
+      await q.backtested(BT());
+      q.el("bt-capital").value = "777";
+      q.el("bt-bot").click(); await q.settle();
+      const old = { ...q.bt(), form: q.form(), query: q.query("/api/backtest?") };
+      // Mancano anche data_interval e data_period: candele e periodo restano quelli del modulo.
+      const r = await loaded({}, STATUS({ symbol: "QQQ", data_interval: undefined, data_period: undefined, params: { short_window: 10, long_window: 30 } }));
+      await r.backtested(BT());
+      r.change("bt-interval", "1wk"); r.el("bt-period").value = "5y";
+      r.el("bt-bot").click(); await r.settle();
+      return [before, after, old, { ...r.bt(), form: r.form(), query: r.query("/api/backtest?") }];
+    """)
+    assert not before["bt-bot"]["busy"], "arrivato lo stato il pulsante è attivo"
+    assert before["sent"] == 0
+    want = {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": "12", "long_window": "26",
+            "initial_capital": "2500", "fee_bps": "7.5", "slippage_bps": "5", "execution": "next_open"}
+    assert after["query"] == want and after["sent"] == 1, "il backtest parte subito, con i valori dello stato"
+    assert {k: after["form"][k] for k in want} == want
+    assert "position_size_pct" not in after["query"]
+    assert after["form"]["disabled"] == ["3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"], "i periodi seguono le candele del bot"
+    assert after["bt-run"]["busy"] and after["bt-bot"]["busy"], "durante il calcolo i due pulsanti sono occupati"
+    assert after["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d."
+    assert old["query"] == {"symbol": "QQQ", "interval": "1h", "period": "1mo", "short_window": "10", "long_window": "30",
+                            "initial_capital": "777", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open"}
+    assert partial["query"]["interval"] == "1wk" and partial["query"]["period"] == "5y" and partial["query"]["symbol"] == "QQQ"
+
+
+def test_use_bot_config_with_candles_or_periods_the_backtest_does_not_have(page):
+    odd, long, busy = page("""
+      // Candele da 90 minuti: il backtest non le ha. Il resto si carica, il backtest non parte da solo.
+      const p = await loaded({}, STATUS({ symbol: "QQQ", params: { short_window: 10, long_window: 30, interval: "90m", period: "60d" } }));
+      await p.backtested(BT());
+      p.el("bt-bot").click(); await p.settle();
+      const odd = { ...p.bt(), form: p.form(), sent: p.open("/api/backtest?").length };
+      // Periodo più lungo di quanto la fonte dà per quelle candele: ridotto come fa il bot.
+      const q = await loaded({}, STATUS({ symbol: "QQQ", params: { short_window: 10, long_window: 30, interval: "5m", period: "2y" } }));
+      await q.backtested(BT());
+      q.el("bt-bot").click(); await q.settle();
+      const long = { ...q.bt(), query: q.query("/api/backtest?") };
+      // Durante un calcolo il clic non fa nulla: né il modulo cambia né parte un'altra richiesta.
+      const r = await loaded({}, STATUS({ symbol: "QQQ", params: { short_window: 10, long_window: 30, interval: "5m", period: "5d" } }));
+      r.el("bt-bot").click(); await r.settle();
+      return [odd, long, { ...r.bt(), form: r.form(), sent: r.open("/api/backtest?").length }];
+    """)
+    assert odd["sent"] == 0 and not odd["bt-run"]["busy"]
+    assert odd["form"]["symbol"] == "QQQ" and odd["form"]["short_window"] == "10" and odd["form"]["interval"] == "1d" and odd["form"]["period"] == "2y"
+    assert "90m" in odd["bt-bot-note"]["text"] and "scegli candele e periodo" in odd["bt-bot-note"]["text"]
+    assert long["query"]["interval"] == "5m" and long["query"]["period"] == "60d"
+    assert "il periodo 2y del bot non è disponibile con candele da 5m" in long["bt-bot-note"]["text"]
+    assert busy["sent"] == 1 and busy["form"]["symbol"] == "SPY" and busy["bt-bot"]["busy"]
+
+
+def test_use_bot_config_is_disabled_with_a_reason_when_the_status_is_missing(page):
+    start, error, back, none, empty = page("""
+      const p = makePage(); await p.settle();
+      const start = { ...p.bt(), sent: p.open("/api/backtest?").length };
+      await p.respond("/api/status", 500, { detail: "guasto" });
+      await p.respond("/api/logs", 200, LOGS());
+      await p.backtested(BT());
+      p.el("bt-bot").click(); await p.settle();
+      const error = { ...p.bt(), sent: p.open("/api/backtest?").length };
+      await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      const back = p.bt();
+      // Senza server, il bot non ha ancora scritto lo stato.
+      const s = makePage({ staticSite: true }); await s.settle();
+      await s.respond("state/status.json", 404, null); await s.respond("state/logs.json", 404, null);
+      // Uno stato senza nulla di utilizzabile.
+      const e = await loaded({}, STATUS({ symbol: null, params: {}, data_interval: null, data_period: null }));
+      await e.backtested(BT());
+      return [start, error, back, s.bt(), e.bt()];
+    """)
+    assert start["bt-bot"]["busy"], "prima che arrivi lo stato il pulsante è disattivato"
+    assert error["bt-bot"]["busy"] and error["sent"] == 0, "senza stato il clic non fa partire nulla"
+    assert error["bt-bot-note"]["text"] == "Configurazione del bot non disponibile: lo stato del bot non si carica (vedi «Stato del bot»)."
+    assert not back["bt-bot"]["busy"] and "non disponibile" not in back["bt-bot-note"]["text"], "tornato lo stato, il pulsante torna attivo"
+    assert none["bt-bot"]["busy"] and "non ha ancora scritto il suo stato" in none["bt-bot-note"]["text"]
+    assert empty["bt-bot"]["busy"] and "non disponibile" in empty["bt-bot-note"]["text"]
+
+
+# Risposta vera di /api/backtest?symbol=BTC-USD&interval=5m&period=5d con dati mock, accorciata.
+INTRADAY = """BT({ start: "2026-11-24T00:45:00", end: "2026-11-28T20:35:00", data_start: "2026-11-23T20:40:00", bars: 1391, bars_per_year: 105120 },
+  { symbol: "BTC-USD", interval: "5m", period: "5d",
+    equity_curve: [{ date: "2026-11-24T00:45:00", equity: 10000.0, benchmark: 10000.0, in_market: 0 },
+                   { date: "2026-11-24T00:50:00", equity: 10026.24, benchmark: 10026.24, in_market: 1 },
+                   { date: "2026-11-24T00:55:00", equity: 10011.1, benchmark: 10030.0, in_market: 0 }],
+    trades: [{ date: "2026-11-24T00:50:00", side: "BUY", price: 100.0335 }, { date: "2026-11-24T00:55:00", side: "SELL", price: 99.7022 }],
+    round_trips: [TRIP({ entry_time: "2026-11-24T00:50:00", exit_time: "2026-11-24T03:05:00" }),
+                  TRIP({ entry_time: "2026-11-28T19:10:00", exit_time: "2026-11-28T20:35:00", status: "open" })] })"""
+
+
+def test_intraday_backtest_shows_date_and_time_in_notes_chart_and_trades(page):
+    u, c = page("""
+      const p = await loaded();
+      const view = await p.backtested(%s);
+      return [view, p.chart()];
+    """ % INTRADAY)
+    assert u["bt-params"]["text"].startswith("Risultati per BTC-USD · candele 5m · periodo 5d · SMA 20/50")
+    assert u["bt-period-note"]["text"] == \
+        "Valutato dal 2026-11-24 00:45 al 2026-11-28 20:35: 1.391 barre (49 barre di riscaldamento escluse, dati dal 2026-11-23 20:40)."
+    # Asse e tooltip: le etichette del grafico hanno data e ora leggibili e sono tutte diverse.
+    assert c["labels"] == ["2026-11-24 00:45", "2026-11-24 00:50", "2026-11-24 00:55"]
+    assert c["radius"] == [0, 5, 5] and c["rotation"] == [0, 0, 180], "i marker restano sulla barra d'esecuzione"
+    assert "2026-11-24 00:45" in c["aria"] and "2026-11-24 00:55" in c["aria"] and "T00" not in c["aria"]
+    rows = trade_rows(u)
+    assert cells(rows[0])[:2] == ["2026-11-28 19:10", "— (ultimo close)"]
+    assert cells(rows[1])[:2] == ["2026-11-24 00:50", "2026-11-24 03:05"]
+    for part in BT_PARTS:
+        assert not re.search(r"\dT\d", u[part]["text"]), (part, "resta una data ISO grezza")
+
+
+def test_simulated_data_have_a_visible_warning_and_the_snapshot_date_only_for_snapshots(page):
+    mock, real, snapshot, odd, failed = page("""
+      const p = await loaded();
+      const out = [await p.backtested(BT())];
+      for (const extra of [{ data_source: "yahoo" }, { data_source: "snapshot", data_as_of: "2026-11-27T00:00:00" },
+                           { data_source: "mock", data_as_of: "2026-11-27T00:00:00" }]) {
+        p.run("backtest()"); await p.settle();
+        out.push(await p.backtested(BT({}, extra)));
+      }
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested({ detail: "no" }, 422));
+      return out;
+    """)
+    assert not mock["bt-mock"]["hidden"], "con dati mock l'avviso si vede"
+    assert real["bt-mock"]["hidden"] and tiles(real)["Dati"] == ["yahoo", ""]
+    assert snapshot["bt-mock"]["hidden"] and tiles(snapshot)["Dati"] == ["snapshot al 2026-11-27", ""]
+    # Senza server con candele non giornaliere il calcolo usa la serie mock: la data dello snapshot non c'entra.
+    assert not odd["bt-mock"]["hidden"] and tiles(odd)["Dati"] == ["mock", ""]
+    assert failed["bt-mock"]["hidden"], "dopo un errore l'avviso del backtest di prima sparisce"
+    assert 'out.data_source === "snapshot"' in function_body("staticGet")
+
+
+def test_backtest_errors_from_the_server_are_shown_as_they_arrive(page):
+    text, listed, bare, costs = page("""
+      const p = await loaded();
+      const out = [];
+      const detail = "Con candele da 5m la fonte dà al massimo 60 giorni di storico: period=1y non è disponibile (validi: 1d, 5d, 7d, 1mo, 60d).";
+      out.push(await p.backtested({ detail }, 422));
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested({ detail: [{ type: "less_than_equal", loc: ["query", "fee_bps"], msg: "Input should be less than or equal to 500", input: "900" }] }, 422));
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 502, null, { json: false });      // pagina HTML di un proxy
+      out.push(p.bt());
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT());
+      await p.respond("/api/backtest/costs", 422, { detail });
+      out.push(p.bt());
+      return out;
+    """)
+    detail = "Con candele da 5m la fonte dà al massimo 60 giorni di storico: period=1y non è disponibile (validi: 1d, 5d, 7d, 1mo, 60d)."
+    assert text["bt-params"]["text"] == "Errore: " + detail and text["bt-params"]["html"] == ""
+    assert listed["bt-params"]["text"] == "Errore: fee_bps: Input should be less than or equal to 500"
+    assert bare["bt-params"]["text"] == "Errore: HTTP 502"
+    assert costs["costs"]["text"] == "Errore: " + detail and costs["costs"]["html"] == ""
+
+
+# ---------------------------------------- Correzioni dal secondo giro di revisione
+def test_backtest_request_that_never_answers_becomes_an_error_and_frees_the_button(page):
+    waiting, late, again, costs, static = page("""
+      const p = await loaded();
+      const waiting = { ...p.bt(), timers: p.timers() };
+      await p.fireTimers();                                   // passano i 120 secondi
+      const late = { ...p.bt(), chart: p.chart(), open: p.open("/api/backtest").length };
+      // Il pulsante funziona di nuovo; la risposta della prima richiesta, se mai arrivasse, non conta.
+      p.el("bt-run").click(); await p.settle();
+      const again = { ...(await p.backtested(BT())), sent: p.query("/api/backtest?") };
+      // Anche i costi che non rispondono mai finiscono in un errore, senza toccare il resto.
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT());
+      const during = p.bt().costs.text;
+      await p.fireTimers();
+      const costs = { ...p.bt(), during };
+      // Senza server, con Python che non finisce di caricarsi: limite più lungo, poi errore e si può riprovare.
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run("loadPython = () => (pyReady = new Promise(() => {}))");
+      s.run("backtest()"); await s.settle();
+      const timers = s.timers();
+      await s.fireTimers();
+      return [waiting, late, again, costs, { ...s.bt(), timers, pyReady: s.run("pyReady") }];
+    """)
+    assert waiting["bt-run"]["busy"] and waiting["bt-run"]["text"] == "Calcolo…" and waiting["cardBusy"] == "true"
+    assert 120000 in waiting["timers"], "il backtest ha un tempo massimo di 120 secondi"
+    assert late["bt-params"]["text"] == "Errore: nessuna risposta entro 120 secondi. Riprova."
+    assert not late["bt-run"]["busy"] and late["bt-run"]["text"] == "Esegui backtest" and late["cardBusy"] == "false"
+    assert late["metrics"]["text"] == "" and late["chart"]["live"] == 0 and late["costs"]["text"] == "—"
+    assert late["open"] == 0, "la richiesta appesa viene interrotta"
+    assert tiles(again)["Rendimento %"][0] == "1,06" and again["sent"] == FIRST_QUERY
+    assert costs["during"] == "Calcolo in corso…", "mentre i costi arrivano la tabella lo dice"
+    assert costs["costs"]["text"] == "Errore: nessuna risposta entro 120 secondi. Riprova."
+    assert tiles(costs)["Rendimento %"][0] == "1,06" and not costs["bt-run"]["busy"]
+    assert 300000 in static["timers"] and 120000 not in static["timers"], "durante il caricamento di Python il limite è più lungo"
+    assert static["bt-params"]["text"] == "Errore: nessuna risposta entro 300 secondi. Riprova."
+    assert not static["bt-run"]["busy"] and static["pyReady"] is None, "il prossimo tentativo ricarica Python da capo"
+
+
+def test_backtest_late_answer_after_the_timeout_changes_nothing(page):
+    u = page("""
+      const p = makePage(); await p.settle();
+      await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      // La pagina in prova non interrompe la richiesta (fetch senza AbortController): la risposta arriva dopo il tempo massimo.
+      const sent = p.open("/api/backtest")[0];
+      sent.opts.signal = null;
+      await p.fireTimers();
+      const before = p.bt();
+      sent.done = true;
+      sent.resolve({ ok: true, status: 200, json: async () => BT() });
+      await p.settle();
+      return [before, p.bt(), p.open("/api/backtest/costs").length];
+    """)
+    assert u[0]["bt-params"]["text"].startswith("Errore: nessuna risposta entro 120 secondi")
+    assert u[1]["bt-params"]["text"] == u[0]["bt-params"]["text"] and u[1]["metrics"]["text"] == ""
+    assert not u[1]["bt-run"]["busy"]
+
+
+def test_cost_table_colours_follow_the_number_as_it_is_shown(page):
+    u = page("""
+      const p = await loaded();
+      await p.respond("/api/backtest", 200, BT());
+      const cell = (m, r) => ({ fee_multiplier: m, slippage_bps: 0, total_return_pct: r, sharpe_ratio: 0 });
+      await p.respond("/api/backtest/costs", 200, { rows: [cell(1, -0.004), cell(2, 0), cell(3, 0.004), cell(4, -0.005001), cell(5, 0.005), cell(6, "x")],
+        break_even_brackets: [] });
+      return p.bt();
+    """)
+    row = re.findall(r"<tr>.*?</tr>", u["costs"]["html"], re.S)[1]
+    found = [(tone, text) for tone, text in re.findall(r'<td(?: class="(pos|neg)")?[^>]*>(.*?)</td>', row)]
+    # −0,004 e 0 si leggono «0,00»: né colore né «-0,00».
+    assert found == [("", "0,00"), ("", "0,00"), ("", "0,00"), ("neg", "-0,01"), ("pos", "0,01"), ("", "—")]
+
+
+def test_the_short_row_is_announced_and_the_card_is_busy_while_computing(page):
+    busy, done, failed = page("""
+      const p = await loaded();
+      const out = [p.bt()];
+      out.push(await p.backtested(BT()));
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested({ detail: "no" }, 422));
+      return out;
+    """)
+    assert busy["cardBusy"] == "true" and busy["bt-params"]["text"] == "", "durante il calcolo la riga è vuota: nessun annuncio a metà"
+    assert done["cardBusy"] == "false" and done["bt-params"]["text"].startswith("Risultati per SPY")
+    assert "error" not in done["bt-params"]["cls"] and not done["bt-params"]["hidden"]
+    assert failed["cardBusy"] == "false" and failed["bt-params"]["text"] == "Errore: no" and "error" in failed["bt-params"]["cls"]
+    assert not failed["bt-params"]["hidden"], "la riga annunciata resta sempre in pagina"
+    assert 'setAttribute("aria-busy"' in function_body("setBusy")
+
+
+def test_old_api_without_trade_counts_in_the_metrics(page):
+    counted, unknown = page("""
+      const p = await loaded();
+      const old = BT(); delete old.metrics.round_trips; delete old.metrics.open_trades;
+      const counted = await p.backtested(old);                // la tabella dei trade c'è: si contano le sue righe
+      p.run("backtest()"); await p.settle();
+      const none = BT(); delete none.metrics.round_trips; delete none.metrics.open_trades; delete none.round_trips;
+      return [counted, await p.backtested(none)];
+    """)
+    assert tiles(counted)["Trade"] == ["3", "2 chiusi, 1 aperto"]
+    assert "meno di 30 trade chiusi (2):" in counted["bt-sample"]["text"]
+    assert tiles(unknown)["Trade"] == ["—", ""], "senza conteggio niente sottotitolo"
+    assert "(—)" not in unknown["bt-sample"]["text"] and "meno di 30 trade chiusi:" in unknown["bt-sample"]["text"]
+
+
+@needs_node
+def test_num_without_digits_never_writes_minus_zero():
+    assert run_js("[num(-0), num(-0.00001), num(-0.00004), num(-0.00005), num(0.00001), num(-1.23456), num(1234.5), num(-0, 2)]") == \
+        ["0", "0", "0", "-0,0001", "0", "-1,2346", "1.234,5", "0,00"]
+
+
+def test_canvas_name_describes_a_chart_only_when_one_is_drawn(page):
+    drawn, cleared, without = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const drawn = p.el("chart").getAttribute("aria-label");
+      p.run("backtest()"); await p.settle();
+      await p.backtested({ detail: "no" }, 422);
+      const cleared = p.el("chart").getAttribute("aria-label");
+      const q = await loaded({ chartLib: false });           // Chart.js non caricato (CDN non raggiungibile)
+      const view = await q.backtested(BT());
+      return [drawn, cleared, { label: q.el("chart").getAttribute("aria-label"), tiles: view.metrics.html.split('class="metric"').length - 1 }];
+    """)
+    default = re.search(r'<canvas id="chart"[^>]*aria-label="([^"]*)"', HTML).group(1)
+    assert "SPY" in drawn and "2025-03-03" in drawn
+    assert cleared == default and "nessun grafico" in default
+    assert without["label"] == default and without["tiles"] == 8, "senza Chart.js il resto della scheda c'è, e il canvas non descrive un grafico"
+
+
+def test_answer_that_is_not_json_is_not_called_unreachable(page):
+    bad, costs = page("""
+      const p = await loaded();
+      await p.respond("/api/backtest", 200, null, { json: false });
+      const bad = p.bt();
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT());
+      await p.respond("/api/backtest/costs", 200, null, { json: false });
+      return [bad, p.bt()];
+    """)
+    assert bad["bt-params"]["text"] == "Errore: risposta non valida." and not bad["bt-run"]["busy"]
+    assert costs["costs"]["text"] == "Errore: risposta non valida."
+    for view in (bad, costs):
+        assert "non raggiungibile" not in view["bt-params"]["text"] + view["costs"]["text"]

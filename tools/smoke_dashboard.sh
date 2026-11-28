@@ -12,8 +12,11 @@
 # del backtest con la risposta di /api/backtest (periodo valutato, regola d'esecuzione, altre
 # statistiche, campione piccolo, tabella dei trade, barra d'uscita nel grafico, niente
 # scorrimento laterale della pagina), prova due backtest con le risposte fuori ordine (la
-# prima trattenuta 4 secondi non deve sostituire la seconda), poi prova
-# Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
+# prima trattenuta 4 secondi non deve sostituire la seconda), il modulo del backtest (punto 7:
+# periodi non ammessi per le candele scelte non selezionabili, backtest intraday BTC-USD 5m/5d
+# con data e ora nelle etichette e avviso «dati simulati» se la fonte è mock, pulsante «Usa la
+# configurazione del bot» che porta nel modulo i valori di /api/status e lancia il backtest),
+# poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
 # (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
 # non inviato, ricarica al ritorno della rete) e bot in ritardo (badge IN RITARDO).
@@ -140,7 +143,7 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key), https://example.com no"
 fi
 
-# Scheda del backtest (punti 2, 4, 6, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Scheda del backtest (punti 2, 4, 6, 7, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
 # Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
 # Questo blocco, fino alla fine di check_backtest_card, è uguale in tools/smoke_dashboard.sh e
 # in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
@@ -161,7 +164,9 @@ BT_LOOK="$(cat <<'EOF'
   let chart = null;
   if (c) {
     const ds = c.config.data.datasets[0], tip = c.config.options.plugins.tooltip.callbacks;
+    const labels = c.config.data.labels;
     chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0,
+              points: labels.length, distinct: new Set(labels).size, first: labels[0], last: labels[labels.length - 1],
               label: tip.label({ dataset: { label: "x" }, parsed: { y: 9589.57 } }), aria: $("chart").getAttribute("aria-label") };
     for (let i = 1; i < ds.data.length; i++) {
       const lines = tip.afterBody([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
@@ -171,7 +176,9 @@ BT_LOOK="$(cat <<'EOF'
     }
   }
   const root = document.documentElement, box = $("trades");
-  return { params: shown("bt-params") ? text("bt-params") : "",
+  return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+    live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
+    cardBusy: $("metrics").closest("section").getAttribute("aria-busy"), advancedOpen: $("bt-advanced").open,
     period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
     pending: shown("bt-pending") ? text("bt-pending") : "", sample: shown("bt-sample") ? text("bt-sample") : "",
     closedAtFirst: !wasOpen, statsShown: $("more-stats-body").offsetParent !== null, stats, tiles,
@@ -191,6 +198,9 @@ import json, re, sys
 g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 m, trips = body["metrics"], body["round_trips"]
 it = lambda s: float(s.replace(".", "").replace(",", ".").replace("+", ""))   # numeri scritti all'italiana
+# Date come le scrive la pagina: «2025-03-03» resta com'è, «2026-11-27T13:35:00» (intraday) diventa «2026-11-27 13:35».
+when = lambda s: re.sub(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}).*$", r"\1 \2", s)
+intraday = "T" in m["end"]
 # Colore, segno e parole seguono il numero come è mostrato (arrotondato), non quello grezzo:
 # qui si controlla che il mostrato sia l'arrotondamento del dato e che il resto segua il mostrato.
 near = lambda text, value, digits: abs(it(text) - value) <= 0.5 * 10 ** -digits + 1e-9
@@ -201,13 +211,26 @@ assert g["pageOverflow"] <= 0, "la pagina scorre in orizzontale di %s px" % g["p
 assert g["tradesScrolls"] == "auto", "la tabella dei trade deve scorrere nel suo riquadro"
 assert g["focusable"] == [0, 0], "i riquadri che scorrono (trade e costi) si raggiungono da tastiera"
 assert not g["busy"] and g["button"] == "Esegui backtest", (g["busy"], g["button"])
-# A quali parametri si riferiscono i numeri.
+# A quali parametri si riferiscono i numeri (punto 7): simbolo, candele e periodo della risposta, SMA, capitale e costi.
 p = m["params"]
-assert g["params"].startswith("Risultati per %s · SMA %d/%d · periodo " % (body["symbol"], p["short_window"], p["long_window"])), g["params"]
+assert g["params"].startswith("Risultati per %s · candele %s · periodo %s · SMA %d/%d · capitale " % (
+    body["symbol"], body["interval"], body["period"], p["short_window"], p["long_window"])), g["params"]
+costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps\.$", g["params"])
+assert costs and [it(x.rstrip(".")) if i == 2 else it(x) for i, x in enumerate(costs.groups())] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
+# Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
+assert g["live"] == ["polite", None] and g["cardBusy"] == "false", (g["live"], g["cardBusy"])
+# Dati simulati: l'avviso c'è se e solo se la fonte è la serie mock.
+assert bool(g["mock"]) == (body["data_source"] == "mock"), (g["mock"], body["data_source"])
+if g["mock"]:
+    assert "Dati simulati, non di mercato" in g["mock"], g["mock"]
+assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
+assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
-assert g["period"].startswith("Valutato dal %s al %s" % (m["start"], m["end"])), g["period"]
+# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO).
+assert g["period"].startswith("Valutato dal %s al %s" % (when(m["start"]), when(m["end"]))), g["period"]
+assert not re.search(r"\dT\d", g["card"]), "nella scheda resta una data ISO con la T"
 if m["warmup_bars"]:
-    assert "%d barr" % m["warmup_bars"] in g["period"] and "riscaldamento" in g["period"] and m["data_start"] in g["period"], g["period"]
+    assert "%d barr" % m["warmup_bars"] in g["period"].replace(".", "") and "riscaldamento" in g["period"] and when(m["data_start"]) in g["period"], g["period"]
 rule = {"next_open": "apertura della barra successiva", "close": "close della barra del segnale"}[p["execution"]]
 assert rule in g["execution"], g["execution"]
 assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
@@ -248,8 +271,9 @@ assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
 assert bool(g["more"]) == (len(trips) > 10), g["more"]
 for row, trip in zip(g["rows"], reversed(trips)):
     c, is_open = row["cells"], trip["status"] == "open"
-    assert c[0] == trip["entry_time"] and it(c[2]) == trip["bars"], (row, trip)
-    assert c[1] == ("— (ultimo close)" if is_open else trip["exit_time"]), (row, trip)
+    assert c[0] == when(trip["entry_time"]) and it(c[2]) == trip["bars"], (row, trip)
+    assert c[1] == ("— (ultimo close)" if is_open else when(trip["exit_time"])), (row, trip)
+    assert (re.search(r" \d\d:\d\d$", c[0]) is not None) == intraday, "l'ora nella tabella dei trade solo in intraday: %r" % c[0]
     assert near(c[3], trip["net_pct"], 2) and near(c[4], trip["pnl"], 2) and near(c[5], trip["fees"], 2), (row, trip)
     assert row["open"] == is_open and c[6] == ("aperto" if is_open else "chiuso"), (row, trip)
     for i in (3, 4):
@@ -262,6 +286,11 @@ if c:
     assert c["markers"] == m["num_trades"], (c, m["num_trades"])
     assert c["exit"] == closed and c["exitGrey"] == 0 and c["movingFlat"] == 0, (c, closed)
     assert c["label"] == "x: 9.589,57" and body["symbol"] in c["aria"], c
+    # Asse e tooltip: una etichetta per barra, tutte diverse (in intraday con l'ora).
+    curve = body["equity_curve"]
+    assert c["points"] == c["distinct"] == len(curve), (c["points"], c["distinct"], len(curve))
+    assert c["first"] == when(curve[0]["date"]) and c["last"] == when(curve[-1]["date"]), (c["first"], c["last"])
+    assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
 EOF
 }
 
@@ -315,12 +344,15 @@ for vp in "1280 800" "390 844"; do
   # La scheda del backtest contro la risposta dell'API agli stessi parametri della pagina. È
   # una seconda chiamata, fatta con curl dopo quella della pagina: con BASE_URL su una
   # dashboard con dati vivi una barra nuova arrivata tra le due dà un errore a torto (riprova).
-  query="$(js '(() => { const v = (id) => encodeURIComponent(document.getElementById(id).value);
-    return `symbol=${v("bt-symbol")}&short_window=${v("bt-short")}&long_window=${v("bt-long")}&period=${v("bt-period")}`; })()' \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+  query="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+  # All'apertura il backtest è SPY, candele giornaliere, 2 anni, con intervallo e periodo espliciti.
+  [[ "$query" == "symbol=SPY&interval=1d&period=2y&short_window=20&long_window=50&initial_capital=10000&fee_bps=5&slippage_bps=0&execution=next_open" ]] \
+    || fail "[$W×$H] richiesta del backtest all'apertura: $query"
   curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest.json" || fail "[$W×$H] $API_URL/api/backtest?$query non risponde"
   card="$(js "$BT_LOOK")"
   check_backtest_card "[$W×$H]" "$card" "$OUT_DIR/backtest.json"
+  python3 -c 'import json,sys; assert not json.loads(sys.argv[1])["advancedOpen"]' "$card" \
+    || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
   ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
 
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
@@ -377,11 +409,122 @@ assert u["busy"] == {"disabled": "true", "label": "Calcolo…"}, u["busy"]
 assert u["clicks"] == 1 and u["sent"] == 2, "un clic durante il calcolo non deve avviare un altro backtest: %s" % u
 assert "periodo 1y" in u["early"]["params"], u["early"]
 assert u["late"] == u["early"], "la risposta lenta del primo backtest ha cambiato la scheda"
-assert u["early"]["costs"] not in ("", "—") and "Errore" not in u["early"]["costs"], u["early"]["costs"]
+assert u["early"]["costs"] not in ("", "—") and "Errore" not in u["early"]["costs"] and "Calcolo" not in u["early"]["costs"], u["early"]["costs"]
 assert u["early"]["chart"] in (True, None)
 assert u["after"] == {"disabled": None, "label": "Esegui backtest"}, u["after"]
 EOF
 ok "backtest: la risposta del primo, arrivata 4 s dopo quella del secondo, non la sostituisce ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["late"]["params"])' "$stale")); pulsante occupato durante il calcolo"
+
+# ------------------------------------------ Modulo del backtest (punto 7 del Piano)
+# wait_backtest <testo atteso nella riga «Risultati per…»>: aspetta la fine del calcolo e dei costi.
+wait_backtest() {
+  ab wait --fn "(() => { const t = document.getElementById('bt-params').textContent, c = document.getElementById('costs');
+    if (document.getElementById('bt-run').getAttribute('aria-disabled') === 'true' || !t) return false;
+    return !t.includes('$1') || !!c.querySelector('table') || /Errore|non raggiungibile|non riuscito/.test(c.textContent); })()" >/dev/null \
+    || fail "il backtest non finisce: $(ab get text '#bt-params' 2>/dev/null)"
+  local row; row="$(ab get text '#bt-params')"
+  [[ "$row" == *"$1"* ]] || fail "backtest: attesa la riga «$1», trovata: $row"
+}
+FORM='(() => { const v = (id) => document.getElementById(id).value;
+  return { symbol: v("bt-symbol"), interval: v("bt-interval"), period: v("bt-period"), short_window: v("bt-short"), long_window: v("bt-long"),
+           initial_capital: v("bt-capital"), fee_bps: v("bt-fee"), slippage_bps: v("bt-slippage"), execution: v("bt-exec"),
+           off: [...document.getElementById("bt-period").options].filter(o => o.disabled).map(o => o.value) }; })()'
+set_advanced() {  # set_advanced <capitale> <commissione> <slippage> <esecuzione>: i campi di «Opzioni avanzate»
+  js "(() => { for (const [id, v] of [['bt-capital', '$1'], ['bt-fee', '$2'], ['bt-slippage', '$3'], ['bt-exec', '$4']]) document.getElementById(id).value = v; return true; })()" >/dev/null
+}
+
+# 1) Scelte le candele da 5 minuti, i periodi che l'API rifiuterebbe non si possono scegliere
+#    e il periodo (2 anni) passa al più lungo ammesso; lo stesso con 1 minuto e 1 ora.
+ab select '#bt-interval' --by value 5m >/dev/null
+five="$(js "$FORM")"
+# Un periodo disattivato non si sceglie: il browser rifiuta il comando e il modulo resta com'è.
+ab select '#bt-period' --by value 1y >/dev/null 2>&1 || true
+tried="$(js "$FORM")"
+ab select '#bt-interval' --by value 1m >/dev/null; one="$(js "$FORM")"
+ab select '#bt-interval' --by value 1h >/dev/null; hour="$(js "$FORM")"
+ab select '#bt-interval' --by value 1d >/dev/null; day="$(js "$FORM")"
+python3 - "$five" "$tried" "$one" "$hour" "$day" <<'EOF' || fail "periodi non ammessi per le candele scelte: 5m=$five dopo il tentativo=$tried 1m=$one 1h=$hour 1d=$day"
+import json, sys
+five, tried, one, hour, day = (json.loads(a) for a in sys.argv[1:6])
+assert five["off"] == ["3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"] and five["period"] == "60d", five
+assert tried["period"] == "60d", "un periodo disattivato è stato scelto lo stesso: %s" % tried
+assert one["off"] == ["1mo", "60d", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"] and one["period"] == "7d", one
+assert hour["off"] == ["5y", "10y", "max"] and hour["period"] == "7d", hour
+assert day["off"] == [] and day["period"] == "7d", day
+EOF
+ok "modulo: con candele da 5m i periodi oltre 60 giorni non si possono scegliere (2y → 60d), con 1m oltre 7 giorni, con 1h oltre 2 anni"
+
+# 2) Backtest intraday dal modulo: BTC-USD a 5 minuti su 5 giorni. La scheda si confronta con
+#    l'API agli stessi parametri: date con l'ora (leggibili) in note, grafico e tabella dei trade.
+ab fill '#bt-symbol' 'BTC-USD' >/dev/null
+ab select '#bt-interval' --by value 5m >/dev/null
+ab select '#bt-period' --by value 5d >/dev/null
+ab click '#bt-run' >/dev/null
+INTRADAY_ROW="Risultati per BTC-USD · candele 5m · periodo 5d"
+wait_backtest "$INTRADAY_ROW"
+query="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest-intraday.json" || fail "$API_URL/api/backtest?$query non risponde"
+js 'document.getElementById("more-stats").open = false' >/dev/null   # BT_LOOK la riapre: il controllo la vuole chiusa all'inizio
+card="$(js "$BT_LOOK")"
+check_backtest_card "[intraday]" "$card" "$OUT_DIR/backtest-intraday.json"
+intraday="$(python3 - "$card" "$OUT_DIR/backtest-intraday.json" <<'EOF'
+import json, re, sys
+g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+assert body["interval"] == "5m" and body["period"] == "5d" and "T" in body["metrics"]["end"], "la risposta non è intraday"
+stamp = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$"
+c = g["chart"]
+if c:
+    assert re.match(stamp, c["first"]) and re.match(stamp, c["last"]), (c["first"], c["last"])
+    assert c["distinct"] == c["points"] > 100, c
+assert g["rows"] and all(re.match(stamp, r["cells"][0]) for r in g["rows"]), g["rows"][:2]
+assert bool(g["mock"]) == (body["data_source"] == "mock"), (g["mock"], body["data_source"])
+print("%s grafico da %s a %s (%s etichette, tutte diverse); %d righe di trade con l'ora; %s" % (
+    g["period"], c["first"] if c else "?", c["last"] if c else "?", c["points"] if c else "?", len(g["rows"]),
+    "avviso «%s»" % g["mock"].replace("dati simulati", "", 1) if g["mock"] else "dati %s, nessun avviso di dati simulati" % body["data_source"]))
+EOF
+)" || fail "backtest intraday: $card"
+ab screenshot "$OUT_DIR/dashboard-intraday.png" >/dev/null
+ab screenshot --full "$OUT_DIR/dashboard-intraday-full.png" >/dev/null
+ok "backtest intraday BTC-USD 5m/5d: $intraday"
+
+# 3) «Usa la configurazione del bot»: il modulo (portato prima su valori diversi) prende
+#    simbolo e parametri di /api/status e il backtest parte con quelli, verso backtest e costi.
+curl -fs --max-time 30 "$API_URL/api/status" -o "$OUT_DIR/status.json" || fail "$API_URL/api/status non risponde"
+ab fill '#bt-symbol' 'SPY' >/dev/null; ab fill '#bt-short' '7' >/dev/null; ab fill '#bt-long' '13' >/dev/null
+ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 1y >/dev/null
+set_advanced 123 9 9 close
+js '(() => { window.__btSent = []; window.__btFetch = window.fetch;
+  window.fetch = (u, o) => { if (String(u).includes("/api/backtest")) window.__btSent.push(String(u)); return window.__btFetch(u, o); };
+  return true; })()' >/dev/null
+ab wait --fn 'document.getElementById("bt-bot").getAttribute("aria-disabled") !== "true"' >/dev/null \
+  || fail "«Usa la configurazione del bot» resta disattivato: $(ab get text '#bt-bot-note' 2>/dev/null)"
+ab click '#bt-bot' >/dev/null
+bot_symbol="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["symbol"].upper())' "$OUT_DIR/status.json")"
+wait_backtest "Risultati per $bot_symbol · candele "
+bot="$(js "(() => { const f = $FORM; window.fetch = window.__btFetch;
+  return { form: f, sent: window.__btSent, note: document.getElementById('bt-bot-note').textContent, row: document.getElementById('bt-params').textContent }; })()")"
+python3 - "$bot" "$OUT_DIR/status.json" <<'EOF' || fail "«Usa la configurazione del bot»: $bot (stato in $OUT_DIR/status.json)"
+import json, sys, urllib.parse as up
+u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+p, f = s["params"], u["form"]
+assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
+for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps"):
+    assert float(f[name]) == p[name], (name, f[name], p[name])
+assert f["execution"] == "next_open", f
+# Le due richieste partite dal clic (backtest e costi) portano i valori del modulo, e mai position_size_pct.
+assert len(u["sent"]) == 2 and "/api/backtest/costs?" in u["sent"][1], u["sent"]
+want = {k: f[k] for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "execution")}
+for url in u["sent"]:
+    assert dict(up.parse_qsl(up.urlsplit(url).query, keep_blank_values=True)) == want, (url, want)
+assert "Configurazione del bot caricata: %s, candele %s, periodo %s" % (s["symbol"], p["interval"], p["period"]) in u["note"], u["note"]
+assert ("candele %s · periodo %s" % (p["interval"], p["period"])) in u["row"], u["row"]
+EOF
+ok "«Usa la configurazione del bot»: $(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print(u["note"], "→", u["row"])' "$bot")"
+# Il modulo torna com'era all'apertura.
+ab fill '#bt-symbol' 'SPY' >/dev/null; ab fill '#bt-short' '20' >/dev/null; ab fill '#bt-long' '50' >/dev/null
+ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 2y >/dev/null
+set_advanced 10000 5 0 next_open
+js 'backtest().then(() => true)' >/dev/null
 
 # ------------------------------------- Sezioni indipendenti, offline, ritardo
 # Guasti finti dentro la pagina: il server non si può rompere a comando, e così la prova

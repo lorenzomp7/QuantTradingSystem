@@ -18,10 +18,31 @@ Il grafico del backtest mostra l’intero periodo simulato, confronta la strateg
 
 La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul sito senza server):
 
-- **A cosa si riferiscono i numeri**: «Risultati per SPY · SMA 20/50 · periodo 2y». Durante il
-  calcolo il pulsante dice «Calcolo…» e non ne avvia un altro; se arrivano due risposte fuori
-  ordine resta quella dell'ultimo backtest chiesto. Dopo un errore non restano numeri, grafico o
-  costi del backtest precedente.
+- **Modulo**: simbolo, candele (`interval`), periodo, SMA breve e lunga; in «Opzioni avanzate»
+  (richiudibile) capitale iniziale, commissione e slippage in bps e regola d'esecuzione («al close
+  del segnale» serve solo per confronto). Scelte le candele, i periodi che l'API rifiuterebbe non
+  si possono scegliere (con `5m` oltre 60 giorni, con `1m` oltre 7, con `1h` oltre 2 anni) e il
+  periodo passa al più lungo ammesso. La pagina manda sempre `interval` e `period` espliciti e gli
+  altri parametri del modulo, uguali per `/api/backtest` e `/api/backtest/costs`. All'apertura
+  propone SPY, candele giornaliere, 2 anni.
+- **«Usa la configurazione del bot»**: porta nel modulo simbolo e parametri di `/api/status`
+  (`params`, senza `position_size_pct`; nel sito senza server da `state/status.json`) ed esegue il
+  backtest. Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se
+  il bot usa candele che il backtest non ha (`2m`, `90m`) il resto si carica ma il backtest non
+  parte da solo.
+- **A cosa si riferiscono i numeri**: «Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 ·
+  capitale 10.000 · commissione 5 bps · slippage 0 bps», con simbolo, candele e periodo presi dalla
+  risposta. È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
+  testo del server così com'è (per esempio il motivo di un 422). Durante il calcolo il pulsante dice
+  «Calcolo…» e non ne avvia un altro; se arrivano due risposte fuori ordine resta quella dell'ultimo
+  backtest chiesto. Una richiesta senza risposta diventa un errore dopo 120 secondi (300 nel sito
+  senza server mentre si carica Python) e il pulsante torna a funzionare. Dopo un errore non restano
+  numeri, grafico o costi del backtest precedente.
+- **Dati simulati**: se `data_source` è `mock` compare l'avviso «Dati simulati, non di mercato». Nel
+  sito senza server il riquadro «Dati» riporta la data dello snapshot solo quando il calcolo l'ha usato.
+- **Candele intraday**: note, asse e tooltip del grafico e tabella dei trade mostrano data e ora
+  (`2026-11-27 13:35`, l'ora dei dati, senza conversioni di fuso); con candele giornaliere o più
+  lunghe resta la sola data.
 - **Periodo valutato**: «Valutato dal … al …» con le barre di riscaldamento escluse (`start`, `end`,
   `warmup_bars`, `data_start`); il Buy & Hold del grafico è quello dell'API, sullo stesso periodo e capitale.
 - **Regola d'esecuzione** usata (`params.execution`): i marker ▲ BUY e ▼ SELL sono sulla barra
@@ -178,9 +199,9 @@ Periodo e intervallo che mancano (`resolve_backtest_range`, uguale nei due):
 | Nella richiesta | Si usa |
 |---|---|
 | né `period` né `interval` | quelli del bot (`DATA_INTERVAL`, `DATA_PERIOD` ridotto come fa il bot) |
-| solo `period` | `interval=1d`, come prima che esistesse `interval` (è ciò che manda la dashboard) |
+| solo `period` | `interval=1d`, come prima che esistesse `interval` |
 | solo `interval` | `DATA_PERIOD`, ridotto al massimo che la fonte dà per quell'intervallo |
-| tutti e due | quelli chiesti; una combinazione non ammessa è un 422 |
+| tutti e due | quelli chiesti; una combinazione non ammessa è un 422 (è ciò che manda la dashboard) |
 
 Se il bot gira con un intervallo che il backtest non ha (`2m`, `90m`) o con un periodo fuori
 elenco, la richiesta che non li indica riceve un 422 che lo dice («L'intervallo del bot

@@ -13,7 +13,10 @@
 # valutato, regola d'esecuzione, altre statistiche, campione piccolo, tabella dei trade)
 # mostri gli stessi dati del Python locale senza far scorrere la pagina di lato, un
 # parametro sbagliato mostri l'errore e la pagina non abbia errori. Due backtest chiesti
-# mentre Python si carica lasciano in pagina solo l'ultimo. Poi (punto 53 del Piano): state/logs.json che non
+# mentre Python si carica lasciano in pagina solo l'ultimo. Il modulo del backtest (punto 7):
+# un backtest settimanale (1wk, che con il pandas 3 di Pyodide prima falliva) uguale al Python
+# locale, con l'avviso «dati simulati» e senza la data dello snapshot, e «Usa la configurazione
+# del bot» che porta nel modulo i valori di state/status.json e lancia il backtest. Poi (punto 53 del Piano): state/logs.json che non
 # arriva lascia in errore solo i Log e «Riprova» li ricarica dal clic; uno stato scritto 3 ore fa
 # dà «aggiornato 3 ore fa» e il badge IN RITARDO. Salva gli screenshot. Esce con 1 al primo
 # controllo fallito.
@@ -47,7 +50,7 @@ js() { ab --json eval "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin)
 
 command -v agent-browser >/dev/null || fail "agent-browser non trovato: npm i -g agent-browser"
 
-# Scheda del backtest (punti 2, 4, 6, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Scheda del backtest (punti 2, 4, 6, 7, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
 # Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
 # Questo blocco, fino alla fine di check_backtest_card, è uguale in tools/smoke_dashboard.sh e
 # in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
@@ -68,7 +71,9 @@ BT_LOOK="$(cat <<'EOF'
   let chart = null;
   if (c) {
     const ds = c.config.data.datasets[0], tip = c.config.options.plugins.tooltip.callbacks;
+    const labels = c.config.data.labels;
     chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0,
+              points: labels.length, distinct: new Set(labels).size, first: labels[0], last: labels[labels.length - 1],
               label: tip.label({ dataset: { label: "x" }, parsed: { y: 9589.57 } }), aria: $("chart").getAttribute("aria-label") };
     for (let i = 1; i < ds.data.length; i++) {
       const lines = tip.afterBody([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
@@ -78,7 +83,9 @@ BT_LOOK="$(cat <<'EOF'
     }
   }
   const root = document.documentElement, box = $("trades");
-  return { params: shown("bt-params") ? text("bt-params") : "",
+  return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+    live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
+    cardBusy: $("metrics").closest("section").getAttribute("aria-busy"), advancedOpen: $("bt-advanced").open,
     period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
     pending: shown("bt-pending") ? text("bt-pending") : "", sample: shown("bt-sample") ? text("bt-sample") : "",
     closedAtFirst: !wasOpen, statsShown: $("more-stats-body").offsetParent !== null, stats, tiles,
@@ -98,6 +105,9 @@ import json, re, sys
 g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 m, trips = body["metrics"], body["round_trips"]
 it = lambda s: float(s.replace(".", "").replace(",", ".").replace("+", ""))   # numeri scritti all'italiana
+# Date come le scrive la pagina: «2025-03-03» resta com'è, «2026-11-27T13:35:00» (intraday) diventa «2026-11-27 13:35».
+when = lambda s: re.sub(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}).*$", r"\1 \2", s)
+intraday = "T" in m["end"]
 # Colore, segno e parole seguono il numero come è mostrato (arrotondato), non quello grezzo:
 # qui si controlla che il mostrato sia l'arrotondamento del dato e che il resto segua il mostrato.
 near = lambda text, value, digits: abs(it(text) - value) <= 0.5 * 10 ** -digits + 1e-9
@@ -108,13 +118,26 @@ assert g["pageOverflow"] <= 0, "la pagina scorre in orizzontale di %s px" % g["p
 assert g["tradesScrolls"] == "auto", "la tabella dei trade deve scorrere nel suo riquadro"
 assert g["focusable"] == [0, 0], "i riquadri che scorrono (trade e costi) si raggiungono da tastiera"
 assert not g["busy"] and g["button"] == "Esegui backtest", (g["busy"], g["button"])
-# A quali parametri si riferiscono i numeri.
+# A quali parametri si riferiscono i numeri (punto 7): simbolo, candele e periodo della risposta, SMA, capitale e costi.
 p = m["params"]
-assert g["params"].startswith("Risultati per %s · SMA %d/%d · periodo " % (body["symbol"], p["short_window"], p["long_window"])), g["params"]
+assert g["params"].startswith("Risultati per %s · candele %s · periodo %s · SMA %d/%d · capitale " % (
+    body["symbol"], body["interval"], body["period"], p["short_window"], p["long_window"])), g["params"]
+costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps\.$", g["params"])
+assert costs and [it(x.rstrip(".")) if i == 2 else it(x) for i, x in enumerate(costs.groups())] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
+# Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
+assert g["live"] == ["polite", None] and g["cardBusy"] == "false", (g["live"], g["cardBusy"])
+# Dati simulati: l'avviso c'è se e solo se la fonte è la serie mock.
+assert bool(g["mock"]) == (body["data_source"] == "mock"), (g["mock"], body["data_source"])
+if g["mock"]:
+    assert "Dati simulati, non di mercato" in g["mock"], g["mock"]
+assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
+assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
-assert g["period"].startswith("Valutato dal %s al %s" % (m["start"], m["end"])), g["period"]
+# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO).
+assert g["period"].startswith("Valutato dal %s al %s" % (when(m["start"]), when(m["end"]))), g["period"]
+assert not re.search(r"\dT\d", g["card"]), "nella scheda resta una data ISO con la T"
 if m["warmup_bars"]:
-    assert "%d barr" % m["warmup_bars"] in g["period"] and "riscaldamento" in g["period"] and m["data_start"] in g["period"], g["period"]
+    assert "%d barr" % m["warmup_bars"] in g["period"].replace(".", "") and "riscaldamento" in g["period"] and when(m["data_start"]) in g["period"], g["period"]
 rule = {"next_open": "apertura della barra successiva", "close": "close della barra del segnale"}[p["execution"]]
 assert rule in g["execution"], g["execution"]
 assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
@@ -155,8 +178,9 @@ assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
 assert bool(g["more"]) == (len(trips) > 10), g["more"]
 for row, trip in zip(g["rows"], reversed(trips)):
     c, is_open = row["cells"], trip["status"] == "open"
-    assert c[0] == trip["entry_time"] and it(c[2]) == trip["bars"], (row, trip)
-    assert c[1] == ("— (ultimo close)" if is_open else trip["exit_time"]), (row, trip)
+    assert c[0] == when(trip["entry_time"]) and it(c[2]) == trip["bars"], (row, trip)
+    assert c[1] == ("— (ultimo close)" if is_open else when(trip["exit_time"])), (row, trip)
+    assert (re.search(r" \d\d:\d\d$", c[0]) is not None) == intraday, "l'ora nella tabella dei trade solo in intraday: %r" % c[0]
     assert near(c[3], trip["net_pct"], 2) and near(c[4], trip["pnl"], 2) and near(c[5], trip["fees"], 2), (row, trip)
     assert row["open"] == is_open and c[6] == ("aperto" if is_open else "chiuso"), (row, trip)
     for i in (3, 4):
@@ -169,6 +193,11 @@ if c:
     assert c["markers"] == m["num_trades"], (c, m["num_trades"])
     assert c["exit"] == closed and c["exitGrey"] == 0 and c["movingFlat"] == 0, (c, closed)
     assert c["label"] == "x: 9.589,57" and body["symbol"] in c["aria"], c
+    # Asse e tooltip: una etichetta per barra, tutte diverse (in intraday con l'ora).
+    curve = body["equity_curve"]
+    assert c["points"] == c["distinct"] == len(curve), (c["points"], c["distinct"], len(curve))
+    assert c["first"] == when(curve[0]["date"]) and c["last"] == when(curve[-1]["date"]), (c["first"], c["last"])
+    assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
 EOF
 }
 ! curl -s -o /dev/null --max-time 2 "$PAGE_URL/" || fail "la porta $PORT è già in uso: usa PORT=…"
@@ -207,7 +236,9 @@ EXPECTED="$(python - "$OUT_DIR/state/data/SPY.csv" "$OUT_DIR/backtest.json" <<'E
 import json, sys
 from pathlib import Path
 from web import static_api
-p = {"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "2y"}
+# Ciò che la pagina chiede all'apertura: SPY, candele giornaliere, 2 anni, con tutti i parametri del modulo.
+p = {"symbol": "SPY", "interval": "1d", "period": "2y", "short_window": "20", "long_window": "50",
+     "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open"}
 csv = Path(sys.argv[1]).read_text(encoding="utf-8")
 bt, co = static_api.backtest(p, csv), static_api.costs(p, csv)
 Path(sys.argv[2]).write_text(json.dumps(bt), encoding="utf-8")   # per il confronto con la scheda del backtest
@@ -253,8 +284,10 @@ EOF
 
   # Il primo caricamento scarica Pyodide, numpy e pandas: si aspetta fino a 3 minuti.
   AGENT_BROWSER_DEFAULT_TIMEOUT=180000 ab wait --fn \
-    'document.querySelectorAll("#metrics .metric").length > 0 || /Errore|non riuscito/.test(document.getElementById("metrics").textContent)' >/dev/null \
+    'document.querySelectorAll("#metrics .metric").length > 0 || /Errore|non riuscito/.test(document.getElementById("bt-params").textContent)' >/dev/null \
     || fail "[$W×$H] il backtest nel browser non mostra le metriche: $(ab get text '#metrics' 2>/dev/null)"
+  [[ "$(js 'document.querySelectorAll("#metrics .metric").length')" -ge 8 ]] \
+    || fail "[$W×$H] il backtest nel browser è finito in errore: $(ab get text '#bt-params' 2>/dev/null)"
   if [[ -n "${CHARTJS_FILE:-}" ]] && [[ "$(js '!!window.Chart')" == false ]]; then
     js "new Promise((res, rej) => { const s = document.createElement('script');
          s.src = 'chart.umd.js'; s.onload = () => res(true); s.onerror = () => rej('load');
@@ -285,8 +318,13 @@ elif not allow:
     sys.exit("Chart.js non caricato dal CDN (ALLOW_NO_CHARTJS=1 o CHARTJS_FILE=…)")
 EOF
   ok "[$W×$H] backtest e costi nel browser identici al Python locale ($EXPECTED)"
+  sent="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+  [[ "$sent" == "symbol=SPY&interval=1d&period=2y&short_window=20&long_window=50&initial_capital=10000&fee_bps=5&slippage_bps=0&execution=next_open" ]] \
+    || fail "[$W×$H] richiesta del backtest all'apertura: $sent"
   card="$(js "$BT_LOOK")"
   check_backtest_card "[$W×$H]" "$card" "$OUT_DIR/backtest.json"
+  python3 -c 'import json,sys; assert not json.loads(sys.argv[1])["advancedOpen"]' "$card" \
+    || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
   ok "[$W×$H] scheda del backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "La pagina non scorre di lato.")' "$card")"
 
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
@@ -400,10 +438,90 @@ assert "periodo 1y" in u["params"] and u["tiles"] == 8, u
 '
 ok "due backtest durante il caricamento di Python: resta l'ultimo chiesto ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["params"])' "$both"))"
 
+# ------------------------------------------ Modulo del backtest (punto 7 del Piano)
+# wait_backtest <testo atteso nella riga «Risultati per…»>: aspetta la fine del calcolo e dei costi.
+wait_backtest() {
+  AGENT_BROWSER_DEFAULT_TIMEOUT=180000 ab wait --fn "(() => { const t = document.getElementById('bt-params').textContent, c = document.getElementById('costs');
+    if (document.getElementById('bt-run').getAttribute('aria-disabled') === 'true' || !t) return false;
+    return !t.includes('$1') || !!c.querySelector('table') || /Errore|non raggiungibile|non riuscito/.test(c.textContent); })()" >/dev/null \
+    || fail "il backtest non finisce: $(ab get text '#bt-params' 2>/dev/null)"
+  local row; row="$(ab get text '#bt-params')"
+  [[ "$row" == *"$1"* ]] || fail "backtest: attesa la riga «$1», trovata: $row"
+}
+# Candele settimanali su 5 anni: lo snapshot è giornaliero, quindi il calcolo usa la serie mock
+# e lo dice. Gli stessi numeri del Python locale (pandas 2 qui, pandas 3 nel browser).
+if [[ -n "${CHARTJS_FILE:-}" ]] && [[ "$(js '!!window.Chart')" == false ]]; then   # pagina riaperta: Chart.js di nuovo dalla copia locale
+  js "new Promise((res, rej) => { const s = document.createElement('script');
+       s.src = 'chart.umd.js'; s.onload = () => res(true); s.onerror = () => rej('load');
+       document.head.appendChild(s); })" >/dev/null
+fi
+ab select '#bt-interval' --by value 1wk >/dev/null
+ab select '#bt-period' --by value 5y >/dev/null
+ab click '#bt-run' >/dev/null
+wait_backtest "Risultati per SPY · candele 1wk · periodo 5y"
+query="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+python - "$query" "$OUT_DIR/state/data/SPY.csv" "$OUT_DIR/backtest-1wk.json" <<'EOF'
+import json, sys, urllib.parse as up
+from pathlib import Path
+from web import static_api
+params = dict(up.parse_qsl(sys.argv[1], keep_blank_values=True))
+out = static_api.backtest(params, Path(sys.argv[2]).read_text(encoding="utf-8"))
+Path(sys.argv[3]).write_text(json.dumps(out), encoding="utf-8")
+EOF
+js 'document.getElementById("more-stats").open = false' >/dev/null   # BT_LOOK la riapre: il controllo la vuole chiusa all'inizio
+card="$(js "$BT_LOOK")"
+check_backtest_card "[1wk]" "$card" "$OUT_DIR/backtest-1wk.json"
+weekly="$(python3 - "$card" "$OUT_DIR/backtest-1wk.json" <<'EOF'
+import json, sys
+g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+assert body["interval"] == "1wk" and body["data_source"] == "mock", (body["interval"], body["data_source"])
+assert "Dati simulati, non di mercato" in g["mock"], g["mock"]
+assert g["tiles"]["Dati"]["value"] == "mock", "la data dello snapshot non riguarda la serie mock: %r" % g["tiles"]["Dati"]
+assert len(g["rows"]) > 0, "nessun trade nella tabella"
+print("%s %d trade, Dati: %s, avviso di dati simulati" % (g["period"], len(body["round_trips"]), g["tiles"]["Dati"]["value"]))
+EOF
+)" || fail "backtest settimanale: $card"
+ab screenshot --full "$OUT_DIR/static-1wk-full.png" >/dev/null
+ok "backtest 1wk nel browser identico al Python locale: $weekly"
+
+# «Usa la configurazione del bot»: il modulo prende simbolo e parametri di state/status.json
+# e il backtest parte con quelli (candele intraday: serie mock, dichiarata).
+FORM='(() => { const v = (id) => document.getElementById(id).value;
+  return { symbol: v("bt-symbol"), interval: v("bt-interval"), period: v("bt-period"), short_window: v("bt-short"), long_window: v("bt-long"),
+           initial_capital: v("bt-capital"), fee_bps: v("bt-fee"), slippage_bps: v("bt-slippage"), execution: v("bt-exec") }; })()'
+js "(() => { for (const [id, v] of [['bt-capital', '123'], ['bt-fee', '9'], ['bt-slippage', '9'], ['bt-exec', 'close'], ['bt-short', '7'], ['bt-long', '13']]) document.getElementById(id).value = v; return true; })()" >/dev/null
+ab wait --fn 'document.getElementById("bt-bot").getAttribute("aria-disabled") !== "true"' >/dev/null \
+  || fail "«Usa la configurazione del bot» resta disattivato: $(ab get text '#bt-bot-note' 2>/dev/null)"
+ab click '#bt-bot' >/dev/null
+bot_symbol="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["symbol"].upper())' "$SITE/state/status.json")"
+wait_backtest "Risultati per $bot_symbol · candele "
+bot="$(js "(() => ({ form: $FORM, note: document.getElementById('bt-bot-note').textContent, row: document.getElementById('bt-params').textContent,
+  mock: !document.getElementById('bt-mock').hidden, labels: window.Chart && Chart.getChart('chart') ? Chart.getChart('chart').data.labels.slice(0, 2) : null,
+  data: [...document.querySelectorAll('#metrics .metric')].map(e => e.textContent).find(t => t.startsWith('Dati')),
+  overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }))()")"
+python3 - "$bot" "$SITE/state/status.json" <<'EOF' || fail "«Usa la configurazione del bot»: $bot"
+import json, re, sys
+u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+p, f = s["params"], u["form"]
+assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
+for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps"):
+    assert float(f[name]) == p[name], (name, f[name], p[name])
+assert f["execution"] == "next_open", f
+assert ("Risultati per %s · candele %s · periodo %s · SMA %d/%d" % (s["symbol"].upper(), p["interval"], p["period"], p["short_window"], p["long_window"])) in u["row"], u["row"]
+assert "Configurazione del bot caricata: %s, candele %s, periodo %s" % (s["symbol"], p["interval"], p["period"]) in u["note"], u["note"]
+if p["interval"] != "1d":
+    assert u["mock"] and u["data"] == "Datimock", "senza snapshot per queste candele i dati sono simulati, e si dice: %r" % u["data"]
+if p["interval"] in ("1m", "5m", "15m", "30m", "60m", "1h") and u["labels"]:
+    assert all(re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", x) for x in u["labels"]), u["labels"]
+assert u["overflow"] <= 0, "la pagina scorre di lato di %s px" % u["overflow"]
+EOF
+ok "«Usa la configurazione del bot»: $(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print(u["note"], "→", u["row"], "Etichette:", u["labels"])' "$bot")"
+ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 2y >/dev/null
+
 # Parametri sbagliati: l'errore di validazione arriva dal Python nel browser, come il 422 dell'API.
 ab fill '#bt-short' '60' >/dev/null
 ab fill '#bt-long' '50' >/dev/null
-js 'backtest().then(() => document.getElementById("metrics").textContent)' >"$OUT_DIR/invalid.txt"
+js 'backtest().then(() => document.getElementById("bt-params").textContent)' >"$OUT_DIR/invalid.txt"
 grep -q "Errore" "$OUT_DIR/invalid.txt" || fail "SMA breve ≥ lunga doveva dare un errore: $(cat "$OUT_DIR/invalid.txt")"
 ok "parametri sbagliati: $(cat "$OUT_DIR/invalid.txt")"
 echo "Prova della dashboard statica superata."
