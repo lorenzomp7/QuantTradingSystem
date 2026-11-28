@@ -36,7 +36,12 @@
   .note { margin-top:10px; font-size:13px; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; }
   .note.error { color:#fca5a5; } .note.stale { color:#fcd34d; } .note .kept { color:var(--muted); }
   .card[data-state="error"] { border-color:var(--red); } .card[data-state="stale"] { border-color:#f59e0b; }
-  time.ago { cursor:help; }
+  .note button[aria-disabled="true"] { opacity:.6; cursor:default; }
+  #status:focus-visible, #account:focus-visible, #logs:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
+  /* La data completa è nel title (mouse) e si apre anche con il fuoco: Tab da tastiera, tocco sul telefono. */
+  time.ago { cursor:help; position:relative; text-decoration:underline dotted; text-underline-offset:3px; }
+  time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
+    background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
 </style>
 </head>
 <body>
@@ -49,7 +54,7 @@
 <main>
   <section class="card">
     <h2>Stato del bot</h2>
-    <div class="kv" id="status"><span>Caricamento…</span></div>
+    <div class="kv" id="status" tabindex="-1"><span>Caricamento…</span></div>
     <div class="note" id="status-note" hidden></div>
     <div class="row" id="controls" style="margin-top:14px;">
       <button onclick="control('start')">▶ Avvia</button>
@@ -62,7 +67,7 @@
 
   <section class="card">
     <h2>Account (paper)</h2>
-    <div class="kv" id="account"><span>Caricamento…</span></div>
+    <div class="kv" id="account" tabindex="-1"><span>Caricamento…</span></div>
     <div class="note" id="account-note" hidden></div>
   </section>
 
@@ -84,7 +89,7 @@
 
   <section class="card wide">
     <h2>Log</h2>
-    <pre id="logs">Caricamento…</pre>
+    <pre id="logs" tabindex="-1">Caricamento…</pre>
     <div class="note" id="logs-note" hidden></div>
   </section>
 </main>
@@ -124,18 +129,24 @@ function timeAgo(iso, now = Date.now()) {
   return days === 1 ? "1 giorno fa" : `${days} giorni fa`;
 }
 
-// «3 ore», «2 minuti»: per dire la soglia nell'avviso.
+// «3 ore», «2 minuti»: per dire la soglia nell'avviso («da più di…»), quindi per difetto.
 function duration(ms) {
-  const min = Math.round(ms / 60000);
+  const min = Math.floor(ms / 60000);
   if (min < 120 || min % 60) return min === 1 ? "1 minuto" : `${min} minuti`;
   return `${min / 60} ore`;
 }
 
-// Dopo quanto tempo senza novità il bot è «in ritardo»: senza server 3 ore, con il
-// server due intervalli del ciclo (almeno 2 minuti, per i cicli molto brevi).
+// Dopo quanto tempo senza novità il bot è «in ritardo»: senza server 3 ore; con il server
+// due intervalli del ciclo più un margine (mezzo intervallo, almeno un minuto), e mai meno
+// di 2 minuti. Il margine serve ai cicli lenti: se un ciclo dura quanto l'intervallo i
+// segni di vita arrivano ogni due intervalli, e senza margine il badge lampeggerebbe.
+// Limite noto: l'età si calcola con l'orologio di questo browser sulle date scritte dal
+// server; se i due orologi non sono allineati la soglia si sposta di quella differenza
+// (servirebbe l'ora del server nella risposta di /api/status).
 function staleLimitMs(s) {
   if (s.mode === "github-actions") return STALE_ACTIONS_MS;
-  return Math.max(2 * (Number(s.loop_interval_seconds) || 0) * 1000, 120000);
+  const loop = (Number(s.loop_interval_seconds) || 0) * 1000;
+  return Math.max(2 * loop + Math.max(loop / 2, 60000), 120000);
 }
 
 // null se lo stato è fresco (o il bot è fermo); altrimenti { at, limitMs }, dove `at` è
@@ -151,11 +162,15 @@ function staleSince(s, now = Date.now()) {
   return now - Date.parse(at) > limitMs ? { at, limitMs } : null;
 }
 
-// Motivo di un caricamento fallito, in parole semplici.
+// Motivo di un caricamento fallito, in parole semplici. `e.kind` lo mette chi ha fatto la
+// richiesta (vedi LoadError): network e timeout sono guasti di rete, e solo per quelli vale
+// «sei offline»; http porta già il codice; tutto il resto è una risposta arrivata ma che
+// non si riesce a usare (JSON rotto, campi mancanti).
 function errorText(e, online = true) {
-  if (!online) return "sei offline";
-  if (e && e.name === "TypeError") return "rete o server non raggiungibili";   // richiesta mai arrivata
-  return String((e && e.message) || e);
+  const kind = e && e.kind;
+  if (kind === "network" || kind === "timeout") return online ? e.message : "sei offline";
+  if (kind === "http") return e.message;
+  return "risposta non valida";
 }
 // --- funzioni pure: fine ---
 
@@ -164,7 +179,21 @@ const fullDate = (iso) => new Date(iso).toLocaleString("it-IT", { dateStyle: "fu
 function ago(iso, prefix = "") {
   const rel = timeAgo(iso);
   if (rel === null) return iso ?? null;   // non è una data: si mostra com'è
-  return new Markup(`<time class="ago" datetime="${esc(iso)}" data-prefix="${esc(prefix)}" title="${esc(fullDate(iso))}">${esc(prefix + rel)}</time>`);
+  return new Markup(`<time class="ago" tabindex="0" datetime="${esc(iso)}" data-prefix="${esc(prefix)}" title="${esc(fullDate(iso))}">${esc(prefix + rel)}</time>`);
+}
+// Scrive il contenuto di una sezione solo se è cambiato. Il giro periodico altrimenti
+// rifarebbe gli elementi ogni pochi secondi, e chi ha aperto la data completa con Tab o con
+// un tocco la vedrebbe chiudersi: se il fuoco era su una data, torna sulla stessa data.
+const drawn = {};
+function setHtml(id, html) {
+  if (drawn[id] === html) return;
+  const box = $(id), active = document.activeElement;
+  const iso = active && active !== box && box.contains(active) ? active.getAttribute("datetime") : null;
+  drawn[id] = html;
+  box.innerHTML = html;
+  if (iso === null) return;
+  const same = [...box.querySelectorAll("time.ago")].find(t => t.getAttribute("datetime") === iso);
+  if (same) same.focus();
 }
 function tickTimes() {
   document.querySelectorAll("time.ago").forEach(t => {
@@ -181,7 +210,37 @@ const STATIC = window.QTS_STATIC || null;
 // Non chiamarla API: Pyodide legge una globale con quel nome (runtimeEnv) e non si avvia.
 const API_BASE = (window.QTS_API || "").replace(/\/$/, "");
 // File statici del sito (stessa origine della pagina, mai l'API).
-const siteFile = (name) => fetch(new URL(name, document.baseURI), { cache: "no-store" });
+const siteFile = (name, signal) => fetch(new URL(name, document.baseURI), { cache: "no-store", signal });
+
+// Errore di caricamento con il suo tipo: network (richiesta mai arrivata), timeout,
+// http (codice d'errore), invalid (risposta che non si riesce a leggere).
+class LoadError extends Error { constructor(kind, message) { super(message); this.kind = kind; } }
+const reason = (e) => e instanceof LoadError ? e.message : String(e);
+// Tempo massimo per le richieste delle sezioni: una richiesta appesa diventa un errore con
+// «Riprova» invece di lasciare la sezione in attesa. I backtest non hanno limite.
+const SECTION_TIMEOUT_MS = 15000;
+
+// Esegue send(signal), cioè richiesta e lettura della risposta, entro `ms` (0 = senza limite).
+async function request(send, ms = 0) {
+  const ctl = new AbortController();
+  const timer = ms ? setTimeout(() => ctl.abort(), ms) : null;
+  try { return await send(ctl.signal); }
+  catch (e) {
+    if (e instanceof LoadError) throw e;
+    throw ctl.signal.aborted ? new LoadError("timeout", `nessuna risposta entro ${ms / 1000} secondi`)
+                             : new LoadError("network", "rete o server non raggiungibili");
+  } finally { if (timer) clearTimeout(timer); }
+}
+// JSON della risposta. Se non è JSON: errore per una risposta riuscita, null per un errore
+// HTTP (per esempio la pagina HTML di un proxy: basta il codice).
+async function readJson(r) {
+  try { return await r.json(); }
+  catch (e) {
+    if (e && e.name === "AbortError") throw e;   // tempo scaduto durante la lettura
+    if (r.ok) throw new LoadError("invalid", "risposta non valida");
+    return null;
+  }
+}
 
 // Pyodide: caricato una volta sola, alla prima richiesta di backtest.
 let pyReady = null;
@@ -227,19 +286,21 @@ async function snapshotFor(ctx, symbol) {
   return { csv: csvCache[name], info };
 }
 
-async function staticGet(path, q) {
-  if (path === "/api/status") {
-    const r = await siteFile("state/status.json");
-    if (r.status === 404) return { ok: true, status: 200, body: null };
-    return { ok: r.ok, status: r.status, body: r.ok ? await r.json() : { detail: "stato non leggibile" } };
-  }
-  if (path === "/api/logs") {
-    const r = await siteFile("state/logs.json");
-    if (!r.ok && r.status !== 404) return { ok: false, status: r.status, body: { detail: "log non leggibili" } };
-    const logs = r.ok ? await r.json() : [];   // 404: il bot non ha ancora scritto log
+async function staticGet(path, q, ms = 0) {
+  if (path === "/api/status") return request(async (signal) => {
+    const r = await siteFile("state/status.json", signal);
+    if (r.status === 404) return { ok: true, status: 200, body: null };   // il bot non ha ancora scritto lo stato
+    return { ok: r.ok, status: r.status, body: (await readJson(r)) ?? {} };
+  }, ms);
+  if (path === "/api/logs") return request(async (signal) => {
+    const r = await siteFile("state/logs.json", signal);
+    if (r.status === 404) return { ok: true, status: 200, body: [] };     // né i log
+    if (!r.ok) return { ok: false, status: r.status, body: {} };
+    const logs = await readJson(r);
+    if (!Array.isArray(logs)) throw new LoadError("invalid", "risposta non valida");
     // In ordine cronologico, come /api/logs (loadLogs() li inverte per mostrare prima i più recenti).
     return { ok: true, status: 200, body: logs.slice(-Number(q.get("limit") || 100)) };
-  }
+  }, ms);
   const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs" }[path];
   if (!fn) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
   const ctx = await loadPython();
@@ -256,24 +317,21 @@ async function staticGet(path, q) {
 }
 
 // Unico punto d'accesso ai dati: API (stesso server o VM) oppure file statici + Pyodide.
-async function apiGet(path, q = new URLSearchParams()) {
-  if (STATIC) return staticGet(path, q);
+async function apiGet(path, q = new URLSearchParams(), ms = 0) {
+  if (STATIC) return staticGet(path, q, ms);
   const qs = q.toString();
-  const r = await fetch(API_BASE + path + (qs ? "?" + qs : ""));
-  let body;
-  try { body = await r.json(); }
-  catch (e) {   // per esempio la pagina d'errore HTML di un proxy
-    if (r.ok) throw new Error("risposta non leggibile");
-    body = { detail: "risposta non leggibile" };
-  }
-  return { ok: r.ok, status: r.status, body };
+  return request(async (signal) => {
+    const r = await fetch(API_BASE + path + (qs ? "?" + qs : ""), { signal });
+    return { ok: r.ok, status: r.status, body: (await readJson(r)) ?? (r.ok ? null : {}) };
+  }, ms);
 }
-// Come apiGet, ma un errore HTTP diventa un'eccezione: lo mostra la sezione che ha chiesto i dati.
+// Come apiGet, ma con il tempo massimo delle sezioni, e un errore HTTP diventa un'eccezione:
+// lo mostra la sezione che ha chiesto i dati.
 async function apiData(path, q) {
-  const r = await apiGet(path, q);
+  const r = await apiGet(path, q, SECTION_TIMEOUT_MS);
   if (r.ok) return r.body;
   const d = r.body && r.body.detail;
-  throw new Error(`errore ${r.status}` + (d ? `: ${typeof d === "string" ? d : JSON.stringify(d)}` : ""));
+  throw new LoadError("http", `errore ${r.status}` + (d && typeof d === "string" ? `: ${d}` : ""));
 }
 
 if (STATIC) {
@@ -290,20 +348,19 @@ const sections = {};
 const LABELS = { status: "Stato del bot", account: "Account", logs: "Log" };
 const RETRY = {};   // id → cosa ricarica «Riprova»
 
+// sec.state è lo stato vero (anche loading); sulla scheda si vede l'ultimo esito, così una
+// sezione in errore non lampeggia a ogni giro. «loading» si vede solo al primo caricamento.
 function setState(id, state, text = "", when = null) {
-  const sec = sections[id], note = $(id + "-note");
+  const sec = sections[id], note = $(id + "-note"), card = $(id).closest("section");
   sec.state = state;
-  $(id).closest("section").dataset.state = state;
-  const button = note.querySelector("button");
-  if (state === "loading") {   // l'avviso di prima resta finché non arriva la risposta
-    if (button) { button.disabled = true; button.textContent = "Riprovo…"; }
+  if (state === "loading") {   // l'avviso di prima, con il suo pulsante, resta com'è fino alla risposta
+    if (!sec.settled) card.dataset.state = state;
     return;
   }
+  sec.settled = true;
+  card.dataset.state = state;
   const key = [state, text, when && when.iso].join("|");
-  if (key === sec.noteKey) {   // stesso avviso di prima: non si riscrive, così non viene riletto
-    if (button) { button.disabled = false; button.textContent = "Riprova"; }
-    return;
-  }
+  if (key === sec.noteKey) return;   // stesso avviso di prima: non si riscrive, così non viene riletto
   sec.noteKey = key;
   note.className = "note " + state;
   note.textContent = "";
@@ -320,56 +377,102 @@ function setState(id, state, text = "", when = null) {
     note.append(kept);
   }
   if (state === "error") {
-    const retry = document.createElement("button");
-    retry.type = "button"; retry.className = "secondary"; retry.textContent = "Riprova";
-    retry.setAttribute("aria-label", `Riprova: ${LABELS[id]}`);
-    retry.addEventListener("click", () => RETRY[id]());
-    note.append(retry);
+    const button = document.createElement("button");
+    button.type = "button"; button.className = "secondary"; button.textContent = "Riprova";
+    button.setAttribute("aria-label", `Riprova: ${LABELS[id]}`);
+    button.addEventListener("click", () => retry(id));
+    note.append(button);
   }
+}
+
+// Clic su «Riprova»: solo qui il pulsante dice «Riprovo…» (aria-disabled, così resta
+// raggiungibile da tastiera). Alla fine il fuoco non va perso: sul contenuto della sezione
+// se è andata bene (il pulsante sparisce), sul pulsante se è andata di nuovo male. Se
+// nell'attesa la persona è andata altrove (un campo del backtest), il fuoco resta dov'è.
+async function retry(id) {
+  const button = $(id + "-note").querySelector("button");
+  if (!button || button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true");
+  button.textContent = "Riprovo…";
+  await RETRY[id]();
+  const active = document.activeElement;
+  const mine = !active || active === button || active === document.body;   // body: il pulsante non c'è più
+  if (sections[id].state !== "error") { if (mine) $(id).focus(); return; }
+  const now = $(id + "-note").querySelector("button");   // lo stesso, o quello nuovo se il motivo è cambiato
+  if (!now) return;
+  now.removeAttribute("aria-disabled"); now.textContent = "Riprova";
+  if (mine) now.focus();
 }
 
 // fn() scarica i dati e restituisce la funzione che li disegna in $(id); questa può
 // restituire { text, when } se i dati ci sono ma sono vecchi (stato stale).
-// Non lancia mai: restituisce lo stato finale della sezione.
-async function loadSection(id, fn) {
-  const sec = sections[id] || (sections[id] = { state: "idle", loaded: false, at: null, seq: 0, noteKey: "" });
-  const seq = ++sec.seq;
+// Non lancia mai: la Promise restituita si chiude con lo stato finale della sezione.
+// Se la sezione sta già caricando non parte un'altra richiesta (un server più lento del
+// giro periodico non deve essere interrotto a ogni giro): si restituisce quella in corso.
+// force = true (clic su «Riprova», comando appena inviato, rete tornata) ne avvia comunque
+// una nuova; tra due risposte vince quella della richiesta partita per ultima, anche se
+// arriva per prima: una risposta più vecchia dell'ultima applicata viene scartata.
+function loadSection(id, fn, force = false) {
+  const sec = sections[id] || (sections[id] = { state: "idle", settled: false, loaded: false, at: null,
+                                                seq: 0, applied: 0, pending: null, noteKey: "" });
+  if (sec.pending && !force) return sec.pending;
+  const seq = ++sec.seq, card = $(id).closest("section");
   setState(id, "loading");
-  let why;
-  try {
-    let draw;
+  card.setAttribute("aria-busy", "true");
+  const run = (async () => {
+    let draw, old = null, why = null;
     try { draw = await fn(); }
-    catch (e) { why = errorText(e, navigator.onLine !== false); throw e; }
-    if (seq !== sec.seq) return sec.state;   // è già partita una richiesta più recente: decide lei
-    let old;
-    try { old = draw(); }
-    catch (e) { why = `dati non leggibili: ${(e && e.message) || e}`; throw e; }
-    sec.loaded = true; sec.at = new Date().toISOString();
-    setState(id, old ? "stale" : "ok", old ? old.text : "", old ? old.when : null);
-  } catch (e) {
-    if (seq !== sec.seq) return sec.state;
-    if (!sec.loaded) $(id).textContent = "—";
-    setState(id, "error", `${LABELS[id]}: caricamento non riuscito (${why}).`,
-      sec.at ? { iso: sec.at, prefix: "Dati mostrati: aggiornati " } : null);
-  }
-  return sec.state;
+    catch (e) { why = errorText(e, navigator.onLine !== false); }
+    if (seq < sec.applied) return sec.state;
+    sec.applied = seq;
+    if (why === null) {
+      try { old = draw(); }
+      catch (e) { why = errorText(e); }   // dati arrivati ma con una forma inattesa
+    }
+    if (why === null) {
+      sec.loaded = true; sec.at = new Date().toISOString();
+      setState(id, old ? "stale" : "ok", old ? old.text : "", old ? old.when : null);
+    } else {
+      if (!sec.loaded) { $(id).textContent = "—"; delete drawn[id]; }
+      setState(id, "error", `${LABELS[id]}: caricamento non riuscito (${why}).`,
+        sec.at ? { iso: sec.at, prefix: "Dati mostrati: aggiornati " } : null);
+    }
+    return sec.state;
+  })();
+  sec.pending = run;
+  run.then(() => { if (sec.pending === run) { sec.pending = null; card.setAttribute("aria-busy", "false"); } });
+  return run;
 }
 
-function drawStatus(s) {
+// Ultimo stato ricevuto: il ritardo si ricontrolla a ogni giro, anche se intanto non
+// arrivano risposte nuove.
+let lastStatus = null;
+
+// Badge e avviso in alto. Uno stato vecchio (cron saltato o sospeso da GitHub, cicli che
+// falliscono o si bloccano sul server) non deve far dire "ATTIVO" alla pagina.
+function drawLate(s) {
   const badge = $("badge"), banner = $("stale-banner");
-  if (!s) {
-    badge.textContent = "IN ATTESA"; badge.className = "badge off"; banner.hidden = true;
-    $("status").innerHTML = kv({ Stato: "il bot non ha ancora completato un ciclo" });
-    return null;
-  }
-  // Uno stato vecchio (cron saltato o sospeso da GitHub, cicli che falliscono o si bloccano
-  // sul server) non deve far dire "ATTIVO" alla pagina.
   const late = staleSince(s);
   badge.textContent = late ? "IN RITARDO" : s.running ? (STATIC ? "ATTIVO" : "RUNNING") : "STOPPED";
   badge.className = "badge " + (s.running && !late ? "on" : "off");
+  const text = late ? (s.mode === "github-actions" ? "Dati vecchi: il bot su GitHub Actions non aggiorna lo stato da più di "
+                                                   : "Bot in ritardo: nessun ciclo completato da più di ") + duration(late.limitMs) + "." : "";
+  if (banner.textContent !== text) banner.textContent = text;   // riscritto solo se cambia: niente annunci ripetuti
+  banner.hidden = !late;
+  return late;
+}
+
+function drawStatus(s) {
+  if (!s) {
+    lastStatus = null;
+    $("badge").textContent = "IN ATTESA"; $("badge").className = "badge off"; $("stale-banner").hidden = true;
+    setHtml("status", kv({ Stato: "il bot non ha ancora completato un ciclo" }));
+    return null;
+  }
   const sig = s.last_signal || {};
   const actions = s.mode === "github-actions";
-  $("status").innerHTML = kv({
+  // Prima il markup (se manca un campo si ferma qui, senza toccare la pagina), poi il badge.
+  const html = kv({
     Simbolo: s.symbol, Strategia: s.strategy,
     "SMA": `${s.params.short_window} / ${s.params.long_window}`,
     "Sorgente dati": `${s.data_source} (ultima: ${s.last_data_source_used || "—"})`,
@@ -382,53 +485,67 @@ function drawStatus(s) {
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
     Errore: s.last_error,
   });
-  const text = late ? (actions ? "Dati vecchi: il bot su GitHub Actions non aggiorna lo stato da più di "
-                               : "Bot in ritardo: nessun ciclo completato da più di ") + duration(late.limitMs) + "." : "";
-  if (banner.textContent !== text) banner.textContent = text;   // riscritto solo se cambia: niente annunci ripetuti
-  banner.hidden = !late;
+  lastStatus = s;
+  const late = drawLate(s);
+  setHtml("status", html);
   return late ? { text: actions ? "Dati vecchi." : "Bot in ritardo.",
                   when: { iso: late.at, prefix: actions ? "Stato scritto " : "Ultimo segno di vita: " } } : null;
 }
 
 function drawAccount(s) {
   const a = (s && s.account) || null;
-  $("account").innerHTML = a ? kv({ Broker: a.broker, Cash: a.cash, "Valore posizioni": a.market_value,
+  setHtml("account", a ? kv({ Broker: a.broker, Cash: a.cash, "Valore posizioni": a.market_value,
     Equity: a.equity, "P&L": a.pnl, Posizioni: a.positions,
     Ordini: (a.order_counts || {}).filled ?? (a.orders || []).length,
-    Rifiutati: (a.order_counts || {}).rejected || null }) : "";
+    Rifiutati: (a.order_counts || {}).rejected || null }) : "");
   return null;
 }
 
+// «Comando non inviato» resta finché i dati non tornano ad arrivare (o torna la rete).
+let commandFailed = false;
+function clearFailedCommand() {
+  if (commandFailed) { commandFailed = false; $("msg").textContent = ""; }
+}
+
 // Stato e account arrivano dalla stessa risposta: una richiesta sola, due sezioni.
-function loadBot() {
+function loadBot(force = false) {
+  const a = sections.status, b = sections.account;
+  if (!force && a && b && a.pending && b.pending) return Promise.all([a.pending, b.pending]);
   const status = apiData("/api/status");
+  status.catch(() => {});   // l'errore lo mostrano le sezioni
   return Promise.all([
-    loadSection("status", async () => { const s = await status; return () => drawStatus(s); }).then(state => {
-      // Senza lo stato non si sa se il bot è acceso: il badge non deve continuare a dirlo.
-      if (state === "error") { $("badge").textContent = "—"; $("badge").className = "badge off"; }
+    loadSection("status", async () => { const s = await status; return () => drawStatus(s); }, force).then(state => {
+      if (state === "error") {
+        // Senza lo stato non si sa se il bot è acceso né se è in ritardo: badge e avviso
+        // giallo non devono continuare a dirlo.
+        lastStatus = null;
+        $("badge").textContent = "—"; $("badge").className = "badge off"; $("stale-banner").hidden = true;
+      } else clearFailedCommand();
       return state;
     }),
-    loadSection("account", async () => { const s = await status; return () => drawAccount(s); }),
+    loadSection("account", async () => { const s = await status; return () => drawAccount(s); }, force),
   ]);
 }
 
-function loadLogs() {
+function loadLogs(force = false) {
   return loadSection("logs", async () => {
     const logs = await apiData("/api/logs", new URLSearchParams({ limit: 100 }));
     return () => {
       $("logs").textContent = [...logs].reverse().map(l => `${l.timestamp.slice(0,19)} ${l.level.padEnd(7)} ${l.message}`).join("\n") || "Nessun log";
       return null;
     };
-  });
+  }, force);
 }
 
-RETRY.status = RETRY.account = loadBot;
-RETRY.logs = loadLogs;
+RETRY.status = RETRY.account = () => loadBot(true);
+RETRY.logs = () => loadLogs(true);
 
+// Giro periodico (force = false): le sezioni che stanno già caricando non ripartono.
 // Restituisce una Promise che si chiude quando tutte le sezioni hanno finito (bene o male).
-function refresh() {
+function refresh(force = false) {
   tickTimes();
-  return Promise.all([loadBot(), loadLogs()]);
+  if (lastStatus) drawLate(lastStatus);
+  return Promise.all([loadBot(force === true), loadLogs(force === true)]);
 }
 
 // Avviso in alto quando il browser dice di essere offline; al ritorno della rete sparisce
@@ -439,20 +556,27 @@ function showOffline() {
   banner.hidden = !off;
 }
 window.addEventListener("offline", showOffline);
-window.addEventListener("online", () => { showOffline(); refresh(); });
+window.addEventListener("online", () => { showOffline(); clearFailedCommand(); refresh(true); });
 
 async function control(action) {
   const msg = $("msg");
+  let failed = false;
+  commandFailed = false;
   msg.textContent = "…";
   try {
-    const r = await fetch(`${API_BASE}/api/bot/${action}`, { method: "POST", headers: { "X-API-Key": $("apikey").value } });
-    let body = {};
-    try { body = await r.json(); } catch (e) {}   // errore senza JSON (proxy): resta il codice HTTP
-    msg.textContent = r.ok ? (body.detail || `${body.action} @ ${body.close}`) : `Errore ${r.status}: ${body.detail || "risposta non leggibile"}`;
+    // Senza tempo massimo: Avvia e «Esegui un ciclo» aspettano un ciclo intero.
+    const { r, body } = await request(async (signal) => {
+      const r = await fetch(`${API_BASE}/api/bot/${action}`, { method: "POST", headers: { "X-API-Key": $("apikey").value }, signal });
+      return { r, body: (await readJson(r)) || {} };
+    });
+    const detail = typeof body.detail === "string" ? body.detail : body.detail ? JSON.stringify(body.detail) : "";
+    msg.textContent = r.ok ? (detail || `${body.action} @ ${body.close}`) : `Errore ${r.status}` + (detail ? `: ${detail}` : "");
   } catch (e) {
+    failed = true;
     msg.textContent = `Comando non inviato (${errorText(e, navigator.onLine !== false)}). Controlla la connessione e riprova.`;
   }
-  return refresh();
+  await refresh(true);
+  commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
 }
 
 async function backtest() {
@@ -461,8 +585,8 @@ async function backtest() {
   $("metrics").innerHTML = STATIC && !pyReady ? "<small>Preparo Python nel browser (la prima volta scarica circa 20 MB)…</small>" : "<small>Calcolo in corso…</small>";
   let r, body;
   try { r = await apiGet("/api/backtest", q); body = r.body; }
-  catch (e) { $("metrics").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(String(e))}</small>`; return; }
-  if (!r.ok) { $("metrics").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail))}</small>`; return; }
+  catch (e) { $("metrics").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(reason(e))}</small>`; return; }
+  if (!r.ok) { $("metrics").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail ?? `HTTP ${r.status}`))}</small>`; return; }
   const m = body.metrics;
   const show = { "Rendimento %": m.total_return_pct, "Buy&Hold %": m.buy_and_hold_return_pct, "CAGR %": m.cagr_pct,
     "Sharpe": m.sharpe_ratio, "Max DD %": m.max_drawdown_pct, "Trade": m.num_trades, "Win rate %": m.win_rate_pct ?? "—",
@@ -500,8 +624,8 @@ async function costs(q) {
   // Tabella commissioni × slippage dallo stesso backtest (/api/backtest/costs).
   let r, body;
   try { r = await apiGet("/api/backtest/costs", q); body = r.body; }
-  catch (e) { $("costs").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(String(e))}</small>`; return; }
-  if (!r.ok) { $("costs").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail))}</small>`; return; }
+  catch (e) { $("costs").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(reason(e))}</small>`; return; }
+  if (!r.ok) { $("costs").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail ?? `HTTP ${r.status}`))}</small>`; return; }
   const mults = [...new Set(body.rows.map(x => x.fee_multiplier))];
   const slips = [...new Set(body.rows.map(x => x.slippage_bps))];
   const cell = (m, s) => body.rows.find(x => x.fee_multiplier === m && x.slippage_bps === s);

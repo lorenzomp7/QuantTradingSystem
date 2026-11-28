@@ -11,7 +11,7 @@
 # GitHub Actions, il backtest calcolato nel browser dia gli stessi numeri del Python
 # locale, il grafico e la tabella dei costi compaiano, un parametro sbagliato mostri
 # l'errore e la pagina non abbia errori. Poi (punto 53 del Piano): state/logs.json che non
-# arriva lascia in errore solo i Log e «Riprova» li ricarica; uno stato scritto 3 ore fa
+# arriva lascia in errore solo i Log e «Riprova» li ricarica dal clic; uno stato scritto 3 ore fa
 # dà «aggiornato 3 ore fa» e il badge IN RITARDO. Salva gli screenshot. Esce con 1 al primo
 # controllo fallito.
 #
@@ -101,6 +101,10 @@ for vp in "1280 800" "390 844"; do
   ab open "$PAGE_URL/" >/dev/null
 
   ab wait --text "GitHub Actions" >/dev/null || fail "[$W×$H] lo stato del bot non arriva da state/status.json"
+  # Stato e log sono due richieste separate: quando lo stato è a posto i log possono essere
+  # ancora su «Caricamento…». Si aspetta che ogni sezione abbia finito (bene o male).
+  ab wait --fn '["status","account","logs"].every(id => ["ok","stale","error"].includes(document.getElementById(id).closest("section").dataset.state))' >/dev/null \
+    || fail "[$W×$H] le sezioni non finiscono di caricare: $(ab get text '#logs' 2>/dev/null)"
   ui="$(js '({ badge: document.getElementById("badge").textContent,
               controls: document.getElementById("controls").offsetParent === null,
               key: document.getElementById("apikey-box").offsetParent === null,
@@ -171,14 +175,16 @@ look() {
              state: { status: state("status"), account: state("account"), logs: state("logs") },
              note: n.hidden ? "" : n.textContent, alert: !!n.querySelector("[role=alert]"),
              button: b ? b.tagName + ":" + b.type + ":" + b.textContent : "",
+             focus: document.activeElement ? document.activeElement.id || document.activeElement.tagName : "",
              written: t ? t.textContent : "", title: t ? t.title : "",
              stale: banner.hidden ? "" : banner.textContent }; })()'
 }
 expect() { python3 -c 'import json,sys; u=json.loads(sys.argv[1]); exec(sys.argv[2])' "$2" "$3" || fail "$1: $2"; }
 
 # state/logs.json non arriva (richiesta interrotta dal browser): solo i Log vanno in errore.
+# refresh(true): un caricamento nuovo anche se quello del giro periodico è ancora in corso.
 ab network route "**/state/logs.json*" --abort >/dev/null
-js 'refresh().then(() => true)' >/dev/null
+js 'refresh(true).then(() => true)' >/dev/null
 got="$(look)"
 ab network unroute >/dev/null
 expect "log non scaricabili" "$got" '
@@ -187,11 +193,30 @@ assert u["alert"] and "non raggiungibili" in u["note"] and u["button"] == "BUTTO
 assert u["badge"] == "ATTIVO", u["badge"]
 '
 ok "log non scaricabili: solo la sezione Log in errore con «Riprova», stato e account aggiornati"
-ab click '#logs-note button' >/dev/null
+# Il giro periodico (ogni minuto) rimetterebbe a posto i log da solo anche con il pulsante
+# rotto: nello stesso passo del clic si conta la lettura di state/logs.json partita dal clic.
+click="$(js '(() => {
+  const real = window.fetch; let logs = 0, status = 0;
+  window.fetch = (u, o) => { const url = String(u);
+    if (url.includes("state/logs.json")) logs++; if (url.includes("state/status.json")) status++;
+    return real(u, o); };
+  const b = document.querySelector("#logs-note button");
+  b.focus(); b.click();
+  window.fetch = real;
+  return { started: logs, status, label: b.textContent,
+           disabled: b.getAttribute("aria-disabled") === "true" || b.disabled, state: sections.logs.state }; })()')"
+python3 -c 'import json,sys; u=json.loads(sys.argv[1])
+assert u["started"] == 1, "il clic su «Riprova» non ha fatto partire la lettura dei log"
+assert u["status"] == 0, "«Riprova» dei log non deve rileggere lo stato"
+assert u["label"] == "Riprovo…" and u["disabled"] and u["state"] == "loading", u' "$click" \
+  || fail "clic su «Riprova»: $click"
 ab wait --fn 'document.getElementById("logs").closest("section").dataset.state === "ok"' >/dev/null \
   || fail "«Riprova» non ha ricaricato i log: $(look)"
-expect "dopo «Riprova»" "$(look)" 'assert u["note"] == "", u'
-ok "«Riprova» ricarica i log e l'avviso sparisce"
+expect "dopo «Riprova»" "$(look)" '
+assert u["note"] == "", u
+assert u["focus"] == "logs", "sparito il pulsante il fuoco deve andare sui log, è su: %r" % u["focus"]
+'
+ok "«Riprova»: la lettura parte dal clic, i log tornano, l'avviso sparisce e il fuoco va sui log"
 
 # Stato vecchio (esecuzioni pianificate saltate o sospese): il badge non deve dire ATTIVO.
 age_status() {  # age_status <minuti>: riscrive written_at nel file servito
@@ -204,14 +229,14 @@ json.dump(s, open(p, "w"))
 EOF
 }
 age_status 170   # 2 ore e 50 minuti: i ritardi normali del cron di GitHub non sono un allarme
-js 'refresh().then(() => true)' >/dev/null
+js 'refresh(true).then(() => true)' >/dev/null
 expect "stato di 2 ore e 50 minuti fa" "$(look)" '
 assert u["badge"] == "ATTIVO" and u["state"]["status"] == "ok" and not u["stale"], u
 assert u["written"] == "aggiornato 2 ore fa", u["written"]
 '
 ok "stato di 2 ore e 50 minuti fa: ancora ATTIVO, «aggiornato 2 ore fa»"
 age_status 185   # 3 ore (e 5 minuti)
-js 'refresh().then(() => true)' >/dev/null
+js 'refresh(true).then(() => true)' >/dev/null
 got="$(look)"
 expect "stato di 3 ore fa" "$got" '
 import re

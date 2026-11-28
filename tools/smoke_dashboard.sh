@@ -11,7 +11,7 @@
 # controlla che il grafico abbia dati e che la pagina non abbia errori, poi prova
 # Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
-# (solo i Log in errore, «Riprova» li ricarica), browser offline (avviso in alto, comando
+# (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
 # non inviato, ricarica al ritorno della rete) e bot in ritardo (badge IN RITARDO).
 # Esce con 0 se tutto passa, con 1 al primo controllo fallito.
 #
@@ -204,8 +204,10 @@ done
 js "$(cat <<'EOF'
 (() => {
   window.__realFetch = window.fetch;
+  window.__logsCalls = 0;   // richieste a /api/logs partite dalla pagina
   window.fetch = async (u, o) => {
     const url = String(u), f = window.__fault;
+    if (url.includes("/api/logs")) window.__logsCalls++;
     const json = (body, status) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
     if (f === "logs500" && url.includes("/api/logs")) return json({ detail: "guasto di prova" }, 500);
     const r = await window.__realFetch(u, o);
@@ -226,6 +228,7 @@ js "$(cat <<'EOF'
              note: { status: note("status"), account: note("account"), logs: note("logs") },
              at: { status: sections.status.at, account: sections.account.at, logs: sections.logs.at },
              offline: banner("offline-banner"), stale: banner("stale-banner"),
+             focus: document.activeElement ? document.activeElement.id || document.activeElement.tagName : "",
              logs: document.getElementById("logs").textContent.length };
   };
   return true;
@@ -238,8 +241,10 @@ expect() {  # expect <cosa> <JSON di __look()> <asserzioni Python su `u`>
 all_ok='["status","account","logs"].every(id => document.getElementById(id).closest("section").dataset.state === "ok")'
 
 # 1) /api/logs risponde 500: solo i Log in errore, stato e account aggiornati.
+# refresh(true): un caricamento nuovo anche se quello del giro periodico è ancora in corso
+# (refresh() senza argomenti restituirebbe quello, partito prima del guasto).
 before="$(js '__look()')"
-look="$(js '(async () => { window.__fault = "logs500"; await new Promise(r => setTimeout(r, 20)); await refresh(); return __look(); })()')"
+look="$(js '(async () => { window.__fault = "logs500"; await new Promise(r => setTimeout(r, 20)); await refresh(true); return __look(); })()')"
 expect "/api/logs in errore 500" "$look" '
 assert u["state"] == {"status": "ok", "account": "ok", "logs": "error"}, u["state"]
 n = u["note"]["logs"]
@@ -255,12 +260,26 @@ assert u["at"]["status"] > b["at"]["status"] and u["at"]["account"] > b["at"]["a
 assert u["at"]["logs"] == b["at"]["logs"] and u["logs"] == b["logs"], "i log caricati prima devono restare visibili"
 EOF
 ok "/api/logs 500: solo la sezione Log in errore con «Riprova», stato e account aggiornati"
-# Guasto finito e clic su «Riprova» nello stesso passo, prima che arrivi l'aggiornamento periodico.
-js 'window.__fault = null; document.querySelector("#logs-note button").click(); true' >/dev/null
+# Guasto finito e clic su «Riprova» nello stesso passo. Il giro periodico rimetterebbe a posto
+# i log da solo entro 10 secondi, anche con il pulsante rotto: per questo si conta, dentro lo
+# stesso passo, la richiesta a /api/logs partita dal clic (la pagina la fa partire subito).
+click="$(js '(() => { window.__fault = null;
+  const b = document.querySelector("#logs-note button"), n = window.__logsCalls, s = sections.status.seq;
+  b.focus(); b.click();
+  return { started: window.__logsCalls - n, status: sections.status.seq - s, label: b.textContent,
+           disabled: b.getAttribute("aria-disabled") === "true" || b.disabled, state: sections.logs.state }; })()')"
+python3 -c 'import json,sys; u=json.loads(sys.argv[1])
+assert u["started"] == 1, "il clic su «Riprova» non ha fatto partire la richiesta dei log"
+assert u["status"] == 0, "«Riprova» dei log non deve ricaricare lo stato"
+assert u["label"] == "Riprovo…" and u["disabled"] and u["state"] == "loading", u' "$click" \
+  || fail "clic su «Riprova»: $click"
 ab wait --fn "$all_ok" >/dev/null || fail "«Riprova» non ha ricaricato i log: $(js '__look()')"
 look="$(js '__look()')"
-expect "dopo «Riprova»" "$look" 'assert u["note"]["logs"]["hidden"] and u["at"]["logs"], u'
-ok "«Riprova» ricarica i log e l'avviso sparisce"
+expect "dopo «Riprova»" "$look" '
+assert u["note"]["logs"]["hidden"] and u["at"]["logs"], u
+assert u["focus"] == "logs", "sparito il pulsante il fuoco deve andare sui log, è su: %r" % u["focus"]
+'
+ok "«Riprova»: la richiesta parte dal clic, i log tornano, l'avviso sparisce e il fuoco va sui log"
 
 # 2) Offline: avviso in alto, Avvia dice che il comando non è partito, poi tutto torna da solo.
 ab fill '#apikey' '' >/dev/null     # se l'emulazione non funzionasse, Avvia darebbe solo un 401
@@ -272,7 +291,7 @@ look="$(js 'refresh().then(() => __look())')"
 # L'aggiornamento periodico chiama la refresh() originale: questo contatore vede solo la
 # chiamata fatta dall'evento "online".
 js 'window.__onlineRefresh = 0; window.__refresh = window.refresh;
-    window.refresh = function () { window.__onlineRefresh++; return window.__refresh(); }; true' >/dev/null
+    window.refresh = function () { window.__onlineRefresh++; return window.__refresh.apply(this, arguments); }; true' >/dev/null
 ab set offline off >/dev/null
 [[ "$m" == *"Comando non inviato"* ]] || fail "Avvia offline doveva dire che il comando non è partito, ha detto: '$m'"
 expect "offline" "$look" '
@@ -288,20 +307,20 @@ ab wait --fn "document.getElementById('offline-banner').hidden && $all_ok" >/dev
   || fail "tornata la rete la pagina non ha ricaricato subito (ha aspettato l'aggiornamento periodico)"
 ok "rete tornata: avviso sparito e sezioni ricaricate subito"
 
-# 3) Bot in ritardo: ultimo ciclo 10 minuti fa con cicli da 60 s (soglia 2 minuti).
-look="$(js '(async () => { window.__fault = { late: 600, loop: 60 }; await refresh(); return __look(); })()')"
+# 3) Bot in ritardo: ultimo ciclo 10 minuti fa con cicli da 60 s (soglia 3 minuti: due cicli più il margine).
+look="$(js '(async () => { window.__fault = { late: 600, loop: 60 }; await refresh(true); return __look(); })()')"
 expect "bot in ritardo" "$look" '
 assert u["badge"] == "IN RITARDO" and u["state"]["status"] == "stale", u
-assert "2 minuti" in u["stale"], u["stale"]
+assert "3 minuti" in u["stale"], u["stale"]
 n = u["note"]["status"]
 assert "10 minuti fa" in n["ago"] and n["title"] and not n["alert"], n
 assert u["state"]["account"] == "ok" and u["state"]["logs"] == "ok", u["state"]
 '
 ok "ultimo ciclo 10 minuti fa, cicli da 60 s: badge IN RITARDO ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["stale"])' "$look"))"
-# Lo stesso ritardo con cicli da un'ora (soglia 2 ore) non è un ritardo.
-look="$(js '(async () => { window.__fault = { late: 600, loop: 3600 }; await refresh(); return __look(); })()')"
+# Lo stesso ritardo con cicli da un'ora (soglia 2 ore e mezza) non è un ritardo.
+look="$(js '(async () => { window.__fault = { late: 600, loop: 3600 }; await refresh(true); return __look(); })()')"
 expect "ciclo da un'ora" "$look" 'assert u["badge"] == "RUNNING" and u["state"]["status"] == "ok" and not u["stale"], u'
-js 'window.__fault = null; window.fetch = window.__realFetch; refresh().then(() => true)' >/dev/null
+js 'window.__fault = null; window.fetch = window.__realFetch; refresh(true).then(() => true)' >/dev/null
 ok "lo stesso ritardo con cicli da un'ora: RUNNING, nessun avviso"
 errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
 [[ "$errors" == 0 ]] || { ab errors; fail "errori JavaScript durante le prove delle sezioni: $errors"; }
