@@ -102,8 +102,15 @@ una barra manca si usa il close precedente (`open_missing_bars` le conta); senza
 server) sposta il prezzo eseguito a sfavore: si compra a open × (1 + s) e si vende a
 open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_sensitivity`) usa
 lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
-alla commissione. Il `PaperBroker` del bot esegue ancora al prezzo esatto (punto 10 del Piano,
-parte broker, non fatta).
+alla commissione.
+
+Il `PaperBroker` del bot usa la stessa regola: `SLIPPAGE_BPS` (predefinito 0) sposta il prezzo
+eseguito a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la commissione si paga
+su quel prezzo. Ogni ordine riporta `price` (eseguito) e `reference_price` (di mercato); il conto
+si valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
+commissione, quindi non viene rifiutato. Lo stato salvato (`broker.json`) scrive `slippage_bps`;
+uno stato più vecchio, senza il campo, si carica con 0, e per gli ordini successivi vale
+`SLIPPAGE_BPS`.
 
 Le prime barre, in cui gli indicatori non sono definiti (`warmup_bars`), non si valutano:
 equity, metriche (`start`, `bars`), curva e Buy & Hold partono dalla prima barra con indicatori
@@ -398,6 +405,7 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
 | `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps) |
+| `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`). Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore |
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria) |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza) |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |

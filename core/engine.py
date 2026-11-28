@@ -45,6 +45,7 @@ class TradingEngine:
                 long_window=cfg.long_window,
                 initial_capital=cfg.initial_capital,
                 fee_bps=cfg.fee_bps,
+                slippage_bps=cfg.slippage_bps,
             )
         )
         self.fetcher = fetcher or MarketDataFetcher(
@@ -83,6 +84,7 @@ class TradingEngine:
                 "short_window": self.strategy.params.short_window,
                 "long_window": self.strategy.params.long_window,
                 "fee_bps": self.strategy.params.fee_bps,
+                "slippage_bps": self.cfg.slippage_bps,
             },
             "data_source": self.cfg.data_source,
             "data_interval": self.cfg.data_interval,
@@ -214,14 +216,26 @@ class TradingEngine:
         """
         if self.cfg.trade_quantity > 0:
             return self.cfg.trade_quantity
-        try:
-            cash = float(self.broker.get_account()["cash"])
-        except (NotImplementedError, KeyError):
-            return 0.0
+        # Cassa esatta se il broker la espone: quella del conto è arrotondata a 2 decimali e,
+        # se arrotondata per eccesso, un BUY al 100% chiederebbe più del disponibile.
+        cash = getattr(self.broker, "cash", None)
+        if cash is None:
+            try:
+                cash = float(self.broker.get_account()["cash"])
+            except (NotImplementedError, KeyError):
+                return 0.0
         pct = min(max(self.cfg.position_size_pct, 0.0), 100.0) / 100
-        fee = self.strategy.params.fee_bps / 10_000
-        qty = cash * pct / (price * (1 + fee))
-        return int(qty * 1e6) / 1e6
+        # Costi che applicherà il broker: il prezzo eseguito è price·(1 + slippage) e la
+        # commissione si paga su quello, quindi un'unità costa price·(1 + s)·(1 + fee).
+        fee_bps = getattr(self.broker, "fee_bps", self.strategy.params.fee_bps)
+        slip = getattr(self.broker, "slippage_bps", self.cfg.slippage_bps) / 10_000
+        fill = price * (1 + slip)
+        budget = cash * pct
+        qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
+        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, un milionesimo in meno.
+        while qty > 0 and qty * fill + qty * fill * fee_bps / 10_000 > budget:
+            qty = round(qty - 1e-6, 6)
+        return max(qty, 0.0)
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:

@@ -10,6 +10,7 @@ stesso codice gira identico in locale (file `.env`) e sulla VM Oracle
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -38,6 +39,17 @@ def _env_float(name: str, default: float) -> float:
         return float(os.getenv(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def _env_bps(name: str, default: float) -> float:
+    """Costo in punti base: un valore non numerico è un errore di configurazione, non un default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -69,6 +81,10 @@ class Settings:
     long_window: int = field(default_factory=lambda: _env_int("LONG_WINDOW", 50))
     initial_capital: float = field(default_factory=lambda: _env_float("INITIAL_CAPITAL", 10_000.0))
     fee_bps: float = field(default_factory=lambda: _env_float("FEE_BPS", 5.0))
+    # Slippage sul prezzo eseguito, a sfavore: acquisti a prezzo × (1 + s), vendite a
+    # prezzo × (1 − s). Vale per il paper broker del bot ed è il predefinito dei backtest.
+    # 0 = prezzo esatto (come prima); consigliato 5.
+    slippage_bps: float = field(default_factory=lambda: _env_bps("SLIPPAGE_BPS", 0.0))
     # Dimensione della posizione: percentuale della liquidità investita a ogni
     # BUY (100 = tutto, come nel backtest). Funziona con qualsiasi prezzo,
     # anche BTC, perché la quantità può essere frazionaria.
@@ -107,6 +123,13 @@ class Settings:
     ccxt_api_key: str = field(default_factory=lambda: os.getenv("CCXT_API_KEY", ""))
     ccxt_secret: str = field(default_factory=lambda: os.getenv("CCXT_SECRET", ""))
     ccxt_sandbox: bool = field(default_factory=lambda: _env_bool("CCXT_SANDBOX", True))
+
+    def __post_init__(self) -> None:
+        s = self.slippage_bps
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or not (math.isfinite(s) and 0 <= s < 10_000):
+            raise ValueError(
+                f"SLIPPAGE_BPS deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {s!r}"
+            )
 
 
 settings = Settings()

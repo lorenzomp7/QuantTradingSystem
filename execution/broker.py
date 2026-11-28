@@ -13,6 +13,7 @@ lette SOLO da variabili d'ambiente (mai committate su GitHub).
 
 from __future__ import annotations
 
+import math
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
@@ -53,6 +54,9 @@ class Order:
     status: str = STATUS_FILLED
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     reason: str | None = None   # motivo del rifiuto o dell'annullamento
+    # Prezzo di mercato passato al broker; `price` è quello eseguito, slippage compreso.
+    # None negli ordini salvati prima che il broker avesse lo slippage.
+    reference_price: float | None = None
 
     def __post_init__(self) -> None:
         if self.status not in ORDER_STATUSES:
@@ -83,15 +87,36 @@ class BaseBroker(ABC):
     def get_account(self) -> dict: ...
 
 
+def check_slippage_bps(value) -> float:
+    """Slippage in punti base: numero finito con 0 <= valore < 10000 (`ValueError` altrimenti)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = math.nan
+    if not (math.isfinite(number) and 0 <= number < 10_000):
+        raise ValueError(
+            f"slippage_bps deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}."
+        )
+    return number
+
+
 class PaperBroker(BaseBroker):
-    """Broker simulato: esegue gli ordini istantaneamente al prezzo indicato."""
+    """
+    Broker simulato: esegue gli ordini all'istante.
+
+    Il prezzo eseguito è quello indicato spostato a sfavore di `slippage_bps`,
+    come nel backtest (`strategy.quant_model.position_returns`): acquisto a
+    prezzo × (1 + s), vendita a prezzo × (1 − s), con s = slippage_bps / 10000.
+    La commissione si paga sul controvalore eseguito.
+    """
 
     name = "paper"
 
-    def __init__(self, initial_cash: float = 10_000.0, fee_bps: float = 5.0) -> None:
+    def __init__(self, initial_cash: float = 10_000.0, fee_bps: float = 5.0, slippage_bps: float = 0.0) -> None:
         self.initial_cash = initial_cash
         self.cash = initial_cash
         self.fee_bps = fee_bps
+        self.slippage_bps = check_slippage_bps(slippage_bps)
         self.positions: dict[str, float] = {}
         self.last_prices: dict[str, float] = {}
         self.orders: list[Order] = []                      # ordini eseguiti (il registro)
@@ -113,12 +138,15 @@ class PaperBroker(BaseBroker):
                 if quantity <= 0:
                     raise ValueError(f"Nessuna posizione da vendere su {symbol}")
 
-            notional = quantity * price
+            # Prezzo eseguito: quello di mercato spostato a sfavore dello slippage.
+            slip = self.slippage_bps / 10_000
+            fill = price * (1 + slip) if side == "BUY" else price * (1 - slip)
+            notional = quantity * fill
             fee = notional * self.fee_bps / 10_000
             if side == "BUY":
                 if notional + fee > self.cash:
                     rejected = Order(
-                        symbol=symbol, side=side, quantity=quantity, price=price,
+                        symbol=symbol, side=side, quantity=quantity, price=fill, reference_price=price,
                         status=STATUS_REJECTED,
                         reason=f"Liquidità insufficiente: servono {notional + fee:.2f}, disponibili {self.cash:.2f}",
                     )
@@ -132,11 +160,12 @@ class PaperBroker(BaseBroker):
                 self.cash += notional - fee
                 self.positions[symbol] = held - quantity
 
-            self.last_prices[symbol] = price
-            order = Order(symbol=symbol, side=side, quantity=quantity, price=price)
+            self.last_prices[symbol] = price     # il portafoglio si valorizza al prezzo di mercato
+            order = Order(symbol=symbol, side=side, quantity=quantity, price=fill, reference_price=price)
             self.orders.append(order)
 
-        logger.info("[PAPER] %s %.4f %s @ %.4f (fee %.2f)", side, quantity, symbol, price, fee)
+        logger.info("[PAPER] %s %.4f %s @ %.4f (mercato %.4f, slippage %s bps, fee %.2f)",
+                    side, quantity, symbol, fill, price, self.slippage_bps, fee)
         return order
 
     def get_position(self, symbol: str) -> float:
@@ -154,6 +183,7 @@ class PaperBroker(BaseBroker):
                 "version": 1,
                 "initial_cash": self.initial_cash,
                 "fee_bps": self.fee_bps,
+                "slippage_bps": self.slippage_bps,
                 "cash": self.cash,
                 "positions": dict(self.positions),
                 "last_prices": dict(self.last_prices),
@@ -173,7 +203,9 @@ class PaperBroker(BaseBroker):
 
         if state.get("version") != 1:
             raise ValueError(f"Versione dello stato del broker non supportata: {state.get('version')!r}")
-        b = cls(initial_cash=float(state["initial_cash"]), fee_bps=float(state["fee_bps"]))
+        # Gli stati salvati prima dello slippage non hanno il campo: valgono 0, come allora.
+        b = cls(initial_cash=float(state["initial_cash"]), fee_bps=float(state["fee_bps"]),
+                slippage_bps=state.get("slippage_bps", 0.0))
         b.cash = float(state["cash"])
         b.positions = {k: float(v) for k, v in state.get("positions", {}).items()}
         b.last_prices = {k: float(v) for k, v in state.get("last_prices", {}).items()}
@@ -190,6 +222,10 @@ class PaperBroker(BaseBroker):
         for o in b.orders + list(b.rejected_orders):
             if o.side not in {"BUY", "SELL"} or not o.quantity > 0 or not o.price > 0:
                 issues.append(f"ordine {o.id} non valido ({o.side} {o.quantity} @ {o.price})")
+            elif o.reference_price is not None and not (
+                    isinstance(o.reference_price, (int, float)) and math.isfinite(o.reference_price)
+                    and o.reference_price > 0):
+                issues.append(f"ordine {o.id}: prezzo di riferimento non valido ({o.reference_price!r})")
         if issues:
             raise ValueError(f"Stato del broker non valido: {issues}")
         issues = reconcile_broker(b).issues
@@ -286,4 +322,4 @@ def create_broker(cfg: Settings) -> BaseBroker:
         return CcxtBroker(cfg.ccxt_exchange, cfg.ccxt_api_key, cfg.ccxt_secret, cfg.ccxt_sandbox)
     if cfg.broker != "paper":
         logger.warning("BROKER=%r sconosciuto: uso il PaperBroker.", cfg.broker)
-    return PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps)
+    return PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps)

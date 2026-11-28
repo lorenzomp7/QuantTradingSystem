@@ -68,7 +68,14 @@ def run(state_dir: Path, enabled: bool) -> int:
         prev = _read_json(state_dir / "status.json", {})
         broker_state = _read_json(state_dir / "broker.json", None)
         broker = (PaperBroker.from_state(broker_state) if broker_state
-                  else PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps))
+                  else PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
+                                   slippage_bps=cfg.slippage_bps))
+        # Lo slippage è già nel prezzo di ogni ordine salvato: per i prossimi vale la
+        # configurazione (SLIPPAGE_BPS), anche se lo stato è nato con un altro valore o senza.
+        if broker.slippage_bps != cfg.slippage_bps:
+            logger.info("Slippage del paper broker: da %s a %s bps (SLIPPAGE_BPS).",
+                        broker.slippage_bps, cfg.slippage_bps)
+            broker.slippage_bps = cfg.slippage_bps
     except Exception as exc:  # JSON illeggibile, registro alterato o incoerente
         # Il conto non si tocca (niente ripartenza da zero): l'errore va sulla pagina e la run fallisce.
         error = f"Stato salvato non valido, ciclo non eseguito: {type(exc).__name__}: {exc}"
