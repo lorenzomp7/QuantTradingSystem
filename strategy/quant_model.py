@@ -39,6 +39,7 @@ from strategy.metrics import (
     effective_bars_per_year,
     round_trip_stats,
     round_trip_table,
+    time_formatter,
     trade_confidence,
 )
 
@@ -136,17 +137,25 @@ class BacktestResult:
         `trades` elenca le singole esecuzioni (BUY e SELL); `round_trips` i
         trade completi con rendimento netto, PnL, commissioni, MAE/MFE e
         `status` ("closed" o "open" per quello ancora aperto a fine periodo).
+        Le date sono `YYYY-MM-DD` con dati giornalieri e `isoformat()` (data e
+        ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
+        barre di un giorno.
 
         Alle metriche si aggiungono qui (non in `backtest`, per non pagare il
         bootstrap a ogni backtest di una griglia) gli intervalli al 95% di
         expectancy e win rate: `expectancy_ci95_pct` e `win_rate_ci95_pct`.
         """
         eq = self.equity_curve if tail is None else self.equity_curve.tail(tail)
+        n = len(eq)
+        # Benchmark e posizione allineati alla curva per posizione (la curva è la coda della serie):
+        # funziona anche con date duplicate nell'indice.
         benchmark = self.benchmark_curve
         if benchmark is None:                      # risultato costruito a mano, senza benchmark
-            close = self.signals["close"].loc[self.equity_curve.index]
+            close = self.signals["close"].iloc[-len(self.equity_curve):]
             benchmark = self.metrics["initial_capital"] * close / close.iloc[0]
-        in_market = self.signals["in_market"]
+        bench = benchmark.to_numpy()[len(benchmark) - n:]
+        in_market = self.signals["in_market"].to_numpy()[len(self.signals) - n:]
+        fmt = time_formatter(self.signals.index)   # solo la data se giornaliero, data e ora se intraday
         closed = (
             self.round_trips.loc[self.round_trips["status"] == "closed", "net_pct"].tolist()
             if self.round_trips is not None else []
@@ -155,26 +164,26 @@ class BacktestResult:
             "metrics": {**self.metrics, **trade_confidence(closed)},
             "equity_curve": [
                 {
-                    "date": d.strftime("%Y-%m-%d"),
+                    "date": fmt(d),
                     "equity": round(float(v), 2),
-                    "benchmark": round(float(benchmark.loc[d]), 2),
-                    "in_market": int(in_market.loc[d]),
+                    "benchmark": round(float(bench[i]), 2),
+                    "in_market": int(in_market[i]),
                 }
-                for d, v in eq.items()
+                for i, (d, v) in enumerate(eq.items())
             ],
             "trades": [
                 {
-                    "date": d.strftime("%Y-%m-%d"),
+                    "date": fmt(d),
                     "side": row["side"],
                     "price": round(float(row["price"]), 4),
                 }
                 for d, row in self.trades.iterrows()
             ],
-            "round_trips": self._round_trips_json(),
+            "round_trips": self._round_trips_json(fmt),
         }
 
-    def _round_trips_json(self) -> list[dict]:
-        """Tabella dei trade per il JSON: date come stringhe, numeri arrotondati, vuoti = None."""
+    def _round_trips_json(self, fmt) -> list[dict]:
+        """Tabella dei trade per il JSON: date scritte con `fmt`, numeri arrotondati, vuoti = None."""
         if self.round_trips is None:
             return []
         digits = {"entry_price": 4, "exit_price": 4, "gross_pct": 4, "net_pct": 4, "pnl": 2, "fees": 2,
@@ -184,7 +193,7 @@ class BacktestResult:
             item = {}
             for key, value in row.items():
                 if key in ("entry_time", "exit_time"):
-                    item[key] = value.strftime("%Y-%m-%d") if pd.notna(value) else None
+                    item[key] = fmt(value) if pd.notna(value) else None
                 elif key == "status":
                     item[key] = value
                 elif pd.isna(value):
@@ -329,7 +338,7 @@ class BaseStrategy(ABC):
             close=close, execution=execution,
         )
         metrics["warmup_bars"] = warmup
-        metrics["data_start"] = sig.index[0].strftime("%Y-%m-%d")
+        metrics["data_start"] = time_formatter(sig.index)(sig.index[0])
         metrics["pending_order"] = pending
         metrics["open_missing_bars"] = (
             int(_reference_price(close.to_numpy(dtype=float), open_.to_numpy(dtype=float), execution)[1].sum())
@@ -547,8 +556,8 @@ def compute_metrics(
     rt = round_trip_stats(trades, equity.index, fee_bps)
 
     return {
-        "start": strategy_returns.index[0].strftime("%Y-%m-%d") if n else None,
-        "end": strategy_returns.index[-1].strftime("%Y-%m-%d") if n else None,
+        "start": time_formatter(strategy_returns.index)(strategy_returns.index[0]) if n else None,
+        "end": time_formatter(strategy_returns.index)(strategy_returns.index[-1]) if n else None,
         "bars": n,
         "bars_per_year": bpy,
         "initial_capital": round(initial_capital, 2),

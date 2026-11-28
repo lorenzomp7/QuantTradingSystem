@@ -140,6 +140,10 @@ Sortino con la downside deviation standard, `√(media(min(eccesso, 0)²))` su t
 (prima era la deviazione standard dei soli rendimenti negativi: sul mock SPY SMA 20/50 passa
 da 0,13 a 0,16, sul mock BTC-USD da 1,897 a 1,899).
 
+Nel JSON (`to_dict`, API e sito senza server) le date sono `YYYY-MM-DD` con dati giornalieri e
+data e ora in formato ISO con dati intraday, dove la sola data sarebbe uguale per tutte le barre
+di un giorno.
+
 ### Endpoint di controllo protetti
 
 `POST /api/bot/*` richiede l'header `X-API-Key: <CONTROL_API_KEY>` quando la
@@ -214,10 +218,13 @@ verifica e misura i tempi (5 ripetizioni; ogni misura dura almeno 0,5 s):
 
 | Mock SPY 5 anni, 1260 barre, 617 coppie | Tempo per griglia (mediana) | Scarto | Picco memoria |
 |---|---:|---:|---:|
-| Ciclo (`grid_search`) | 1,89 s | 7,3% | 0,8 MB |
-| Vettorizzata (`sma_grid_vectorized`) | 0,033 s | 2,1% | 82,2 MB |
+| Ciclo (`grid_search`) | 3,12 s | 7,9% | 1,0 MB |
+| Vettorizzata (`sma_grid_vectorized`) | 0,031 s | 13,2% | 82,2 MB |
 
-Circa 57× più veloce, al prezzo di più memoria (matrici coppie × barre): con griglie
+I tempi dipendono dalla macchina e dal suo carico (questi sono di una sessione cloud condivisa,
+dove lo scarto tra le ripetizioni supera a volte il 10%): conta il rapporto, non il valore
+assoluto. Il ciclo costruisce a ogni backtest anche la tabella dei trade, che la versione
+vettorizzata non calcola. Circa 100× più veloce, al prezzo di più memoria (matrici coppie × barre): con griglie
 molto grandi sulla VM conviene dividerle a blocchi. Profilo con
 [flameox](https://github.com/morluto/flameox) e py-spy: il ciclo spende il tempo
 nell'overhead di pandas di ogni singolo backtest.

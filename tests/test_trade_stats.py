@@ -318,3 +318,51 @@ def test_static_and_api_confidence_equal():
     few = static_api.backtest({"symbol": "SPY", "short_window": "100", "long_window": "400", "period": "2y"}, None)
     assert few["metrics"]["round_trips"] < 2 and few["metrics"]["expectancy_ci95_pct"] is None
     assert few["metrics"]["sample_warning"] is True
+
+
+# ------------------------------------------- Date e indice in to_dict()
+def test_to_dict_intraday_dates_keep_the_time():
+    data = generate_mock_ohlcv("BTC-USD", period="5d", interval="5m")
+    res = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20)).backtest(data)
+    out = res.to_dict()
+    dates = [p["date"] for p in out["equity_curve"]]
+    # Con la sola data le 288 barre di un giorno avrebbero la stessa etichetta.
+    assert len(set(dates)) == len(dates) == len(res.equity_curve)
+    assert dates == [ts.isoformat() for ts in res.equity_curve.index]
+    assert [t["date"] for t in out["trades"]] == [ts.isoformat() for ts in res.trades.index]
+    assert len(out["round_trips"]) > 3
+    assert out["round_trips"][0]["entry_time"] == res.round_trips["entry_time"].iloc[0].isoformat()
+    assert out["round_trips"][0]["exit_time"] == res.round_trips["exit_time"].iloc[0].isoformat()
+    m = out["metrics"]
+    assert m["start"] == res.equity_curve.index[0].isoformat() and m["end"] == data.index[-1].isoformat()
+    assert m["data_start"] == data.index[0].isoformat()
+
+
+def test_to_dict_daily_dates_stay_plain_dates():
+    data = generate_mock_ohlcv("DAILY", period="1y")
+    res = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20)).backtest(data)
+    out = res.to_dict()
+    assert out["equity_curve"][0]["date"] == data.index[19].strftime("%Y-%m-%d")
+    assert out["trades"][0]["date"] == res.trades.index[0].strftime("%Y-%m-%d")
+    assert out["round_trips"][0]["entry_time"] == res.round_trips["entry_time"].iloc[0].strftime("%Y-%m-%d")
+    assert out["metrics"]["start"] == data.index[19].strftime("%Y-%m-%d")
+    assert out["metrics"]["data_start"] == data.index[0].strftime("%Y-%m-%d")
+    # `tail` taglia la curva ma benchmark e in_market restano allineati per posizione.
+    tail = res.to_dict(tail=10)["equity_curve"]
+    assert tail == out["equity_curve"][-10:]
+    assert tail[-1]["benchmark"] == round(float(res.benchmark_curve.iloc[-1]), 2)
+    assert [p["in_market"] for p in out["equity_curve"]] == list(res.signals["in_market"].iloc[19:])
+
+
+def test_to_dict_with_duplicated_timestamps_does_not_fail():
+    data = generate_mock_ohlcv("DUP", period="1y")
+    idx = data.index.to_list()
+    idx[100] = idx[99]                                         # due barre con la stessa data
+    idx[200] = idx[199]
+    data.index = pd.DatetimeIndex(idx, name="date")
+    res = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20)).backtest(data, bars_per_year=252)
+    out = res.to_dict()
+    assert len(out["equity_curve"]) == len(data) - 19
+    assert [p["equity"] for p in out["equity_curve"]] == [round(float(v), 2) for v in res.equity_curve]
+    assert [p["benchmark"] for p in out["equity_curve"]] == [round(float(v), 2) for v in res.benchmark_curve]
+    assert res.metrics["round_trips"] > 0 and len(out["round_trips"]) >= res.metrics["round_trips"]

@@ -161,7 +161,17 @@ def time_formatter(index: Any):
     return (lambda ts: ts.strftime("%Y-%m-%d")) if daily else (lambda ts: ts.isoformat())
 
 
-def round_trip_table(
+def _bar_position(index: pd.Index, ts) -> int:
+    """Posizione della barra `ts`; con date duplicate nell'indice, la prima."""
+    loc = index.get_loc(ts)
+    if isinstance(loc, slice):
+        return int(loc.start)
+    if isinstance(loc, np.ndarray):
+        return int(np.argmax(loc))
+    return int(loc)
+
+
+def round_trip_rows(
     trades: pd.DataFrame,
     index: pd.Index | None = None,
     fee_bps: float = 0.0,
@@ -170,9 +180,12 @@ def round_trip_table(
     low: pd.Series | None = None,
     close: pd.Series | None = None,
     execution: str = "next_open",
-) -> pd.DataFrame:
+) -> list[dict]:
     """
-    Tabella dei trade: una riga per ogni BUY, chiuso dal SELL successivo.
+    Tabella dei trade: una riga (dizionario) per ogni BUY, chiuso dal SELL
+    successivo. `round_trip_table` dà le stesse righe come DataFrame; le
+    statistiche usano le righe direttamente, senza costruire il DataFrame a
+    ogni backtest di una griglia.
 
     `trades` ha indice datetime e colonne `side` e `price` (prezzo eseguito,
     slippage compreso). Con c = fee_bps / 10000, pagata all'ingresso e all'uscita:
@@ -204,8 +217,8 @@ def round_trip_table(
 
     def add(entry_ts, entry_price: float, exit_ts, exit_price: float | None, closed: bool) -> None:
         nonlocal capital
-        i_in = int(index.get_loc(entry_ts)) if index is not None else None
-        i_out = int(index.get_loc(exit_ts)) if index is not None and exit_ts is not None else None
+        i_in = _bar_position(index, entry_ts) if index is not None else None
+        i_out = _bar_position(index, exit_ts) if index is not None and exit_ts is not None else None
         gross = net = None
         if exit_price is not None:
             gross = exit_price / entry_price - 1
@@ -240,11 +253,12 @@ def round_trip_table(
         })
 
     entry_price, entry_time = None, None
-    for ts, row in trades.iterrows():
-        if row["side"] == "BUY":
-            entry_price, entry_time = float(row["price"]), ts
+    # zip sulle colonne e non iterrows: la tabella si costruisce a ogni backtest di una griglia.
+    for ts, side, price in zip(trades.index, trades["side"].tolist(), trades["price"].tolist()):
+        if side == "BUY":
+            entry_price, entry_time = float(price), ts
         elif entry_price is not None:
-            add(entry_time, entry_price, ts, float(row["price"]), closed=True)
+            add(entry_time, entry_price, ts, float(price), closed=True)
             entry_price, entry_time = None, None
     if entry_price is not None:                               # trade ancora aperto a fine periodo
         if close is not None and len(close):
@@ -252,6 +266,21 @@ def round_trip_table(
         else:
             add(entry_time, entry_price, None, None, closed=False)
 
+    return rows
+
+
+def round_trip_table(
+    trades: pd.DataFrame,
+    index: pd.Index | None = None,
+    fee_bps: float = 0.0,
+    initial_capital: float | None = None,
+    high: pd.Series | None = None,
+    low: pd.Series | None = None,
+    close: pd.Series | None = None,
+    execution: str = "next_open",
+) -> pd.DataFrame:
+    """Le righe di `round_trip_rows` come DataFrame (colonne `ROUND_TRIP_COLUMNS`, vuoti = NaN)."""
+    rows = round_trip_rows(trades, index, fee_bps, initial_capital, high, low, close, execution)
     table = pd.DataFrame(rows, columns=ROUND_TRIP_COLUMNS)
     numeric = [c_ for c_ in ROUND_TRIP_COLUMNS if c_ not in ("entry_time", "exit_time", "status")]
     table[numeric] = table[numeric].astype(float)             # None -> NaN, uguale con pandas 2 e 3
@@ -263,7 +292,7 @@ def round_trip_stats(trades: pd.DataFrame, index: pd.Index | None = None, fee_bp
     Statistiche sui round-trip completi (BUY seguito da SELL), al netto delle
     commissioni: ogni trade rende `(P_out / P_in) · (1 − c)² − 1` con
     c = fee_bps / 10000 (con `fee_bps = 0` sono i valori lordi). Si calcolano
-    dalla tabella di `round_trip_table`.
+    dalle righe di `round_trip_rows`, le stesse di `round_trip_table`.
 
     `trades` ha indice datetime e colonne `side` e `price`. Un BUY senza SELL
     successivo (posizione ancora aperta) non entra nelle statistiche: è
@@ -288,10 +317,10 @@ def round_trip_stats(trades: pd.DataFrame, index: pd.Index | None = None, fee_bp
     il campione è troppo piccolo per fidarsi di win rate ed expectancy
     (vedi `trade_confidence` per l'intervallo).
     """
-    table = round_trip_table(trades, index, fee_bps)
-    closed = table[table["status"] == "closed"]
-    pnl = [float(p) / 100 for p in closed["net_pct"]]
-    holding = [int(b) for b in closed["bars"]] if index is not None else []
+    rows = round_trip_rows(trades, index, fee_bps)
+    closed = [r for r in rows if r["status"] == "closed"]
+    pnl = [r["net_pct"] / 100 for r in closed]
+    holding = [int(r["bars"]) for r in closed] if index is not None else []
 
     n = len(pnl)
     wins = [p for p in pnl if p > 0]
@@ -322,7 +351,7 @@ def round_trip_stats(trades: pd.DataFrame, index: pd.Index | None = None, fee_bp
     return {
         "round_trips": n,
         "sample_warning": n < MIN_TRADES_FOR_STATS,
-        "open_trades": int(len(table) - n),
+        "open_trades": int(len(rows) - n),
         "win_rate_pct": round(len(wins) / n * 100, 2) if n else None,
         "avg_win_pct": round(avg_win * 100, 2) if wins else None,
         "avg_loss_pct": round(avg_loss * 100, 2) if losses else None,
