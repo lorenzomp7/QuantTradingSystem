@@ -138,21 +138,42 @@ Backtrader, tenuto solo per confronto con i risultati precedenti.
 
 Senza parametri il backtest è quello della **configurazione del bot**: ogni parametro che manca
 si prende da `settings` (variabili d'ambiente), quindi di base BTC-USD a 5 minuti sugli ultimi
-5 giorni. Il sito senza server (`web/static_api.py`) ha gli stessi parametri, limiti ed errori;
-i suoi predefiniti sono quelli di `Settings` senza variabili d'ambiente.
+5 giorni. Il sito senza server (`web/static_api.py`) ha gli stessi parametri e limiti; i suoi
+predefiniti sono quelli di `Settings` senza variabili d'ambiente. Una richiesta rifiutata
+dall'API (sempre **422**) è rifiutata anche dal sito senza server; il testo dell'errore è lo
+stesso solo per i controlli fatti dal codice (periodo, intervallo, barre, capitale, finestre
+incoerenti), non per quelli che FastAPI fa sui limiti numerici dei parametri.
+
+Periodo e intervallo che mancano (`resolve_backtest_range`, uguale nei due):
+
+| Nella richiesta | Si usa |
+|---|---|
+| né `period` né `interval` | quelli del bot (`DATA_INTERVAL`, `DATA_PERIOD` ridotto come fa il bot) |
+| solo `period` | `interval=1d`, come prima che esistesse `interval` (è ciò che manda la dashboard) |
+| solo `interval` | `DATA_PERIOD`, ridotto al massimo che la fonte dà per quell'intervallo |
+| tutti e due | quelli chiesti; una combinazione non ammessa è un 422 |
+
+Se il bot gira con un intervallo che il backtest non ha (`2m`, `90m`) o con un periodo fuori
+elenco, la richiesta che non li indica riceve un 422 che lo dice («L'intervallo del bot
+(DATA_INTERVAL=90m) non è tra quelli del backtest…»); con `interval` e `period` espliciti il
+backtest funziona comunque.
 
 | Parametro | Valori | Predefinito |
 |---|---|---|
 | `symbol` | da 1 a 20 caratteri | `SYMBOL` |
-| `interval` | `1m`, `5m`, `15m`, `30m`, `60m`, `1h`, `1d`, `1wk`, `1mo` | `DATA_INTERVAL` |
+| `interval` | `1m`, `5m`, `15m`, `30m`, `60m`, `1h`, `1d`, `1wk`, `1mo` | `1d` se c'è `period`, altrimenti `DATA_INTERVAL` |
 | `period` | `1d`, `5d`, `7d`, `1mo`, `60d`, `3mo`, `6mo`, `1y`, `2y`, `5y`, `10y`, `ytd`, `max` | `DATA_PERIOD` (ridotto come fa il bot se troppo lungo per l'intervallo) |
 | `short_window` / `long_window` | 1–400 / 2–500 | `SHORT_WINDOW` / `LONG_WINDOW` |
-| `initial_capital` | > 0, fino a 1e12 | `INITIAL_CAPITAL` |
+| `initial_capital` | da 1 a 1e12 | `INITIAL_CAPITAL` |
 | `fee_bps` / `slippage_bps` | 0–500 | `FEE_BPS` / `SLIPPAGE_BPS` |
 | `execution` | `next_open`, `close` | `next_open` |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
-  BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali.
+  BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
+  eccezione la serie mock intraday di azioni e forex: è continua 24/7, quindi il fattore si
+  misura dalle date della serie (`bars_per_year=None`) invece che dalla seduta di borsa.
+- La serie mock copre il periodo chiesto: una barra ogni 5 giorni di borsa per `1wk` (venerdì)
+  e ogni 21 per `1mo` (fine mese).
 - La risposta riporta `symbol`, `interval`, `period` e `data_source` usati davvero. Con candele
   intraday le date della curva e dei trade hanno anche l'ora (`2026-11-27T13:35:00`), quindi
   sono tutte diverse.

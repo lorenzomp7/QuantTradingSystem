@@ -101,7 +101,7 @@ def test_snapshot_rejects_unsafe_symbols(bad):
 def test_static_backtest_matches_the_api_on_mock_data(symbol):
     import main
 
-    q = {"symbol": symbol, "short_window": "10", "long_window": "30", "period": "2y", "interval": "1d"}
+    q = {"symbol": symbol, "short_window": "10", "long_window": "30", "period": "2y"}
     with TestClient(main.app) as client:
         api = client.get("/api/backtest", params=q).json()
         api_costs = client.get("/api/backtest/costs", params=q).json()
@@ -116,7 +116,7 @@ def test_static_backtest_matches_the_api_on_mock_data(symbol):
 def test_static_and_api_execution_param_equal(execution):
     import main
 
-    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "interval": "1d", "execution": execution}
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "execution": execution}
     with TestClient(main.app) as client:
         api = client.get("/api/backtest", params=q).json()
         api_costs = client.get("/api/backtest/costs", params=q).json()
@@ -134,7 +134,7 @@ def test_static_and_api_reject_the_same_execution_values(value):
     import main
 
     # Né l'API né il sito statico ripuliscono il valore: spazi e maiuscole sono errori in entrambi.
-    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "interval": "1d", "execution": value}
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "execution": value}
     with TestClient(main.app) as client:
         assert client.get("/api/backtest", params=q).status_code == 422
         assert client.get("/api/backtest/costs", params=q).status_code == 422
@@ -145,7 +145,7 @@ def test_static_and_api_reject_the_same_execution_values(value):
 
 
 def test_execution_modes_give_different_results_on_mock_data():
-    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "interval": "1d"}
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y"}
     nxt = static_api.backtest(q, None)
     cls = static_api.backtest({**q, "execution": "close"}, None)
     assert nxt["metrics"]["total_return_pct"] != cls["metrics"]["total_return_pct"]
@@ -154,14 +154,14 @@ def test_execution_modes_give_different_results_on_mock_data():
 
 def test_static_backtest_uses_the_snapshot_and_slices_the_period():
     csv = _csv("SPY", "5y")
-    out = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "1y", "interval": "1d"}, csv)
+    out = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "1y"}, csv)
     assert out["data_source"] == "snapshot"
     # Il periodo richiesto è quello dei dati; la curva parte dopo il riscaldamento (SMA 50: 49 barre).
     first, last = pd.Timestamp(out["metrics"]["data_start"]), pd.Timestamp(out["equity_curve"][-1]["date"])
     assert pd.Timedelta(days=360) <= last - first <= pd.Timedelta(days=366)
     assert out["metrics"]["warmup_bars"] == 49
     assert out["equity_curve"][0]["date"] == out["metrics"]["start"] > out["metrics"]["data_start"]
-    full = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "max", "interval": "1d"}, csv)
+    full = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "max"}, csv)
     assert len(full["equity_curve"]) > len(out["equity_curve"])
 
 
@@ -172,7 +172,7 @@ def test_static_backtest_uses_the_snapshot_and_slices_the_period():
     {"symbol": ""},
 ])
 def test_static_backtest_validates_like_the_api(q):
-    params = {"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "2y", "interval": "1d", **q}
+    params = {"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "2y", **q}
     with pytest.raises(ValueError):
         static_api.backtest(params, None)
 

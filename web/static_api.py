@@ -20,14 +20,14 @@ import re
 
 import pandas as pd
 
-from strategy.metrics import bars_per_year, infer_market
 from strategy.quant_model import EXECUTIONS, MovingAverageCrossover, StrategyParams
 from utils.data_fetcher import (
     BACKTEST_PERIODS,
-    check_backtest_range,
+    backtest_bars_per_year,
     check_bar_count,
     generate_mock_ohlcv,
     normalize_ohlcv,
+    resolve_backtest_range,
 )
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
@@ -40,6 +40,7 @@ DEFAULT_LONG_WINDOW = 50
 INITIAL_CAPITAL = 10_000.0
 DEFAULT_FEE_BPS = 5.0
 DEFAULT_SLIPPAGE_BPS = 0.0
+MIN_INITIAL_CAPITAL = 1.0
 MAX_INITIAL_CAPITAL = 1e12
 PERIODS = set(BACKTEST_PERIODS)
 _OFFSETS = {"1d": pd.DateOffset(days=1), "5d": pd.DateOffset(days=5), "7d": pd.DateOffset(days=7),
@@ -61,12 +62,16 @@ def _int(params: dict, name: str, default: int, lo: int, hi: int) -> int:
 
 def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
     """Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri)."""
-    symbol = str(params.get("symbol", DEFAULT_SYMBOL)).strip()
-    if not 1 <= len(symbol) <= 20:
+    raw_symbol = str(params.get("symbol", DEFAULT_SYMBOL))
+    symbol = raw_symbol.strip()
+    # Come l'API: la lunghezza si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi.
+    if not (1 <= len(raw_symbol) <= 20 and symbol):
         raise ValueError("Il simbolo deve avere da 1 a 20 caratteri.")
-    period = str(params.get("period", DEFAULT_PERIOD))         # nessuna pulizia, come l'API
-    interval = str(params.get("interval", DEFAULT_INTERVAL))
-    check_backtest_range(period, interval)
+    # Nessuna pulizia, come l'API; ciò che manca segue la stessa regola (resolve_backtest_range).
+    period, interval = params.get("period"), params.get("interval")
+    period, interval = resolve_backtest_range(
+        None if period is None else str(period), None if interval is None else str(interval),
+        DEFAULT_PERIOD, DEFAULT_INTERVAL)
     try:
         fee = float(params.get("fee_bps", DEFAULT_FEE_BPS))
     except ValueError as exc:
@@ -83,8 +88,8 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
         capital = float(params.get("initial_capital", INITIAL_CAPITAL))
     except ValueError as exc:
         raise ValueError("initial_capital deve essere un numero") from exc
-    if not (math.isfinite(capital) and 0 < capital <= MAX_INITIAL_CAPITAL):
-        raise ValueError(f"initial_capital deve essere maggiore di 0 e al massimo {MAX_INITIAL_CAPITAL:g}")
+    if not (math.isfinite(capital) and MIN_INITIAL_CAPITAL <= capital <= MAX_INITIAL_CAPITAL):
+        raise ValueError(f"initial_capital deve essere tra {MIN_INITIAL_CAPITAL:g} e {MAX_INITIAL_CAPITAL:g}")
     execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
@@ -126,7 +131,7 @@ def _run(params: dict, csv_text: str | None):
     symbol, period, interval, strat = parse_params(params)
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)
-    bpy = bars_per_year(interval, infer_market(symbol))
+    bpy = backtest_bars_per_year(symbol, interval, source)
     tail = {"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source}
     return MovingAverageCrossover(strat), data, bpy, tail
 
