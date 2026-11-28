@@ -115,7 +115,7 @@ def test_window_and_grid_apply_slippage(data):
 def test_static_and_api_slippage_param_equal():
     import main
 
-    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "slippage_bps": "5"}
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "interval": "1d", "slippage_bps": "5"}
     with TestClient(main.app) as client:
         api = client.get("/api/backtest", params=q).json()
         api_costs = client.get("/api/backtest/costs", params=q).json()

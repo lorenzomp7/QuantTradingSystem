@@ -48,6 +48,13 @@ _YAHOO_INTRADAY_LIMIT = {
 # Numero massimo di barre generate dal mock.
 _MAX_MOCK_BARS = 20_000
 
+# Backtest dell'API e del sito senza server: intervalli e periodi ammessi e numero massimo
+# di barre per richiesta (oltre, risposta e grafico diventano troppo pesanti per il browser).
+BACKTEST_INTERVALS = ("1m", "5m", "15m", "30m", "60m", "1h", "1d", "1wk", "1mo")
+BACKTEST_PERIODS = ("1d", "5d", "7d", "1mo", "60d", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max")
+MAX_BACKTEST_BARS = 20_000
+_LIMIT_LABEL = {"7d": "7 giorni", "60d": "60 giorni", "2y": "2 anni"}
+
 # Mappa interval -> frequenza pandas per l'indice temporale del mock.
 _INTERVAL_TO_FREQ = {
     "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
@@ -328,6 +335,37 @@ def clamp_period(period: str, interval: str) -> str:
         logger.warning("Periodo %r troppo lungo per l'intervallo %r: uso %r.", period, interval, max_period)
         return max_period
     return period
+
+
+def check_backtest_range(period: str, interval: str) -> None:
+    """
+    `ValueError` se intervallo o periodo non sono ammessi per un backtest, o se
+    il periodo supera lo storico che la fonte dà per quell'intervallo intraday
+    (1m: 7 giorni; 5m, 15m, 30m: 60 giorni; 60m, 1h: 2 anni).
+
+    Il bot riduce da solo un periodo troppo lungo (`clamp_period`); un backtest
+    chiesto in modo esplicito no: coprirebbe un periodo diverso da quello chiesto.
+    """
+    if interval not in BACKTEST_INTERVALS:
+        raise ValueError(f"Intervallo non valido: {interval!r} (validi: {', '.join(BACKTEST_INTERVALS)})")
+    if period not in BACKTEST_PERIODS:
+        raise ValueError(f"Periodo non valido: {period!r} (validi: {', '.join(BACKTEST_PERIODS)})")
+    limit = _YAHOO_INTRADAY_LIMIT.get(interval)
+    if limit is not None and _PERIOD_TO_DAYS[period] > limit[0]:
+        allowed = [p for p in BACKTEST_PERIODS if _PERIOD_TO_DAYS[p] <= limit[0]]
+        raise ValueError(
+            f"Con candele da {interval} la fonte dà al massimo {_LIMIT_LABEL.get(limit[1], limit[1])} di storico: "
+            f"period={period} non è disponibile (validi: {', '.join(allowed)})."
+        )
+
+
+def check_bar_count(rows: int, period: str, interval: str) -> None:
+    """`ValueError` se un backtest avrebbe più di `MAX_BACKTEST_BARS` barre."""
+    if rows > MAX_BACKTEST_BARS:
+        raise ValueError(
+            f"Troppe barre: {rows} con interval={interval} e period={period} (massimo {MAX_BACKTEST_BARS}). "
+            "Riduci il periodo o usa candele più lunghe."
+        )
 
 
 def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:

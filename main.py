@@ -12,7 +12,7 @@ Avvia un server FastAPI che espone:
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto)
     GET  /api/signals         -> storico dei segnali generati
-    GET  /api/backtest        -> backtest della strategia con parametri custom
+    GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
@@ -44,6 +44,13 @@ from config import settings
 from core.engine import TradingEngine
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from strategy.metrics import bars_per_year, infer_market
+from utils.data_fetcher import (
+    BACKTEST_INTERVALS,
+    BACKTEST_PERIODS,
+    check_backtest_range,
+    check_bar_count,
+    clamp_period,
+)
 from utils.logger import get_logger, memory_handler, setup_logging
 
 __version__ = "1.0.0"
@@ -172,65 +179,84 @@ async def get_signals(limit: int = Query(50, ge=1, le=200)) -> list[dict]:
     return list(engine.signal_history)[-limit:]
 
 
+class BacktestRequest:
+    """
+    Parametri comuni a /api/backtest e /api/backtest/costs.
+
+    Ciò che manca nella richiesta si prende dalla configurazione del bot
+    (`settings`: simbolo, intervallo, periodo, finestre, capitale, commissioni e
+    slippage), così il backtest senza parametri è quello della strategia che gira.
+    Il periodo predefinito è quello che il bot usa davvero, cioè già ridotto se
+    troppo lungo per l'intervallo; un periodo chiesto in modo esplicito e troppo
+    lungo è un errore 422, come ogni altra combinazione non valida.
+    """
+
+    def __init__(
+        self,
+        symbol: str | None = Query(None, min_length=1, max_length=20, description="Predefinito: simbolo del bot"),
+        short_window: int | None = Query(None, ge=1, le=400, description="Predefinito: SHORT_WINDOW del bot"),
+        long_window: int | None = Query(None, ge=2, le=500, description="Predefinito: LONG_WINDOW del bot"),
+        period: str | None = Query(None, max_length=10,
+                                   description=f"Uno di {', '.join(BACKTEST_PERIODS)}. Predefinito: periodo del bot"),
+        interval: str | None = Query(None, max_length=10,
+                                     description=f"Uno di {', '.join(BACKTEST_INTERVALS)}. Predefinito: intervallo del bot"),
+        initial_capital: float | None = Query(None, gt=0, le=1e12, description="Predefinito: capitale del bot"),
+        fee_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: FEE_BPS del bot"),
+        execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
+        slippage_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: SLIPPAGE_BPS del bot"),
+    ) -> None:
+        cfg = settings
+        self.symbol = cfg.symbol if symbol is None else symbol
+        self.interval = cfg.data_interval if interval is None else interval
+        default_period = cfg.data_period
+        if period is None and interval is None and cfg.data_interval in BACKTEST_INTERVALS:
+            default_period = clamp_period(cfg.data_period, cfg.data_interval)   # come fa il bot
+        self.period = default_period if period is None else period
+        try:
+            check_backtest_range(self.period, self.interval)
+            self.params = StrategyParams(
+                short_window=cfg.short_window if short_window is None else short_window,
+                long_window=cfg.long_window if long_window is None else long_window,
+                initial_capital=cfg.initial_capital if initial_capital is None else initial_capital,
+                fee_bps=cfg.fee_bps if fee_bps is None else fee_bps,
+                execution=execution,
+                slippage_bps=cfg.slippage_bps if slippage_bps is None else slippage_bps,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def load(self):
+        """Dati, barre per anno e campi comuni della risposta (da chiamare nel thread del calcolo)."""
+        data = engine.fetcher.get_ohlcv(self.symbol, self.period, self.interval)
+        check_bar_count(len(data), self.period, self.interval)
+        bpy = bars_per_year(self.interval, infer_market(self.symbol))
+        tail = {"symbol": self.symbol.upper(), "interval": self.interval, "period": self.period,
+                "data_source": engine.fetcher.last_source_used}
+        return data, bpy, tail
+
+
 @app.get("/api/backtest", tags=["strategy"])
-async def run_backtest(
-    symbol: str = Query(default=settings.symbol, min_length=1, max_length=20),
-    short_window: int = Query(default=settings.short_window, ge=1, le=400),
-    long_window: int = Query(default=settings.long_window, ge=2, le=500),
-    period: str = Query(default="2y", pattern=r"^(1mo|3mo|6mo|1y|2y|5y|10y|ytd|max)$"),
-    fee_bps: float = Query(default=settings.fee_bps, ge=0, le=500),
-    execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
-    slippage_bps: float = Query(default=0.0, ge=0, le=500),
-) -> dict:
-    try:
-        params = StrategyParams(
-            short_window=short_window, long_window=long_window,
-            initial_capital=settings.initial_capital, fee_bps=fee_bps, execution=execution,
-            slippage_bps=slippage_bps,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+async def run_backtest(req: BacktestRequest = Depends()) -> dict:
+    """Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday."""
 
     def _job() -> dict:
-        data = engine.fetcher.get_ohlcv(symbol, period, "1d")
-        bpy = bars_per_year("1d", infer_market(symbol))
-        result = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
-        out = result.to_dict()
-        out["symbol"] = symbol.upper()
-        out["data_source"] = engine.fetcher.last_source_used
+        data, bpy, tail = req.load()
+        out = MovingAverageCrossover(req.params).backtest(data, bars_per_year=bpy).to_dict()
+        out.update(tail)
         return out
 
     return await run_job(_job, "Backtest")
 
 
 @app.get("/api/backtest/costs", tags=["strategy"])
-async def backtest_costs(
-    symbol: str = Query(default=settings.symbol, min_length=1, max_length=20),
-    short_window: int = Query(default=settings.short_window, ge=1, le=400),
-    long_window: int = Query(default=settings.long_window, ge=2, le=500),
-    period: str = Query(default="2y", pattern=r"^(1mo|3mo|6mo|1y|2y|5y|10y|ytd|max)$"),
-    fee_bps: float = Query(default=settings.fee_bps, ge=0, le=500),
-    execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
-    slippage_bps: float = Query(default=0.0, ge=0, le=500),
-) -> dict:
+async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
     """Sensibilità ai costi: commissioni ×1/×2/×3 e slippage di 0 o 5 bps in più sul prezzo d'esecuzione."""
     from strategy.research import cost_sensitivity
 
-    try:
-        params = StrategyParams(
-            short_window=short_window, long_window=long_window,
-            initial_capital=settings.initial_capital, fee_bps=fee_bps, execution=execution,
-            slippage_bps=slippage_bps,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     def _job() -> dict:
-        data = engine.fetcher.get_ohlcv(symbol, period, "1d")
-        out = cost_sensitivity(MovingAverageCrossover(params), data,
-                               bars_per_year=bars_per_year("1d", infer_market(symbol)))
-        out["symbol"] = symbol.upper()
-        out["data_source"] = engine.fetcher.last_source_used
+        data, bpy, tail = req.load()
+        out = cost_sensitivity(MovingAverageCrossover(req.params), data, bars_per_year=bpy)
+        out.update(tail)
         return out
 
     return await run_job(_job, "Backtest dei costi")

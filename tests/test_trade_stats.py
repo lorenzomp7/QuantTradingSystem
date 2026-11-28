@@ -195,7 +195,7 @@ def test_trade_pnl_sums_to_equity_change(execution):
 def test_static_and_api_round_trips_equal():
     import main
 
-    q = {"symbol": "SPY", "short_window": "5", "long_window": "20", "period": "2y", "fee_bps": "10"}
+    q = {"symbol": "SPY", "short_window": "5", "long_window": "20", "period": "2y", "interval": "1d", "fee_bps": "10"}
     with TestClient(main.app) as client:
         api = client.get("/api/backtest", params=q).json()
     mine = static_api.backtest(q, None)
@@ -305,7 +305,7 @@ def test_confidence_is_computed_in_to_dict_only():
 def test_static_and_api_confidence_equal():
     import main
 
-    q = {"symbol": "SPY", "short_window": "5", "long_window": "20", "period": "5y", "fee_bps": "10"}
+    q = {"symbol": "SPY", "short_window": "5", "long_window": "20", "period": "5y", "interval": "1d", "fee_bps": "10"}
     with TestClient(main.app) as client:
         api = client.get("/api/backtest", params=q).json()["metrics"]
     mine = static_api.backtest(q, None)["metrics"]
@@ -315,7 +315,7 @@ def test_static_and_api_confidence_equal():
     assert mine["sample_warning"] == api["sample_warning"]
     assert mine == api
     # Troppo pochi trade: nessun intervallo, avviso acceso.
-    few = static_api.backtest({"symbol": "SPY", "short_window": "100", "long_window": "400", "period": "2y"}, None)
+    few = static_api.backtest({"symbol": "SPY", "short_window": "100", "long_window": "400", "period": "2y", "interval": "1d"}, None)
     assert few["metrics"]["round_trips"] < 2 and few["metrics"]["expectancy_ci95_pct"] is None
     assert few["metrics"]["sample_warning"] is True
 

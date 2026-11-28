@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from config import Settings
 from execution.broker import STATUS_FILLED, BaseBroker, OrderRejected, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import MarketDataFetcher, bar_age, order_block_reason
+from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_block_reason
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -39,6 +39,8 @@ class TradingEngine:
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
+        # Periodo che il fetcher userà davvero: ridotto se troppo lungo per l'intervallo.
+        self.data_period = clamp_period(cfg.data_period, cfg.data_interval)
         self.strategy = strategy or MovingAverageCrossover(
             StrategyParams(
                 short_window=cfg.short_window,
@@ -85,6 +87,12 @@ class TradingEngine:
                 "long_window": self.strategy.params.long_window,
                 "fee_bps": self.strategy.params.fee_bps,
                 "slippage_bps": self.cfg.slippage_bps,
+                # Il resto della configurazione, con i nomi dei parametri di /api/backtest:
+                # la dashboard può rifare il backtest «con la configurazione del bot».
+                "initial_capital": self.cfg.initial_capital,
+                "position_size_pct": self.cfg.position_size_pct,
+                "interval": self.cfg.data_interval,
+                "period": self.data_period,
             },
             "data_source": self.cfg.data_source,
             "data_interval": self.cfg.data_interval,
