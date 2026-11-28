@@ -48,6 +48,13 @@ _YAHOO_INTRADAY_LIMIT = {
 # Numero massimo di barre generate dal mock.
 _MAX_MOCK_BARS = 20_000
 
+# Backtest dell'API e del sito senza server: intervalli e periodi ammessi e numero massimo
+# di barre per richiesta (oltre, risposta e grafico diventano troppo pesanti per il browser).
+BACKTEST_INTERVALS = ("1m", "5m", "15m", "30m", "60m", "1h", "1d", "1wk", "1mo")
+BACKTEST_PERIODS = ("1d", "5d", "7d", "1mo", "60d", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max")
+MAX_BACKTEST_BARS = 20_000
+_LIMIT_LABEL = {"7d": "7 giorni", "60d": "60 giorni", "2y": "2 anni"}
+
 # Mappa interval -> frequenza pandas per l'indice temporale del mock.
 _INTERVAL_TO_FREQ = {
     "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
@@ -57,6 +64,10 @@ _INTERVAL_TO_FREQ = {
 
 class DataFetchError(RuntimeError):
     """Sollevata quando non è possibile ottenere dati validi."""
+
+
+# Numero massimo di serie tenute in cache da un fetcher.
+MAX_CACHE_ENTRIES = 32
 
 
 @dataclass
@@ -101,11 +112,13 @@ class MarketDataFetcher:
     Yahoo ad ogni ciclo del bot o ad ogni refresh della dashboard.
     """
 
-    def __init__(self, source: str = "yahoo", cache_ttl_seconds: int = 300) -> None:
+    def __init__(self, source: str = "yahoo", cache_ttl_seconds: int = 300,
+                 max_cache_entries: int = MAX_CACHE_ENTRIES) -> None:
         if source not in {"yahoo", "mock"}:
             raise ValueError(f"Sorgente dati non supportata: {source!r}")
         self.source = source
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.max_cache_entries = max(int(max_cache_entries), 1)
         self._cache: dict[tuple, _CacheEntry] = {}
         self._lock = threading.Lock()
         self.last_source_used: str | None = None
@@ -167,6 +180,14 @@ class MarketDataFetcher:
             warnings=warnings,
         )
         with self._lock:
+            # La cache ha un tetto: gli endpoint di backtest sono pubblici e ogni combinazione di
+            # simbolo, periodo e intervallo è una chiave (fino a 20.000 barre). A ogni inserimento
+            # si tolgono le voci scadute e, se serve, quelle che scadono prima.
+            for stale in [k for k, e in self._cache.items() if e.expires_at <= now]:
+                del self._cache[stale]
+            self._cache.pop(key, None)
+            while len(self._cache) >= self.max_cache_entries:
+                del self._cache[min(self._cache, key=lambda k: self._cache[k].expires_at)]
             self._cache[key] = _CacheEntry(df, info, now + self.cache_ttl_seconds)
         self.last_source_used = used
         self.last_info = info
@@ -216,18 +237,21 @@ def generate_mock_ohlcv(
     days = _PERIOD_TO_DAYS.get(period, 504)
     freq = _INTERVAL_TO_FREQ.get(interval, "B")
     minutes = _INTERVAL_MINUTES.get(interval)
+    # Settimanale e mensile: una barra ogni 5 e ogni 21 giorni di borsa, così la serie copre
+    # il periodo chiesto (prima era una barra per giorno: «1 anno» mensile durava 21 anni).
+    days_per_bar = {"1wk": 5, "1mo": 21}.get(interval, 1)
     if interval == "1d" and _is_crypto(symbol):
         # Crypto giornaliera: aperta 24/7, 365 barre l'anno come nelle metriche.
         freq = "D"
         days = round(days * 365 / 252)
     # Intraday: barre continue 24/7 (come le crypto); giornaliero: 1 barra al giorno.
     bars_per_day = (24 * 60) // minutes if minutes else 1
-    n = min(days * bars_per_day, _MAX_MOCK_BARS)
+    n = min(max(days * bars_per_day // days_per_bar, 1), _MAX_MOCK_BARS)
     if seed is None:
         seed = zlib.crc32(symbol.upper().encode())  # deterministico tra processi
     rng = np.random.default_rng(seed)
 
-    dt = 1 / (252 * bars_per_day)
+    dt = days_per_bar / (252 * bars_per_day)
     shocks = rng.standard_normal(n)
     log_returns = (mu - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * shocks
     close = start_price * np.exp(np.cumsum(log_returns))
@@ -244,6 +268,10 @@ def generate_mock_ohlcv(
     # Fine della serie in UTC senza fuso, come i dati Yahoo normalizzati: l'età
     # dell'ultima candela si misura con utc_now() qualunque sia il fuso della macchina.
     end = utc_now().floor(freq) if minutes else utc_now().normalize()
+    # Fine riportata sull'ultima data della frequenza (venerdì, fine mese, giorno di borsa):
+    # pandas 2 lo fa da solo; pandas 3.0, quello di Pyodide, con una fine fuori ancora
+    # restituisce una data in meno e la serie non combacia più con i prezzi.
+    end = pd.tseries.frequencies.to_offset(freq).rollback(end)
     index = pd.date_range(end=end, periods=n, freq=freq, name="date")
 
     return pd.DataFrame(
@@ -315,19 +343,112 @@ def _is_crypto(symbol: str) -> bool:
 
 
 # ------------------------------------------------------------- Utilities
+def _clamped(period: str, interval: str) -> str:
+    """`period`, oppure il massimo consentito da Yahoo per l'intervallo intraday se è più lungo."""
+    limit = _YAHOO_INTRADAY_LIMIT.get(interval)
+    if limit is None:
+        return period
+    max_days, max_period = limit
+    return max_period if _PERIOD_TO_DAYS.get(period, max_days + 1) > max_days else period
+
+
 def clamp_period(period: str, interval: str) -> str:
     """
     Riduce `period` al massimo consentito da Yahoo per l'intervallo intraday
     richiesto (es. 5m -> 60d): evita errori come DATA_PERIOD=2y con 5m.
     """
+    out = _clamped(period, interval)
+    if out != period:
+        logger.warning("Periodo %r troppo lungo per l'intervallo %r: uso %r.", period, interval, out)
+    return out
+
+
+def resolve_backtest_range(
+    period: str | None, interval: str | None, bot_period: str, bot_interval: str,
+) -> tuple[str, str]:
+    """
+    Periodo e intervallo di un backtest dell'API o del sito senza server
+    (None = non indicato nella richiesta). Regola unica per i due:
+
+    * né periodo né intervallo -> quelli del bot, con il periodo ridotto come fa il bot;
+    * solo il periodo          -> candele giornaliere (`1d`), come prima del punto 7;
+    * solo l'intervallo        -> periodo del bot, ridotto al massimo che la fonte dà per
+                                  quell'intervallo;
+    * entrambi                 -> quelli chiesti, e una combinazione non valida è un errore.
+
+    `ValueError` con il motivo se il risultato non è ammesso. Quando il valore
+    non ammesso viene dalla configurazione del bot e non dalla richiesta
+    (per esempio DATA_INTERVAL=90m), il messaggio lo dice.
+    """
+    if interval is None and period is not None:
+        interval = "1d"
+    elif interval is None:
+        if bot_interval not in BACKTEST_INTERVALS:
+            raise ValueError(
+                f"L'intervallo del bot (DATA_INTERVAL={bot_interval}) non è tra quelli del backtest "
+                f"({', '.join(BACKTEST_INTERVALS)}): indica interval e period nella richiesta."
+            )
+        interval = bot_interval
+    if interval not in BACKTEST_INTERVALS:
+        raise ValueError(f"Intervallo non valido: {interval!r} (validi: {', '.join(BACKTEST_INTERVALS)})")
+    if period is None:
+        if bot_period not in BACKTEST_PERIODS:
+            raise ValueError(
+                f"Il periodo del bot (DATA_PERIOD={bot_period}) non è tra quelli del backtest "
+                f"({', '.join(BACKTEST_PERIODS)}): indica period nella richiesta."
+            )
+        period = _clamped(bot_period, interval)
+    check_backtest_range(period, interval)
+    return period, interval
+
+
+def backtest_bars_per_year(symbol: str, interval: str, source: str | None) -> int | None:
+    """
+    Fattore di annualizzazione di un backtest dell'API o del sito senza server:
+    `bars_per_year(intervallo, mercato)`, oppure None (misurato dalle date
+    della serie) quando la tabella non descrive i dati.
+
+    Succede con la serie mock intraday di un simbolo non crypto: il mock è
+    continuo 24/7, mentre azioni e forex hanno sedute più corte, e con il
+    fattore di borsa 5 giorni di barre conterebbero come un mese.
+    """
+    from strategy.metrics import bars_per_year, infer_market  # import locale: evita dipendenze circolari
+
+    market = infer_market(symbol)
+    if source == "mock" and interval in _INTERVAL_MINUTES and market != "crypto":
+        return None
+    return bars_per_year(interval, market)
+
+
+def check_backtest_range(period: str, interval: str) -> None:
+    """
+    `ValueError` se intervallo o periodo non sono ammessi per un backtest, o se
+    il periodo supera lo storico che la fonte dà per quell'intervallo intraday
+    (1m: 7 giorni; 5m, 15m, 30m: 60 giorni; 60m, 1h: 2 anni).
+
+    Il bot riduce da solo un periodo troppo lungo (`clamp_period`); un backtest
+    chiesto in modo esplicito no: coprirebbe un periodo diverso da quello chiesto.
+    """
+    if interval not in BACKTEST_INTERVALS:
+        raise ValueError(f"Intervallo non valido: {interval!r} (validi: {', '.join(BACKTEST_INTERVALS)})")
+    if period not in BACKTEST_PERIODS:
+        raise ValueError(f"Periodo non valido: {period!r} (validi: {', '.join(BACKTEST_PERIODS)})")
     limit = _YAHOO_INTRADAY_LIMIT.get(interval)
-    if limit is None:
-        return period
-    max_days, max_period = limit
-    if _PERIOD_TO_DAYS.get(period, max_days + 1) > max_days:
-        logger.warning("Periodo %r troppo lungo per l'intervallo %r: uso %r.", period, interval, max_period)
-        return max_period
-    return period
+    if limit is not None and _PERIOD_TO_DAYS[period] > limit[0]:
+        allowed = [p for p in BACKTEST_PERIODS if _PERIOD_TO_DAYS[p] <= limit[0]]
+        raise ValueError(
+            f"Con candele da {interval} la fonte dà al massimo {_LIMIT_LABEL.get(limit[1], limit[1])} di storico: "
+            f"period={period} non è disponibile (validi: {', '.join(allowed)})."
+        )
+
+
+def check_bar_count(rows: int, period: str, interval: str) -> None:
+    """`ValueError` se un backtest avrebbe più di `MAX_BACKTEST_BARS` barre."""
+    if rows > MAX_BACKTEST_BARS:
+        raise ValueError(
+            f"Troppe barre: {rows} con interval={interval} e period={period} (massimo {MAX_BACKTEST_BARS}). "
+            "Riduci il periodo o usa candele più lunghe."
+        )
 
 
 def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:

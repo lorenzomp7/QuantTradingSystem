@@ -72,8 +72,10 @@ def test_buy_sizing_works_with_expensive_asset():
 def test_backtest_endpoint_annualizes_by_market():
     # BTC è aperto 24/7: 365 barre giornaliere l'anno; SPY segue la borsa: 252.
     with TestClient(main.app) as client:
-        btc = client.get("/api/backtest", params={"symbol": "BTC-USD"}).json()["metrics"]
-        spy = client.get("/api/backtest", params={"symbol": "SPY"}).json()["metrics"]
+        # Con il solo periodo le candele sono giornaliere; senza né periodo né intervallo
+        # varrebbe la configurazione del bot (punto 7 del Piano).
+        btc = client.get("/api/backtest", params={"symbol": "BTC-USD", "period": "2y"}).json()["metrics"]
+        spy = client.get("/api/backtest", params={"symbol": "SPY", "period": "2y"}).json()["metrics"]
         assert btc["bars_per_year"] == 365
         assert spy["bars_per_year"] == 252
 

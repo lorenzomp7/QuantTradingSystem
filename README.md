@@ -95,7 +95,7 @@ QuantTradingSystem/
 
 | File | Ruolo |
 |---|---|
-| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once}`, `/api/signals`, `/api/backtest`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
+| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
@@ -131,8 +131,28 @@ una barra manca si usa il close precedente (`open_missing_bars` le conta); senza
 server) sposta il prezzo eseguito a sfavore: si compra a open × (1 + s) e si vende a
 open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_sensitivity`) usa
 lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
-alla commissione. Il `PaperBroker` del bot esegue ancora al prezzo esatto (punto 10 del Piano,
-parte broker, non fatta).
+alla commissione.
+
+Il `PaperBroker` del bot usa la stessa regola per il **prezzo eseguito**: `SLIPPAGE_BPS`
+(predefinito 0) lo sposta a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la
+commissione si paga su quel prezzo. A parità di prezzo di mercato il prezzo è quello del
+backtest; quantità ed equity differiscono di frazioni minime, perché il broker tronca la
+quantità a 6 decimali e lascia in cassa qualche centesimo. Ogni ordine riporta `price`
+(eseguito), `reference_price` (di mercato) e `fee_bps` (commissione applicata); il conto si
+valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
+commissione del broker, quindi non viene rifiutato.
+
+Lo stato salvato (`broker.json`) scrive `slippage_bps`; uno stato più vecchio, senza il campo,
+si carica con 0. A ogni ciclo di `tools/bot_once.py` commissione e slippage sono quelli della
+configurazione (`FEE_BPS`, `SLIPPAGE_BPS`) per gli ordini successivi, con una riga nei log se
+cambiano; gli ordini già salvati restano com'erano. Ritorno indietro: dopo un ciclo con questo
+codice lo stato non si carica più con il codice precedente (gli ordini hanno campi che quello
+non conosce); per tornare indietro vanno tolti `reference_price` e `fee_bps` da ogni ordine di
+`broker.json` nel branch `bot-state`, oppure si riparte da un salvataggio precedente.
+
+`SLIPPAGE_BPS` arriva al bot solo se l'ambiente gliela passa: `deploy/compose.yml` e il workflow
+`pages.yml` elencano le variabili una per una e oggi non la contengono, quindi i bot in
+esercizio restano a 0 finché il proprietario non la aggiunge lì.
 
 Le prime barre, in cui gli indicatori non sono definiti (`warmup_bars`), non si valutano:
 equity, metriche (`start`, `bars`), curva e Buy & Hold partono dalla prima barra con indicatori
@@ -142,6 +162,59 @@ scarica storico in più: con `period=1y` e SMA 50 le barre valutate sono circa 2
 `execution="close"` (parametro di `StrategyParams`, di `/api/backtest` e del sito senza
 server) esegue al close della barra del segnale, P(t) = close(t-1): è il «cheat-on-close» di
 Backtrader, tenuto solo per confronto con i risultati precedenti.
+
+### Parametri di `/api/backtest` e `/api/backtest/costs`
+
+Senza parametri il backtest è quello della **configurazione del bot**: ogni parametro che manca
+si prende da `settings` (variabili d'ambiente), quindi di base BTC-USD a 5 minuti sugli ultimi
+5 giorni. Il sito senza server (`web/static_api.py`) ha gli stessi parametri e limiti; i suoi
+predefiniti sono quelli di `Settings` senza variabili d'ambiente. Una richiesta rifiutata
+dall'API (sempre **422**) è rifiutata anche dal sito senza server; il testo dell'errore è lo
+stesso solo per i controlli fatti dal codice (periodo, intervallo, barre, capitale, finestre
+incoerenti), non per quelli che FastAPI fa sui limiti numerici dei parametri.
+
+Periodo e intervallo che mancano (`resolve_backtest_range`, uguale nei due):
+
+| Nella richiesta | Si usa |
+|---|---|
+| né `period` né `interval` | quelli del bot (`DATA_INTERVAL`, `DATA_PERIOD` ridotto come fa il bot) |
+| solo `period` | `interval=1d`, come prima che esistesse `interval` (è ciò che manda la dashboard) |
+| solo `interval` | `DATA_PERIOD`, ridotto al massimo che la fonte dà per quell'intervallo |
+| tutti e due | quelli chiesti; una combinazione non ammessa è un 422 |
+
+Se il bot gira con un intervallo che il backtest non ha (`2m`, `90m`) o con un periodo fuori
+elenco, la richiesta che non li indica riceve un 422 che lo dice («L'intervallo del bot
+(DATA_INTERVAL=90m) non è tra quelli del backtest…»); con `interval` e `period` espliciti il
+backtest funziona comunque.
+
+| Parametro | Valori | Predefinito |
+|---|---|---|
+| `symbol` | da 1 a 20 caratteri | `SYMBOL` |
+| `interval` | `1m`, `5m`, `15m`, `30m`, `60m`, `1h`, `1d`, `1wk`, `1mo` | `1d` se c'è `period`, altrimenti `DATA_INTERVAL` |
+| `period` | `1d`, `5d`, `7d`, `1mo`, `60d`, `3mo`, `6mo`, `1y`, `2y`, `5y`, `10y`, `ytd`, `max` | `DATA_PERIOD` (ridotto come fa il bot se troppo lungo per l'intervallo) |
+| `short_window` / `long_window` | 1–400 / 2–500 | `SHORT_WINDOW` / `LONG_WINDOW` |
+| `initial_capital` | da 1 a 1e12 | `INITIAL_CAPITAL` |
+| `fee_bps` / `slippage_bps` | 0–500 | `FEE_BPS` / `SLIPPAGE_BPS` |
+| `execution` | `next_open`, `close` | `next_open` |
+
+- Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
+  BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
+  eccezione la serie mock intraday di azioni e forex: è continua 24/7, quindi il fattore si
+  misura dalle date della serie (`bars_per_year=None`) invece che dalla seduta di borsa.
+- La serie mock copre il periodo chiesto: una barra ogni 5 giorni di borsa per `1wk` (venerdì)
+  e ogni 21 per `1mo` (fine mese).
+- La risposta riporta `symbol`, `interval`, `period` e `data_source` usati davvero. Con candele
+  intraday le date della curva e dei trade hanno anche l'ora (`2026-11-27T13:35:00`), quindi
+  sono tutte diverse.
+- Storico intraday della fonte: `1m` fino a 7 giorni; `5m`, `15m`, `30m` fino a 60 giorni; `60m`
+  e `1h` fino a 2 anni. Un periodo più lungo, un intervallo o un periodo fuori elenco, dati
+  insufficienti per la media lunga o più di 20.000 barre danno **422** con il motivo nel campo
+  `detail` (nel sito senza server lo stesso messaggio), mai un 500.
+- Nel sito senza server lo snapshot dei prezzi è giornaliero: vale solo per `interval=1d`. Con
+  gli altri intervalli il calcolo usa la serie mock e lo dichiara in `data_source`.
+- `/api/status` riporta in `params` la configurazione del bot con gli stessi nomi
+  (`short_window`, `long_window`, `fee_bps`, `slippage_bps`, `initial_capital`, `interval`,
+  `period`, più `position_size_pct`, che il backtest non usa ancora).
 
 ### Trade e metriche
 
@@ -426,7 +499,8 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
-| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps) |
+| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps). `FEE_BPS` non numerico, negativo o ≥ 10000 blocca l'avvio con un errore (prima ricadeva su 5 in silenzio) |
+| `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore; `tools/bot_once.py` lo scrive in `status.json` (`last_error`) ed esce con 1 |
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria) |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza) |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |

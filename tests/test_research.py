@@ -115,7 +115,8 @@ def test_costs_endpoint():
     import main
 
     with TestClient(main.app) as client:
-        r = client.get("/api/backtest/costs", params={"symbol": "SPY", "short_window": 10, "long_window": 30})
+        r = client.get("/api/backtest/costs", params={"symbol": "SPY", "short_window": 10, "long_window": 30,
+                                                      "period": "2y"})
         assert r.status_code == 200, r.text
         body = r.json()
         assert len(body["rows"]) == 6

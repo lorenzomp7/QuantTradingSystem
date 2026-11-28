@@ -12,6 +12,7 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -19,10 +20,36 @@ from datetime import datetime, timezone
 from config import Settings
 from execution.broker import STATUS_FILLED, BaseBroker, OrderRejected, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import MarketDataFetcher, bar_age, order_block_reason
+from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_block_reason
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+# Passi al massimo per far entrare un BUY nella cassa: ne bastano uno o due (arrotondamenti).
+_MAX_FIT_STEPS = 100
+
+
+def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> float:
+    """
+    Riduce `qty` finché l'ordine entra in `budget` con lo stesso conto del
+    PaperBroker (controvalore al prezzo eseguito `fill` più commissione).
+
+    Ogni passo toglie un milionesimo oppure, se la quantità è così grande che
+    un milionesimo è sotto la precisione del float (prezzi minuscoli), il più
+    piccolo scarto rappresentabile. Dopo `_MAX_FIT_STEPS` passi si rinuncia:
+    0.0 e un avviso nel log, mai un ciclo senza fine.
+    """
+    for _ in range(_MAX_FIT_STEPS):
+        if qty <= 0:
+            return 0.0
+        notional = qty * fill
+        if notional + notional * fee_bps / 10_000 <= budget:
+            return qty
+        qty = round(qty - max(1e-6, math.ulp(qty)), 6)
+    logger.warning("BUY non dimensionabile: la quantità %r @ %r (fee %s bps) non entra in %r.",
+                   qty, fill, fee_bps, budget)
+    return 0.0
 
 
 def _now() -> str:
@@ -39,12 +66,15 @@ class TradingEngine:
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
+        # Periodo che il fetcher userà davvero: ridotto se troppo lungo per l'intervallo.
+        self.data_period = clamp_period(cfg.data_period, cfg.data_interval)
         self.strategy = strategy or MovingAverageCrossover(
             StrategyParams(
                 short_window=cfg.short_window,
                 long_window=cfg.long_window,
                 initial_capital=cfg.initial_capital,
                 fee_bps=cfg.fee_bps,
+                slippage_bps=cfg.slippage_bps,
             )
         )
         self.fetcher = fetcher or MarketDataFetcher(
@@ -82,7 +112,15 @@ class TradingEngine:
             "params": {
                 "short_window": self.strategy.params.short_window,
                 "long_window": self.strategy.params.long_window,
-                "fee_bps": self.strategy.params.fee_bps,
+                # Costi che il broker applica davvero (di norma quelli della configurazione).
+                "fee_bps": getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
+                "slippage_bps": getattr(self.broker, "slippage_bps", self.cfg.slippage_bps),
+                # Il resto della configurazione, con i nomi dei parametri di /api/backtest:
+                # la dashboard può rifare il backtest «con la configurazione del bot».
+                "initial_capital": self.cfg.initial_capital,
+                "position_size_pct": self.cfg.position_size_pct,
+                "interval": self.cfg.data_interval,
+                "period": self.data_period,
             },
             "data_source": self.cfg.data_source,
             "data_interval": self.cfg.data_interval,
@@ -214,14 +252,24 @@ class TradingEngine:
         """
         if self.cfg.trade_quantity > 0:
             return self.cfg.trade_quantity
-        try:
-            cash = float(self.broker.get_account()["cash"])
-        except (NotImplementedError, KeyError):
-            return 0.0
+        # Cassa esatta se il broker la espone: quella del conto è arrotondata a 2 decimali e,
+        # se arrotondata per eccesso, un BUY al 100% chiederebbe più del disponibile.
+        cash = getattr(self.broker, "cash", None)
+        if cash is None:
+            try:
+                cash = float(self.broker.get_account()["cash"])
+            except (NotImplementedError, KeyError):
+                return 0.0
         pct = min(max(self.cfg.position_size_pct, 0.0), 100.0) / 100
-        fee = self.strategy.params.fee_bps / 10_000
-        qty = cash * pct / (price * (1 + fee))
-        return int(qty * 1e6) / 1e6
+        # Costi che applicherà il broker: il prezzo eseguito è price·(1 + slippage) e la
+        # commissione si paga su quello, quindi un'unità costa price·(1 + s)·(1 + fee).
+        fee_bps = getattr(self.broker, "fee_bps", self.strategy.params.fee_bps)
+        slip = getattr(self.broker, "slippage_bps", self.cfg.slippage_bps) / 10_000
+        fill = price * (1 + slip)
+        budget = cash * pct
+        qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
+        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, si scende di poco.
+        return fit_quantity(qty, fill, fee_bps, budget)
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:
