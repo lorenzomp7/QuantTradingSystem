@@ -161,7 +161,9 @@ backtest; quantità ed equity differiscono di frazioni minime, perché il broker
 quantità a 6 decimali e lascia in cassa qualche centesimo. Ogni ordine riporta `price`
 (eseguito), `reference_price` (di mercato) e `fee_bps` (commissione applicata); il conto si
 valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
-commissione del broker, quindi non viene rifiutato.
+commissione del broker, quindi non viene rifiutato. Se un BUY dovuto non parte (liquidità
+insufficiente, quantità non dimensionabile, ordine già rifiutato con la stessa cassa) il motivo
+è in `last_signal.skipped` di `/api/status` e di `status.json` (`null` negli altri cicli).
 
 Lo stato salvato (`broker.json`) scrive `slippage_bps`; uno stato più vecchio, senza il campo,
 si carica con 0. A ogni ciclo di `tools/bot_once.py` commissione e slippage sono quelli della

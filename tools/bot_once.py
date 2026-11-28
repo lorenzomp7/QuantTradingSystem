@@ -39,14 +39,17 @@ from utils.logger import InMemoryLogHandler, get_logger, setup_logging  # noqa: 
 # `config.py` valida la configurazione già all'import (`settings = Settings()`): un valore
 # sbagliato (per esempio SLIPPAGE_BPS=abc) non deve far morire il processo prima di aver
 # scritto l'errore in status.json, altrimenti la pagina mostra l'ultimo stato buono.
+# Solo l'errore di `config` è «configurazione non valida»: un ValueError che nasce importando
+# il motore o il broker è un difetto del codice e deve emergere com'è.
+_CONFIG_ERROR: Exception | None = None
 try:
     from config import Settings  # noqa: E402
-    from core.engine import TradingEngine  # noqa: E402
-    from execution.broker import PaperBroker  # noqa: E402
-    _CONFIG_ERROR: Exception | None = None
 except ValueError as _exc:
     Settings = TradingEngine = PaperBroker = None  # type: ignore[assignment,misc]
     _CONFIG_ERROR = _exc
+if _CONFIG_ERROR is None:
+    from core.engine import TradingEngine  # noqa: E402
+    from execution.broker import PaperBroker  # noqa: E402
 
 logger = get_logger("bot_once")
 MAX_LOGS = 300
@@ -98,11 +101,18 @@ def run(state_dir: Path, enabled: bool) -> int:
             raise _CONFIG_ERROR
         cfg = Settings()
     except ValueError as exc:  # variabile d'ambiente non valida (FEE_BPS, SLIPPAGE_BPS)
-        setup_logging(os.getenv("LOG_LEVEL", "INFO").upper())
+        setup_logging("INFO")      # non LOG_LEVEL: potrebbe essere sbagliato anche quello
         logging.getLogger().addHandler(handler)
         return _fail_before_cycle(state_dir, handler, f"Configurazione non valida, ciclo non eseguito: {exc}")
-    setup_logging(cfg.log_level)
+    try:
+        setup_logging(cfg.log_level)
+        bad_level = None
+    except (ValueError, TypeError):
+        setup_logging("INFO")
+        bad_level = cfg.log_level
     logging.getLogger().addHandler(handler)
+    if bad_level is not None:
+        logger.warning("LOG_LEVEL=%r non valido: uso INFO.", bad_level)
 
     try:
         prev = _read_json(state_dir / "status.json", {})
@@ -119,7 +129,12 @@ def run(state_dir: Path, enabled: bool) -> int:
         # Il conto non si tocca (niente ripartenza da zero): l'errore va sulla pagina e la run fallisce.
         return _fail_before_cycle(
             state_dir, handler, f"Stato salvato non valido, ciclo non eseguito: {type(exc).__name__}: {exc}")
-    engine = TradingEngine(cfg, broker=broker)
+    try:
+        engine = TradingEngine(cfg, broker=broker)
+    except Exception as exc:  # finestre incoerenti, DATA_SOURCE sconosciuta, ...
+        return _fail_before_cycle(
+            state_dir, handler,
+            f"Configurazione non valida, ciclo non eseguito: {type(exc).__name__}: {exc}")
     engine.cycles = int(prev.get("cycles", 0))
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")

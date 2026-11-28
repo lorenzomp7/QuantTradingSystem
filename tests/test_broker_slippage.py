@@ -312,9 +312,8 @@ def test_fit_quantity_steps_down_until_the_order_fits():
 def test_fit_quantity_gives_up_with_a_warning(caplog):
     from core.engine import fit_quantity
 
-    with caplog.at_level("WARNING"):
-        assert fit_quantity(1e6, 100.0, 5.0, 1.0) == 0.0     # servirebbero milioni di passi
-    assert "non entra" in caplog.text
+    assert fit_quantity(1e6, 100.0, 5.0, 1.0) == 0.0         # servirebbero milioni di passi
+    # L'avviso (uno solo, con il motivo) lo scrive il ciclo: vedi test_skipped_buy_is_visible_in_the_status.
 
 
 def test_buy_quantity_uses_the_costs_of_the_broker(monkeypatch):
@@ -467,3 +466,260 @@ def test_settings_fee_bps_is_validated_like_slippage(monkeypatch):
         monkeypatch.setenv("FEE_BPS", bad)
         with pytest.raises(ValueError, match="FEE_BPS"):
             Settings()
+
+
+# ================================= Correzioni dal secondo giro di revisione
+def test_fit_quantity_advances_between_2_32_and_2_33():
+    # Tra 2^32 e 2^33 lo scarto del float è poco meno di 1e-6: togliere 1e-6 e arrotondare a
+    # 6 decimali tornava al valore di partenza, i passi non avanzavano e un acquisto valido dava 0.
+    from core.engine import fit_quantity
+
+    cfg = replace(Settings(), data_source="mock", slippage_bps=0.0, fee_bps=5.0,
+                  position_size_pct=100.0, trade_quantity=0.0)
+    b = PaperBroker(initial_cash=10_000, fee_bps=5, slippage_bps=0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=b)
+    qty = _in_time(lambda: eng._buy_quantity(1.5464e-06))
+    assert qty == pytest.approx(6_463_400_477.72, rel=1e-9)
+    assert eng._buy_skip_reason is None
+    b.submit_order("X", "BUY", qty, 1.5464e-06)
+    assert 0 <= b.cash < 0.01
+    # Ogni passo scende davvero, anche dove 1e-6 è sotto la griglia del float.
+    for start in (2.0 ** 32 + 0.5, 6_463_400_477.724, 2.0 ** 33 - 1.0, 2.0 ** 40, 123.456789):
+        got = fit_quantity(start, 1.0, 0.0, math.nextafter(start, 0.0))
+        assert 0 < got < start
+
+
+def test_buy_quantity_fuzz_in_the_2_32_band():
+    rng = random.Random(20261128)
+    zero = 0
+    for _ in range(4_000):
+        price = rng.uniform(1.0e-6, 2.6e-6)
+        cash = rng.choice([10_000.0, 9_999.37, rng.uniform(5_000, 20_000)])
+        fee, slip = rng.choice([0.0, 5.0, 12.5]), rng.choice([0.0, 5.0, 37.5])
+        cfg = replace(Settings(), data_source="mock", slippage_bps=slip, fee_bps=fee,
+                      position_size_pct=100.0, trade_quantity=0.0)
+        b = PaperBroker(initial_cash=cash, fee_bps=fee, slippage_bps=slip)
+        eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=b)
+        qty = eng._buy_quantity(price)                       # termina sempre (al più 100 passi)
+        if qty <= 0:
+            zero += 1
+            continue
+        b.submit_order("X", "BUY", qty, price)               # mai rifiutato
+        assert 0 <= b.cash <= cash * 1e-6
+    assert zero == 0                                          # mai uno 0 con un acquisto possibile
+
+
+def test_skipped_buy_is_visible_in_the_status(monkeypatch, caplog):
+    # Quantità non dimensionabile: il BUY salta e il motivo si legge nel segnale (e quindi in
+    # /api/status e status.json), senza il vecchio avviso «Liquidità insufficiente».
+    import core.engine as engine_mod
+
+    cfg = replace(Settings(), data_source="mock", position_size_pct=100.0, trade_quantity=0.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=create_broker(cfg))
+    _always_long(eng, monkeypatch)
+    monkeypatch.setattr(engine_mod, "fit_quantity", lambda *a, **k: 0.0)
+    with caplog.at_level("WARNING"):
+        sig = eng.run_cycle()
+    assert sig["action"] == "HOLD" and sig["order"] is None
+    assert "non dimensionabile" in sig["skipped"]
+    assert eng.status()["last_signal"]["skipped"] == sig["skipped"]
+    assert "Liquidità insufficiente" not in caplog.text and "non dimensionabile" in caplog.text
+    # Un ciclo normale non ha nulla da segnalare.
+    monkeypatch.undo()
+    eng2 = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=create_broker(cfg))
+    _always_long(eng2, monkeypatch)
+    ok = eng2.run_cycle()
+    assert ok["action"] == "BUY" and ok["skipped"] is None
+
+
+def test_skipped_buy_reasons_for_no_cash_and_repeated_rejection(monkeypatch):
+    cfg = replace(Settings(), data_source="mock", position_size_pct=0.0, trade_quantity=0.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=create_broker(cfg))
+    _always_long(eng, monkeypatch)
+    assert "Liquidità insufficiente" in eng.run_cycle()["skipped"]        # qui è vero: budget 0
+    # Quantità fissa più grande della cassa: rifiutato una volta, poi non ripetuto ma dichiarato.
+    cfg = replace(Settings(), data_source="mock", trade_quantity=1e9)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=create_broker(cfg))
+    _always_long(eng, monkeypatch)
+    first = eng.run_cycle()
+    assert first["order"]["status"] == STATUS_REJECTED and first["skipped"] is None
+    second = eng.run_cycle()
+    assert second["order"] is None and "già rifiutato" in second["skipped"]
+    assert eng.broker.rejected_count == 1
+
+
+def test_bot_once_status_shows_the_skipped_buy(env, monkeypatch):
+    import core.engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 1, "action": "BUY"})
+    monkeypatch.setattr(engine_mod, "fit_quantity", lambda *a, **k: 0.0)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    assert "non dimensionabile" in status["last_signal"]["skipped"]
+
+
+def test_status_params_show_the_costs_of_the_broker():
+    cfg = replace(Settings(), data_source="mock", fee_bps=5.0, slippage_bps=0.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"),
+                        broker=PaperBroker(initial_cash=10_000, fee_bps=12.5, slippage_bps=7.0))
+    params = eng.status()["params"]
+    assert (params["fee_bps"], params["slippage_bps"]) == (12.5, 7.0)
+    assert (eng.strategy.params.fee_bps, cfg.slippage_bps) == (5.0, 0.0)
+
+
+# ------------------------------------------------ bot_once: errori prima del ciclo
+def _reset_logging(monkeypatch):
+    import utils.logger as logger_mod
+
+    monkeypatch.setattr(logger_mod, "_configured", False)
+
+
+@pytest.mark.parametrize("bad_cfg", [{"SLIPPAGE_BPS": "abc"}, {}])
+def test_bot_once_survives_an_invalid_log_level(env, monkeypatch, bad_cfg):
+    # LOG_LEVEL sbagliato non deve impedire di scrivere status.json, né nel ramo d'errore di
+    # configurazione né in un ciclo normale (dove si ripiega su INFO con un avviso).
+    import logging
+
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    _reset_logging(monkeypatch)
+    monkeypatch.setenv("LOG_LEVEL", "chiacchierone")
+    for k, v in bad_cfg.items():
+        monkeypatch.setenv(k, v)
+    try:
+        code = bot_once.main(["--state-dir", str(env)])
+        status = json.loads((env / "status.json").read_text())
+        if bad_cfg:
+            assert code == 1 and "SLIPPAGE_BPS" in status["last_error"]
+        else:
+            assert code == 0 and status["last_error"] is None and status["cycles"] == 1
+            logs = " ".join(e["message"] for e in json.loads((env / "logs.json").read_text()))
+            assert "LOG_LEVEL" in logs
+    finally:
+        for h in list(root.handlers):
+            if h not in before:
+                root.removeHandler(h)
+        root.setLevel(level)
+
+
+@pytest.mark.parametrize("name,value,needle", [
+    ("SHORT_WINDOW", "80", "short_window"),            # finestre invertite (LONG_WINDOW resta 50)
+    ("DATA_SOURCE", "bloomberg", "bloomberg"),
+])
+def test_bot_once_reports_errors_building_the_engine(env, monkeypatch, name, value, needle):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    good = json.loads((env / "status.json").read_text())
+    broker_before = (env / "broker.json").read_text()
+    monkeypatch.setenv(name, value)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert "Configurazione non valida" in status["last_error"] and needle in status["last_error"]
+    assert status["running"] is False and status["written_at"] > good["written_at"]
+    assert status["cycles"] == good["cycles"]
+    assert (env / "broker.json").read_text() == broker_before
+
+
+def test_bot_once_import_only_labels_config_errors(monkeypatch):
+    # Un ValueError che nasce importando il motore (un difetto del codice) non va presentato
+    # come «Configurazione non valida»: deve emergere, non essere inghiottito.
+    import importlib
+    import sys
+
+    class _Boom:
+        def find_spec(self, name, path=None, target=None):
+            if name == "core.engine":
+                raise ValueError("difetto del codice, non della configurazione")
+            return None
+
+    saved = sys.modules.pop("core.engine")
+    sys.meta_path.insert(0, _Boom())
+    try:
+        with pytest.raises(ValueError, match="difetto del codice"):
+            importlib.reload(bot_once)
+    finally:
+        sys.meta_path.pop(0)
+        sys.modules["core.engine"] = saved
+        importlib.reload(bot_once)
+    assert bot_once._CONFIG_ERROR is None and bot_once.TradingEngine is TradingEngine
+
+
+# ------------------------------------------------ from_state: numeri di primo livello
+def _good_state() -> dict:
+    b = PaperBroker(initial_cash=10_000, fee_bps=5, slippage_bps=3)
+    b.submit_order("BTC-USD", "BUY", 0.01, 60_000)
+    b.submit_order("BTC-USD", "SELL", 0.004, 61_000)
+    with pytest.raises(OrderRejected):
+        b.submit_order("BTC-USD", "BUY", 5, 60_000)
+    return json.loads(json.dumps(b.to_state()))
+
+
+@pytest.mark.parametrize("path,bad", [
+    (("initial_cash",), "10000"), (("initial_cash",), True), (("initial_cash",), float("nan")),
+    (("initial_cash",), None), (("initial_cash",), 0),
+    (("cash",), "9000"), (("cash",), False), (("cash",), float("inf")), (("cash",), [1]), (("cash",), -1),
+    (("positions", "BTC-USD"), "0.006"), (("positions", "BTC-USD"), True), (("positions", "BTC-USD"), float("nan")),
+    (("positions",), [1, 2]), (("last_prices", "BTC-USD"), "61000"), (("last_prices", "BTC-USD"), True),
+    (("last_prices", "BTC-USD"), float("nan")), (("last_prices",), "x"),
+    (("orders", 0, "quantity"), "0.01"), (("orders", 0, "quantity"), True), (("orders", 0, "quantity"), float("nan")),
+    (("orders", 0, "price"), "60000"), (("orders", 0, "price"), None), (("orders", 0, "price"), float("inf")),
+    (("orders",), "nessuno"), (("orders", 0), "ordine"),
+    (("rejected_orders", 0, "quantity"), "5"), (("rejected_orders",), 7),
+    (("rejected_count",), "1"), (("rejected_count",), True), (("rejected_count",), -1), (("rejected_count",), 1.5),
+    (("fee_bps",), "5"), (("slippage_bps",), None),
+])
+def test_from_state_rejects_bad_numbers_with_a_clear_error(path, bad):
+    state = _good_state()
+    target = state
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = bad
+    with pytest.raises(ValueError) as exc:                    # mai TypeError o decimal.InvalidOperation
+        PaperBroker.from_state(state)
+    assert type(exc.value) is ValueError
+    assert str(path[-1] if isinstance(path[-1], str) else path[-2]) in str(exc.value)
+
+
+@pytest.mark.parametrize("missing", ["initial_cash", "cash", "fee_bps"])
+def test_from_state_missing_fields_and_wrong_shape(missing):
+    state = _good_state()
+    del state[missing]
+    with pytest.raises(ValueError, match=missing) as exc:
+        PaperBroker.from_state(state)
+    assert type(exc.value) is ValueError
+    for junk in ([], "stato", None, 3):
+        with pytest.raises(ValueError):
+            PaperBroker.from_state(junk)
+
+
+def test_from_state_still_loads_real_states():
+    # Stato di oggi e stato scritto dal codice precedente a questo branch (commit 4253403:
+    # senza slippage_bps né reference_price/fee_bps negli ordini; numeri interi dove capita).
+    b = PaperBroker.from_state(_good_state())
+    assert reconcile_broker(b).ok and b.rejected_count == 1
+    old = {
+        "version": 1, "initial_cash": 10000, "fee_bps": 5, "cash": 9399.7,
+        "positions": {"BTC-USD": 0.01}, "last_prices": {"BTC-USD": 60000},
+        "orders": [{"symbol": "BTC-USD", "side": "BUY", "quantity": 0.01, "price": 60000, "id": "abc123abc123",
+                    "status": "filled", "timestamp": "2026-11-20T10:17:03+00:00", "reason": None}],
+        "rejected_orders": [], "rejected_count": 0,
+    }
+    b = PaperBroker.from_state(json.loads(json.dumps(old)))
+    assert reconcile_broker(b).ok and b.slippage_bps == 0.0 and b.get_position("BTC-USD") == 0.01
+    assert isinstance(b.cash, float) and isinstance(b.initial_cash, float)
+
+
+# ------------------------------------------------ Cache: la voce del bot resta
+def test_fetcher_cache_keeps_the_series_of_the_bot():
+    import utils.data_fetcher as df_mod
+
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    f = MarketDataFetcher(source="mock", cache_ttl_seconds=300, max_cache_entries=3)
+    eng = TradingEngine(cfg, fetcher=f, broker=create_broker(cfg))
+    eng.run_cycle()
+    bot_key = ("BTC-USD", "60d", "1h", "mock")
+    assert bot_key in f._cache
+    for i in range(10):                                       # backtest di altri simboli
+        f.get_ohlcv(f"S{i}", "1mo", "1d")
+        assert len(f._cache) <= 3 and bot_key in f._cache
+    assert MarketDataFetcher(source="mock").max_cache_entries == df_mod.MAX_CACHE_ENTRIES
