@@ -1,6 +1,7 @@
 """Slippage nel PaperBroker: prezzo eseguito spostato a sfavore (punto 10 del Piano, parte broker)."""
 
 import json
+import math
 import random
 from dataclasses import replace
 
@@ -260,3 +261,209 @@ def test_bot_once_loads_a_state_written_before_slippage(env, monkeypatch):
     saved = json.loads((env / "broker.json").read_text())
     assert saved["slippage_bps"] == 8.0 and saved["orders"][0]["price"] == 60_000
     assert reconcile_broker(PaperBroker.from_state(saved)).ok
+
+
+# =============================================== Correzioni dopo QA e revisione
+def _in_time(fn, seconds=5.0):
+    """Esegue `fn` in un thread: fallisce se non ritorna entro `seconds` (ciclo infinito)."""
+    import threading
+
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("out", fn()), daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), "la funzione non ritorna (ciclo infinito)"
+    return box["out"]
+
+
+@pytest.mark.parametrize("price", [5e-8, 5.4e-8, 7e-7, 3.3e-5])
+def test_buy_quantity_returns_with_tiny_prices(price):
+    # Con prezzi minuscoli la quantità è enorme e un milionesimo è sotto la precisione del float:
+    # togliere 1e-6 non cambiava il numero e il ciclo non finiva mai (tenendo il lock del ciclo).
+    cfg = replace(Settings(), data_source="mock", slippage_bps=5.0, fee_bps=5.0,
+                  position_size_pct=100.0, trade_quantity=0.0)
+    for cash in (10_000.0, 9_999.37, 123.456789, 1e9):
+        b = PaperBroker(initial_cash=cash, fee_bps=5, slippage_bps=5)
+        eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=b)
+        qty = _in_time(lambda: eng._buy_quantity(price))
+        assert qty > 0
+        b.submit_order("X", "BUY", qty, price)                # non rifiutato
+        assert 0 <= b.cash <= cash * 1e-6 + 1e-6 * price * 2
+
+
+def test_fit_quantity_steps_down_until_the_order_fits():
+    from core.engine import fit_quantity
+
+    # Già dentro il budget: non si tocca.
+    assert fit_quantity(10.0, 100.0, 0.0, 1_000.0) == 10.0
+    # Un milionesimo di troppo: scende sulla griglia a 6 decimali.
+    assert fit_quantity(10.000001, 100.0, 0.0, 1_000.0) == 10.0
+    assert fit_quantity(10.000003, 100.0, 0.0, 1_000.0) == 10.0
+    # Quantità enorme: il passo è la precisione del float, non 1e-6.
+    big = 1.8e11
+    over = big * 5.4e-8
+    got = _in_time(lambda: fit_quantity(big, 5.4e-8, 0.0, math.nextafter(over, 0)))
+    assert 0 < got < big and got * 5.4e-8 <= math.nextafter(over, 0)
+    # Un ordine che non può entrare (budget negativo): si rinuncia, con un avviso.
+    assert _in_time(lambda: fit_quantity(5.0, 100.0, 5.0, -1.0)) == 0.0
+    assert fit_quantity(0.0, 100.0, 5.0, 1_000.0) == 0.0
+
+
+def test_fit_quantity_gives_up_with_a_warning(caplog):
+    from core.engine import fit_quantity
+
+    with caplog.at_level("WARNING"):
+        assert fit_quantity(1e6, 100.0, 5.0, 1.0) == 0.0     # servirebbero milioni di passi
+    assert "non entra" in caplog.text
+
+
+def test_buy_quantity_uses_the_costs_of_the_broker(monkeypatch):
+    # La strategia dice 0 costi, il broker ne applica: conta il broker, altrimenti l'ordine è rifiutato.
+    cfg = replace(Settings(), data_source="mock", slippage_bps=0.0, fee_bps=0.0,
+                  position_size_pct=100.0, trade_quantity=0.0)
+    b = PaperBroker(initial_cash=10_000, fee_bps=100, slippage_bps=100)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=b)
+    assert eng.strategy.params.fee_bps == 0 and eng.strategy.params.slippage_bps == 0
+    qty = eng._buy_quantity(100.0)
+    assert qty == pytest.approx(10_000 / (100 * 1.01 * 1.01), abs=2e-6)
+    assert qty < 10_000 / 100 - 1                              # con i costi della strategia sarebbe 100
+    b.submit_order("X", "BUY", qty, 100.0)
+    assert 0 <= b.cash < 0.01
+
+
+# ------------------------------------------------------ Stato: campi e tipi
+def test_from_state_ignores_unknown_order_fields():
+    b = PaperBroker(initial_cash=1_000, fee_bps=5, slippage_bps=5)
+    b.submit_order("X", "BUY", 1, 100)
+    state = json.loads(json.dumps(b.to_state()))
+    state["orders"][0]["venue"] = "campo di una versione futura"
+    state["rejected_orders"].append({**state["orders"][0], "status": "rejected", "liquidity": "x"})
+    c = PaperBroker.from_state(state)
+    assert c.orders[0].price == b.orders[0].price and not hasattr(c.orders[0], "venue")
+    assert c.get_account()["cash"] == b.get_account()["cash"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda st: st.update(slippage_bps=True),
+    lambda st: st.update(fee_bps=True),
+    lambda st: st["orders"][0].update(reference_price=True),
+    lambda st: st["orders"][0].update(fee_bps=True),
+    lambda st: st["orders"][0].update(fee_bps=-1),
+    lambda st: st["orders"][0].update(reference_price="100"),
+    lambda st: st["orders"][0].pop("symbol"),
+])
+def test_from_state_rejects_booleans_and_bad_types(change):
+    b = PaperBroker(initial_cash=1_000, fee_bps=0, slippage_bps=5)
+    b.submit_order("X", "BUY", 1, 100)
+    state = json.loads(json.dumps(b.to_state()))
+    change(state)
+    with pytest.raises(ValueError):
+        PaperBroker.from_state(state)
+
+
+def test_invalid_slippage_types_are_rejected():
+    for bad in (True, False, "5", None):
+        with pytest.raises(ValueError, match="slippage_bps"):
+            PaperBroker(slippage_bps=bad)
+
+
+# ------------------------------------- Commissione che cambia tra un ciclo e l'altro
+def test_set_costs_keeps_past_orders_reconciled():
+    b = PaperBroker(initial_cash=10_000, fee_bps=5, slippage_bps=0)
+    b.submit_order("X", "BUY", 10, 100)
+    assert b.orders[0].fee_bps == 5
+    cash_before = b.cash
+    assert b.set_costs(fee_bps=20, slippage_bps=10) == {"fee_bps": (5, 20), "slippage_bps": (0, 10)}
+    assert b.set_costs(fee_bps=20, slippage_bps=10) == {}
+    assert b.cash == cash_before and b.orders[0].fee_bps == 5       # gli ordini passati non cambiano
+    sell = b.submit_order("X", "SELL", 10, 110)
+    assert sell.fee_bps == 20 and sell.price == pytest.approx(110 * 0.999)
+    assert b.cash == pytest.approx(cash_before + 10 * 110 * 0.999 * (1 - 0.002))
+    assert reconcile_broker(b).ok
+    c = PaperBroker.from_state(json.loads(json.dumps(b.to_state())))
+    assert c.fee_bps == 20 and [o.fee_bps for o in c.orders] == [5, 20] and reconcile_broker(c).ok
+    with pytest.raises(ValueError):
+        b.set_costs(fee_bps=-1)
+
+
+def test_set_costs_stamps_orders_saved_before_the_per_order_fee():
+    old = PaperBroker(initial_cash=10_000, fee_bps=5)
+    old.submit_order("X", "BUY", 10, 100)
+    state = json.loads(json.dumps(old.to_state()))
+    del state["slippage_bps"]
+    for o in state["orders"]:
+        del o["reference_price"], o["fee_bps"]                 # stato scritto dal codice precedente
+    b = PaperBroker.from_state(state)
+    assert b.orders[0].fee_bps is None
+    b.set_costs(fee_bps=30)
+    assert b.orders[0].fee_bps == 5                            # la commissione pagata allora
+    b.submit_order("X", "SELL", 10, 100)
+    assert reconcile_broker(b).ok
+    assert reconcile_broker(PaperBroker.from_state(json.loads(json.dumps(b.to_state())))).ok
+
+
+def test_bot_once_fee_follows_the_configuration_like_slippage(env, monkeypatch):
+    env.mkdir()
+    old = PaperBroker(initial_cash=10_000, fee_bps=5)
+    old.submit_order("BTC-USD", "BUY", 0.01, 60_000)
+    (env / "broker.json").write_text(json.dumps(old.to_state()))
+    monkeypatch.setenv("FEE_BPS", "9")
+    monkeypatch.setenv("SLIPPAGE_BPS", "4")
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    saved = json.loads((env / "broker.json").read_text())
+    status = json.loads((env / "status.json").read_text())
+    assert (saved["fee_bps"], saved["slippage_bps"]) == (9.0, 4.0)
+    assert saved["orders"][0]["fee_bps"] == 5 and saved["orders"][0]["price"] == 60_000
+    assert (status["params"]["fee_bps"], status["params"]["slippage_bps"]) == (9.0, 4.0)
+    logs = " ".join(entry["message"] for entry in json.loads((env / "logs.json").read_text()))
+    assert "FEE_BPS" in logs and "SLIPPAGE_BPS" in logs
+    assert bot_once.main(["--state-dir", str(env)]) == 0             # lo stato si ricarica e torna
+    assert reconcile_broker(PaperBroker.from_state(json.loads((env / "broker.json").read_text()))).ok
+
+
+# --------------------------------------------- Configurazione non valida
+@pytest.mark.parametrize("name,bad", [("SLIPPAGE_BPS", "abc"), ("SLIPPAGE_BPS", "-1"), ("FEE_BPS", "abc"),
+                                      ("FEE_BPS", "nan"), ("FEE_BPS", "10000")])
+def test_bot_once_reports_invalid_configuration(env, monkeypatch, name, bad):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    good = json.loads((env / "status.json").read_text())
+    broker_before = (env / "broker.json").read_text()
+    monkeypatch.setenv(name, bad)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert name in status["last_error"] and "Configurazione non valida" in status["last_error"]
+    assert status["running"] is False and status["written_at"] > good["written_at"]
+    assert status["cycles"] == good["cycles"]                   # ciclo non eseguito
+    assert (env / "broker.json").read_text() == broker_before   # il conto non si tocca
+    logs = json.loads((env / "logs.json").read_text())
+    assert any(name in entry["message"] for entry in logs)
+
+
+def test_bot_once_reports_invalid_configuration_at_import(tmp_path):
+    # In esercizio l'errore nasce all'import di config.py (settings = Settings()): il processo
+    # deve comunque scrivere status.json e uscire con 1, non morire con un traceback.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(bot_once.__file__).resolve().parent.parent
+    envv = {**os.environ, "DATA_SOURCE": "mock", "SLIPPAGE_BPS": "cinque"}
+    state = tmp_path / "state"
+    r = subprocess.run([sys.executable, "-m", "tools.bot_once", "--state-dir", str(state)],
+                       cwd=root, env=envv, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1, r.stderr[-500:]
+    status = json.loads((state / "status.json").read_text())
+    assert "SLIPPAGE_BPS" in status["last_error"] and status["written_at"]
+    assert "Traceback" not in r.stderr
+
+
+def test_settings_fee_bps_is_validated_like_slippage(monkeypatch):
+    monkeypatch.delenv("FEE_BPS", raising=False)
+    assert Settings().fee_bps == 5.0
+    monkeypatch.setenv("FEE_BPS", "7.5")
+    assert Settings().fee_bps == 7.5
+    for bad in ("-1", "10000", "nan", "inf", "abc"):
+        monkeypatch.setenv("FEE_BPS", bad)
+        with pytest.raises(ValueError, match="FEE_BPS"):
+            Settings()

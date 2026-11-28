@@ -34,10 +34,19 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from config import Settings  # noqa: E402
-from core.engine import TradingEngine  # noqa: E402
-from execution.broker import PaperBroker  # noqa: E402
 from utils.logger import InMemoryLogHandler, get_logger, setup_logging  # noqa: E402
+
+# `config.py` valida la configurazione già all'import (`settings = Settings()`): un valore
+# sbagliato (per esempio SLIPPAGE_BPS=abc) non deve far morire il processo prima di aver
+# scritto l'errore in status.json, altrimenti la pagina mostra l'ultimo stato buono.
+try:
+    from config import Settings  # noqa: E402
+    from core.engine import TradingEngine  # noqa: E402
+    from execution.broker import PaperBroker  # noqa: E402
+    _CONFIG_ERROR: Exception | None = None
+except ValueError as _exc:
+    Settings = TradingEngine = PaperBroker = None  # type: ignore[assignment,misc]
+    _CONFIG_ERROR = _exc
 
 logger = get_logger("bot_once")
 MAX_LOGS = 300
@@ -57,11 +66,42 @@ def _write_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def _fail_before_cycle(state_dir: Path, handler: InMemoryLogHandler, error: str) -> int:
+    """
+    Ciclo non eseguito (configurazione o stato non validi): il conto non si
+    tocca, l'errore va in status.json e nei log della pagina, la run esce con 1.
+    """
+    logger.error(error)
+    logging.getLogger().removeHandler(handler)
+    try:
+        prev = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
+        assert isinstance(prev, dict)
+    except Exception:
+        prev = {}
+    prev.update({"mode": "github-actions", "running": False, "last_error": error,
+                 "written_at": datetime.now(timezone.utc).isoformat()})
+    _write_json(state_dir / "status.json", prev)
+    try:
+        logs = _read_json(state_dir / "logs.json", [])
+        assert isinstance(logs, list)
+    except Exception:
+        logs = []
+    _write_json(state_dir / "logs.json", (logs + handler.get_logs(limit=MAX_LOGS))[-MAX_LOGS:])
+    return 1
+
+
 def run(state_dir: Path, enabled: bool) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
-    cfg = Settings()
-    setup_logging(cfg.log_level)
     handler = InMemoryLogHandler(capacity=MAX_LOGS)
+    try:
+        if _CONFIG_ERROR is not None:
+            raise _CONFIG_ERROR
+        cfg = Settings()
+    except ValueError as exc:  # variabile d'ambiente non valida (FEE_BPS, SLIPPAGE_BPS)
+        setup_logging(os.getenv("LOG_LEVEL", "INFO").upper())
+        logging.getLogger().addHandler(handler)
+        return _fail_before_cycle(state_dir, handler, f"Configurazione non valida, ciclo non eseguito: {exc}")
+    setup_logging(cfg.log_level)
     logging.getLogger().addHandler(handler)
 
     try:
@@ -70,32 +110,15 @@ def run(state_dir: Path, enabled: bool) -> int:
         broker = (PaperBroker.from_state(broker_state) if broker_state
                   else PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
                                    slippage_bps=cfg.slippage_bps))
-        # Lo slippage è già nel prezzo di ogni ordine salvato: per i prossimi vale la
-        # configurazione (SLIPPAGE_BPS), anche se lo stato è nato con un altro valore o senza.
-        if broker.slippage_bps != cfg.slippage_bps:
-            logger.info("Slippage del paper broker: da %s a %s bps (SLIPPAGE_BPS).",
-                        broker.slippage_bps, cfg.slippage_bps)
-            broker.slippage_bps = cfg.slippage_bps
+        # Per i prossimi ordini valgono commissione e slippage della configurazione, anche se
+        # lo stato è nato con altri valori: gli ordini salvati non cambiano (vedi set_costs).
+        for name, (old, new) in broker.set_costs(fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps).items():
+            logger.info("Paper broker: %s da %s a %s bps per i prossimi ordini (%s).",
+                        name, old, new, name.upper())
     except Exception as exc:  # JSON illeggibile, registro alterato o incoerente
         # Il conto non si tocca (niente ripartenza da zero): l'errore va sulla pagina e la run fallisce.
-        error = f"Stato salvato non valido, ciclo non eseguito: {type(exc).__name__}: {exc}"
-        logger.error(error)
-        logging.getLogger().removeHandler(handler)
-        try:
-            prev = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
-            assert isinstance(prev, dict)
-        except Exception:
-            prev = {}
-        prev.update({"mode": "github-actions", "running": False, "last_error": error,
-                     "written_at": datetime.now(timezone.utc).isoformat()})
-        _write_json(state_dir / "status.json", prev)
-        try:
-            logs = _read_json(state_dir / "logs.json", [])
-            assert isinstance(logs, list)
-        except Exception:
-            logs = []
-        _write_json(state_dir / "logs.json", (logs + handler.get_logs(limit=MAX_LOGS))[-MAX_LOGS:])
-        return 1
+        return _fail_before_cycle(
+            state_dir, handler, f"Stato salvato non valido, ciclo non eseguito: {type(exc).__name__}: {exc}")
     engine = TradingEngine(cfg, broker=broker)
     engine.cycles = int(prev.get("cycles", 0))
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()

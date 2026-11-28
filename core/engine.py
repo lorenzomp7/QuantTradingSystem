@@ -12,6 +12,7 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -23,6 +24,32 @@ from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_b
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+# Passi al massimo per far entrare un BUY nella cassa: ne bastano uno o due (arrotondamenti).
+_MAX_FIT_STEPS = 100
+
+
+def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> float:
+    """
+    Riduce `qty` finché l'ordine entra in `budget` con lo stesso conto del
+    PaperBroker (controvalore al prezzo eseguito `fill` più commissione).
+
+    Ogni passo toglie un milionesimo oppure, se la quantità è così grande che
+    un milionesimo è sotto la precisione del float (prezzi minuscoli), il più
+    piccolo scarto rappresentabile. Dopo `_MAX_FIT_STEPS` passi si rinuncia:
+    0.0 e un avviso nel log, mai un ciclo senza fine.
+    """
+    for _ in range(_MAX_FIT_STEPS):
+        if qty <= 0:
+            return 0.0
+        notional = qty * fill
+        if notional + notional * fee_bps / 10_000 <= budget:
+            return qty
+        qty = round(qty - max(1e-6, math.ulp(qty)), 6)
+    logger.warning("BUY non dimensionabile: la quantità %r @ %r (fee %s bps) non entra in %r.",
+                   qty, fill, fee_bps, budget)
+    return 0.0
 
 
 def _now() -> str:
@@ -85,8 +112,9 @@ class TradingEngine:
             "params": {
                 "short_window": self.strategy.params.short_window,
                 "long_window": self.strategy.params.long_window,
-                "fee_bps": self.strategy.params.fee_bps,
-                "slippage_bps": self.cfg.slippage_bps,
+                # Costi che il broker applica davvero (di norma quelli della configurazione).
+                "fee_bps": getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
+                "slippage_bps": getattr(self.broker, "slippage_bps", self.cfg.slippage_bps),
                 # Il resto della configurazione, con i nomi dei parametri di /api/backtest:
                 # la dashboard può rifare il backtest «con la configurazione del bot».
                 "initial_capital": self.cfg.initial_capital,
@@ -240,10 +268,8 @@ class TradingEngine:
         fill = price * (1 + slip)
         budget = cash * pct
         qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
-        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, un milionesimo in meno.
-        while qty > 0 and qty * fill + qty * fill * fee_bps / 10_000 > budget:
-            qty = round(qty - 1e-6, 6)
-        return max(qty, 0.0)
+        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, si scende di poco.
+        return fit_quantity(qty, fill, fee_bps, budget)
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:

@@ -80,7 +80,7 @@ class Settings:
     short_window: int = field(default_factory=lambda: _env_int("SHORT_WINDOW", 20))
     long_window: int = field(default_factory=lambda: _env_int("LONG_WINDOW", 50))
     initial_capital: float = field(default_factory=lambda: _env_float("INITIAL_CAPITAL", 10_000.0))
-    fee_bps: float = field(default_factory=lambda: _env_float("FEE_BPS", 5.0))
+    fee_bps: float = field(default_factory=lambda: _env_bps("FEE_BPS", 5.0))
     # Slippage sul prezzo eseguito, a sfavore: acquisti a prezzo × (1 + s), vendite a
     # prezzo × (1 − s). Vale per il paper broker del bot ed è il predefinito dei backtest.
     # 0 = prezzo esatto (come prima); consigliato 5.
@@ -125,11 +125,13 @@ class Settings:
     ccxt_sandbox: bool = field(default_factory=lambda: _env_bool("CCXT_SANDBOX", True))
 
     def __post_init__(self) -> None:
-        s = self.slippage_bps
-        if isinstance(s, bool) or not isinstance(s, (int, float)) or not (math.isfinite(s) and 0 <= s < 10_000):
-            raise ValueError(
-                f"SLIPPAGE_BPS deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {s!r}"
-            )
+        # Costi in punti base: un valore sbagliato è un errore all'avvio, non un default silenzioso.
+        for name, value in (("FEE_BPS", self.fee_bps), ("SLIPPAGE_BPS", self.slippage_bps)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 <= value < 10_000):
+                raise ValueError(
+                    f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}"
+                )
 
 
 settings = Settings()

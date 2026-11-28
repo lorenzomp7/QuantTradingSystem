@@ -59,6 +59,10 @@ def reconcile(
     """
     Ricalcola il registro dagli ordini. Contano solo quelli con stato `filled`.
 
+    La commissione di un ordine è quella scritta nell'ordine (`fee_bps`), se
+    c'è; altrimenti `fee_bps` del broker (ordini salvati prima che la
+    commissione fosse registrata ordine per ordine).
+
     Il costo medio include la commissione d'acquisto; l'utile realizzato di una
     vendita è ricavo netto meno quantità × costo medio.
     """
@@ -74,7 +78,8 @@ def reconcile(
         sym, side = o["symbol"], str(o["side"]).upper()
         q, px = _d(o["quantity"]), _d(o["price"])
         notional = q * px
-        fee = notional * fee_rate
+        own_fee = o.get("fee_bps")
+        fee = notional * (fee_rate if own_fee is None else _d(own_fee) / _BPS)
         fees += fee
         held = qty.get(sym, Decimal(0))
         if side == "BUY":

@@ -104,13 +104,26 @@ open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_
 lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
 alla commissione.
 
-Il `PaperBroker` del bot usa la stessa regola: `SLIPPAGE_BPS` (predefinito 0) sposta il prezzo
-eseguito a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la commissione si paga
-su quel prezzo. Ogni ordine riporta `price` (eseguito) e `reference_price` (di mercato); il conto
-si valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
-commissione, quindi non viene rifiutato. Lo stato salvato (`broker.json`) scrive `slippage_bps`;
-uno stato più vecchio, senza il campo, si carica con 0, e per gli ordini successivi vale
-`SLIPPAGE_BPS`.
+Il `PaperBroker` del bot usa la stessa regola per il **prezzo eseguito**: `SLIPPAGE_BPS`
+(predefinito 0) lo sposta a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la
+commissione si paga su quel prezzo. A parità di prezzo di mercato il prezzo è quello del
+backtest; quantità ed equity differiscono di frazioni minime, perché il broker tronca la
+quantità a 6 decimali e lascia in cassa qualche centesimo. Ogni ordine riporta `price`
+(eseguito), `reference_price` (di mercato) e `fee_bps` (commissione applicata); il conto si
+valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
+commissione del broker, quindi non viene rifiutato.
+
+Lo stato salvato (`broker.json`) scrive `slippage_bps`; uno stato più vecchio, senza il campo,
+si carica con 0. A ogni ciclo di `tools/bot_once.py` commissione e slippage sono quelli della
+configurazione (`FEE_BPS`, `SLIPPAGE_BPS`) per gli ordini successivi, con una riga nei log se
+cambiano; gli ordini già salvati restano com'erano. Ritorno indietro: dopo un ciclo con questo
+codice lo stato non si carica più con il codice precedente (gli ordini hanno campi che quello
+non conosce); per tornare indietro vanno tolti `reference_price` e `fee_bps` da ogni ordine di
+`broker.json` nel branch `bot-state`, oppure si riparte da un salvataggio precedente.
+
+`SLIPPAGE_BPS` arriva al bot solo se l'ambiente gliela passa: `deploy/compose.yml` e il workflow
+`pages.yml` elencano le variabili una per una e oggi non la contengono, quindi i bot in
+esercizio restano a 0 finché il proprietario non la aggiunge lì.
 
 Le prime barre, in cui gli indicatori non sono definiti (`warmup_bars`), non si valutano:
 equity, metriche (`start`, `bars`), curva e Buy & Hold partono dalla prima barra con indicatori
@@ -436,8 +449,8 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
-| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps) |
-| `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore |
+| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps). `FEE_BPS` non numerico, negativo o ≥ 10000 blocca l'avvio con un errore (prima ricadeva su 5 in silenzio) |
+| `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore; `tools/bot_once.py` lo scrive in `status.json` (`last_error`) ed esce con 1 |
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria) |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza) |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
