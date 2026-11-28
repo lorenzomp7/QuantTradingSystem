@@ -20,7 +20,7 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`). L
 | Scopo | Comando |
 |---|---|
 | Dipendenze | `python -m pip install -r requirements-dev.txt` |
-| **Verifica standard** | `python -m pytest -q` (circa 15 s, gira anche in CI) |
+| **Verifica standard** | `python -m pytest -q` (circa 30 s, gira anche in CI) |
 | Avvio locale | `cp .env.example .env` poi `uvicorn main:app --reload --port 10000` |
 | Dati senza rete | `DATA_SOURCE=mock` |
 | Salute della fonte dati | `python -m utils.data_health` (usa la rete; esce con 1 se Yahoo non risponde) |
