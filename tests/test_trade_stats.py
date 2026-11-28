@@ -366,3 +366,23 @@ def test_to_dict_with_duplicated_timestamps_does_not_fail():
     assert [p["equity"] for p in out["equity_curve"]] == [round(float(v), 2) for v in res.equity_curve]
     assert [p["benchmark"] for p in out["equity_curve"]] == [round(float(v), 2) for v in res.benchmark_curve]
     assert res.metrics["round_trips"] > 0 and len(out["round_trips"]) >= res.metrics["round_trips"]
+
+
+def test_confidence_on_request_in_metrics():
+    data = generate_mock_ohlcv("CONF", period="5y")
+    strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20, fee_bps=5))
+    plain = strat.backtest(data, bars_per_year=252)
+    asked = strat.backtest(data, bars_per_year=252, confidence=True)
+    # Senza chiederlo le metriche non hanno l'intervallo (griglia e genetico non pagano il bootstrap).
+    assert "expectancy_ci95_pct" not in plain.metrics
+    out = plain.to_dict()["metrics"]
+    assert asked.metrics["expectancy_ci95_pct"] == out["expectancy_ci95_pct"]
+    assert asked.metrics["win_rate_ci95_pct"] == out["win_rate_ci95_pct"]
+    assert asked.to_dict()["metrics"] == out
+    assert {k: v for k, v in asked.metrics.items() if "ci95" not in k} == plain.metrics
+    # Anche direttamente da compute_metrics, con gli stessi trade e la stessa commissione.
+    ret = plain.equity_curve.pct_change().fillna(0.0)
+    m = compute_metrics(ret, ret, plain.equity_curve, plain.trades, 10_000, bars_per_year=252, fee_bps=5,
+                        confidence=True)
+    assert m["expectancy_ci95_pct"] == out["expectancy_ci95_pct"]
+    assert "win_rate_ci95_pct" not in compute_metrics(ret, ret, plain.equity_curve, plain.trades, 10_000)

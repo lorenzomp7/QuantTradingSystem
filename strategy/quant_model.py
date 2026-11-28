@@ -37,6 +37,7 @@ import pandas as pd
 from strategy.metrics import (
     DEFAULT_BARS_PER_YEAR,
     effective_bars_per_year,
+    round_trip_rows,
     round_trip_stats,
     round_trip_table,
     time_formatter,
@@ -141,9 +142,10 @@ class BacktestResult:
         ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
         barre di un giorno.
 
-        Alle metriche si aggiungono qui (non in `backtest`, per non pagare il
-        bootstrap a ogni backtest di una griglia) gli intervalli al 95% di
-        expectancy e win rate: `expectancy_ci95_pct` e `win_rate_ci95_pct`.
+        Alle metriche si aggiungono qui gli intervalli al 95% di expectancy e
+        win rate, `expectancy_ci95_pct` e `win_rate_ci95_pct`, se non ci sono
+        già: `backtest` li calcola solo con `confidence=True`, per non pagare
+        il bootstrap a ogni backtest di una griglia.
         """
         eq = self.equity_curve if tail is None else self.equity_curve.tail(tail)
         n = len(eq)
@@ -158,10 +160,11 @@ class BacktestResult:
         fmt = time_formatter(self.signals.index)   # solo la data se giornaliero, data e ora se intraday
         closed = (
             self.round_trips.loc[self.round_trips["status"] == "closed", "net_pct"].tolist()
-            if self.round_trips is not None else []
+            if self.round_trips is not None and "expectancy_ci95_pct" not in self.metrics else []
         )
+        metrics = self.metrics if "expectancy_ci95_pct" in self.metrics else {**self.metrics, **trade_confidence(closed)}
         return {
-            "metrics": {**self.metrics, **trade_confidence(closed)},
+            "metrics": metrics,
             "equity_curve": [
                 {
                     "date": fmt(d),
@@ -254,6 +257,7 @@ class BaseStrategy(ABC):
         data: pd.DataFrame,
         bars_per_year: int | None = None,
         start: str | pd.Timestamp | None = None,
+        confidence: bool = False,
     ) -> BacktestResult:
         """
         Backtest vettorizzato. `bars_per_year` è il fattore di annualizzazione
@@ -272,6 +276,10 @@ class BaseStrategy(ABC):
         t0+1 con la stessa regola d'esecuzione, la stessa commissione e lo
         stesso slippage, e non vende. `slippage_bps` sposta ogni prezzo
         eseguito a sfavore: acquisti a R·(1 + s), vendite a R·(1 − s).
+
+        Con `confidence=True` le metriche hanno anche `expectancy_ci95_pct` e
+        `win_rate_ci95_pct` (bootstrap, vedi `metrics.trade_confidence`);
+        altrimenti li aggiunge solo `BacktestResult.to_dict()`.
         """
         p = self.params
         execution = check_execution(getattr(p, "execution", "next_open"))
@@ -330,6 +338,7 @@ class BaseStrategy(ABC):
             bars_per_year=bars_per_year,
             fee_bps=p.fee_bps,
             positions=held,
+            confidence=confidence,
         )
         round_trips = round_trip_table(
             trades, equity.index, p.fee_bps, initial_capital=p.initial_capital,
@@ -506,6 +515,7 @@ def compute_metrics(
     bars_per_year: int | None = None,
     fee_bps: float = 0.0,
     positions: pd.Series | None = None,
+    confidence: bool = False,
 ) -> dict:
     """
     Metriche di performance standard.
@@ -523,6 +533,12 @@ def compute_metrics(
     barre; Calmar = CAGR / |max drawdown| (`None` senza drawdown);
     `max_drawdown_duration_bars` = numero massimo di barre consecutive con
     l'equity sotto il massimo precedente.
+
+    Con `confidence=True` aggiunge `expectancy_ci95_pct` e `win_rate_ci95_pct`,
+    gli intervalli bootstrap al 95% sui PnL netti per trade
+    (`metrics.trade_confidence`: 2000 ricampionamenti, seme fisso). È spento
+    per impostazione predefinita perché griglia e genetico chiamano questa
+    funzione per ogni candidato.
     """
     n = len(strategy_returns)
     bpy = int(bars_per_year) if bars_per_year else effective_bars_per_year(strategy_returns.index)
@@ -554,6 +570,10 @@ def compute_metrics(
 
     # Statistiche sui round-trip completi (BUY -> SELL), al netto delle commissioni.
     rt = round_trip_stats(trades, equity.index, fee_bps)
+    ci = {}
+    if confidence:
+        rows = round_trip_rows(trades, equity.index, fee_bps)
+        ci = trade_confidence([r["net_pct"] for r in rows if r["status"] == "closed"])
 
     return {
         "start": time_formatter(strategy_returns.index)(strategy_returns.index[0]) if n else None,
@@ -574,4 +594,5 @@ def compute_metrics(
         "buy_and_hold_return_pct": round(buy_hold * 100, 2),
         "num_trades": int(len(trades)),
         **rt,
+        **ci,
     }
