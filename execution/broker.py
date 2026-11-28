@@ -90,13 +90,22 @@ class BaseBroker(ABC):
     def get_account(self) -> dict: ...
 
 
+def _finite_number(value) -> bool:
+    """Int o float (non booleano, non testo) finito; un intero troppo grande per un float non lo è."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:       # math.isfinite(10**400): un intero così non sta in un float
+        return False
+
+
 def check_cost_bps(name: str, value) -> float:
     """
     Costo in punti base: numero (non booleano, non testo) finito con
     0 <= valore < 10000; `ValueError` altrimenti.
     """
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
-    if not (ok and math.isfinite(value) and 0 <= value < 10_000):
+    if not (_finite_number(value) and 0 <= value < 10_000):
         raise ValueError(
             f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}."
         )
@@ -130,8 +139,7 @@ def _state_number(name: str, value, minimum: float = 0.0, strict: bool = False) 
     Numero letto dallo stato salvato: int o float (non booleano, non testo),
     finito, >= `minimum` (> se `strict`). `ValueError` con il nome del campo altrimenti.
     """
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    if not (ok and (value > minimum if strict else value >= minimum)):
+    if not (_finite_number(value) and (value > minimum if strict else value >= minimum)):
         bound = f"maggiore di {minimum:g}" if strict else f"almeno {minimum:g}"
         raise ValueError(f"Stato del broker non valido: {name} deve essere un numero finito {bound}, "
                          f"ricevuto {value!r}.")
@@ -152,6 +160,10 @@ def _state_orders(name: str, value) -> list[Order]:
         if not isinstance(raw, dict):
             raise ValueError(f"Stato del broker non valido: {name}[{i}] deve essere un oggetto, ricevuto {raw!r}.")
         order = _order_from_state(raw)
+        for attr in ("symbol", "side"):     # testo: un elenco o un oggetto darebbe TypeError più avanti
+            if not isinstance(getattr(order, attr), str):
+                raise ValueError(f"Stato del broker non valido: {name}[{i}].{attr} deve essere un testo, "
+                                 f"ricevuto {getattr(order, attr)!r}.")
         for attr in ("quantity", "price"):
             _state_number(f"{name}[{i}].{attr}", getattr(order, attr), strict=True)
         out.append(order)
@@ -159,8 +171,7 @@ def _state_orders(name: str, value) -> list[Order]:
 
 
 def _positive_number(value) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value > 0)
+    return _finite_number(value) and value > 0
 
 
 class PaperBroker(BaseBroker):
@@ -322,7 +333,7 @@ class PaperBroker(BaseBroker):
             if o.side not in {"BUY", "SELL"} or not _positive_number(o.quantity) or not _positive_number(o.price):
                 issues.append(f"ordine {o.id} non valido ({o.side} {o.quantity!r} @ {o.price!r})")
             elif o.reference_price is not None and not _positive_number(o.reference_price):
-                issues.append(f"ordine {o.id}: prezzo di riferimento non valido ({o.reference_price!r})")
+                issues.append(f"ordine {o.id}: prezzo di riferimento (reference_price) non valido ({o.reference_price!r})")
             elif o.fee_bps is not None:
                 try:
                     check_cost_bps("fee_bps", o.fee_bps)

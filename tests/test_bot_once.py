@@ -163,3 +163,42 @@ def test_corrupted_state_is_reported_and_not_reset(env, damage):
     assert "Stato salvato non valido" in status["last_error"] and status["running"] is False
     logs = json.loads((env / "logs.json").read_text())
     assert any("Stato salvato non valido" in l["message"] for l in logs)
+
+
+@pytest.mark.parametrize("damage", [
+    lambda st: [1, 2],                                   # JSON valido ma non un oggetto
+    lambda st: "stato",
+    lambda st: {**st, "cycles": "abc"},
+    lambda st: {**st, "cycles": None},
+    lambda st: {**st, "last_rejection": 5},
+    lambda st: {**st, "last_rejection": "BUY"},
+])
+def test_status_with_wrong_shape_is_reported_and_not_fatal(env, damage):
+    # status.json leggibile ma di forma sbagliata: l'errore va scritto nello stato (uscita 1),
+    # non deve morire il programma lasciando sulla pagina l'ultimo stato buono.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    broker_before = (env / "broker.json").read_text()
+    good = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps(damage(good)))
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    assert (env / "broker.json").read_text() == broker_before
+    status = json.loads((env / "status.json").read_text())
+    assert "Stato salvato non valido" in status["last_error"] and status["running"] is False
+    assert "status.json" in status["last_error"]
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("Stato salvato non valido" in l["message"] for l in logs)
+
+
+@pytest.mark.parametrize("content", ["{rotto", '{"a": 1}', '"testo"'])
+def test_corrupted_logs_do_not_stop_the_cycle(env, content):
+    # logs.json illeggibile con stato e configurazione buoni: il ciclo gira, il registro dei
+    # log riparte da vuoto con un avviso e la run non fallisce dopo aver già operato.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    (env / "logs.json").write_text(content)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    assert status["cycles"] == 2 and status["last_error"] is None
+    logs = json.loads((env / "logs.json").read_text())
+    assert isinstance(logs, list) and logs
+    assert any("logs.json" in l["message"] and l["level"] == "WARNING" for l in logs)
+    assert (env / "equity.csv").read_text().count("\n") == 3
