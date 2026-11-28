@@ -46,7 +46,9 @@ def cost_sensitivity(
     Ogni scenario usa `fee_bps × moltiplicatore` come commissione e
     `slippage_bps` della strategia + quello dello scenario come slippage sul
     prezzo d'esecuzione (acquisti più cari, vendite più basse), non più sommato
-    alla commissione. `effective_cost_bps` è la loro somma, per cambio di
+    alla commissione. In ogni riga `slippage_bps` è quello dello scenario,
+    `total_slippage_bps` quello davvero applicato (base + scenario) e
+    `effective_cost_bps` = commissione + `total_slippage_bps`, per cambio di
     posizione. Le posizioni non cambiano con i costi, quindi il numero di trade
     resta lo stesso in tutti gli scenari.
     """
@@ -65,6 +67,7 @@ def cost_sensitivity(
                 "name": f"fee×{mult:g} + {slip:g} bps",
                 "fee_multiplier": mult,
                 "slippage_bps": slip,
+                "total_slippage_bps": round(slippage, 4),
                 "effective_cost_bps": round(cost, 4),
                 **{k: m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                                      "num_trades", "buy_and_hold_return_pct", "bars_per_year")},

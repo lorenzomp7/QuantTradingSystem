@@ -78,6 +78,12 @@ def test_cost_sensitivity_uses_price_slippage(data):
     direct = _sma(fee_bps=15, slippage_bps=7).backtest(data, bars_per_year=252).metrics
     assert by[(3, 5)]["total_return_pct"] == direct["total_return_pct"]
     assert by[(3, 5)]["effective_cost_bps"] == 22 and by[(1, 0)]["effective_cost_bps"] == 7
+    # `slippage_bps` è quello dello scenario; `total_slippage_bps` aggiunge quello di base (2 bps),
+    # così effective_cost_bps = fee_bps × moltiplicatore + total_slippage_bps.
+    assert by[(3, 5)]["slippage_bps"] == 5 and by[(3, 5)]["total_slippage_bps"] == 7
+    assert by[(1, 0)]["slippage_bps"] == 0 and by[(1, 0)]["total_slippage_bps"] == 2
+    for r in out["rows"]:
+        assert r["effective_cost_bps"] == 5 * r["fee_multiplier"] + r["total_slippage_bps"]
     assert by[(1, 0)]["total_return_pct"] == strat.backtest(data, bars_per_year=252).metrics["total_return_pct"]
     assert by[(1, 0)]["total_return_pct"] > by[(1, 5)]["total_return_pct"]
     with pytest.raises(ValueError):
@@ -121,6 +127,7 @@ def test_static_and_api_slippage_param_equal():
     assert mine["equity_curve"] == api["equity_curve"] and mine["trades"] == api["trades"]
     assert static_api.costs(q, None)["rows"] == api_costs["rows"]
     assert api["metrics"]["total_return_pct"] < plain["metrics"]["total_return_pct"]
+    assert [r["total_slippage_bps"] for r in api_costs["rows"]] == [5.0, 5.0, 5.0, 10.0, 10.0, 10.0]
     assert plain["metrics"]["params"]["slippage_bps"] == 0.0
     for bad in ("-1", "501", "abc"):
         with pytest.raises(ValueError):
