@@ -15,9 +15,12 @@ Strategia di esempio: **Moving Average Crossover** (long-only).
     Death cross : signal passa da 1 a 0  -> SELL
 
 Il backtest è vettorizzato con Pandas/NumPy ed evita il *look-ahead bias*:
-il segnale calcolato sulla chiusura del giorno t viene eseguito sulla barra
-t+1 (posizione = signal.shift(1)). I costi di transazione sono modellati in
-basis point su ogni variazione di posizione.
+il segnale calcolato sulla chiusura della barra t diventa un ordine eseguito
+all'**open della barra t+1** (posizione = signal.shift(1), `execution =
+"next_open"`). Con `execution = "close"` l'ordine si esegue al close della
+barra del segnale: è il «cheat-on-close» di Backtrader, lasciato solo per
+confronto. I costi di transazione sono in basis point su ogni variazione di
+posizione e cadono sulla barra d'esecuzione (vedi `position_returns`).
 
 Per aggiungere nuove strategie basta estendere `BaseStrategy` e
 implementare `generate_signals()`: backtest e metriche sono riutilizzati.
@@ -31,11 +34,60 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 import pandas as pd
 
-from strategy.metrics import DEFAULT_BARS_PER_YEAR, effective_bars_per_year, round_trip_stats
+from strategy.metrics import (
+    DEFAULT_BARS_PER_YEAR,
+    effective_bars_per_year,
+    round_trip_rows,
+    round_trip_stats,
+    round_trip_table,
+    time_formatter,
+    trade_confidence,
+)
 
 # Valore storico, lasciato per compatibilità: le metriche ora usano il numero
 # di barre l'anno del mercato e dell'intervallo (vedi strategy/metrics.py).
 TRADING_DAYS_PER_YEAR = DEFAULT_BARS_PER_YEAR
+
+# Regole d'esecuzione degli ordini: all'open della barra dopo il segnale
+# (predefinita) oppure al close della barra del segnale (solo per confronto).
+EXECUTIONS = ("next_open", "close")
+
+
+def check_execution(execution: str) -> str:
+    """Valida la regola d'esecuzione (`ValueError` se non è tra `EXECUTIONS`)."""
+    if execution not in EXECUTIONS:
+        raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}.")
+    return execution
+
+
+def check_bps(name: str, value: float) -> float:
+    """
+    Valida un costo in punti base: numero finito con 0 <= valore < 10000.
+
+    10000 bps sono il 100%: da lì in su `1 − costo` non è più positivo e
+    l'equity diventerebbe nulla o negativa; NaN e infinito la renderebbero NaN.
+    """
+    if not (np.isfinite(value) and 0 <= value < 10_000):
+        raise ValueError(f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}.")
+    return float(value)
+
+
+def start_position(index: pd.Index, start) -> int:
+    """
+    Posizione della prima barra con indice >= `start` (0 se `start` è None).
+
+    `ValueError` se `start` non è una data o non è confrontabile con l'indice
+    (per esempio ha un fuso orario e l'indice no, o viceversa).
+    """
+    if start is None:
+        return 0
+    try:
+        return int(index.searchsorted(pd.Timestamp(start)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"start non confrontabile con le date dei dati: {start!r} (indice con fuso orario "
+            f"{getattr(index, 'tz', None)}). Usa una data con lo stesso fuso dell'indice."
+        ) from exc
 
 
 # ============================================================== Parametri
@@ -46,6 +98,8 @@ class StrategyParams:
     initial_capital: float = 10_000.0
     fee_bps: float = 5.0            # costo per trade in basis point (5 bps = 0.05%)
     risk_free_rate: float = 0.0     # tasso risk-free annuo per lo Sharpe ratio
+    execution: str = "next_open"    # "next_open" (open della barra dopo il segnale) o "close"
+    slippage_bps: float = 0.0       # slippage sul prezzo d'esecuzione, a sfavore (consigliato 5)
 
     def __post_init__(self) -> None:
         if self.short_window < 1 or self.long_window < 2:
@@ -54,8 +108,9 @@ class StrategyParams:
             raise ValueError("short_window deve essere strettamente minore di long_window.")
         if self.initial_capital <= 0:
             raise ValueError("initial_capital deve essere > 0.")
-        if self.fee_bps < 0:
-            raise ValueError("fee_bps non può essere negativo.")
+        check_bps("fee_bps", self.fee_bps)
+        check_bps("slippage_bps", self.slippage_bps)
+        check_execution(self.execution)
 
 
 @dataclass
@@ -64,39 +119,94 @@ class BacktestResult:
     equity_curve: pd.Series = field(repr=False)
     trades: pd.DataFrame = field(repr=False)
     signals: pd.DataFrame = field(repr=False)
+    # Buy & Hold sullo stesso periodo, capitale e regola d'esecuzione della strategia.
+    benchmark_curve: pd.Series | None = field(default=None, repr=False)
+    # Tabella dei trade (`metrics.round_trip_table`): netti di commissioni, quello aperto compreso.
+    round_trips: pd.DataFrame | None = field(default=None, repr=False)
 
     def to_dict(self, tail: int | None = None) -> dict:
         """
         Serializzazione JSON-friendly (per le API).
 
-        Ogni punto della curva include anche il benchmark Buy & Hold e il flag
-        `in_market` (posizione detenuta sulla barra): quando è 0 la strategia è
-        in liquidità e l'equity resta piatta, cosa che la dashboard evidenzia.
+        Ogni punto della curva include anche il benchmark Buy & Hold
+        (`benchmark_curve`: stesso inizio della strategia, commissione
+        d'ingresso compresa) e il flag `in_market` (posizione detenuta sulla
+        barra): quando è 0 la strategia è in liquidità e l'equity resta
+        piatta, cosa che la dashboard evidenzia. La curva parte dalla prima
+        barra valutata: il riscaldamento degli indicatori non c'è.
+
+        `trades` elenca le singole esecuzioni (BUY e SELL); `round_trips` i
+        trade completi con rendimento netto, PnL, commissioni, MAE/MFE e
+        `status` ("closed" o "open" per quello ancora aperto a fine periodo).
+        Le date sono `YYYY-MM-DD` con dati giornalieri e `isoformat()` (data e
+        ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
+        barre di un giorno.
+
+        Alle metriche si aggiungono qui gli intervalli al 95% di expectancy e
+        win rate, `expectancy_ci95_pct` e `win_rate_ci95_pct`, se non ci sono
+        già: `backtest` li calcola solo con `confidence=True`, per non pagare
+        il bootstrap a ogni backtest di una griglia.
         """
         eq = self.equity_curve if tail is None else self.equity_curve.tail(tail)
-        close = self.signals["close"]
-        benchmark = self.metrics["initial_capital"] * close / close.iloc[0]
-        in_market = self.signals["in_market"]
+        n = len(eq)
+        # Benchmark e posizione allineati alla curva per posizione (la curva è la coda della serie):
+        # funziona anche con date duplicate nell'indice.
+        benchmark = self.benchmark_curve
+        if benchmark is None:                      # risultato costruito a mano, senza benchmark
+            close = self.signals["close"].iloc[-len(self.equity_curve):]
+            benchmark = self.metrics["initial_capital"] * close / close.iloc[0]
+        bench = benchmark.to_numpy()[len(benchmark) - n:]
+        in_market = self.signals["in_market"].to_numpy()[len(self.signals) - n:]
+        fmt = time_formatter(self.signals.index)   # solo la data se giornaliero, data e ora se intraday
+        closed = (
+            self.round_trips.loc[self.round_trips["status"] == "closed", "net_pct"].tolist()
+            if self.round_trips is not None and "expectancy_ci95_pct" not in self.metrics else []
+        )
+        metrics = self.metrics if "expectancy_ci95_pct" in self.metrics else {**self.metrics, **trade_confidence(closed)}
         return {
-            "metrics": self.metrics,
+            "metrics": metrics,
             "equity_curve": [
                 {
-                    "date": d.strftime("%Y-%m-%d"),
+                    "date": fmt(d),
                     "equity": round(float(v), 2),
-                    "benchmark": round(float(benchmark.loc[d]), 2),
-                    "in_market": int(in_market.loc[d]),
+                    "benchmark": round(float(bench[i]), 2),
+                    "in_market": int(in_market[i]),
                 }
-                for d, v in eq.items()
+                for i, (d, v) in enumerate(eq.items())
             ],
             "trades": [
                 {
-                    "date": d.strftime("%Y-%m-%d"),
+                    "date": fmt(d),
                     "side": row["side"],
                     "price": round(float(row["price"]), 4),
                 }
                 for d, row in self.trades.iterrows()
             ],
+            "round_trips": self._round_trips_json(fmt),
         }
+
+    def _round_trips_json(self, fmt) -> list[dict]:
+        """Tabella dei trade per il JSON: date scritte con `fmt`, numeri arrotondati, vuoti = None."""
+        if self.round_trips is None:
+            return []
+        digits = {"entry_price": 4, "exit_price": 4, "gross_pct": 4, "net_pct": 4, "pnl": 2, "fees": 2,
+                  "quantity": 6, "mae_pct": 4, "mfe_pct": 4}
+        out = []
+        for row in self.round_trips.to_dict("records"):
+            item = {}
+            for key, value in row.items():
+                if key in ("entry_time", "exit_time"):
+                    item[key] = fmt(value) if pd.notna(value) else None
+                elif key == "status":
+                    item[key] = value
+                elif pd.isna(value):
+                    item[key] = None
+                elif key == "bars":
+                    item[key] = int(value)
+                else:
+                    item[key] = round(float(value), digits[key])
+            out.append(item)
+        return out
 
 
 # ============================================================== Strategie
@@ -116,6 +226,14 @@ class BaseStrategy(ABC):
             position -> variazione di signal (+1 = BUY, -1 = SELL, 0 = hold)
         """
 
+    def warmup_bars(self) -> int:
+        """
+        Barre iniziali in cui gli indicatori non sono ancora definiti e la
+        strategia non può avere un segnale. Il backtest non le valuta: equity,
+        metriche e Buy & Hold partono dalla barra con questo indice.
+        """
+        return 0
+
     # -------------------------------------------------------- Live signal
     def latest_signal(self, data: pd.DataFrame) -> dict:
         """Ultimo segnale disponibile, usato dal bot live a ogni ciclo."""
@@ -134,52 +252,121 @@ class BaseStrategy(ABC):
         return out
 
     # ----------------------------------------------------------- Backtest
-    def backtest(self, data: pd.DataFrame, bars_per_year: int | None = None) -> BacktestResult:
+    def backtest(
+        self,
+        data: pd.DataFrame,
+        bars_per_year: int | None = None,
+        start: str | pd.Timestamp | None = None,
+        confidence: bool = False,
+    ) -> BacktestResult:
         """
         Backtest vettorizzato. `bars_per_year` è il fattore di annualizzazione
         (es. `metrics.bars_per_year("5m", "crypto")`); se manca si misura
         dalle date della serie.
+
+        Il segnale della barra t si esegue sulla barra t+1, al suo open
+        (`execution="next_open"`) o al close di t (`"close"`). Un segnale che
+        cambia sull'ultima barra non si esegue: resta in `pending_order`.
+
+        La valutazione comincia dalla barra t0 = la più tarda tra il
+        riscaldamento (`warmup_bars()`) e `start` (data: prima barra con
+        indice >= start). Le barre prima servono solo agli indicatori: equity,
+        metriche, curva e Buy & Hold partono da t0, senza posizione; il primo
+        ordine possibile si esegue sulla barra t0+1. Il Buy & Hold compra su
+        t0+1 con la stessa regola d'esecuzione, la stessa commissione e lo
+        stesso slippage, e non vende. `slippage_bps` sposta ogni prezzo
+        eseguito a sfavore: acquisti a R·(1 + s), vendite a R·(1 − s).
+
+        Con `confidence=True` le metriche hanno anche `expectancy_ci95_pct` e
+        `win_rate_ci95_pct` (bootstrap, vedi `metrics.trade_confidence`);
+        altrimenti li aggiunge solo `BacktestResult.to_dict()`.
         """
         p = self.params
+        execution = check_execution(getattr(p, "execution", "next_open"))
         sig = self.generate_signals(data)
+        if execution == "next_open" and "open" not in sig.columns:
+            raise ValueError(
+                "Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'."
+            )
 
-        # Rendimenti semplici dell'asset.
-        asset_ret = sig["close"].pct_change().fillna(0.0)
+        # Inizio della valutazione: dopo il riscaldamento e non prima di `start`.
+        n = len(sig)
+        warmup = int(self.warmup_bars())
+        first = start_position(sig.index, start)
+        t0 = max(warmup, first)
+        if t0 >= n:
+            raise ValueError(
+                f"Nessuna barra da valutare: {n} barre, riscaldamento {warmup}, inizio richiesto {start!r}."
+            )
 
-        # Posizione effettivamente detenuta: segnale di ieri (no look-ahead).
-        held = sig["signal"].shift(1).fillna(0.0)
-        sig["in_market"] = held.astype(int)
+        # Posizione effettivamente detenuta: segnale della barra prima (no look-ahead),
+        # nessuna posizione fino a t0 compresa.
+        held_all = sig["signal"].shift(1).fillna(0.0).astype(float)
+        held_all.iloc[: t0 + 1] = 0.0
+        sig["in_market"] = held_all.astype(int)
 
-        # Costi: fee_bps applicati ad ogni cambio di posizione (turnover).
-        turnover = held.diff().abs().fillna(held.abs())
-        costs = turnover * (p.fee_bps / 10_000)
+        close = sig["close"].iloc[t0:]
+        open_ = sig["open"].iloc[t0:] if "open" in sig.columns else None
+        held = held_all.iloc[t0:]
+        slippage = float(getattr(p, "slippage_bps", 0.0))
 
-        strat_ret = held * asset_ret - costs
+        # Rendimenti, cambi di posizione e prezzo eseguito: commissione sulla barra d'esecuzione.
+        strat_ret, turnover, price = position_returns(close, open_, held, p.fee_bps, execution, slippage)
         equity = p.initial_capital * (1 + strat_ret).cumprod()
         equity.name = "equity"
 
-        trades = sig.loc[sig["position"] != 0, ["close", "position"]].copy()
-        trades["side"] = np.where(trades["position"] > 0, "BUY", "SELL")
-        trades = trades.rename(columns={"close": "price"})[["side", "price"]]
+        # Buy & Hold sullo stesso periodo: compra sulla barra t0+1 come farebbe la strategia.
+        bench_held = pd.Series(1.0, index=close.index)
+        bench_held.iloc[0] = 0.0
+        bench_ret, _, _ = position_returns(close, open_, bench_held, p.fee_bps, execution, slippage)
+        benchmark = p.initial_capital * (1 + bench_ret).cumprod()
+        benchmark.name = "benchmark"
+
+        trades = _trades_from_positions(held, price, execution)
+
+        # Segnale cambiato sull'ultima barra: ordine in attesa, non un trade.
+        diff = int(sig["signal"].iloc[-1]) - int(held.iloc[-1])
+        pending = "BUY" if diff > 0 else "SELL" if diff < 0 else None
 
         metrics = compute_metrics(
             strategy_returns=strat_ret,
-            asset_returns=asset_ret,
+            asset_returns=bench_ret,
             equity=equity,
             trades=trades,
             initial_capital=p.initial_capital,
             risk_free_rate=p.risk_free_rate,
             bars_per_year=bars_per_year,
+            fee_bps=p.fee_bps,
+            positions=held,
+            confidence=confidence,
+        )
+        round_trips = round_trip_table(
+            trades, equity.index, p.fee_bps, initial_capital=p.initial_capital,
+            high=sig["high"].iloc[t0:] if "high" in sig.columns else None,
+            low=sig["low"].iloc[t0:] if "low" in sig.columns else None,
+            close=close, execution=execution,
+        )
+        metrics["warmup_bars"] = warmup
+        metrics["data_start"] = time_formatter(sig.index)(sig.index[0])
+        metrics["pending_order"] = pending
+        metrics["open_missing_bars"] = (
+            int(_reference_price(close.to_numpy(dtype=float), open_.to_numpy(dtype=float), execution)[1].sum())
+            if execution == "next_open" else 0
         )
         metrics["strategy"] = self.name
         metrics["params"] = asdict(p)
-        return BacktestResult(metrics=metrics, equity_curve=equity, trades=trades, signals=sig)
+        return BacktestResult(metrics=metrics, equity_curve=equity, trades=trades, signals=sig,
+                              benchmark_curve=benchmark, round_trips=round_trips)
 
 
 class MovingAverageCrossover(BaseStrategy):
     """Strategia trend-following basata sull'incrocio di due SMA."""
 
     name = "moving_average_crossover"
+
+    def warmup_bars(self) -> int:
+        """La SMA lunga è definita dalla barra `long_window − 1`."""
+        return self.params.long_window - 1
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         if "close" not in data.columns:
@@ -201,6 +388,122 @@ class MovingAverageCrossover(BaseStrategy):
         return df
 
 
+# ============================================================= Esecuzione
+def check_close(close: np.ndarray, index: pd.Index | None = None) -> None:
+    """`ValueError` se un close del periodo valutato non è finito o non è positivo."""
+    with np.errstate(invalid="ignore"):
+        bad = ~(np.isfinite(close) & (close > 0))
+    if bad.any():
+        i = int(np.argmax(bad))
+        where = f" ({index[i]})" if index is not None else ""
+        raise ValueError(
+            f"Prezzo close non valido nel periodo valutato: {int(bad.sum())} barre con close non finito o <= 0, "
+            f"la prima alla posizione {i}{where}."
+        )
+
+
+def _reference_price(close: np.ndarray, open_: np.ndarray | None, execution: str) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Prezzo di riferimento R_t dell'ordine eseguito sulla barra t e barre senza open valido.
+
+    `next_open`: R_t = open(t); se l'open manca (NaN, infinito o <= 0) si ripiega su
+    close(t-1). `close`: R_t = close(t-1). Sulla prima barra non c'è un close
+    precedente e si usa il close della barra stessa.
+    """
+    prev_close = np.empty_like(close)
+    prev_close[0] = close[0]
+    prev_close[1:] = close[:-1]
+    if execution == "close":
+        return prev_close, np.zeros(close.shape, dtype=bool)
+    if open_ is None:
+        raise ValueError("Con execution='next_open' serve la serie degli open; senza open usa execution='close'.")
+    with np.errstate(invalid="ignore"):
+        missing = ~(np.isfinite(open_) & (open_ > 0))   # NaN, infinito o non positivo
+    return np.where(missing, prev_close, open_), missing
+
+
+def _returns_core(close: np.ndarray, ref: np.ndarray, held: np.ndarray, fee: float, slip: float):
+    """
+    Formula unica del backtest, in numpy. `close` e `ref` hanno una riga
+    (barre); `held` può avere più righe (una per combinazione di parametri).
+
+    Con h = posizione detenuta, Δ_t = h_t − h_{t-1} (h prima della serie = 0):
+        P_t = R_t · (1 + slip · segno(Δ_t))            prezzo eseguito
+        g_t = P_t / C_{t-1} − 1  (0 sulla prima barra)  dal close precedente all'esecuzione
+        d_t = C_t / P_t − 1                             dall'esecuzione al close
+        r_t = (1 + h_{t-1}·g_t) · (1 + h_t·d_t) · (1 − fee·|Δ_t|) − 1
+    """
+    prev_held = np.zeros_like(held)
+    prev_held[..., 1:] = held[..., :-1]
+    delta = held - prev_held
+    price = ref * (1 + slip * np.sign(delta))
+    prev_close = np.empty_like(close)
+    prev_close[0] = close[0]
+    prev_close[1:] = close[:-1]
+    gap = price / prev_close - 1
+    gap[..., 0] = 0.0
+    intrabar = close / price - 1
+    turnover = np.abs(delta)
+    returns = (1 + prev_held * gap) * (1 + held * intrabar) * (1 - fee * turnover) - 1
+    return returns, turnover, price
+
+
+def position_returns(
+    close: pd.Series,
+    open_: pd.Series | None,
+    held: pd.Series,
+    fee_bps: float,
+    execution: str = "next_open",
+    slippage_bps: float = 0.0,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """
+    Rendimenti per barra di una posizione `held` (h_t = segnale di t-1).
+
+    Restituisce (rendimenti, turnover, prezzo d'esecuzione). L'ordine nato dal
+    segnale di t-1 si esegue sulla barra t al prezzo di riferimento R_t:
+    open(t) con `next_open`, close(t-1) con `close`; lo slippage lo sposta a
+    sfavore (acquisto più caro, vendita più bassa). Quindi:
+
+        barra d'ingresso  (C_t / P_t)·(1 − c) − 1
+        barra d'uscita    (P_t / C_{t-1})·(1 − c) − 1
+        in posizione      C_t / C_{t-1} − 1
+        flat              0
+
+    con c = fee_bps / 10000, pagata in forma moltiplicativa sulla barra
+    d'esecuzione. Un open mancante (NaN, infinito o <= 0) è sostituito dal
+    close precedente; un close non finito o <= 0 è un errore (`ValueError`),
+    perché renderebbe l'equity NaN o negativa. È la stessa formula usata da `backtest`, da
+    `research.window_returns` e, in matrice, da `optimization.sma_grid_vectorized`.
+    """
+    check_execution(execution)
+    check_bps("fee_bps", fee_bps)
+    check_bps("slippage_bps", slippage_bps)
+    c = close.to_numpy(dtype=float)
+    check_close(c, close.index)
+    o = None if open_ is None else open_.to_numpy(dtype=float)
+    ref, _ = _reference_price(c, o, execution)
+    returns, turnover, price = _returns_core(c, ref, held.to_numpy(dtype=float), fee_bps / 10_000,
+                                             slippage_bps / 10_000)
+    idx = close.index
+    return (pd.Series(returns, index=idx), pd.Series(turnover, index=idx), pd.Series(price, index=idx))
+
+
+def _trades_from_positions(held: pd.Series, price: pd.Series, execution: str) -> pd.DataFrame:
+    """
+    Una riga per ogni cambio della posizione detenuta (BUY o SELL).
+
+    `next_open`: data della barra d'esecuzione e prezzo eseguito (il suo open).
+    `close`: data della barra del segnale (quella prima) e il suo close.
+    """
+    delta = held.diff().fillna(held).to_numpy()
+    where = np.flatnonzero(delta != 0)
+    when = where if execution == "next_open" else np.maximum(where - 1, 0)
+    return pd.DataFrame(
+        {"side": np.where(delta[where] > 0, "BUY", "SELL"), "price": price.to_numpy()[where]},
+        index=held.index[when],
+    )
+
+
 # ================================================================ Metriche
 def compute_metrics(
     strategy_returns: pd.Series,
@@ -210,13 +513,32 @@ def compute_metrics(
     initial_capital: float,
     risk_free_rate: float = 0.0,
     bars_per_year: int | None = None,
+    fee_bps: float = 0.0,
+    positions: pd.Series | None = None,
+    confidence: bool = False,
 ) -> dict:
     """
     Metriche di performance standard.
 
     Annualizzate con `bars_per_year` barre l'anno; se è None il fattore si
     misura dalle date (`effective_bars_per_year`), come fa Vibe-Trading per
-    le serie di cui non si conosce il mercato.
+    le serie di cui non si conosce il mercato. `asset_returns` sono i
+    rendimenti per barra del benchmark sullo stesso periodo: il backtest passa
+    quelli del Buy & Hold con commissione d'ingresso.
+
+    Le statistiche per trade sono nette di `fee_bps` (ingresso e uscita).
+    `positions` è la posizione detenuta per barra e serve a `exposure_pct`
+    (quota di barre con posizione; `None` se non è data). Sortino con la
+    downside deviation standard, `√(media(min(eccesso, 0)²))` su tutte le
+    barre; Calmar = CAGR / |max drawdown| (`None` senza drawdown);
+    `max_drawdown_duration_bars` = numero massimo di barre consecutive con
+    l'equity sotto il massimo precedente.
+
+    Con `confidence=True` aggiunge `expectancy_ci95_pct` e `win_rate_ci95_pct`,
+    gli intervalli bootstrap al 95% sui PnL netti per trade
+    (`metrics.trade_confidence`: 2000 ricampionamenti, seme fisso). È spento
+    per impostazione predefinita perché griglia e genetico chiamano questa
+    funzione per ogni candidato.
     """
     n = len(strategy_returns)
     bpy = int(bars_per_year) if bars_per_year else effective_bars_per_year(strategy_returns.index)
@@ -231,24 +553,31 @@ def compute_metrics(
     std = excess.std(ddof=0)
     sharpe = float(excess.mean() / std * np.sqrt(bpy)) if std > 0 else 0.0
 
-    downside = excess[excess < 0].std(ddof=0)
-    sortino = (
-        float(excess.mean() / downside * np.sqrt(bpy))
-        if downside and downside > 0 else 0.0
-    )
+    downside = float(np.sqrt((excess.clip(upper=0.0) ** 2).mean())) if n else 0.0
+    sortino = float(excess.mean() / downside * np.sqrt(bpy)) if downside > 0 else 0.0
 
     running_max = equity.cummax()
     drawdown = equity / running_max - 1
     max_dd = float(drawdown.min()) if n else 0.0
+    calmar = cagr / abs(max_dd) if max_dd < 0 else None
+    dd_duration = run = 0
+    for under in (equity < running_max).to_numpy():
+        run = run + 1 if under else 0
+        dd_duration = max(dd_duration, run)
+    exposure = float((positions != 0).mean()) if positions is not None and len(positions) else None
 
     buy_hold = float((1 + asset_returns).prod() - 1)
 
-    # Statistiche sui round-trip completi (BUY -> SELL), al lordo dei costi.
-    rt = round_trip_stats(trades, equity.index)
+    # Statistiche sui round-trip completi (BUY -> SELL), al netto delle commissioni.
+    rt = round_trip_stats(trades, equity.index, fee_bps)
+    ci = {}
+    if confidence:
+        rows = round_trip_rows(trades, equity.index, fee_bps)
+        ci = trade_confidence([r["net_pct"] for r in rows if r["status"] == "closed"])
 
     return {
-        "start": strategy_returns.index[0].strftime("%Y-%m-%d") if n else None,
-        "end": strategy_returns.index[-1].strftime("%Y-%m-%d") if n else None,
+        "start": time_formatter(strategy_returns.index)(strategy_returns.index[0]) if n else None,
+        "end": time_formatter(strategy_returns.index)(strategy_returns.index[-1]) if n else None,
         "bars": n,
         "bars_per_year": bpy,
         "initial_capital": round(initial_capital, 2),
@@ -259,7 +588,11 @@ def compute_metrics(
         "sharpe_ratio": round(sharpe, 3),
         "sortino_ratio": round(sortino, 3),
         "max_drawdown_pct": round(max_dd * 100, 2),
+        "max_drawdown_duration_bars": int(dd_duration),
+        "calmar_ratio": round(calmar, 3) if calmar is not None else None,
+        "exposure_pct": round(exposure * 100, 2) if exposure is not None else None,
         "buy_and_hold_return_pct": round(buy_hold * 100, 2),
         "num_trades": int(len(trades)),
         **rt,
+        **ci,
     }

@@ -10,3 +10,24 @@ os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import pandas as pd  # noqa: E402
+
+from strategy.quant_model import BaseStrategy  # noqa: E402
+
+# Serie costruita a mano per i test dell'esecuzione (controllo a mano del punto 2 del Piano).
+OPEN = [10, 10, 10, 11, 13, 12, 9, 9.5]
+CLOSE = [10, 10, 11, 12, 12.5, 10, 9, 10]
+SIGNAL = [0, 0, 1, 1, 0, 0, 1, 1]
+
+
+class FixedSignal(BaseStrategy):
+    """Strategia di prova: il segnale è già nella colonna `sig` dei dati."""
+
+    name = "fixed_signal"
+
+    def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
+        df = data.copy()
+        df["signal"] = df["sig"].astype(int)
+        df["position"] = df["signal"].diff().fillna(0).astype(int)
+        return df

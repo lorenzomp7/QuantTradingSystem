@@ -11,14 +11,20 @@ separato con Python >= 3.11, perché porta molte dipendenze:
     python tools/compare_external.py --vibe-python ~/.venvs/vibe/bin/python
 
 Regole di esecuzione rese uguali:
-* QTS esegue al close della barra del segnale (posizione in t = segnale di t-1);
-  Vibe-Trading esegue all'open della barra successiva. I dati del confronto
-  hanno open(t) = close(t-1), quindi i due prezzi di esecuzione coincidono.
+* QTS e Vibe-Trading eseguono entrambi all'open della barra dopo il segnale
+  (`execution="next_open"`, posizione in t = segnale di t-1). I dati del
+  confronto hanno open(t) = close(t-1): il prezzo d'esecuzione è lo stesso
+  anche con `execution="close"` (close della barra del segnale).
 * Commissione: `fee_bps` per QTS, `commission = fee_bps / 10000` (maker =
   taker) per Vibe-Trading; slippage e funding a zero.
 * Vibe-Trading chiude la posizione aperta all'ultima barra (end_of_backtest)
   e paga la commissione: il confronto toglie la stessa commissione all'equity
   finale di QTS e non conta quella vendita tra i trade.
+* Buy & Hold: Vibe-Trading lo misura dalla barra 0, close su close e senza
+  costi. Il backtest di QTS invece lo fa partire dopo il riscaldamento degli
+  indicatori e gli addebita la commissione d'ingresso. Per confrontare la
+  stessa cosa, qui il Buy & Hold di QTS è ricalcolato con la regola di
+  Vibe-Trading: close[-1] / close[0] − 1 (l'output lo dichiara).
 
 Esce con 0 se le differenze rientrano nella tolleranza, 1 altrimenti.
 """
@@ -82,8 +88,8 @@ def comparison_data(symbol: str, period: str, end: str = "2026-11-20") -> pd.Dat
     """
     Dati mock giornalieri 24/7 con open(t) = close(t-1).
 
-    Con questo vincolo il close della barra del segnale (QTS) e l'open della
-    barra dopo (Vibe-Trading) sono lo stesso prezzo.
+    Con questo vincolo l'open della barra dopo il segnale (regola di QTS e di
+    Vibe-Trading) e il close della barra del segnale sono lo stesso prezzo.
     """
     d = generate_mock_ohlcv(symbol, period, "1d")
     d.index = pd.date_range(end=end, periods=len(d), freq="D", name="date")
@@ -98,7 +104,7 @@ def qts_summary(data: pd.DataFrame, params: StrategyParams, bpy: int) -> Summary
     res = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
     m = res.metrics
     final = float(res.equity_curve.iloc[-1])
-    if int(res.signals["signal"].iloc[-2]) == 1:   # in posizione all'ultima barra
+    if int(res.signals["in_market"].iloc[-1]) == 1:   # in posizione all'ultima barra
         final -= final * params.fee_bps / 10_000    # chiusura come Vibe-Trading
     sides = res.trades["side"].value_counts()
     return Summary(
@@ -108,7 +114,8 @@ def qts_summary(data: pd.DataFrame, params: StrategyParams, bpy: int) -> Summary
         max_drawdown_pct=m["max_drawdown_pct"],
         buys=int(sides.get("BUY", 0)),
         sells=int(sides.get("SELL", 0)),
-        buy_and_hold_pct=m["buy_and_hold_return_pct"],
+        # Regola dell'altro motore: dalla barra 0, close su close, senza costi (vedi il docstring).
+        buy_and_hold_pct=float(data["close"].iloc[-1] / data["close"].iloc[0] - 1) * 100,
     )
 
 
@@ -230,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
               f"SMA {args.short}/{args.long}, fee {args.fee_bps} bps, capitale {args.capital:g}, "
               f"serie giornaliera 24/7 (365 barre/anno, motore crypto di Vibe-Trading)")
         print(format_table(rows, vibe.engine))
+        print("buy_and_hold_pct: per entrambi dalla barra 0, close su close e senza costi (regola di Vibe-Trading); "
+              "il backtest di QTS lo calcola dopo il riscaldamento e con la commissione d'ingresso.")
         print(f"Artefatti di Vibe-Trading: {run / 'artifacts'}")
     return 0 if all(r["ok"] for r in rows) else 1
 

@@ -4,7 +4,7 @@ strategy/research.py
 Studi per validare una strategia senza ingannarsi:
 
 * `cost_sensitivity`: rilancia lo stesso backtest con commissioni moltiplicate
-  e slippage aggiuntivo (tabella «costi × slippage» per la dashboard), con le
+  e slippage aggiuntivo sul prezzo d'esecuzione (tabella «costi × slippage» per la dashboard), con le
   coppie di scenari tra cui il rendimento cambia segno (punto 10 del Piano).
 * `walk_forward`: sceglie i parametri **solo** sul training, li congela e li
   prova fuori campione; un periodo finale (`holdout_bars`) resta fuori da ogni
@@ -27,7 +27,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-from strategy.quant_model import BaseStrategy, StrategyParams, compute_metrics
+from strategy.quant_model import BaseStrategy, StrategyParams, check_execution, compute_metrics, position_returns
 
 _OBJECTIVES = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct"}
 
@@ -43,10 +43,14 @@ def cost_sensitivity(
     """
     Stesso backtest con costi diversi.
 
-    Il costo per cambio di posizione diventa `fee_bps × moltiplicatore +
-    slippage_bps`: nel modello di QTS lo slippage è un costo avverso in punti
-    base sul turnover, come la commissione. Le posizioni non cambiano con i
-    costi, quindi il numero di trade resta lo stesso in tutti gli scenari.
+    Ogni scenario usa `fee_bps × moltiplicatore` come commissione e
+    `slippage_bps` della strategia + quello dello scenario come slippage sul
+    prezzo d'esecuzione (acquisti più cari, vendite più basse), non più sommato
+    alla commissione. In ogni riga `slippage_bps` è quello dello scenario,
+    `total_slippage_bps` quello davvero applicato (base + scenario) e
+    `effective_cost_bps` = commissione + `total_slippage_bps`, per cambio di
+    posizione. Le posizioni non cambiano con i costi, quindi il numero di trade
+    resta lo stesso in tutti gli scenari.
     """
     base = strategy.params
     rows = []
@@ -54,13 +58,16 @@ def cost_sensitivity(
         for mult in fee_multipliers:
             if mult < 0 or slip < 0:
                 raise ValueError("Moltiplicatori e slippage devono essere >= 0.")
-            cost = base.fee_bps * mult + slip
-            variant = type(strategy)(replace(base, fee_bps=cost))
+            fee = base.fee_bps * mult
+            slippage = float(getattr(base, "slippage_bps", 0.0)) + slip
+            cost = fee + slippage
+            variant = type(strategy)(replace(base, fee_bps=fee, slippage_bps=slippage))
             m = variant.backtest(data, bars_per_year=bars_per_year).metrics
             rows.append({
                 "name": f"fee×{mult:g} + {slip:g} bps",
                 "fee_multiplier": mult,
                 "slippage_bps": slip,
+                "total_slippage_bps": round(slippage, 4),
                 "effective_cost_bps": round(cost, 4),
                 **{k: m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                                      "num_trades", "buy_and_hold_return_pct", "bars_per_year")},
@@ -90,7 +97,9 @@ class WindowResult:
     positions: pd.Series      # posizione detenuta per barra (0 alla prima barra)
     turnover: pd.Series       # cambi di posizione, compresa la liquidazione finale
     close: pd.Series
-    asset_returns: pd.Series  # rendimento dell'asset per barra (0 alla prima)
+    asset_returns: pd.Series  # rendimento per barra del Buy & Hold della finestra (0 alla prima)
+    prices: pd.Series         # prezzo d'esecuzione per barra (conta dove la posizione cambia)
+    exit_slippage: float = 0.0  # slippage (frazione) sulla liquidazione di fine finestra
 
 
 def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop: int) -> WindowResult:
@@ -99,37 +108,51 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
 
     Gli indicatori usano lo storico dall'inizio dei dati (riscaldamento) ma
     **nessuna** barra da `stop` in poi. La finestra parte senza posizione e
-    chiude la posizione sull'ultima barra, pagando i costi di entrambe le
-    operazioni (come i fold di test di Vibe-Trading). Resta la regola di QTS:
-    posizione in t = segnale di t-1.
+    chiude la posizione al close dell'ultima barra, pagando i costi di entrambe
+    le operazioni (come i fold di test di Vibe-Trading). Rendimenti e prezzi
+    vengono da `position_returns`, la stessa formula del backtest: posizione in
+    t = segnale di t-1, eseguito all'open di t (`execution="next_open"`) o al
+    close di t-1 (`"close"`). `asset_returns` è il Buy & Hold della finestra
+    con le stesse regole: compra sulla seconda barra (stessa esecuzione,
+    commissione e slippage d'ingresso) e non vende.
     """
     if not 0 <= start < stop <= len(data):
         raise ValueError(f"Finestra non valida: [{start}, {stop}) su {len(data)} barre.")
+    p = strategy.params
+    execution = check_execution(getattr(p, "execution", "next_open"))
     sig = strategy.generate_signals(data.iloc[:stop])
+    if execution == "next_open" and "open" not in sig.columns:
+        raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
     held = sig["signal"].shift(1).fillna(0.0).astype(float).iloc[start:stop].copy()
     held.iloc[0] = 0.0
     close = sig["close"].iloc[start:stop]
-    asset_ret = close.pct_change().fillna(0.0)
-    turnover = held.diff().abs().fillna(0.0)
-    turnover.iloc[-1] += abs(held.iloc[-1])           # liquidazione a fine finestra
-    fee = strategy.params.fee_bps / 10_000
-    returns = held * asset_ret - turnover * fee
-    return WindowResult(returns=returns, positions=held, turnover=turnover, close=close, asset_returns=asset_ret)
+    open_ = sig["open"].iloc[start:stop] if "open" in sig.columns else None
+    slippage = float(getattr(p, "slippage_bps", 0.0))
+    returns, turnover, prices = position_returns(close, open_, held, p.fee_bps, execution, slippage)
+    # Buy & Hold della finestra, come nel backtest: compra sulla seconda barra con la stessa
+    # regola d'esecuzione, commissione e slippage d'ingresso, e non vende.
+    bench_held = pd.Series(1.0, index=close.index)
+    bench_held.iloc[0] = 0.0
+    asset_ret, _, _ = position_returns(close, open_, bench_held, p.fee_bps, execution, slippage)
+    # Liquidazione a fine finestra: vendita al close dell'ultima barra, con commissione e slippage.
+    last = abs(held.iloc[-1])
+    turnover.iloc[-1] += last
+    returns.iloc[-1] = (1 + returns.iloc[-1]) * (1 - slippage / 10_000 * last) * (1 - p.fee_bps / 10_000 * last) - 1
+    return WindowResult(returns=returns, positions=held, turnover=turnover, close=close, asset_returns=asset_ret,
+                        prices=prices, exit_slippage=slippage / 10_000)
 
 
 def _window_trades(w: WindowResult) -> pd.DataFrame:
     """
-    Trade della finestra con le stesse convenzioni del backtest principale.
-
-    La posizione detenuta cambia sulla barra dopo il segnale, quindi il prezzo
-    è il close della barra del segnale (barra precedente). La liquidazione di
-    fine finestra avviene al close dell'ultima barra.
+    Trade della finestra: una riga per ogni cambio della posizione detenuta,
+    sulla barra d'esecuzione e al prezzo eseguito P_t (l'open della barra con
+    `next_open`). La liquidazione di fine finestra avviene al close dell'ultima
+    barra, meno lo slippage.
     """
     change = w.positions.diff().fillna(w.positions)
-    price = w.close.shift(1)
-    rows = [(ts, "BUY" if c > 0 else "SELL", price.loc[ts]) for ts, c in change[change != 0].items()]
+    rows = [(ts, "BUY" if c > 0 else "SELL", w.prices.loc[ts]) for ts, c in change[change != 0].items()]
     if w.positions.iloc[-1] > 0:
-        rows.append((w.close.index[-1], "SELL", w.close.iloc[-1]))
+        rows.append((w.close.index[-1], "SELL", w.close.iloc[-1] * (1 - w.exit_slippage)))
     idx = pd.DatetimeIndex([r[0] for r in rows], name=w.close.index.name)
     return pd.DataFrame({"side": [r[1] for r in rows], "price": [r[2] for r in rows]}, index=idx)
 
@@ -142,7 +165,7 @@ def _window_metrics(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop
     m = compute_metrics(
         strategy_returns=w.returns, asset_returns=w.asset_returns, equity=equity,
         trades=_window_trades(w), initial_capital=p.initial_capital, risk_free_rate=p.risk_free_rate,
-        bars_per_year=bars_per_year,
+        bars_per_year=bars_per_year, fee_bps=p.fee_bps, positions=w.positions,
     )
     return m, w
 

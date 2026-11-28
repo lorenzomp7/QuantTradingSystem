@@ -84,9 +84,67 @@ QuantTradingSystem/
 ```
 SMA_short > SMA_long  ->  signal = 1 (long)
 SMA_short <= SMA_long ->  signal = 0 (flat)
-posizione detenuta(t) = signal(t-1)        # niente look-ahead
-rendimento(t) = posizione(t) * r_asset(t) - |Δposizione(t)| * fee_bps / 10000
+h(t) = signal(t-1)                         # posizione detenuta: niente look-ahead
+P(t) = open(t) · (1 ± slippage_bps/10000)  # prezzo eseguito (execution = "next_open"): + acquisto, − vendita
+r(t) = (1 + h(t-1)·(P(t)/close(t-1) − 1)) · (1 + h(t)·(close(t)/P(t) − 1)) · (1 − c·|h(t) − h(t-1)|) − 1
+       con c = fee_bps / 10000
 ```
+
+L'ordine nato dal segnale della barra t-1 si esegue all'**open della barra t**: sulla barra
+d'ingresso la strategia guadagna open→close, su quella d'uscita close precedente→open, e il
+salto tra il close del segnale e l'open successivo non è suo. La commissione cade sulla barra
+d'esecuzione. I trade hanno la data della barra d'esecuzione e il suo open come prezzo. Un
+segnale che cambia sull'ultima barra non si esegue: compare in `pending_order`. Se l'open di
+una barra manca si usa il close precedente (`open_missing_bars` le conta); senza colonna
+`open` il backtest chiede `execution="close"`.
+
+`slippage_bps` (predefinito 0, consigliato 5; in `StrategyParams`, `/api/backtest` e sito senza
+server) sposta il prezzo eseguito a sfavore: si compra a open × (1 + s) e si vende a
+open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_sensitivity`) usa
+lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
+alla commissione. Il `PaperBroker` del bot esegue ancora al prezzo esatto (punto 10 del Piano,
+parte broker, non fatta).
+
+Le prime barre, in cui gli indicatori non sono definiti (`warmup_bars`), non si valutano:
+equity, metriche (`start`, `bars`), curva e Buy & Hold partono dalla prima barra con indicatori
+pronti (o da `start`, se più tardi). `data_start` è la prima barra dei dati. Il backtest non
+scarica storico in più: con `period=1y` e SMA 50 le barre valutate sono circa 200.
+
+`execution="close"` (parametro di `StrategyParams`, di `/api/backtest` e del sito senza
+server) esegue al close della barra del segnale, P(t) = close(t-1): è il «cheat-on-close» di
+Backtrader, tenuto solo per confronto con i risultati precedenti.
+
+### Trade e metriche
+
+`BacktestResult.round_trips` (e `round_trips` nella risposta di `/api/backtest`) è la tabella dei
+trade: ingresso e uscita, prezzi eseguiti, barre, rendimento lordo e **netto**
+`(P_out / P_in)·(1 − c)² − 1`, PnL e commissioni in valuta, quantità, MAE/MFE da minimi e massimi,
+`status`. Il trade ancora aperto a fine periodo c'è, con `status = "open"`, valorizzato
+all'ultimo close e con la sola commissione d'ingresso; non entra nelle statistiche
+(`open_trades` lo conta). Win rate, guadagno e perdita medi, profit factor e `avg_trade_pct` si
+calcolano sui netti: un trade a +0,05% lordo con 10 bps di commissione è una perdita di 0,15%.
+Sempre sui netti (logica del riepilogo di TradeTracer): `expectancy_pct` = quota di vinti ×
+guadagno medio − quota di persi × |perdita media|; `accuracy_magnitude_pct` = profitto lordo /
+(profitto lordo + |perdita lorda|) e `accuracy_frequency_pct` = vinti / totale;
+`max_consecutive_wins`, `best_trade_pct`, `worst_trade_pct`; `fragility_ratio` = (perdita di coda
+massima / guadagno mediano dei vincenti) × (perdite di coda / trade), dove una perdita è di coda
+se vale almeno 3 guadagni mediani (0 se non ce ne sono). Esempio: +2, +4, +6, −1, −15% →
+expectancy −0,8%, accuracy 42,86% e 60%, fragility 0,75.
+Con meno di 30 round-trip `sample_warning` è vero: il campione è troppo piccolo per fidarsi di
+win rate ed expectancy. La risposta dell'API (e del sito senza server) aggiunge
+`expectancy_ci95_pct` e `win_rate_ci95_pct`: intervalli bootstrap al 95% (2000 ricampionamenti
+dei PnL netti per trade, seme fisso 12345, `None` con meno di due trade). In Python
+`res.metrics` li contiene solo se chiesti, `backtest(data, confidence=True)` (o
+`compute_metrics(…, confidence=True)`): griglia e genetico non li calcolano.
+Altre metriche: `exposure_pct` (quota di barre in posizione), `calmar_ratio` (CAGR / |max
+drawdown|), `max_drawdown_duration_bars` (barre consecutive sotto il massimo precedente) e il
+Sortino con la downside deviation standard, `√(media(min(eccesso, 0)²))` su tutte le barre
+(prima era la deviazione standard dei soli rendimenti negativi: sul mock SPY SMA 20/50 passa
+da 0,13 a 0,16, sul mock BTC-USD da 1,897 a 1,899).
+
+Nel JSON (`to_dict`, API e sito senza server) le date sono `YYYY-MM-DD` con dati giornalieri e
+data e ora in formato ISO con dati intraday, dove la sola data sarebbe uguale per tutte le barre
+di un giorno.
 
 ### Endpoint di controllo protetti
 
@@ -128,15 +186,31 @@ Sugli stessi dati mock (2 anni: 504 sedute per SPY, 730 giorni 24/7 per BTC; 10.
 
 | Dati | Strategia | Rend. % | CAGR % | Sharpe | Max DD % | Trade | Buy & Hold % |
 |---|---|---:|---:|---:|---:|---:|---:|
-| SPY | SMA 20/50 | 0,69 | 0,34 | 0,09 | −14,65 | 9 | 1,08 |
-| SPY | RSI/MACD fuzzy | 5,03 | 2,49 | 0,24 | −19,11 | 16 | 1,08 |
-| BTC-USD | SMA 20/50 | 48,42 | 21,83 | 1,17 | −15,27 | 14 | 81,42 |
-| BTC-USD | RSI/MACD fuzzy | 38,54 | 17,70 | 0,99 | −14,01 | 27 | 81,42 |
+| SPY | SMA 20/50 | 1,06 | 0,59 | 0,11 | −14,48 | 9 | 13,96 |
+| SPY | RSI/MACD fuzzy | 6,25 | 3,62 | 0,30 | −19,11 | 16 | 17,43 |
+| BTC-USD | SMA 20/50 | 46,94 | 22,91 | 1,18 | −15,26 | 14 | 68,10 |
+| BTC-USD | RSI/MACD fuzzy | 36,09 | 18,70 | 0,99 | −13,70 | 27 | 82,75 |
+
+Esecuzione all'open della barra dopo il segnale (`next_open`). Con `execution="close"`, la
+regola usata fino alla rev. 48, le stesse righe davano rendimento 0,69 / 5,03 / 48,42 / 38,54.
+
+Ogni riga è valutata dalla fine del riscaldamento dei propri indicatori (`warmup_bars`: 49
+barre per SMA 20/50, 74 per RSI/MACD), e il Buy & Hold parte dalla stessa barra, compra con
+la stessa regola e paga la commissione d'ingresso: per questo è diverso tra le due strategie
+(455 e 430 barre valutate su SPY, 681 e 656 su BTC-USD). Prima il Buy & Hold partiva dalla
+barra 0 (1,08% su SPY, 81,42% su BTC-USD), con 49 o 74 barre che la strategia non poteva usare.
+Per confrontare strategie diverse sullo stesso periodo: `backtest(data, start="2025-06-01")`.
 
 Sono dati sintetici: la tabella mostra che le due strategie funzionano con lo stesso
 backtest, non che una renda più dell'altra sul mercato vero. Sul mock SPY la griglia SMA
-(90 combinazioni) trova 30/71 con Sharpe 1,09; l'algoritmo genetico (seme 7, 117
-valutazioni) trova 29/72 con Sharpe 1,14, in campione.
+(90 combinazioni) trova 30/71 con Sharpe 1,23; l'algoritmo genetico (seme 7, 110
+valutazioni) trova 25/56 con Sharpe 1,35, in campione. Griglia, griglia vettorizzata e genetico
+valutano tutti i candidati dallo stesso inizio: la fine del riscaldamento più lungo dello spazio
+dei parametri (qui la barra 110 per la griglia, che arriva a long 111, e la 119 per il genetico,
+che arriva a 120), o `start` se è più tardi. Con lo stesso inizio del genetico
+(`start=data.index[119]`) la griglia dà 30/71 con Sharpe 1,24. Prima di questa regola ogni coppia
+era valutata dal proprio riscaldamento, cioè su periodi diversi (30/71 con 1,17 e 30/70 con 1,25).
+Una coppia in griglia può quindi dare un risultato diverso dal suo backtest da sola.
 
 ### Griglia di parametri: ciclo contro versione vettorizzata (punto 15)
 
@@ -146,10 +220,13 @@ verifica e misura i tempi (5 ripetizioni; ogni misura dura almeno 0,5 s):
 
 | Mock SPY 5 anni, 1260 barre, 617 coppie | Tempo per griglia (mediana) | Scarto | Picco memoria |
 |---|---:|---:|---:|
-| Ciclo (`grid_search`) | 3,08 s | 2,7% | 0,8 MB |
-| Vettorizzata (`sma_grid_vectorized`) | 0,032 s | 6,4% | 62,7 MB |
+| Ciclo (`grid_search`) | 3,12 s | 7,9% | 1,0 MB |
+| Vettorizzata (`sma_grid_vectorized`) | 0,031 s | 13,2% | 82,2 MB |
 
-Circa 96× più veloce, al prezzo di più memoria (matrici coppie × barre): con griglie
+I tempi dipendono dalla macchina e dal suo carico (questi sono di una sessione cloud condivisa,
+dove lo scarto tra le ripetizioni supera a volte il 10%): conta il rapporto, non il valore
+assoluto. Il ciclo costruisce a ogni backtest anche la tabella dei trade, che la versione
+vettorizzata non calcola. Circa 100× più veloce, al prezzo di più memoria (matrici coppie × barre): con griglie
 molto grandi sulla VM conviene dividerle a blocchi. Profilo con
 [flameox](https://github.com/morluto/flameox) e py-spy: il ciclo spende il tempo
 nell'overhead di pandas di ogni singolo backtest.
@@ -170,11 +247,17 @@ python3.11 -m venv ~/.venvs/vibe && ~/.venvs/vibe/bin/pip install vibe-trading-a
 python tools/compare_external.py --vibe-python ~/.venvs/vibe/bin/python    # 0 = differenze in tolleranza
 ```
 
-I dati del confronto hanno open(t) = close(t-1), così l'esecuzione al close della barra del
-segnale (QTS) e all'open della barra dopo (Vibe-Trading) avvengono allo stesso prezzo; la
-chiusura forzata di fine backtest di Vibe-Trading viene addebitata anche a QTS. Sul mock
-BTC-USD 2 anni (SMA 20/50, 5 bps) l'equity finale differisce dello 0,0010%, sul mock SPY
-5 anni (SMA 10/30, 10 bps) dello 0,0033%, con gli stessi trade.
+QTS e Vibe-Trading eseguono entrambi all'open della barra dopo il segnale; i dati del
+confronto hanno in più open(t) = close(t-1), così il prezzo è lo stesso anche con
+`execution="close"`. La chiusura forzata di fine backtest di Vibe-Trading viene addebitata
+anche a QTS. **Confronto da rieseguire**: i numeri che seguono sono della rev. 48, quando QTS
+eseguiva al close del segnale e sottraeva la commissione invece di moltiplicarla; con la nuova
+formula non sono stati ricalcolati. Sul mock BTC-USD 2 anni (SMA 20/50, 5 bps) l'equity finale
+differiva dello 0,0010%, sul mock SPY 5 anni (SMA 10/30, 10 bps) dello 0,0033%, con gli stessi trade.
+
+Nel walk-forward il Buy & Hold di ogni finestra segue le regole del backtest: compra sulla
+seconda barra della finestra con la stessa esecuzione, commissione e slippage, e non vende
+(prima era close su close senza costi).
 
 ```python
 from strategy.research import walk_forward
