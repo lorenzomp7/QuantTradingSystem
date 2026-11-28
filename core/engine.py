@@ -35,10 +35,11 @@ def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> floa
     Riduce `qty` finché l'ordine entra in `budget` con lo stesso conto del
     PaperBroker (controvalore al prezzo eseguito `fill` più commissione).
 
-    Ogni passo toglie un milionesimo oppure, se la quantità è così grande che
-    un milionesimo è sotto la precisione del float (prezzi minuscoli), il più
-    piccolo scarto rappresentabile. Dopo `_MAX_FIT_STEPS` passi si rinuncia:
-    0.0 e un avviso nel log, mai un ciclo senza fine.
+    Ogni passo toglie un milionesimo; se la quantità è così grande che il
+    risultato, arrotondato a 6 decimali, non scende (prezzi minuscoli: da 2^32
+    in su lo scarto del float è vicino o sopra 1e-6), si passa al float
+    precedente. Dopo `_MAX_FIT_STEPS` passi si rinuncia e si restituisce 0.0,
+    mai un ciclo senza fine: chi chiama registra il motivo.
     """
     for _ in range(_MAX_FIT_STEPS):
         if qty <= 0:
@@ -46,9 +47,8 @@ def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> floa
         notional = qty * fill
         if notional + notional * fee_bps / 10_000 <= budget:
             return qty
-        qty = round(qty - max(1e-6, math.ulp(qty)), 6)
-    logger.warning("BUY non dimensionabile: la quantità %r @ %r (fee %s bps) non entra in %r.",
-                   qty, fill, fee_bps, budget)
+        nxt = round(qty - 1e-6, 6)
+        qty = nxt if nxt < qty else math.nextafter(qty, 0.0)
     return 0.0
 
 
@@ -93,6 +93,10 @@ class TradingEngine:
         self.last_signal: dict | None = None
         self.last_data_info = None   # DataInfo dell'ultimo ciclo (non dei backtest)
         self._last_rejection: tuple | None = None   # (lato, quantità, cassa) dell'ultimo rifiuto
+        self._buy_skip_reason: str | None = None    # perché l'ultimo `_buy_quantity` ha dato 0
+        # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
+        if hasattr(self.fetcher, "pin"):
+            self.fetcher.pin(self.symbol, cfg.data_period, cfg.data_interval)
         self.signal_history: deque[dict] = deque(maxlen=200)
 
     # ------------------------------------------------------------ Stato
@@ -176,6 +180,7 @@ class TradingEngine:
 
             position = self.broker.get_position(self.symbol)
             order = None
+            skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
             elif signal["signal"] == 1 and position <= 0:
@@ -183,7 +188,8 @@ class TradingEngine:
                 key = ("BUY", qty, self._cash())
                 if qty > 0 and key == self._last_rejection:
                     # Stesso ordine già rifiutato con la stessa cassa: non ripeterlo a ogni ciclo.
-                    pass
+                    skipped = (f"BUY non ripetuto: {qty} {self.symbol} già rifiutato dal broker "
+                               "con la stessa liquidità")
                 elif qty > 0:
                     try:
                         order = self.broker.submit_order(self.symbol, "BUY", qty, price)
@@ -192,7 +198,8 @@ class TradingEngine:
                         order = exc.order  # tenuto dal broker tra i rifiutati
                         self._last_rejection = key
                 else:
-                    logger.warning("Liquidità insufficiente per comprare %s @ %.2f", self.symbol, price)
+                    skipped = self._buy_skip_reason or f"BUY saltato: quantità nulla per {self.symbol}"
+                    logger.warning("%s", skipped)
             elif signal["signal"] == 0 and position > 0:
                 order = self.broker.submit_order(self.symbol, "SELL", position, price)
 
@@ -200,6 +207,7 @@ class TradingEngine:
             signal["crossover"] = signal["action"]
             signal["action"] = order.side if order and order.status == STATUS_FILLED else "HOLD"
             signal["order"] = order.to_dict() if order else None
+            signal["skipped"] = skipped
             signal["data_source"] = info.source
             signal["orders_blocked"] = blocked
             signal["evaluated_at"] = _now()
@@ -250,6 +258,7 @@ class TradingEngine:
         percentuale della liquidità disponibile (POSITION_SIZE_PCT), al netto
         delle commissioni e arrotondata per difetto a 6 decimali.
         """
+        self._buy_skip_reason = None
         if self.cfg.trade_quantity > 0:
             return self.cfg.trade_quantity
         # Cassa esatta se il broker la espone: quella del conto è arrotondata a 2 decimali e,
@@ -259,6 +268,7 @@ class TradingEngine:
             try:
                 cash = float(self.broker.get_account()["cash"])
             except (NotImplementedError, KeyError):
+                self._buy_skip_reason = "BUY saltato: il broker non espone la liquidità disponibile"
                 return 0.0
         pct = min(max(self.cfg.position_size_pct, 0.0), 100.0) / 100
         # Costi che applicherà il broker: il prezzo eseguito è price·(1 + slippage) e la
@@ -268,8 +278,16 @@ class TradingEngine:
         fill = price * (1 + slip)
         budget = cash * pct
         qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
+        if qty <= 0:
+            self._buy_skip_reason = (f"Liquidità insufficiente per comprare {self.symbol} @ {price!r}: "
+                                     f"disponibili {budget:.2f}")
+            return 0.0
         # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, si scende di poco.
-        return fit_quantity(qty, fill, fee_bps, budget)
+        fitted = fit_quantity(qty, fill, fee_bps, budget)
+        if fitted <= 0:
+            self._buy_skip_reason = (f"BUY non dimensionabile: la quantità {qty!r} di {self.symbol} @ {fill!r} "
+                                     f"(fee {fee_bps} bps) non entra in {budget!r} dopo {_MAX_FIT_STEPS} riduzioni")
+        return fitted
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:

@@ -120,11 +120,23 @@ class MarketDataFetcher:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_cache_entries = max(int(max_cache_entries), 1)
         self._cache: dict[tuple, _CacheEntry] = {}
+        self._pinned: set[tuple] = set()     # chiavi che il tetto della cache non espelle
         self._lock = threading.Lock()
         self.last_source_used: str | None = None
         self.last_info: DataInfo | None = None
 
     # ------------------------------------------------------------------ API
+    def _key(self, symbol: str, period: str, interval: str) -> tuple:
+        return (symbol.upper(), _clamped(period, interval), interval, self.source)
+
+    def pin(self, symbol: str, period: str, interval: str) -> None:
+        """
+        La serie indicata (quella del bot) non viene espulsa per far posto ad altre:
+        i backtest della dashboard non costringono il bot a riscaricarla. Scade come le altre.
+        """
+        with self._lock:
+            self._pinned.add(self._key(symbol, period, interval))
+
     def get_ohlcv(
         self,
         symbol: str,
@@ -144,7 +156,7 @@ class MarketDataFetcher:
     ) -> tuple[pd.DataFrame, DataInfo]:
         """Come `get_ohlcv`, ma restituisce anche la provenienza (`DataInfo`)."""
         period = clamp_period(period, interval)
-        key = (symbol.upper(), period, interval, self.source)
+        key = self._key(symbol, period, interval)
         now = time.monotonic()
 
         if use_cache:
@@ -187,7 +199,10 @@ class MarketDataFetcher:
                 del self._cache[stale]
             self._cache.pop(key, None)
             while len(self._cache) >= self.max_cache_entries:
-                del self._cache[min(self._cache, key=lambda k: self._cache[k].expires_at)]
+                evictable = [k for k in self._cache if k not in self._pinned]
+                if not evictable:
+                    break
+                del self._cache[min(evictable, key=lambda k: self._cache[k].expires_at)]
             self._cache[key] = _CacheEntry(df, info, now + self.cache_ttl_seconds)
         self.last_source_used = used
         self.last_info = info

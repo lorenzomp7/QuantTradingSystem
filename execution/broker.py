@@ -125,6 +125,39 @@ def _order_from_state(raw) -> Order:
         raise ValueError(f"Ordine salvato incompleto ({exc}): {raw!r}") from exc
 
 
+def _state_number(name: str, value, minimum: float = 0.0, strict: bool = False) -> float:
+    """
+    Numero letto dallo stato salvato: int o float (non booleano, non testo),
+    finito, >= `minimum` (> se `strict`). `ValueError` con il nome del campo altrimenti.
+    """
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not (ok and (value > minimum if strict else value >= minimum)):
+        bound = f"maggiore di {minimum:g}" if strict else f"almeno {minimum:g}"
+        raise ValueError(f"Stato del broker non valido: {name} deve essere un numero finito {bound}, "
+                         f"ricevuto {value!r}.")
+    return float(value)
+
+
+def _state_mapping(name: str, value, strict: bool) -> dict[str, float]:
+    if not isinstance(value, dict):
+        raise ValueError(f"Stato del broker non valido: {name} deve essere un oggetto, ricevuto {value!r}.")
+    return {str(k): _state_number(f"{name}[{k}]", v, strict=strict) for k, v in value.items()}
+
+
+def _state_orders(name: str, value) -> list[Order]:
+    if not isinstance(value, list):
+        raise ValueError(f"Stato del broker non valido: {name} deve essere un elenco, ricevuto {value!r}.")
+    out = []
+    for i, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Stato del broker non valido: {name}[{i}] deve essere un oggetto, ricevuto {raw!r}.")
+        order = _order_from_state(raw)
+        for attr in ("quantity", "price"):
+            _state_number(f"{name}[{i}].{attr}", getattr(order, attr), strict=True)
+        out.append(order)
+    return out
+
+
 def _positive_number(value) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and value > 0)
@@ -256,17 +289,28 @@ class PaperBroker(BaseBroker):
         """
         from execution.reconcile import reconcile_broker
 
+        if not isinstance(state, dict):
+            raise ValueError(f"Stato del broker non valido: atteso un oggetto, ricevuto {type(state).__name__}.")
         if state.get("version") != 1:
             raise ValueError(f"Versione dello stato del broker non supportata: {state.get('version')!r}")
+        missing = [k for k in ("initial_cash", "cash", "fee_bps") if k not in state]
+        if missing:
+            raise ValueError(f"Stato del broker non valido: mancano i campi {missing}.")
+        # Ogni numero si controlla prima di usarlo (niente testo, booleani, NaN): un valore
+        # sbagliato è un ValueError che dice quale campo, non un errore di conversione più avanti.
         # Gli stati salvati prima dello slippage non hanno il campo: valgono 0, come allora.
-        b = cls(initial_cash=float(state["initial_cash"]), fee_bps=state["fee_bps"],
-                slippage_bps=state.get("slippage_bps", 0.0))
-        b.cash = float(state["cash"])
-        b.positions = {k: float(v) for k, v in state.get("positions", {}).items()}
-        b.last_prices = {k: float(v) for k, v in state.get("last_prices", {}).items()}
-        b.orders = [_order_from_state(o) for o in state.get("orders", [])]
-        b.rejected_orders.extend(_order_from_state(o) for o in state.get("rejected_orders", []))
-        b.rejected_count = int(state.get("rejected_count", len(b.rejected_orders)))
+        b = cls(initial_cash=_state_number("initial_cash", state["initial_cash"], strict=True),
+                fee_bps=state["fee_bps"], slippage_bps=state.get("slippage_bps", 0.0))
+        b.cash = _state_number("cash", state["cash"])
+        b.positions = _state_mapping("positions", state.get("positions", {}), strict=False)
+        b.last_prices = _state_mapping("last_prices", state.get("last_prices", {}), strict=True)
+        b.orders = _state_orders("orders", state.get("orders", []))
+        b.rejected_orders.extend(_state_orders("rejected_orders", state.get("rejected_orders", [])))
+        count = state.get("rejected_count", len(b.rejected_orders))
+        if not (isinstance(count, int) and not isinstance(count, bool) and count >= 0):
+            raise ValueError("Stato del broker non valido: rejected_count deve essere un intero "
+                             f"non negativo, ricevuto {count!r}.")
+        b.rejected_count = count
         # La riconciliazione controlla che i conti tornino, non che abbiano senso:
         # un registro coerente ma con quantità o cassa negative va rifiutato prima.
         issues = []
