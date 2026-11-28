@@ -41,13 +41,14 @@
   .stat.neg b { color:var(--red); } .stat.pos b { color:var(--green); }
   /* Le tabelle larghe scorrono dentro il loro riquadro: la pagina non scorre mai di lato. */
   .scroll { overflow-x:auto; max-width:100%; }
-  .scroll:focus-visible, details.more summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .scroll:focus-visible, details.more summary:focus-visible, #bt-run:focus-visible, #trades-more:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   table.trades { border-collapse:collapse; font-size:13px; white-space:nowrap; min-width:100%; }
   table.trades th, table.trades td { padding:4px 10px; text-align:right; border-bottom:1px solid var(--border); }
   table.trades th { color:var(--muted); font-weight:500; }
   @media (max-width:480px) { table.trades th, table.trades td { padding:4px 6px; } }
   table.trades th:nth-child(-n+2), table.trades td:nth-child(-n+2) { text-align:left; }
-  table.trades td.pos { color:var(--green); } table.trades td.neg { color:var(--red); }
+  /* Rosso più chiaro di --red: sullo sfondo della scheda (e della riga del trade aperto) il contrasto resta sopra 4,5:1. */
+  table.trades td.pos { color:#22c55e; } table.trades td.neg { color:#f87171; }
   table.trades tr.open td { background:rgba(59,130,246,.08); font-style:italic; }
   table.trades .state { border:1px solid var(--border); border-radius:99px; padding:1px 8px; font-size:12px; font-style:normal; }
   table.trades tr.open .state { border-color:var(--accent); color:#93c5fd; }
@@ -57,7 +58,7 @@
   .note { margin-top:10px; font-size:13px; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; }
   .note.error { color:#fca5a5; } .note.stale { color:#fcd34d; } .note .kept { color:var(--muted); }
   .card[data-state="error"] { border-color:var(--red); } .card[data-state="stale"] { border-color:#f59e0b; }
-  .note button[aria-disabled="true"] { opacity:.6; cursor:default; }
+  button[aria-disabled="true"] { opacity:.6; cursor:default; }
   #status:focus-visible, #account:focus-visible, #logs:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
   /* La data completa è nel title (mouse) e si apre anche con il fuoco: Tab da tastiera, tocco sul telefono. */
   time.ago { cursor:help; position:relative; text-decoration:underline dotted; text-underline-offset:3px; }
@@ -99,25 +100,26 @@
       <label>SMA breve<input id="bt-short" type="number" value="20"></label>
       <label>SMA lunga<input id="bt-long" type="number" value="50"></label>
       <label>Periodo<input id="bt-period" value="2y"></label>
-      <button onclick="backtest()">Esegui backtest</button>
+      <button id="bt-run" type="button">Esegui backtest</button>
     </div>
+    <div class="bt-note" id="bt-params" hidden></div>
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
     <div class="bt-alert" id="bt-pending" role="status" hidden></div>
-    <div class="metrics" id="metrics"></div>
+    <div class="metrics" id="metrics" aria-live="polite"></div>
     <div class="bt-alert" id="bt-sample" hidden></div>
     <details id="more-stats" class="more">
       <summary>Altre statistiche</summary>
       <div class="metrics" id="more-stats-body">—</div>
     </details>
-    <div style="position:relative; height:300px;"><canvas id="chart"></canvas></div>
+    <div style="position:relative; height:300px;"><canvas id="chart" role="img" aria-label="Grafico dell'equity della strategia e del Buy &amp; Hold"></canvas></div>
     <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione</small>
     <h2 style="margin-top:16px;">Trade</h2>
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
-    <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" hidden></button>
+    <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" aria-controls="trades" aria-expanded="false" hidden></button>
     <h2 style="margin-top:16px;">Sensibilità ai costi (rendimento %)</h2>
-    <div id="costs" style="overflow-x:auto;"><small>—</small></div>
+    <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
   </section>
 
   <section class="card wide">
@@ -206,19 +208,26 @@ function errorText(e, online = true) {
   return "risposta non valida";
 }
 
-// Numeri della scheda del backtest, scritti all'italiana («10.106,37»). Tutto ciò che non è
-// un numero finito (null, campo mancante, testo arrivato per errore) diventa «—». Con
-// `digits` i decimali sono fissi, senza al massimo quattro.
+// Numeri della scheda del backtest, scritti all'italiana, con il punto delle migliaia anche
+// a quattro cifre («9.589,57»). Tutto ciò che non è un numero finito (null, campo mancante,
+// testo arrivato per errore) diventa «—». Con `digits` i decimali sono fissi, senza al massimo quattro.
 function num(v, digits) {
   if (typeof v !== "number" || !Number.isFinite(v)) return "—";
-  const r = digits === undefined ? v : Number(v.toFixed(digits));
-  return (r === 0 ? 0 : r).toLocaleString("it-IT", digits === undefined
-    ? { maximumFractionDigits: 4 } : { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return (digits === undefined ? v : shown(v, digits)).toLocaleString("it-IT", digits === undefined
+    ? { maximumFractionDigits: 4, useGrouping: "always" }
+    : { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: "always" });
+}
+// Il numero come viene mostrato con `digits` decimali (null se non è un numero finito, mai −0).
+// Segno, colore e parole («negativa», «≥ 1,5») si decidono su questo valore, non su quello
+// grezzo: un'expectancy di −0,004 si legge «0,00» e non è né rossa né «negativa».
+function shown(v, digits) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  const r = Number(v.toFixed(digits));
+  return r === 0 ? 0 : r;
 }
 // Come num(), con il «+» davanti ai positivi: il segno si legge anche senza il colore.
 function signed(v, digits) {
-  const text = num(v, digits);
-  return text !== "—" && Number(v.toFixed(digits ?? 4)) > 0 ? "+" + text : text;
+  return shown(v, digits ?? 4) > 0 ? "+" + num(v, digits) : num(v, digits);
 }
 // Testo qualsiasi del server (date, stati): «—» se manca.
 function txt(v) { return v === null || v === undefined || v === "" ? "—" : String(v); }
@@ -649,62 +658,114 @@ async function control(action) {
 }
 
 // Pezzi della scheda del backtest che dipendono dall'ultimo risultato: si svuotano a ogni
-// nuovo calcolo, così dopo un errore non restano in pagina i numeri del backtest di prima.
+// nuovo calcolo (grafico e costi compresi), così durante l'attesa e dopo un errore non
+// restano in pagina i numeri del backtest di prima.
 const TRADE_ROWS = 10;
-let lastTrips = [], showAllTrades = false;
+const CHART_LABEL = $("chart").getAttribute("aria-label");
+let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
-  for (const id of ["bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"]) $(id).hidden = true;
-  $("more-stats-body").textContent = "—";
-  $("trades").textContent = "—";
+  for (const id of ["bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"]) $(id).hidden = true;
+  for (const id of ["more-stats-body", "trades", "costs"]) $(id).textContent = "—";
   $("trades-summary").textContent = "";
-  lastTrips = [];
+  $("chart").setAttribute("aria-label", CHART_LABEL);
+  if (chart) { chart.destroy(); chart = null; }
+  lastTrips = null; showAllTrades = false;
 }
+
+// Ogni backtest ha un numero: dopo ogni attesa si controlla che sia ancora l'ultimo chiesto.
+// La risposta di una richiesta superata (più lenta di quella partita dopo) si scarta, e
+// non fa partire nemmeno la richiesta dei costi.
+let btSeq = 0;
+function setBusy(busy) {
+  const button = $("bt-run");
+  if (busy) button.setAttribute("aria-disabled", "true"); else button.removeAttribute("aria-disabled");
+  button.textContent = busy ? "Calcolo…" : "Esegui backtest";
+}
+// Clic sul pulsante: durante un calcolo non ne parte un altro (aria-disabled, così il
+// pulsante resta raggiungibile da tastiera e dice cosa sta succedendo).
+function runBacktest() {
+  if ($("bt-run").getAttribute("aria-disabled") === "true") return;
+  backtest();
+}
+$("bt-run").addEventListener("click", runBacktest);
 
 async function backtest() {
+  const seq = ++btSeq;
+  const period = $("bt-period").value;
   const q = new URLSearchParams({ symbol: $("bt-symbol").value, short_window: $("bt-short").value,
-    long_window: $("bt-long").value, period: $("bt-period").value });
+    long_window: $("bt-long").value, period });
+  // L'errore è scritto come testo, mai come markup (può contenere il «detail» del server).
+  const fail = (text) => {
+    clearBacktest();
+    const small = document.createElement("small");
+    small.textContent = text;
+    $("metrics").textContent = ""; $("metrics").append(small);
+  };
   clearBacktest();
+  setBusy(true);
   $("metrics").innerHTML = STATIC && !pyReady ? "<small>Preparo Python nel browser (la prima volta scarica circa 20 MB)…</small>" : "<small>Calcolo in corso…</small>";
-  let r, body;
-  try { r = await apiGet("/api/backtest", q); body = r.body; }
-  catch (e) { $("metrics").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(reason(e))}</small>`; return; }
-  if (!r.ok) { $("metrics").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail ?? `HTTP ${r.status}`))}</small>`; return; }
-  const m = body.metrics;
-  drawMetrics(body);
-  drawNotes(m);
-  drawMoreStats(m);
-  lastTrips = Array.isArray(body.round_trips) ? body.round_trips : [];
-  drawTrades();
-  costs(q);
-  drawChart(body);
+  let r, why = null;
+  try { r = await apiGet("/api/backtest", q); }
+  catch (e) { why = `${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${reason(e)}`; }
+  if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest: questa risposta non conta più
+  setBusy(false);
+  if (why !== null) return fail(why);
+  const body = r.body;
+  if (!r.ok) return fail(`Errore: ${JSON.stringify((body && body.detail) ?? `HTTP ${r.status}`)}`);
+  // Un 200 con un corpo inatteso (manca metrics o la curva, un punto non è un oggetto) è un
+  // errore detto chiaramente, non un «Calcolo in corso…» che resta per sempre.
+  try {
+    if (!body || typeof body.metrics !== "object" || body.metrics === null || !Array.isArray(body.equity_curve)) throw new Error("forma");
+    drawMetrics(body);
+    drawNotes(body, period);
+    drawMoreStats(body.metrics);
+    lastTrips = Array.isArray(body.round_trips) ? body.round_trips : null;
+    drawTrades();
+    drawChart(body);
+  } catch (e) { return fail("Errore: risposta non valida."); }
+  costs(q, seq);
 }
 
-// Le otto metriche principali; accanto al win rate il suo intervallo di confidenza, se c'è.
+// Le otto metriche principali. «Trade» conta i trade completi (round trip) chiusi e aperti,
+// come la tabella sotto; gli ordini eseguiti (BUY e SELL) sono tra le altre statistiche.
+// Accanto al win rate il suo intervallo di confidenza, se c'è.
 function drawMetrics(body) {
-  const m = body.metrics;
+  const m = body.metrics, isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const closed = isNum(m.round_trips) ? m.round_trips : null, open = isNum(m.open_trades) ? m.open_trades : 0;
+  const split = [closed ? `${num(closed)} ${closed === 1 ? "chiuso" : "chiusi"}` : "", open ? `${num(open)} ${open === 1 ? "aperto" : "aperti"}` : ""];
   const show = [["Rendimento %", num(m.total_return_pct, 2)], ["Buy&Hold %", num(m.buy_and_hold_return_pct, 2)],
     ["CAGR %", num(m.cagr_pct, 2)], ["Sharpe", num(m.sharpe_ratio, 3)], ["Max DD %", num(m.max_drawdown_pct, 2)],
-    ["Trade", num(m.num_trades)], ["Win rate %", num(m.win_rate_pct, 2), ciText(m.win_rate_ci95_pct)],
+    ["Trade", closed === null ? "—" : num(closed + open), split.filter(Boolean).join(", ")],
+    ["Win rate %", num(m.win_rate_pct, 2), ciText(m.win_rate_ci95_pct)],
     ["Dati", txt(body.data_source) + (body.data_as_of ? ` al ${String(body.data_as_of).slice(0, 10)}` : "")]];
   $("metrics").innerHTML = show.map(([k, v, extra]) =>
     `<div class="metric"><small>${esc(k)}</small><b>${esc(v)}</b>${extra ? `<small>${esc(extra)}</small>` : ""}</div>`).join("");
 }
 
-// Periodo valutato (Piano 4), regola d'esecuzione e ordine in attesa (Piano 2), campione piccolo (Piano 35).
-function drawNotes(m) {
+// A quali parametri si riferiscono i numeri (simbolo e SMA dalla risposta, periodo dalla
+// richiesta che l'ha prodotta: la risposta non lo riporta), periodo valutato (Piano 4), regola
+// d'esecuzione e ordine in attesa (Piano 2), campione piccolo (Piano 35).
+function drawNotes(body, period) {
+  const m = body.metrics, params = m.params || {};
+  const sma = typeof params.short_window === "number" && typeof params.long_window === "number"
+    ? `${num(params.short_window)}/${num(params.long_window)}` : "—";
+  $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · SMA ${sma} · periodo ${txt(period)}.`;
+  $("bt-params").hidden = false;
+
   const warmup = typeof m.warmup_bars === "number" && m.warmup_bars > 0 ? m.warmup_bars : 0;
   $("bt-period-note").textContent = `Valutato dal ${txt(m.start)} al ${txt(m.end)}: ${num(m.bars)} barre` +
     (warmup ? ` (${warmup === 1 ? "1 barra di riscaldamento esclusa" : `${num(warmup)} barre di riscaldamento escluse`}, dati dal ${txt(m.data_start)})` : "") + ".";
   $("bt-period-note").hidden = false;
 
-  const execution = m.params ? m.params.execution : null;
+  const execution = params.execution;
   const rule = { next_open: "ordini eseguiti all'apertura della barra successiva al segnale (next_open)",
                  close: "ordini eseguiti al close della barra del segnale (close)" }[execution];
   $("bt-execution").textContent = "Regola d'esecuzione: " + (rule || txt(execution)) + ".";
   $("bt-execution").hidden = execution === null || execution === undefined;
 
-  const order = m.pending_order;
-  $("bt-pending").textContent = !order ? "" : `Ordine in attesa: ${txt(order)} ` +
+  // Un ordine è un testo («BUY», «SELL»): qualsiasi altra cosa non si mostra.
+  const order = typeof m.pending_order === "string" ? m.pending_order : "";
+  $("bt-pending").textContent = !order ? "" : `Ordine in attesa: ${order} ` +
     (execution === "next_open" ? "all'apertura della prossima barra." : "(segnale sull'ultima barra, non eseguito nel periodo).");
   $("bt-pending").hidden = !order;
 
@@ -713,18 +774,21 @@ function drawNotes(m) {
 }
 
 // «Altre statistiche»: statistiche per trade nette di commissioni (Piano 6 e 33). Ogni casella
-// porta in data-field il nome del campo dell'API. Dove c'è un colore c'è anche un segno o una parola.
+// porta in data-field il nome del campo dell'API. Dove c'è un colore c'è anche un segno o una
+// parola, decisi sul valore come viene mostrato (vedi shown()).
 function drawMoreStats(m) {
-  const box = (field, label, value, cls = "", extra = "") =>
-    `<div class="stat${cls ? " " + cls : ""}" data-field="${field}"><small>${esc(label)}</small><b>${esc(value)}</b>${extra ? `<small>${esc(extra)}</small>` : ""}</div>`;
-  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
-  const e = m.expectancy_pct, pf = m.profit_factor;
+  const box = (field, label, value, cls = "", extra = []) =>
+    `<div class="stat${cls ? " " + cls : ""}" data-field="${field}"><small>${esc(label)}</small><b>${esc(value)}</b>` +
+    extra.filter(Boolean).map(x => `<small>${esc(x)}</small>`).join("") + `</div>`;
+  const e = shown(m.expectancy_pct, 2), pf = shown(m.profit_factor, 2);
   $("more-stats-body").innerHTML = [
-    box("avg_trade_pct", "Trade medio netto %", signed(m.avg_trade_pct, 2)),
-    box("expectancy_pct", "Expectancy %", signed(e, 2), isNum(e) && e < 0 ? "neg" : "",
-      [isNum(e) ? (e < 0 ? "negativa" : e > 0 ? "positiva" : "") : "", ciText(m.expectancy_ci95_pct, signed)].filter(Boolean).join(" · ")),
-    box("profit_factor", "Profit factor", num(pf, 2), isNum(pf) && pf >= 1.5 ? "pos" : "",
-      !isNum(pf) ? "" : pf >= 1.5 ? "≥ 1,5: buono" : pf < 1 ? "sotto 1: perdite maggiori dei guadagni" : ""),
+    // L'expectancy è anche il netto medio per trade (win rate × guadagno medio − …): una casella sola.
+    box("expectancy_pct", "Expectancy % (netto medio per trade)", signed(m.expectancy_pct, 2), e !== null && e < 0 ? "neg" : "",
+      [e === null || e === 0 ? "" : e < 0 ? "negativa" : "positiva", ciText(m.expectancy_ci95_pct, signed)]),
+    // L'API dà null quando nessun trade chiuso ha perso: non è un dato mancante.
+    box("profit_factor", "Profit factor", num(m.profit_factor, 2), pf !== null && pf >= 1.5 ? "pos" : "",
+      [pf === null ? (m.profit_factor === null && m.round_trips > 0 ? "nessuna perdita" : "")
+                   : pf >= 1.5 ? "≥ 1,5: buono" : pf < 1 ? "sotto 1: perdite maggiori dei guadagni" : ""]),
     box("accuracy_magnitude_pct", "Accuracy per entità %", num(m.accuracy_magnitude_pct, 2)),
     box("accuracy_frequency_pct", "Accuracy per frequenza %", num(m.accuracy_frequency_pct, 2)),
     box("fragility_ratio", "Fragility ratio", num(m.fragility_ratio, 2)),
@@ -735,27 +799,39 @@ function drawMoreStats(m) {
     box("exposure_pct", "Esposizione %", num(m.exposure_pct, 2)),
     box("calmar_ratio", "Calmar", num(m.calmar_ratio, 3)),
     box("max_drawdown_duration_bars", "Durata max drawdown (barre)", num(m.max_drawdown_duration_bars)),
+    box("num_trades", "Ordini eseguiti (BUY e SELL)", num(m.num_trades)),
   ].join("");
 }
 
 // Tabella dei trade (round_trips, Piano 6): prima il più recente, quindi il trade ancora
 // aperto in cima; oltre TRADE_ROWS righe si vedono le ultime, con «Mostra tutti».
 function drawTrades() {
-  const all = [...lastTrips].reverse(), more = $("trades-more");
+  const more = $("trades-more");
+  if (lastTrips === null) {   // la risposta non ha la tabella: non è «nessun trade»
+    more.hidden = true; $("trades-summary").textContent = "";
+    $("trades").textContent = "Tabella dei trade non disponibile.";
+    return;
+  }
+  const all = [...lastTrips].reverse().map(t => t || {});
   more.hidden = all.length <= TRADE_ROWS;
   more.textContent = showAllTrades ? `Mostra solo gli ultimi ${TRADE_ROWS}` : `Mostra tutti (${all.length})`;
+  more.setAttribute("aria-expanded", String(showAllTrades));
   if (!all.length) { $("trades").textContent = "Nessun trade nel periodo."; $("trades-summary").textContent = ""; return; }
   const open = all.filter(t => t.status === "open").length, closed = all.filter(t => t.status === "closed").length;
   $("trades-summary").textContent = `${all.length} trade: ${closed} ${closed === 1 ? "chiuso" : "chiusi"}` +
     (open ? `, ${open} ${open === 1 ? "aperto" : "aperti"} (valorizzato all'ultimo close)` : "") + ".";
-  const tone = (v) => typeof v !== "number" || !Number.isFinite(v) || v === 0 ? "" : v > 0 ? ' class="pos"' : ' class="neg"';
+  const tone = (v) => { const r = shown(v, 2); return !r ? "" : r > 0 ? ' class="pos"' : ' class="neg"'; };
   const state = (v) => ({ open: "aperto", closed: "chiuso" }[v] || txt(v));
+  // Il trade aperto non ha un'uscita: è valorizzato all'ultimo close del periodo (la data è
+  // la fine del periodo valutato, scritta sopra; qui allargherebbe la tabella sui telefoni).
+  const exit = (t) => t.status !== "open" ? txt(t.exit_time) : txt(t.exit_time) === "—" ? "—" : "— (ultimo close)";
   const rows = (showAllTrades ? all : all.slice(0, TRADE_ROWS)).map(t =>
-    `<tr${t.status === "open" ? ' class="open"' : ""}><td>${esc(txt(t.entry_time))}</td><td>${esc(txt(t.exit_time))}</td>` +
+    `<tr${t.status === "open" ? ' class="open"' : ""}><td>${esc(txt(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
     `<td>${esc(num(t.bars))}</td><td${tone(t.net_pct)}>${esc(signed(t.net_pct, 2))}</td><td${tone(t.pnl)}>${esc(signed(t.pnl, 2))}</td>` +
-    `<td><span class="state">${esc(state(t.status))}</span></td></tr>`).join("");
+    `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td></tr>`).join("");
   $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso</th><th scope="col">Uscita</th>` +
-    `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Stato</th></tr></thead><tbody>${rows}</tbody></table>`;
+    `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Commissioni</th>` +
+    `<th scope="col">Stato</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 $("trades-more").addEventListener("click", () => { showAllTrades = !showAllTrades; drawTrades(); });
 
@@ -764,52 +840,66 @@ function drawChart(body) {
   const execution = body.metrics.params ? body.metrics.params.execution : null;
   // Marker sui trade: BUY triangolo verde, SELL triangolo rosso capovolto. Le date dei trade
   // sono quelle della barra d'esecuzione (con next_open la barra dopo il segnale).
-  const tradeAt = Object.fromEntries((body.trades || []).map(t => [t.date, t.side]));
+  const tradeAt = Object.fromEntries((Array.isArray(body.trades) ? body.trades : []).map(t => [t.date, t.side]));
   const side = labels.map(d => tradeAt[d]);
   const color = (s) => s === "BUY" ? "#22c55e" : s === "SELL" ? "#ef4444" : "transparent";
   // Tratto in liquidità (equity ferma): grigio tratteggiato. La barra d'uscita no: lì
   // in_market è già 0 ma l'equity si muove ancora (vedi barKinds), quindi resta blu.
   const kinds = barKinds(pts);
   const flat = (ctx) => kinds[ctx.p1DataIndex] === "flat";
-  if (chart) chart.destroy();
+  if (chart) { chart.destroy(); chart = null; }
+  $("chart").setAttribute("aria-label", `Grafico dell'equity: strategia ${txt(body.symbol)} e Buy & Hold, ` +
+    `dal ${txt(labels[0])} al ${txt(labels[labels.length - 1])}. I trade sono nella tabella qui sotto.`);
   if (window.Chart) {
     chart = new Chart($("chart"), { type: "line",
       data: { labels, datasets: [
-        { label: `Strategia ${body.symbol}`, data: pts.map(p => p.equity), borderColor: "#3b82f6", borderWidth: 2,
+        { label: `Strategia ${txt(body.symbol)}`, data: pts.map(p => p.equity), borderColor: "#3b82f6", borderWidth: 2,
           pointRadius: side.map(s => s ? 5 : 0), pointHoverRadius: 6, pointStyle: side.map(s => s ? "triangle" : "circle"),
           pointRotation: side.map(s => s === "SELL" ? 180 : 0),
           pointBackgroundColor: side.map(color), pointBorderColor: side.map(color),
           segment: { borderColor: ctx => flat(ctx) ? "#6b7280" : undefined, borderDash: ctx => flat(ctx) ? [4, 4] : undefined } },
         { label: "Buy & Hold", data: pts.map(p => p.benchmark), borderColor: "#f59e0b", borderWidth: 1.5, pointRadius: 0 },
       ] },
-      options: { maintainAspectRatio: false, locale: "it-IT", interaction: { mode: "index", intersect: false },
-                 scales: { x: { ticks: { color: "#8b95a1", maxTicksLimit: 8 } }, y: { ticks: { color: "#8b95a1" } } },
+      // Assi e tooltip scrivono i numeri con num(), come il resto della scheda.
+      options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+                 scales: { x: { ticks: { color: "#8b95a1", maxTicksLimit: 8 } },
+                           y: { ticks: { color: "#8b95a1", callback: (v) => num(v) } } },
                  plugins: { legend: { labels: { color: "#e6e9ed" } },
-                   tooltip: { callbacks: { afterBody: (items) => {
-                     const i = items[0].dataIndex;
-                     return [positionText(kinds[i], execution), side[i] ? `Trade: ${side[i]}` : ""].filter(Boolean);
-                   } } } } } });
+                   tooltip: { callbacks: {
+                     label: (item) => `${item.dataset.label}: ${num(item.parsed.y, 2)}`,
+                     afterBody: (items) => {
+                       const i = items[0].dataIndex;
+                       return [positionText(kinds[i], execution), side[i] ? `Trade: ${side[i]}` : ""].filter(Boolean);
+                     } } } } } });
   }
 }
 
-async function costs(q) {
-  // Tabella commissioni × slippage dallo stesso backtest (/api/backtest/costs).
-  let r, body;
-  try { r = await apiGet("/api/backtest/costs", q); body = r.body; }
-  catch (e) { $("costs").innerHTML = `<small>${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${esc(reason(e))}</small>`; return; }
-  if (!r.ok) { $("costs").innerHTML = `<small>Errore: ${esc(JSON.stringify(body.detail ?? `HTTP ${r.status}`))}</small>`; return; }
-  const mults = [...new Set(body.rows.map(x => x.fee_multiplier))];
-  const slips = [...new Set(body.rows.map(x => x.slippage_bps))];
-  const cell = (m, s) => body.rows.find(x => x.fee_multiplier === m && x.slippage_bps === s);
-  const head = `<tr><th>Slippage \\ Commissioni</th>${mults.map(m => `<th>×${esc(num(m))}</th>`).join("")}</tr>`;
-  const rows = slips.map(s => `<tr><th>${esc(num(s))} bps</th>${mults.map(m => {
-    const c = cell(m, s); const v = c && typeof c.total_return_pct === "number" ? c.total_return_pct : null;
-    const color = v === null ? "" : v >= 0 ? "var(--green)" : "var(--red)";
-    return `<td style="color:${color}" title="Sharpe ${esc(num(c && c.sharpe_ratio))}">${esc(num(v, 2))}</td>`; }).join("")}</tr>`).join("");
-  const be = body.break_even_brackets.length
-    ? `<small>Il rendimento cambia segno tra ${body.break_even_brackets.map(b => `×${b.fee_multiplier_interval.map(x => num(x)).join(" e ×")} (slippage ${num(b.slippage_bps)} bps)`).map(esc).join("; ")}.</small>`
-    : "";
-  $("costs").innerHTML = `<table class="costs">${head}${rows}</table>${be}`;
+async function costs(q, seq) {
+  // Tabella commissioni × slippage dallo stesso backtest (/api/backtest/costs). Come per il
+  // backtest, la risposta di una richiesta superata si scarta.
+  let r, why = null;
+  try { r = await apiGet("/api/backtest/costs", q); }
+  catch (e) { why = `${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${reason(e)}`; }
+  if (seq !== btSeq) return;
+  if (why !== null) { $("costs").textContent = why; return; }
+  const body = r.body;
+  if (!r.ok) { $("costs").textContent = `Errore: ${JSON.stringify((body && body.detail) ?? `HTTP ${r.status}`)}`; return; }
+  try {
+    if (!body || !Array.isArray(body.rows)) throw new Error("forma");
+    const mults = [...new Set(body.rows.map(x => x.fee_multiplier))];
+    const slips = [...new Set(body.rows.map(x => x.slippage_bps))];
+    const cell = (m, s) => body.rows.find(x => x.fee_multiplier === m && x.slippage_bps === s);
+    const head = `<tr><th>Slippage \\ Commissioni</th>${mults.map(m => `<th>×${esc(num(m))}</th>`).join("")}</tr>`;
+    const rows = slips.map(s => `<tr><th>${esc(num(s))} bps</th>${mults.map(m => {
+      const c = cell(m, s); const v = shown(c && c.total_return_pct, 2);   // colore sul valore come viene mostrato
+      const color = v === null ? "" : v >= 0 ? "var(--green)" : "var(--red)";
+      return `<td style="color:${color}" title="Sharpe ${esc(num(c && c.sharpe_ratio))}">${esc(num(v, 2))}</td>`; }).join("")}</tr>`).join("");
+    const brackets = Array.isArray(body.break_even_brackets) ? body.break_even_brackets : [];
+    const be = brackets.length
+      ? `<small>Il rendimento cambia segno tra ${brackets.map(b => `×${b.fee_multiplier_interval.map(x => num(x)).join(" e ×")} (slippage ${num(b.slippage_bps)} bps)`).map(esc).join("; ")}.</small>`
+      : "";
+    $("costs").innerHTML = `<table class="costs">${head}${rows}</table>${be}`;
+  } catch (e) { $("costs").textContent = "Errore: risposta non valida."; }
 }
 
 // Senza server lo stato cambia al massimo a ogni esecuzione pianificata: basta un controllo al minuto.

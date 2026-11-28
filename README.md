@@ -18,22 +18,32 @@ Il grafico del backtest mostra l’intero periodo simulato, confronta la strateg
 
 La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul sito senza server):
 
+- **A cosa si riferiscono i numeri**: «Risultati per SPY · SMA 20/50 · periodo 2y». Durante il
+  calcolo il pulsante dice «Calcolo…» e non ne avvia un altro; se arrivano due risposte fuori
+  ordine resta quella dell'ultimo backtest chiesto. Dopo un errore non restano numeri, grafico o
+  costi del backtest precedente.
 - **Periodo valutato**: «Valutato dal … al …» con le barre di riscaldamento escluse (`start`, `end`,
   `warmup_bars`, `data_start`); il Buy & Hold del grafico è quello dell'API, sullo stesso periodo e capitale.
 - **Regola d'esecuzione** usata (`params.execution`): i marker ▲ BUY e ▼ SELL sono sulla barra
   d'esecuzione. La barra d'uscita resta blu e nel tooltip è «uscita», non «liquidità»: lì l'equity
   si muove ancora. Se il segnale cambia sull'ultima barra compare «Ordine in attesa» (`pending_order`).
-- **Otto metriche principali** e, richiudibili, le **Altre statistiche** sui trade netti di
-  commissioni: trade medio, expectancy (rossa e «negativa» se < 0) con intervallo al 95%, profit
-  factor (verde e «buono» se ≥ 1,5), accuracy per entità e per frequenza, fragility ratio, trade
-  migliore e peggiore, vincite e perdite consecutive, esposizione, Calmar, durata del drawdown.
-- **Campione piccolo**: badge quando i trade chiusi sono meno di 30 (`sample_warning`); accanto al
-  win rate il suo intervallo al 95%.
-- **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, stato; prima il
-  più recente, il trade ancora aperto è segnato «aperto»; oltre 10 righe c'è «Mostra tutti». Su
-  schermi stretti scorre la tabella, non la pagina.
+- **Otto riquadri principali**: Rendimento %, Buy&Hold %, CAGR %, Sharpe, Max DD %, Trade, Win rate %
+  (con il suo intervallo al 95%), Dati. «Trade» conta i trade completi, chiusi e aperti
+  («5» con sotto «4 chiusi, 1 aperto»), come la tabella dei trade.
+- **Altre statistiche** (richiudibili), sui trade netti di commissioni: expectancy, cioè il netto
+  medio per trade (rossa e «negativa» se < 0) con intervallo al 95%, profit factor (verde e «buono»
+  se ≥ 1,5; «nessuna perdita» quando l'API non può calcolarlo), accuracy per entità e per frequenza,
+  fragility ratio, trade migliore e peggiore, vincite e perdite consecutive, esposizione, Calmar,
+  durata del drawdown, ordini eseguiti (BUY e SELL).
+- **Campione piccolo**: badge quando i trade chiusi sono meno di 30 (`sample_warning`).
+- **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, commissioni, stato;
+  prima il più recente, il trade ancora aperto è segnato «aperto» e come uscita ha «— (ultimo
+  close)»; oltre 10 righe c'è «Mostra tutti». Su schermi stretti scorrono le tabelle (trade e
+  costi), non la pagina.
 
-I numeri sono scritti all'italiana (`10.106,37`); un valore mancante è «—».
+I numeri sono scritti all'italiana, con il punto delle migliaia e la virgola dei decimali
+(`9.589,57`, `+5,38`, `-14,48`); un valore mancante è «—». Colore, segno e parole seguono il numero
+come è mostrato: un'expectancy di −0,004 si legge `0,00` e non è né rossa né «negativa».
 
 ## Fase 1 — Struttura della directory
 

@@ -262,7 +262,12 @@ function makePage({ online = true, staticSite = false } = {}) {
     getElementById: (id) => els[id] || (els[id] = new El("div", id)),
     querySelectorAll: () => [], createElement: (tag) => new El(tag) };
   const store = { getItem: () => null, setItem() {}, removeItem() {} };
-  const ctx = { document: doc, navigator: { get onLine() { return net.online; } }, localStorage: store, sessionStorage: store,
+  // Finto Chart.js: conserva la configurazione ricevuta, così le prove leggono marker,
+  // colori dei segmenti e testi del tooltip che il grafico vero disegnerebbe.
+  const charts = [];
+  class FakeChart { constructor(canvas, config) { this.config = config; this.destroyed = false; charts.push(this); }
+    destroy() { this.destroyed = true; } }
+  const ctx = { Chart: FakeChart, document: doc, navigator: { get onLine() { return net.online; } }, localStorage: store, sessionStorage: store,
     console, URL, URLSearchParams, AbortController,
     addEventListener: (type, f) => { (winListeners[type] = winListeners[type] || []).push(f); },
     setInterval: (f, ms) => { interval = { f, ms }; return 1; },
@@ -318,16 +323,31 @@ function makePage({ online = true, staticSite = false } = {}) {
     markup: [...Object.values(els), ...Object.values(els).flatMap(e => e.children)].map(e => e.innerHTML).join("\n"),
   });
   // La scheda del backtest: testo, markup e visibilità di ogni suo pezzo.
-  const BT_IDS = ["metrics", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
-                  "trades", "trades-summary", "trades-more", "costs"];
-  const bt = () => Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden }]));
+  const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
+                  "trades", "trades-summary", "trades-more", "costs", "bt-run"];
+  const bt = () => Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
+    busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded") }]));
+  // Il grafico in pagina (l'ultimo non distrutto), letto dalla configurazione data a Chart.
+  const chart = () => {
+    const live = charts.filter(c => !c.destroyed);
+    if (!live.length) return { live: 0, made: charts.length };
+    const c = live[live.length - 1].config, d = c.data.datasets[0], o = c.options, n = d.data.length;
+    const each = (f) => Array.from({ length: n }, (_, i) => f(i));
+    return { live: live.length, made: charts.length, labels: c.data.labels, equity: d.data, benchmark: c.data.datasets[1].data,
+      radius: d.pointRadius, style: d.pointStyle, rotation: d.pointRotation, fill: d.pointBackgroundColor,
+      line: each(i => i === 0 ? null : d.segment.borderColor({ p1DataIndex: i }) ?? "blu"),
+      dash: each(i => i === 0 ? null : !!d.segment.borderDash({ p1DataIndex: i })),
+      tips: each(i => o.plugins.tooltip.callbacks.afterBody([{ dataIndex: i }])),
+      label: o.plugins.tooltip.callbacks.label({ dataset: { label: "Strategia SPY" }, parsed: { y: 9589.57 } }),
+      tick: o.scales.y.ticks.callback(13000), aria: el("chart").getAttribute("aria-label") };
+  };
   // Risponde al backtest partito all'apertura della pagina (o a quello appena chiesto) e ai costi.
   const backtested = async (body, status = 200) => {
     await respond("/api/backtest", status, body);
     if (status === 200 && open("/api/backtest/costs").length) await respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
     return bt();
   };
-  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested,
+  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart,
     run: (code) => vm.runInContext(code, ctx),
     tick: async () => { interval.f(); await settle(); },
     intervalMs: () => interval.ms,
@@ -851,8 +871,9 @@ def test_page_retry_does_not_wait_for_the_periodic_request(page):
 
 
 # ------------------------------------------------- Scheda del backtest (Piano 2, 4, 6, 33, 35)
-BT_PARTS = ("metrics", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
-            "trades", "trades-summary", "trades-more", "costs")
+BT_PARTS = ("metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
+            "trades", "trades-summary", "trades-more", "costs", "bt-run")
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def stat(view: dict, field: str) -> str:
@@ -866,25 +887,66 @@ def text_of(markup: str) -> str:
     return re.sub(r"<[^>]*>", " ", markup)
 
 
+def tiles(view: dict) -> dict:
+    """Le metriche principali: etichetta → [valore, testo sotto il valore]."""
+    found = re.findall(r'<div class="metric"><small>(.*?)</small><b>(.*?)</b>(?:<small>(.*?)</small>)?</div>', view["metrics"]["html"])
+    assert len(found) == view["metrics"]["html"].count('class="metric"')
+    return {label: [value, extra] for label, value, extra in found}
+
+
+def trade_rows(view: dict) -> list[list[str]]:
+    body = re.search(r"<tbody>.*?</tbody>", view["trades"]["html"], re.S).group(0)
+    return re.findall(r"<tr[^>]*>.*?</tr>", body, re.S)
+
+
+def cells(row: str) -> list[str]:
+    return [text_of(c).strip() for c in re.findall(r"<td[^>]*>.*?</td>", row)]
+
+
 def test_backtest_card_has_the_new_places_once():
-    for element_id in ("bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats", "more-stats-body",
-                       "trades", "trades-summary", "trades-more"):
+    for element_id in ("bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats",
+                       "more-stats-body", "trades", "trades-summary", "trades-more", "bt-run"):
         assert HTML.count(f'id="{element_id}"') == 1, element_id
     # «Altre statistiche» si richiude da sola: <details>, non un'invenzione con JavaScript.
     assert re.search(r'<details id="more-stats"[^>]*>\s*<summary>Altre statistiche</summary>', HTML)
-    # La tabella dei trade scorre dentro il suo riquadro (a 390 px non deve scorrere la pagina)
-    # e il riquadro si raggiunge da tastiera.
-    assert re.search(r'<div id="trades"[^>]*class="scroll"[^>]*tabindex="0"', HTML)
+    # Le tabelle scorrono dentro il loro riquadro (a 390 px non deve scorrere la pagina) e il
+    # riquadro si raggiunge da tastiera, con un nome per chi usa uno screen reader.
+    for box in ("trades", "costs"):
+        tag = re.search(rf'<div id="{box}"[^>]*>', HTML).group(0)
+        assert 'class="scroll"' in tag and 'tabindex="0"' in tag and 'role="region"' in tag and "aria-label=" in tag, tag
     assert re.search(r"\.scroll\s*\{[^}]*overflow-x:\s*auto", HTML)
+    # «Mostra tutti» dice cosa comanda; le metriche si annunciano quando cambiano; il grafico ha un nome.
+    assert re.search(r'<button id="trades-more"[^>]*aria-controls="trades"', HTML)
+    assert re.search(r'<div[^>]*id="metrics"[^>]*aria-live="polite"', HTML)
+    assert re.search(r'<canvas id="chart"[^>]*role="img"[^>]*aria-label="[^"]+"', HTML)
+
+
+def _luminance(hex_color: str) -> float:
+    rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _contrast(a: str, b: str) -> float:
+    hi, lo = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_trade_table_colours_have_enough_contrast():
+    card = re.search(r"--card:(#[0-9a-f]{6})", HTML).group(1)
+    # La riga del trade aperto ha uno sfondo azzurro all'8% sopra quello della scheda.
+    tint = re.search(r"table\.trades tr\.open td \{ background:rgba\((\d+),(\d+),(\d+),\.08\)", HTML)
+    base = [int(card[i:i + 2], 16) for i in (1, 3, 5)]
+    open_row = "#" + "".join(f"{round(0.08 * int(t) + 0.92 * b):02x}" for t, b in zip(tint.groups(), base))
+    for tone in ("neg", "pos"):
+        colour = re.search(rf"table\.trades td\.{tone} \{{ color:(#[0-9a-f]{{6}})", HTML).group(1)
+        for background in (card, open_row):
+            assert _contrast(colour, background) >= 4.5, (tone, colour, background, _contrast(colour, background))
 
 
 def test_markers_and_legend_talk_about_the_execution_bar():
     assert "barra del segnale)" not in SCRIPT, "il commento sui marker è rimasto quello vecchio"
     assert "equity ferma" in HTML and "barra d'esecuzione" in HTML
-    # Il benchmark disegnato è quello dell'API (stesso periodo e capitale), non ricalcolato qui.
-    assert "pts.map(p => p.benchmark)" in function_body("backtest") + function_body("drawChart")
-    # Anche gli assi e il tooltip del grafico scrivono i numeri all'italiana.
-    assert 'locale: "it-IT"' in function_body("drawChart")
 
 
 def test_every_fetch_goes_through_api_base_or_site_file():
@@ -894,13 +956,31 @@ def test_every_fetch_goes_through_api_base_or_site_file():
         assert arg.startswith(("new URL(name", "API_BASE + path", "`${API_BASE}/")), arg
 
 
+def test_the_two_smoke_scripts_share_the_same_backtest_card_check():
+    # BT_LOOK e check_backtest_card sono copiati nei due script (non hanno un file comune):
+    # se si cambia una copia, l'altra deve seguirla.
+    blocks = []
+    for name in ("smoke_dashboard.sh", "smoke_static.sh"):
+        text = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        m = re.search(r"^# Scheda del backtest \(punti.*?^check_backtest_card\(\) \{.*?^\}\n", text, re.S | re.M)
+        assert m, f"blocco della scheda del backtest non trovato in {name}"
+        blocks.append(m.group(0))
+    assert blocks[0] == blocks[1]
+
+
 @needs_node
 def test_numbers_are_written_the_italian_way_and_missing_ones_as_a_dash():
     assert run_js("""[num(1.06, 2), num(10106.37, 2), num(-14.48, 2), num(9), num(0.112, 3), num(25, 2), num(38.5),
-      num(-0.001, 2), signed(5.4905, 2), signed(-4.076, 2), signed(0, 2)]""") == \
-        ["1,06", "10.106,37", "-14,48", "9", "0,112", "25,00", "38,5", "0,00", "+5,49", "-4,08", "0,00"]
+      num(-0.001, 2), signed(5.4905, 2), signed(-4.076, 2), signed(0, 2), num(9589.57, 2), num(13000), signed(1234.5, 2),
+      signed(0.004, 2), signed(-0.004, 2)]""") == \
+        ["1,06", "10.106,37", "-14,48", "9", "0,112", "25,00", "38,5", "0,00", "+5,49", "-4,08", "0,00",
+         "9.589,57", "13.000", "+1.234,50", "0,00", "0,00"]
     assert run_js("""[num(null), num(undefined, 2), num(NaN, 2), num(Infinity), num("12", 2), num("<b>", 2), num({}, 2),
       signed(null, 2), signed("x", 2)]""") == ["—"] * 9
+    # Il valore come viene mostrato: colore, segno e parole si decidono su questo, non sul numero grezzo.
+    assert run_js("[shown(-0.004, 2), shown(1.4999, 2), shown(0.996, 2), shown(null, 2), shown('1', 2), shown(NaN, 2)]") == \
+        [0, 1.5, 1, None, None, None]
+    assert run_js("Object.is(shown(-0.004, 2), 0)") is True, "mai −0"
 
 
 @needs_node
@@ -915,6 +995,27 @@ def test_bar_kinds_tell_the_exit_bar_from_cash():
         "Posizione: LONG", "Posizione: liquidità",
         "Posizione: uscita all'apertura (investito fino all'open)", "Posizione: uscita (commissione di vendita)"]
     assert "liquidità" not in run_js('positionText("exit", "boh")')
+
+
+def test_backtest_main_tiles_show_each_metric_under_its_own_label(page):
+    u, as_of, no_open = page("""
+      const p = await loaded();
+      const out = [await p.backtested(BT())];
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({}, { data_source: "snapshot", data_as_of: "2026-11-27T00:00:00" })));
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({ round_trips: 1, open_trades: 0 })));
+      return out;
+    """)
+    assert tiles(u) == {
+        "Rendimento %": ["1,06", ""], "Buy&amp;Hold %": ["13,96", ""], "CAGR %": ["0,59", ""], "Sharpe": ["0,112", ""],
+        "Max DD %": ["-14,48", ""],
+        # «Trade» conta i trade completi (round trip), come la tabella: gli ordini eseguiti sono altrove.
+        "Trade": ["5", "4 chiusi, 1 aperto"],
+        "Win rate %": ["25,00", "IC 95%: da 0,00 a 75,00"], "Dati": ["mock", ""]}
+    assert "<b>9</b>" in stat(u, "num_trades") and "Ordini eseguiti" in stat(u, "num_trades")
+    assert tiles(as_of)["Dati"] == ["snapshot al 2026-11-27", ""]
+    assert tiles(no_open)["Trade"] == ["1", "1 chiuso"]
 
 
 def test_backtest_shows_the_evaluated_period_and_the_execution_rule(page):
@@ -935,29 +1036,169 @@ def test_backtest_shows_the_evaluated_period_and_the_execution_rule(page):
     assert "close della barra del segnale" in close["bt-execution"]["text"]
     assert "boh" in odd["bt-execution"]["text"] and "apertura" not in odd["bt-execution"]["text"]
     assert no_warmup["bt-period-note"]["text"] == "Valutato dal 2025-03-03 al 2026-11-27: 455 barre."
-    # Le otto metriche principali restano, con le etichette usate dagli smoke.
     assert u["metrics"]["html"].count('class="metric"') == 8
-    for label in ("Rendimento %", "Buy&amp;Hold %", "CAGR %", "Sharpe", "Max DD %", "Trade", "Win rate %", "Dati"):
-        assert f"<small>{label}</small>" in u["metrics"]["html"], label
-    assert "<b>1,06</b>" in u["metrics"]["html"] and "<b>0,112</b>" in u["metrics"]["html"] and "<b>9</b>" in u["metrics"]["html"]
+
+
+def test_backtest_says_which_parameters_the_numbers_belong_to(page):
+    u, other = page("""
+      const p = await loaded();
+      p.el("bt-period").value = "2y";
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "QQQ" }));   // la richiesta dell'apertura, ormai superata
+      const first = await p.backtested(BT(), 200);
+      // I campi cambiano dopo: la riga resta quella della risposta mostrata.
+      p.el("bt-period").value = "10y"; p.el("bt-symbol").value = "QQQ";
+      const later = p.bt();
+      return [first, later];
+    """)
+    assert not u["bt-params"]["hidden"]
+    assert u["bt-params"]["text"] == "Risultati per SPY · SMA 20/50 · periodo 2y."
+    assert other["bt-params"]["text"] == u["bt-params"]["text"]
+
+
+def test_backtest_old_answer_never_replaces_a_newer_one(page):
+    waiting, new, late, mixed, costs = page("""
+      const out = [];
+      const view = (p) => ({ ...p.bt(), chart: p.chart() });
+      // 1) La prima richiesta (A) è lenta; la seconda (B) risponde prima.
+      let p = await loaded();
+      p.run("backtest()"); await p.settle();                       // B: ora le richieste aperte sono due
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "VECCHIO" }));       // A arriva mentre B è in corso
+      out.push(view(p));
+      await p.respond("/api/backtest", 200, BT({ total_return_pct: 7.5 }, { symbol: "NUOVO" }));
+      await p.respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
+      out.push(view(p));
+
+      // 2) B risponde per prima, A dopo: A non deve toccare nulla, nemmeno chiedere i costi.
+      p = await loaded();
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT({ total_return_pct: 7.5 }, { symbol: "NUOVO" }), { nth: 1 });
+      await p.respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "VECCHIO" }));
+      out.push({ ...view(p), openCosts: p.open("/api/backtest/costs").length });
+
+      // 3) B fallisce con 422, poi arriva A: resta l'errore, non uno stato misto.
+      p = await loaded();
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 422, { detail: "parametri sbagliati" }, { nth: 1 });
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "VECCHIO" }));
+      out.push(view(p));
+
+      // 4) I costi di A arrivano dopo che B ha finito: restano quelli di B.
+      p = await loaded();
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "VECCHIO" }));        // A: backtest sì, costi ancora no
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT({}, { symbol: "NUOVO" }), { nth: 1 });
+      const row = (v) => ({ rows: [{ fee_multiplier: 1, slippage_bps: 0, total_return_pct: v, sharpe_ratio: 1 }], break_even_brackets: [] });
+      await p.respond("/api/backtest/costs", 200, row(22.22), { nth: 1 });
+      await p.respond("/api/backtest/costs", 200, row(11.11));
+      out.push(view(p));
+      return out;
+    """)
+    assert "Calcolo in corso" in waiting["metrics"]["text"] and waiting["bt-params"]["hidden"], \
+        "la risposta della richiesta superata non si mostra"
+    assert waiting["bt-run"]["busy"] and waiting["chart"]["live"] == 0
+    for view in (new, late):
+        assert "NUOVO" in view["bt-params"]["text"] and "VECCHIO" not in view["bt-params"]["text"]
+        assert tiles(view)["Rendimento %"][0] == "7,50"
+        assert not view["bt-run"]["busy"] and view["chart"]["live"] == 1
+    assert late["openCosts"] == 0, "la risposta superata non deve far partire la richiesta dei costi"
+    assert mixed["metrics"]["text"] == 'Errore: "parametri sbagliati"'
+    assert mixed["bt-params"]["hidden"] and mixed["trades"]["text"] == "—" and mixed["chart"]["live"] == 0
+    assert not mixed["bt-run"]["busy"]
+    assert "22,22" in costs["costs"]["text"] and "11,11" not in costs["costs"]["text"]
+
+
+def test_backtest_button_is_busy_while_it_computes_and_ignores_clicks(page):
+    busy, clicked, done, again = page("""
+      const p = await loaded();
+      const sent = () => p.open("/api/backtest").length;
+      const busy = { ...p.bt(), sent: sent() };
+      p.el("bt-run").click(); await p.settle();
+      const clicked = { ...p.bt(), sent: sent() };
+      const done = await p.backtested(BT());
+      p.el("bt-run").click(); await p.settle();
+      return [busy, clicked, done, { ...p.bt(), sent: sent() }];
+    """)
+    assert busy["bt-run"]["busy"] and busy["bt-run"]["text"] == "Calcolo…" and busy["sent"] == 1
+    assert clicked["sent"] == 1, "un clic durante il calcolo non avvia un secondo backtest"
+    assert not done["bt-run"]["busy"] and done["bt-run"]["text"] == "Esegui backtest"
+    assert again["sent"] == 1 and again["bt-run"]["busy"], "finito il calcolo il pulsante torna a funzionare"
+
+
+def test_backtest_error_leaves_nothing_of_the_previous_result(page):
+    before, failed, down = page("""
+      const p = await loaded();
+      const many = BT({}, { round_trips: Array.from({ length: 14 }, () => TRIP()) });
+      await p.respond("/api/backtest", 200, many);
+      await p.respond("/api/backtest/costs", 200, { rows: [{ fee_multiplier: 1, slippage_bps: 0, total_return_pct: 1.06, sharpe_ratio: 0.11 }], break_even_brackets: [] });
+      p.el("trades-more").click();
+      const before = { ...p.bt(), chart: p.chart() };
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 422, { detail: "no" });
+      const failed = { ...p.bt(), chart: p.chart(), all: p.run("showAllTrades") };
+      p.run("backtest()"); await p.settle();
+      await p.fail("/api/backtest");
+      return [before, failed, { ...p.bt(), chart: p.chart() }];
+    """)
+    assert before["chart"]["live"] == 1 and "1,06" in before["costs"]["text"]
+    assert before["trades-more"]["expanded"] == "true"
+    for view in (failed, down):
+        assert view["chart"]["live"] == 0, "il grafico del backtest di prima va tolto"
+        assert view["costs"]["text"] == "—" and view["trades"]["text"] == "—" and view["more-stats-body"]["text"] == "—"
+        for part in ("bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"):
+            assert view[part]["hidden"], part
+        assert not view["bt-run"]["busy"]
+    assert failed["all"] is False, "«Mostra tutti» riparte chiuso al backtest dopo"
+    assert "non raggiungibil" in down["metrics"]["text"]
+
+
+def test_backtest_answer_with_an_unexpected_shape_is_an_error_not_an_endless_wait(page):
+    views = page("""
+      const p = await loaded();
+      const out = [];
+      const broken = [{ detail: "boh" }, (() => { const b = BT(); delete b.equity_curve; return b; })(), { ...BT(), metrics: null },
+                      { ...BT(), equity_curve: [{ date: "2025-03-03" }, null] }, []];
+      for (const body of broken) {
+        if (out.length) { p.run("backtest()"); await p.settle(); }
+        await p.respond("/api/backtest", 200, body);
+        out.push({ ...p.bt(), chart: p.chart(), openCosts: p.open("/api/backtest/costs").length });
+      }
+      // I costi con una forma inattesa non rompono il resto.
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT());
+      await p.respond("/api/backtest/costs", 200, { righe: [] });
+      out.push({ ...p.bt(), chart: p.chart() });
+      return out;
+    """)
+    for view in views[:-1]:
+        assert view["metrics"]["text"] == "Errore: risposta non valida.", view["metrics"]["text"]
+        assert not view["bt-run"]["busy"] and view["chart"]["live"] == 0 and view["openCosts"] == 0
+        assert view["bt-params"]["hidden"] and view["trades"]["text"] == "—"
+    last = views[-1]
+    assert last["costs"]["text"] == "Errore: risposta non valida." and tiles(last)["Rendimento %"][0] == "1,06"
+    assert last["chart"]["live"] == 1
 
 
 def test_backtest_pending_order(page):
-    buy, sell, close, gone = page("""
+    buy, sell, close, gone, odd = page("""
       const p = await loaded();
       const out = [];
       for (const metrics of [{ pending_order: "BUY" }, { pending_order: "SELL" },
-                             { pending_order: "BUY", params: { execution: "close" } }, { pending_order: null }]) {
+                             { pending_order: "BUY", params: { execution: "close" } }, { pending_order: null },
+                             { pending_order: { side: "BUY" } }, { pending_order: 1 }, { pending_order: "" }, { pending_order: true }]) {
         if (out.length) { p.run("backtest()"); await p.settle(); }
         out.push(await p.backtested(BT(metrics)));
       }
-      return out;
+      return [...out.slice(0, 4), out.slice(4)];
     """)
     assert not buy["bt-pending"]["hidden"]
     assert buy["bt-pending"]["text"] == "Ordine in attesa: BUY all'apertura della prossima barra."
     assert sell["bt-pending"]["text"] == "Ordine in attesa: SELL all'apertura della prossima barra."
     assert close["bt-pending"]["text"].startswith("Ordine in attesa: BUY") and "apertura" not in close["bt-pending"]["text"]
     assert gone["bt-pending"]["hidden"], "il backtest dopo non ha ordini in attesa: la riga sparisce"
+    for view in odd:   # un valore che non è un testo non è un ordine: niente «[object Object]»
+        assert view["bt-pending"]["hidden"] and view["bt-pending"]["text"] == "", view["bt-pending"]
 
 
 def test_backtest_expectancy_and_profit_factor_have_a_sign_or_a_word_besides_the_colour(page):
@@ -970,20 +1211,59 @@ def test_backtest_expectancy_and_profit_factor_have_a_sign_or_a_word_besides_the
     e = stat(bad, "expectancy_pct")
     assert 'class="stat neg"' in e, e
     assert "-0,96" in e and "negativa" in e, "il rosso non basta: servono segno e parola"
+    assert "netto medio per trade" in text_of(e), "expectancy e trade medio netto sono lo stesso numero: una casella sola"
     assert "IC 95%: da -4,14 a +3,10" in text_of(e)
+    assert 'data-field="avg_trade_pct"' not in bad["more-stats-body"]["html"]
     pf = stat(bad, "profit_factor")
     assert 'class="stat"' in pf and "0,59" in pf and "sotto 1" in pf, pf
     e = stat(good, "expectancy_pct")
-    assert "neg" not in e and "+1,25" in e and "positiva" in e, e
+    assert 'class="stat"' in e and "+1,25" in e and "positiva" in e, e
     pf = stat(good, "profit_factor")
     assert 'class="stat pos"' in pf and "1,80" in pf and "≥ 1,5" in pf, pf
     # Le altre voci chieste dal Piano, con il nome del campo dell'API.
-    expected = {"avg_trade_pct": "-0,96", "accuracy_magnitude_pct": "37,00", "accuracy_frequency_pct": "25,00",
+    expected = {"num_trades": "9", "accuracy_magnitude_pct": "37,00", "accuracy_frequency_pct": "25,00",
                 "fragility_ratio": "0,00", "best_trade_pct": "+5,49", "worst_trade_pct": "-4,20",
                 "max_consecutive_wins": "1", "max_consecutive_losses": "2", "exposure_pct": "49,01",
                 "calmar_ratio": "0,041", "max_drawdown_duration_bars": "185"}
     for field, value in expected.items():
         assert f"<b>{value}</b>" in stat(bad, field), (field, stat(bad, field))
+    assert bad["more-stats-body"]["html"].count('class="stat') == len(expected) + 2
+
+
+def test_backtest_colour_sign_and_word_follow_the_number_as_it_is_shown(page):
+    cases = {
+        "limit": {"profit_factor": 1.5, "expectancy_pct": 0},
+        "nearly": {"profit_factor": 1.4999, "expectancy_pct": -0.004},     # mostrati «1,50» e «0,00»
+        "under": {"profit_factor": 1.4949, "expectancy_pct": 0.004},
+        "one": {"profit_factor": 0.996, "expectancy_pct": -0.005001},      # «1,00»: non è «sotto 1»
+        "no_loss": {"profit_factor": None, "expectancy_pct": 2.0, "round_trips": 3},
+        "no_trade": {"profit_factor": None, "expectancy_pct": None, "round_trips": 0},
+    }
+    u = page("""
+      const cases = %s, out = {};
+      const p = await loaded();
+      for (const [name, metrics] of Object.entries(cases)) {
+        if (Object.keys(out).length) { p.run("backtest()"); await p.settle(); }
+        out[name] = await p.backtested(BT(metrics));
+      }
+      return out;
+    """ % json.dumps(cases))
+    word = lambda view, field: re.findall(r"<small>(.*?)</small>", stat(view, field))[1:]   # dopo l'etichetta
+    pf, e = stat(u["limit"], "profit_factor"), stat(u["limit"], "expectancy_pct")
+    assert 'class="stat pos"' in pf and "<b>1,50</b>" in pf and "≥ 1,5" in pf, "1,5 esatto è già «≥ 1,5»"
+    assert 'class="stat"' in e and "<b>0,00</b>" in e and "negativa" not in e and "positiva" not in e, e
+    pf, e = stat(u["nearly"], "profit_factor"), stat(u["nearly"], "expectancy_pct")
+    assert 'class="stat pos"' in pf and "<b>1,50</b>" in pf and "≥ 1,5" in pf, "mostrato 1,50: trattato come 1,50"
+    assert 'class="stat"' in e and "<b>0,00</b>" in e and "negativa" not in e, "mostrata 0,00: né rossa né «negativa»"
+    pf, e = stat(u["under"], "profit_factor"), stat(u["under"], "expectancy_pct")
+    assert 'class="stat"' in pf and "<b>1,49</b>" in pf and word(u["under"], "profit_factor") == [], pf
+    assert "<b>0,00</b>" in e and "positiva" not in e, e
+    pf, e = stat(u["one"], "profit_factor"), stat(u["one"], "expectancy_pct")
+    assert "<b>1,00</b>" in pf and "sotto 1" not in pf, pf
+    assert 'class="stat neg"' in e and "<b>-0,01</b>" in e and "negativa" in e, e
+    pf = stat(u["no_loss"], "profit_factor")
+    assert "<b>—</b>" in pf and word(u["no_loss"], "profit_factor") == ["nessuna perdita"], pf
+    assert word(u["no_trade"], "profit_factor") == [], "senza trade chiusi non c'è nulla da dire"
 
 
 def test_backtest_small_sample_badge_and_confidence_intervals(page):
@@ -1000,30 +1280,43 @@ def test_backtest_small_sample_badge_and_confidence_intervals(page):
     assert not s["hidden"] and '<span class="badge warn">campione piccolo</span>' in s["html"]
     assert "meno di 30 trade chiusi (4)" in s["text"] and "poco affidabili" in s["text"]
     assert big["bt-sample"]["hidden"], "con 40 trade chiusi il badge non c'è"
-    win = re.search(r'<div class="metric"><small>Win rate %</small>.*?</div>', small["metrics"]["html"]).group(0)
-    assert "<b>25,00</b>" in win and "IC 95%: da 0,00 a 75,00" in text_of(win), win
+    assert tiles(small)["Win rate %"] == ["25,00", "IC 95%: da 0,00 a 75,00"]
     assert "IC 95%" in stat(small, "expectancy_pct")
     assert "IC 95%" not in no_ci["metrics"]["text"] + no_ci["more-stats-body"]["text"], "senza intervallo non si scrive nulla"
     assert not no_ci["bt-sample"]["hidden"] and "(1)" in no_ci["bt-sample"]["text"]
 
 
 def test_backtest_trade_table_marks_the_open_trade(page):
-    u = page("const p = await loaded(); return p.backtested(BT());")
+    u = page("""
+      const p = await loaded();
+      const body = BT();
+      body.round_trips.splice(1, 0, TRIP({ entry_time: "2025-07-03", exit_time: "2025-09-15", net_pct: 0.3, pnl: -12.5, fees: 1234.5 }),
+        TRIP({ entry_time: "2025-10-01", exit_time: "2025-10-02", net_pct: 0.004, pnl: -0.004 }));
+      return p.backtested(body);
+    """)
     table = u["trades"]["html"]
     assert not u["trades"]["hidden"]
     head = re.search(r"<thead>.*?</thead>", table, re.S).group(0)
     assert [text_of(h).strip() for h in re.findall(r"<th[^>]*>.*?</th>", head)] == \
-        ["Ingresso", "Uscita", "Barre", "Netto %", "P&amp;L", "Stato"]
-    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", table, re.S).group(0), re.S)
-    assert len(rows) == 3
+        ["Ingresso", "Uscita", "Barre", "Netto %", "P&amp;L", "Commissioni", "Stato"]
+    rows = trade_rows(u)
+    assert len(rows) == 5
     # Prima il più recente: il trade aperto, riconoscibile dalla parola e non solo dal colore.
-    assert 'class="open"' in rows[0] and "aperto" in text_of(rows[0]) and "2026-08-25" in rows[0]
-    assert "+5,38" in rows[0] and "+516,02" in rows[0] and ">68<" in rows[0]
-    assert "open" not in rows[2] and "chiuso" in text_of(rows[2])
-    assert "-4,08" in rows[2] and "-407,60" in rows[2] and "2025-05-21" in rows[2] and "2025-06-16" in rows[2]
-    assert 'class="neg"' in rows[2] and 'class="pos"' in rows[0]
-    assert u["trades-summary"]["text"] == "3 trade: 2 chiusi, 1 aperto (valorizzato all'ultimo close)."
-    assert u["trades-more"]["hidden"], "con 3 trade «Mostra tutti» non serve"
+    # La sua «uscita» non è una vendita: è valorizzato all'ultimo close.
+    assert 'class="open"' in rows[0]
+    assert cells(rows[0]) == ["2026-08-25", "— (ultimo close)", "68", "+5,38", "+516,02", "9,80", "aperto"]
+    assert "open" not in rows[4]
+    assert cells(rows[4]) == ["2025-05-21", "2025-06-16", "18", "-4,08", "-407,60", "9,80", "chiuso"]
+    tones = lambda row: re.findall(r"<td( class=\"(?:pos|neg)\")?>", row)
+    assert tones(rows[0]) == ["", "", "", ' class="pos"', ' class="pos"', "", ""]
+    assert tones(rows[4]) == ["", "", "", ' class="neg"', ' class="neg"', "", ""]
+    # Netto % e P&L di segno diverso: ogni cella ha il colore del suo numero.
+    assert cells(rows[3])[3:6] == ["+0,30", "-12,50", "1.234,50"]
+    assert tones(rows[3])[3:5] == [' class="pos"', ' class="neg"']
+    # Mostrati «0,00»: né segno né colore, anche se il numero grezzo non è zero.
+    assert cells(rows[2])[3:5] == ["0,00", "0,00"] and tones(rows[2])[3:5] == ["", ""]
+    assert u["trades-summary"]["text"] == "5 trade: 4 chiusi, 1 aperto (valorizzato all'ultimo close)."
+    assert u["trades-more"]["hidden"], "con 5 trade «Mostra tutti» non serve"
 
 
 def test_backtest_trade_table_is_cut_to_ten_rows_with_show_all(page):
@@ -1043,43 +1336,50 @@ def test_backtest_trade_table_is_cut_to_ten_rows_with_show_all(page):
     body = lambda v: re.search(r"<tbody>.*?</tbody>", v["trades"]["html"], re.S).group(0)
     assert body(cut).count("<tr") == 10 and "2025-01-14" in body(cut) and "2025-01-04" not in body(cut)
     assert not cut["trades-more"]["hidden"] and cut["trades-more"]["text"] == "Mostra tutti (14)"
+    assert cut["trades-more"]["expanded"] == "false"
     assert body(full).count("<tr") == 14 and "2025-01-01" in body(full)
-    assert full["trades-more"]["text"] == "Mostra solo gli ultimi 10"
+    assert full["trades-more"]["text"] == "Mostra solo gli ultimi 10" and full["trades-more"]["expanded"] == "true"
     assert body(back).count("<tr") == 10 and back["trades-more"]["text"] == "Mostra tutti (14)"
-    assert body(again).count("<tr") == 14, "la scelta «Mostra tutti» resta al backtest dopo"
+    assert body(again).count("<tr") == 10 and again["trades-more"]["expanded"] == "false", \
+        "un backtest nuovo riparte dalle ultime 10 righe"
 
 
 def test_backtest_missing_values_are_dashes(page):
-    u, empty = page("""
+    u, empty, none = page("""
       const p = await loaded();
       const nothing = Object.fromEntries(["cagr_pct", "sharpe_ratio", "max_drawdown_pct", "win_rate_pct", "avg_trade_pct",
         "profit_factor", "expectancy_pct", "accuracy_magnitude_pct", "accuracy_frequency_pct", "best_trade_pct",
         "worst_trade_pct", "fragility_ratio", "calmar_ratio", "exposure_pct", "max_drawdown_duration_bars",
         "max_consecutive_wins", "max_consecutive_losses", "expectancy_ci95_pct", "win_rate_ci95_pct", "start",
-        "data_start", "warmup_bars", "buy_and_hold_return_pct"].map(k => [k, null]));
+        "data_start", "warmup_bars", "buy_and_hold_return_pct", "num_trades", "open_trades"].map(k => [k, null]));
       const u = await p.backtested(BT({ ...nothing, round_trips: 0 }, { round_trips: [
-        TRIP({ exit_time: null, exit_price: null, bars: null, net_pct: null, pnl: null, status: "open" }), TRIP({ net_pct: undefined, pnl: NaN })] }));
+        TRIP({ exit_time: null, exit_price: null, bars: null, net_pct: null, pnl: null, fees: null, status: "open" }), TRIP({ net_pct: undefined, pnl: NaN })] }));
       p.run("backtest()"); await p.settle();
       const body = BT({ round_trips: 0, win_rate_pct: null });
-      delete body.round_trips; delete body.metrics.params; delete body.metrics.expectancy_ci95_pct;
-      return [u, await p.backtested(body)];
+      delete body.round_trips; delete body.metrics.params; delete body.metrics.expectancy_ci95_pct; delete body.symbol;
+      const empty = await p.backtested(body);
+      p.run("backtest()"); await p.settle();
+      return [u, empty, await p.backtested(BT({ round_trips: 0, open_trades: 0 }, { round_trips: [] }))];
     """)
-    for view in (u, empty):
+    for view in (u, empty, none):
         for part in BT_PARTS:
-            for word in ("null", "NaN", "undefined", "Infinity"):
+            for word in ("null", "NaN", "undefined", "Infinity", "[object"):
                 assert word not in view[part]["text"], (part, view[part]["text"])
-    assert "<b>—</b>" in re.search(r'<div class="metric"><small>Win rate %</small>.*?</div>', u["metrics"]["html"]).group(0)
-    for field in ("expectancy_pct", "profit_factor", "fragility_ratio", "calmar_ratio", "max_consecutive_wins"):
+    assert tiles(u)["Win rate %"] == ["—", ""] and tiles(u)["Trade"][0] == "0"
+    for field in ("expectancy_pct", "profit_factor", "fragility_ratio", "calmar_ratio", "max_consecutive_wins", "num_trades"):
         s = stat(u, field)
         assert "<b>—</b>" in s and "neg" not in s and "pos" not in s and "negativa" not in s, s
     assert u["bt-period-note"]["text"] == "Valutato dal — al 2026-11-27: 455 barre."
-    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", u["trades"]["html"], re.S).group(0), re.S)
-    assert [text_of(c).strip() for c in re.findall(r"<td[^>]*>.*?</td>", rows[1])] == ["2025-05-21", "—", "—", "—", "—", "aperto"]
+    rows = trade_rows(u)
+    assert cells(rows[1]) == ["2025-05-21", "—", "—", "—", "—", "—", "aperto"]
     assert "neg" not in rows[0] and "pos" not in rows[0]
-    # Risposta senza tabella dei trade (un'API più vecchia): la scheda lo dice, non si rompe.
-    assert empty["trades"]["text"] == "Nessun trade nel periodo." and empty["trades-more"]["hidden"]
+    # Risposta senza tabella dei trade (un'API più vecchia): la scheda lo dice, e non lo
+    # confonde con un periodo senza trade.
+    assert empty["trades"]["text"] == "Tabella dei trade non disponibile." and empty["trades-more"]["hidden"]
     assert empty["trades-summary"]["text"] == ""
     assert empty["bt-execution"]["hidden"] and empty["metrics"]["html"].count('class="metric"') == 8
+    assert empty["bt-params"]["text"] == "Risultati per — · SMA — · periodo —." or empty["bt-params"]["hidden"]
+    assert none["trades"]["text"] == "Nessun trade nel periodo." and tiles(none)["Trade"] == ["0", ""]
 
 
 def test_backtest_fields_are_never_inserted_as_markup(page):
@@ -1087,12 +1387,18 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
     u = page("""
       const evil = '<img src=x onerror="alert(1)">';
       const p = await loaded();
-      const first = await p.backtested(BT({ start: evil, end: evil, data_start: evil, pending_order: evil, warmup_bars: evil,
-        bars: evil, round_trips: evil, expectancy_pct: evil, profit_factor: evil, win_rate_pct: evil, total_return_pct: evil,
+      p.el("bt-period").value = evil;
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 200, BT(), { nth: 0 });           // la richiesta dell'apertura, ormai superata
+      await p.respond("/api/backtest", 200, BT({ start: evil, end: evil, data_start: evil, pending_order: evil, warmup_bars: evil,
+        bars: evil, round_trips: evil, open_trades: evil, expectancy_pct: evil, profit_factor: evil, win_rate_pct: evil, total_return_pct: evil,
         num_trades: evil, max_consecutive_wins: evil, expectancy_ci95_pct: [evil, evil], win_rate_ci95_pct: evil,
-        sample_warning: evil, params: { execution: evil } },
+        sample_warning: evil, params: { execution: evil, short_window: evil, long_window: evil } },
         { symbol: evil, data_source: evil, data_as_of: evil,
-          round_trips: [TRIP({ entry_time: evil, exit_time: evil, status: evil, bars: evil, net_pct: evil, pnl: evil })] }));
+          round_trips: [TRIP({ entry_time: evil, exit_time: evil, status: evil, bars: evil, net_pct: evil, pnl: evil, fees: evil })] }));
+      await p.respond("/api/backtest/costs", 200, { rows: [{ fee_multiplier: evil, slippage_bps: evil, total_return_pct: evil, sharpe_ratio: evil }],
+        break_even_brackets: [{ fee_multiplier_interval: [evil, evil], slippage_bps: evil }] });
+      const first = { ...p.bt(), aria: p.chart().aria };
       p.run("backtest()"); await p.settle();
       const failed = await p.backtested({ detail: evil }, 422);
       return [first, failed, p.look().markup];
@@ -1103,10 +1409,54 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
     assert "<img" not in u[2]
     assert "&lt;img" in u[0]["trades"]["html"] and "&lt;img" in u[0]["metrics"]["html"]
     # Le note sono scritte come testo (textContent): il campo si legge com'è, senza diventare markup.
-    for part in ("bt-pending", "bt-period-note", "bt-execution"):
+    for part in ("bt-pending", "bt-period-note", "bt-execution", "bt-params"):
         assert u[0][part]["html"] == "" and evil_text in u[0][part]["text"], part
     assert "Errore" in u[1]["metrics"]["text"]
-    # Dopo un errore non restano in pagina i pezzi del backtest precedente.
-    for part in ("bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"):
-        assert u[1][part]["hidden"], part
-    assert u[1]["trades"]["text"] == "—" and u[1]["more-stats-body"]["text"] == "—"
+
+
+def test_backtest_chart_marks_trades_on_the_execution_bar_and_keeps_the_exit_bar_blue(page):
+    c, close = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const first = p.chart();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT({ params: { execution: "close" } }));
+      return [first, p.chart()];
+    """)
+    # Curva: in_market 0 1 0 0; BUY eseguito sulla seconda barra, SELL sulla terza.
+    assert c["labels"] == ["2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06"]
+    assert c["equity"] == [10000.0, 9882.91, 9892.4, 9892.4]
+    assert c["benchmark"] == [10000.0, 9999.46, 9990.0, 9995.0], "il Buy & Hold disegnato è quello dell'API"
+    assert c["radius"] == [0, 5, 5, 0], "un marker per esecuzione, sulla barra della sua data"
+    assert c["style"] == ["circle", "triangle", "triangle", "circle"]
+    assert c["rotation"] == [0, 0, 180, 0], "il SELL è il triangolo capovolto"
+    assert c["fill"] == ["transparent", "#22c55e", "#ef4444", "transparent"]
+    # Il tratto che arriva alla barra d'uscita resta blu e pieno; grigio tratteggiato solo dopo.
+    assert c["line"] == [None, "blu", "blu", "#6b7280"]
+    assert c["dash"] == [None, False, False, True]
+    assert c["tips"] == [["Posizione: liquidità"], ["Posizione: LONG", "Trade: BUY"],
+                         ["Posizione: uscita all'apertura (investito fino all'open)", "Trade: SELL"], ["Posizione: liquidità"]]
+    assert close["tips"][2] == ["Posizione: uscita (commissione di vendita)", "Trade: SELL"]
+    # Tooltip e assi con gli stessi numeri del resto della scheda.
+    assert c["label"] == "Strategia SPY: 9.589,57" and c["tick"] == "13.000"
+    assert "SPY" in c["aria"] and "2025-03-03" in c["aria"] and "2025-03-06" in c["aria"]
+    assert close["made"] == 2 and close["live"] == 1, "il grafico di prima viene distrutto"
+
+
+def test_backtest_cost_table_shows_each_cell_in_its_place(page):
+    u = page("""
+      const p = await loaded();
+      await p.respond("/api/backtest", 200, BT());
+      const cell = (m, s, r, sh) => ({ fee_multiplier: m, slippage_bps: s, total_return_pct: r, sharpe_ratio: sh });
+      await p.respond("/api/backtest/costs", 200, { rows: [cell(1, 0, 1234.5, 1.18), cell(2, 0, 0.61, 0.07), cell(1, 5, -0.29, -0.03), cell(2, 5, null, null)],
+        break_even_brackets: [{ fee_multiplier_interval: [1, 2], slippage_bps: 5 }] });
+      return p.bt();
+    """)
+    table = u["costs"]["html"]
+    rows = re.findall(r"<tr>.*?</tr>", table, re.S)
+    assert [text_of(c).strip() for c in re.findall(r"<th[^>]*>.*?</th>", rows[0])] == ["Slippage \\ Commissioni", "×1", "×2"]
+    assert [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[1])] == ["0 bps", "1.234,50", "0,61"]
+    assert [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[2])] == ["5 bps", "-0,29", "—"]
+    assert re.findall(r'<td style="color:([^"]*)" title="([^"]*)"', rows[1]) == [("var(--green)", "Sharpe 1,18"), ("var(--green)", "Sharpe 0,07")]
+    assert re.findall(r'<td style="color:([^"]*)" title="([^"]*)"', rows[2]) == [("var(--red)", "Sharpe -0,03"), ("", "Sharpe —")]
+    assert "Il rendimento cambia segno tra ×1 e ×2 (slippage 5 bps)." in u["costs"]["text"]
