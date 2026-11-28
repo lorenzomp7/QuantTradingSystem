@@ -171,6 +171,18 @@ open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_
 lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
 alla commissione.
 
+`position_size_pct` (predefinito 100; in `StrategyParams`, `RsiMacdParams`, `/api/backtest` e sito
+senza server) è la quota della cassa investita a ogni BUY, come `POSITION_SIZE_PCT` del bot
+(`core.engine._buy_quantity`). Il resto resta in liquidità e la posizione **non si ribilancia**
+fino alla vendita: con w = quota / 100 e G(t) = crescita dall'ingresso del trade, il capitale
+vale `(1 − w) + w · G(t)` volte quello di prima dell'ingresso (`quant_model.scale_exposure`),
+non «w × rendimento di ogni barra». Nella tabella dei trade `quantity`, `pnl` e `fees` sono
+sulla quota investita; `net_pct`, MAE/MFE, win rate, expectancy ed `exposure_pct` non cambiano. Il
+Buy & Hold resta al 100% del capitale. La commissione d'ingresso del backtest è w·E·c, quella
+del bot w·E·c/(1 + c): differenza dell'ordine di c². La quantità fissa del bot (`TRADE_QUANTITY`)
+non è modellata. Con una quota diversa da 100 `sma_grid_vectorized` passa il lavoro a
+`grid_search` (stessi risultati, più lento).
+
 Il `PaperBroker` del bot usa la stessa regola per il **prezzo eseguito**: `SLIPPAGE_BPS`
 (predefinito 0) lo sposta a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la
 commissione si paga su quel prezzo. A parità di prezzo di mercato il prezzo è quello del
@@ -236,6 +248,7 @@ backtest funziona comunque.
 | `initial_capital` | da 1 a 1e12 | `INITIAL_CAPITAL` |
 | `fee_bps` / `slippage_bps` | 0–500 | `FEE_BPS` / `SLIPPAGE_BPS` |
 | `execution` | `next_open`, `close` | `next_open` |
+| `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
   BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
@@ -254,7 +267,7 @@ backtest funziona comunque.
   gli altri intervalli il calcolo usa la serie mock e lo dichiara in `data_source`.
 - `/api/status` riporta in `params` la configurazione del bot con gli stessi nomi
   (`short_window`, `long_window`, `fee_bps`, `slippage_bps`, `initial_capital`, `interval`,
-  `period`, più `position_size_pct`, che il backtest non usa ancora).
+  `period`, `position_size_pct`): passati tali e quali a `/api/backtest` sono una richiesta valida.
 
 ### Trade e metriche
 

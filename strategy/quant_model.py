@@ -72,6 +72,41 @@ def check_bps(name: str, value: float) -> float:
     return float(value)
 
 
+def check_position_size(value: float) -> float:
+    """
+    Valida `position_size_pct`: numero finito con 0 < valore <= 100.
+
+    È la quota della cassa investita a ogni BUY, come `POSITION_SIZE_PCT` del
+    bot. 0 vorrebbe dire non investire mai e oltre 100 servirebbe la leva, che
+    il backtest non modella.
+    """
+    try:
+        ok = bool(np.isfinite(value)) and 0 < value <= 100
+    except TypeError:
+        ok = False
+    if not ok:
+        raise ValueError(
+            f"position_size_pct deve essere un numero finito tra 0 (escluso) e 100 (compreso), ricevuto {value!r}."
+        )
+    return float(value)
+
+
+def resolve_position_size(requested: float | None, bot_default: float) -> float:
+    """
+    Quota della cassa per un backtest chiesto da API o dal sito senza server.
+
+    Se la richiesta la indica vale quella (validata). Altrimenti vale quella
+    del bot, limitata a [0, 100] come fa `core.engine._buy_quantity`; se il bot
+    non investe (0) non c'è un backtest predefinito e va indicata: `ValueError`.
+    """
+    if requested is not None:
+        return check_position_size(requested)
+    pct = min(max(float(bot_default), 0.0), 100.0)
+    if pct == 0:
+        raise ValueError("il bot non investe: indica position_size_pct")
+    return check_position_size(pct)
+
+
 def start_position(index: pd.Index, start) -> int:
     """
     Posizione della prima barra con indice >= `start` (0 se `start` è None).
@@ -100,6 +135,7 @@ class StrategyParams:
     risk_free_rate: float = 0.0     # tasso risk-free annuo per lo Sharpe ratio
     execution: str = "next_open"    # "next_open" (open della barra dopo il segnale) o "close"
     slippage_bps: float = 0.0       # slippage sul prezzo d'esecuzione, a sfavore (consigliato 5)
+    position_size_pct: float = 100.0  # quota della cassa investita a ogni BUY (come POSITION_SIZE_PCT del bot)
 
     def __post_init__(self) -> None:
         if self.short_window < 1 or self.long_window < 2:
@@ -111,6 +147,7 @@ class StrategyParams:
         check_bps("fee_bps", self.fee_bps)
         check_bps("slippage_bps", self.slippage_bps)
         check_execution(self.execution)
+        check_position_size(self.position_size_pct)
 
 
 @dataclass
@@ -277,6 +314,15 @@ class BaseStrategy(ABC):
         stesso slippage, e non vende. `slippage_bps` sposta ogni prezzo
         eseguito a sfavore: acquisti a R·(1 + s), vendite a R·(1 − s).
 
+        `position_size_pct` (w = quota / 100) è la parte della cassa investita
+        a ogni BUY, come `POSITION_SIZE_PCT` del bot (`core.engine._buy_quantity`):
+        il resto sta in liquidità e la posizione **non** si ribilancia fino
+        alla vendita (vedi `scale_exposure`). La commissione d'ingresso è
+        w·E·c sulla cassa E; il bot la paga sul controvalore w·E/(1 + c), cioè
+        w·E·c/(1 + c): la differenza è dell'ordine di c² (5 bps -> 0,000025%).
+        Il Buy & Hold resta al 100% del capitale. La quantità fissa del bot
+        (`TRADE_QUANTITY`) qui non è modellata.
+
         Con `confidence=True` le metriche hanno anche `expectancy_ci95_pct` e
         `win_rate_ci95_pct` (bootstrap, vedi `metrics.trade_confidence`);
         altrimenti li aggiunge solo `BacktestResult.to_dict()`.
@@ -312,6 +358,11 @@ class BaseStrategy(ABC):
 
         # Rendimenti, cambi di posizione e prezzo eseguito: commissione sulla barra d'esecuzione.
         strat_ret, turnover, price = position_returns(close, open_, held, p.fee_bps, execution, slippage)
+        # Quota della cassa investita a ogni BUY: al 100% (predefinito) non si tocca nulla.
+        exposure = check_position_size(getattr(p, "position_size_pct", 100.0)) / 100
+        if exposure != 1.0:
+            entries = (held.to_numpy() > 0) & (turnover.to_numpy() > 0)
+            strat_ret = pd.Series(scale_exposure(strat_ret.to_numpy(), entries, exposure), index=strat_ret.index)
         equity = p.initial_capital * (1 + strat_ret).cumprod()
         equity.name = "equity"
 
@@ -344,7 +395,7 @@ class BaseStrategy(ABC):
             trades, equity.index, p.fee_bps, initial_capital=p.initial_capital,
             high=sig["high"].iloc[t0:] if "high" in sig.columns else None,
             low=sig["low"].iloc[t0:] if "low" in sig.columns else None,
-            close=close, execution=execution,
+            close=close, execution=execution, exposure=exposure,
         )
         metrics["warmup_bars"] = warmup
         metrics["data_start"] = time_formatter(sig.index)(sig.index[0])
@@ -486,6 +537,52 @@ def position_returns(
                                              slippage_bps / 10_000)
     idx = close.index
     return (pd.Series(returns, index=idx), pd.Series(turnover, index=idx), pd.Series(price, index=idx))
+
+
+def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
+    """
+    Rendimenti per barra quando a ogni BUY si investe solo la quota `w` della cassa.
+
+    `returns` sono i rendimenti per barra al 100% (da `position_path`),
+    `entry_mask` è vero sulle barre in cui si esegue un BUY, `w` è in (0, 1].
+    Come nel bot (`core.engine._buy_quantity`) la quota si fissa all'ingresso
+    e **non si ribilancia**: non è «w × rendimento della barra». Con
+    G_t = prodotto di (1 + r) dalla barra d'ingresso del trade corrente fino a
+    t, il valore dentro il trade k è
+
+        V_t = (1 − w) + w · G_t
+        E_t = E_0 · Π_{j<k} V_fine,j · V_t
+
+    e il rendimento della barra è E_t / E_{t−1} − 1. Dopo la vendita r = 0,
+    quindi G e V restano fermi fino al BUY successivo. Le barre prima del primo
+    ingresso restano com'erano (senza posizione sono 0). Commissioni e
+    slippage, già dentro `returns`, pesano così solo sulla quota investita:
+    all'ingresso w·E·c.
+
+    Tutto in numpy, senza cicli, su una serie (una dimensione).
+    """
+    if not (np.isfinite(w) and 0 < w <= 1):
+        raise ValueError(f"w deve essere un numero finito tra 0 (escluso) e 1 (compreso), ricevuto {w!r}.")
+    r = np.asarray(returns, dtype=float)
+    entry = np.asarray(entry_mask, dtype=bool)
+    if r.ndim != 1 or entry.shape != r.shape:
+        raise ValueError("returns ed entry_mask devono essere serie a una dimensione della stessa lunghezza.")
+    starts = np.flatnonzero(entry)
+    if not len(starts):
+        return r.copy()
+    growth = np.cumprod(1 + r)
+    # Livello raggiunto alla barra prima di ogni ingresso (1 se l'ingresso è sulla prima barra).
+    base = np.where(starts > 0, growth[np.maximum(starts - 1, 0)], 1.0)
+    trade = np.cumsum(entry) - 1                      # indice del trade corrente, −1 prima del primo
+    inside = trade >= 0
+    value = np.ones_like(r)                           # V_t
+    value[inside] = (1 - w) + w * growth[inside] / base[trade[inside]]
+    ends = np.append(starts[1:] - 1, len(r) - 1)      # ultima barra di ogni tratto
+    before = base[0] * np.concatenate(([1.0], np.cumprod(value[ends])[:-1]))   # Π_{j<k} V_fine,j
+    level = growth.copy()                             # E_t / E_0
+    level[inside] = before[trade[inside]] * value[inside]
+    previous = np.concatenate(([1.0], level[:-1]))
+    return level / previous - 1
 
 
 def _trades_from_positions(held: pd.Series, price: pd.Series, execution: str) -> pd.DataFrame:

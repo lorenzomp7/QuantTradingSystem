@@ -42,7 +42,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
 from core.engine import TradingEngine
-from strategy.quant_model import MovingAverageCrossover, StrategyParams
+from strategy.quant_model import MovingAverageCrossover, StrategyParams, resolve_position_size
 from utils.data_fetcher import (
     BACKTEST_INTERVALS,
     BACKTEST_PERIODS,
@@ -184,7 +184,9 @@ class BacktestRequest:
 
     Ciò che manca nella richiesta si prende dalla configurazione del bot
     (`settings`: simbolo, finestre, capitale, commissioni e slippage), così il
-    backtest senza parametri è quello della strategia che gira. Periodo e
+    backtest senza parametri è quello della strategia che gira. `position_size_pct`
+    è la quota della cassa investita a ogni BUY: senza, vale `POSITION_SIZE_PCT`
+    del bot limitata a [0, 100]; se il bot non investe (0) va indicata (422). Periodo e
     intervallo seguono `resolve_backtest_range`: senza nessuno dei due valgono
     quelli del bot; con il solo periodo le candele sono giornaliere (come prima
     che esistesse `interval`); con il solo intervallo il periodo è quello del
@@ -207,6 +209,9 @@ class BacktestRequest:
         fee_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: FEE_BPS del bot"),
         execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
         slippage_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: SLIPPAGE_BPS del bot"),
+        position_size_pct: float | None = Query(None, gt=0, le=100,
+                                                description="Quota della cassa investita a ogni BUY, in %."
+                                                            " Predefinito: POSITION_SIZE_PCT del bot"),
     ) -> None:
         cfg = settings
         # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
@@ -222,6 +227,7 @@ class BacktestRequest:
                 fee_bps=cfg.fee_bps if fee_bps is None else fee_bps,
                 execution=execution,
                 slippage_bps=cfg.slippage_bps if slippage_bps is None else slippage_bps,
+                position_size_pct=resolve_position_size(position_size_pct, cfg.position_size_pct),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

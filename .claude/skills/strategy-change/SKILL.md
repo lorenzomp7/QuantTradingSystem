@@ -33,6 +33,10 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
   `optimization.sma_grid_vectorized`: una modifica alla formula va fatta lì.
 - I costi sono `fee_bps` a ogni cambio di posizione, sulla barra d'esecuzione, in forma
   moltiplicativa: `(1 − fee_bps/10000)`.
+- `position_size_pct` < 100: a ogni BUY si investe quella quota della cassa e **non si ribilancia**
+  fino alla vendita (`scale_exposure`, chiamata dopo i rendimenti al 100%; mai «quota × rendimento
+  per barra»). Al 100% la funzione non si chiama e i risultati restano identici al bit. Il Buy &
+  Hold resta al 100%; la griglia in matrice delega a `grid_search`.
 - Un segnale che cambia sull'ultima barra non è un trade: va in `metrics["pending_order"]`.
 - Il bot live (`core/engine.py`) in intraday usa solo barre chiuse: l'ultima barra in
   formazione si scarta prima di `latest_signal`.

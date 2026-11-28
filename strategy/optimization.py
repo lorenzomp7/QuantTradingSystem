@@ -240,6 +240,10 @@ def sma_grid_vectorized(
     la più tarda tra `start` (una data, facoltativa) e la fine del
     riscaldamento più lungo della griglia (`long − 1` della finestra lunga più
     grande che sta nei dati).
+
+    Con `position_size_pct` diverso da 100 la matrice non basta (la quota
+    investita dipende dalla storia di ogni coppia): la funzione passa il lavoro
+    a `grid_search`, con le stesse coppie e lo stesso `start`.
     """
     from strategy.metrics import effective_bars_per_year
 
@@ -247,6 +251,11 @@ def sma_grid_vectorized(
     pairs = [(s, l) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= len(data)]
     if not pairs:
         return []
+    if float(getattr(base_params, "position_size_pct", 100.0)) != 100.0:
+        from strategy.quant_model import MovingAverageCrossover
+
+        grid = {"short_window": [int(s) for s in shorts], "long_window": [int(l) for l in longs]}
+        return grid_search(MovingAverageCrossover, data, grid, base_params, objective, bars_per_year, start)
     execution = check_execution(getattr(base_params, "execution", "next_open"))
     _require_open(data, [execution])
     close = data["close"].astype(float)

@@ -180,6 +180,7 @@ def round_trip_rows(
     low: pd.Series | None = None,
     close: pd.Series | None = None,
     execution: str = "next_open",
+    exposure: float = 1.0,
 ) -> list[dict]:
     """
     Tabella dei trade: una riga (dizionario) per ogni BUY, chiuso dal SELL
@@ -193,10 +194,12 @@ def round_trip_rows(
         gross_pct = P_out / P_in − 1
         net_pct   = (P_out / P_in) · (1 − c)² − 1
 
-    Percentuali in punti percentuali. Con `initial_capital` il capitale è
-    tutto investito a ogni ingresso (come nel backtest): `quantity`, `pnl` e
-    `fees` in valuta, e la somma dei `pnl` è la variazione dell'equity.
-    `bars` (barre tra ingresso e uscita) richiede `index`.
+    Percentuali in punti percentuali. Con `initial_capital` a ogni ingresso
+    si investe la quota `exposure` del capitale (1 = tutto, come nel backtest
+    al 100%; `position_size_pct / 100` altrimenti): `quantity`, `pnl` e `fees`
+    in valuta, e la somma dei `pnl` è la variazione dell'equity. `gross_pct`,
+    `net_pct`, `mae_pct` e `mfe_pct` sono sul capitale investito nel trade e
+    non dipendono da `exposure`. `bars` (barre tra ingresso e uscita) richiede `index`.
 
     Un BUY senza SELL è il trade ancora aperto: `status = "open"`, uscita
     all'ultimo `close` con la sola commissione d'ingresso (senza `close` i
@@ -225,10 +228,11 @@ def round_trip_rows(
             net = (1 + gross) * (1 - c) * ((1 - c) if closed else 1.0) - 1
         quantity = pnl = fees = None
         if capital is not None:
-            quantity = capital * (1 - c) / entry_price
-            fees = capital * c
+            invested = capital * exposure                      # quota della cassa messa nel trade
+            quantity = invested * (1 - c) / entry_price
+            fees = invested * c
             if net is not None:
-                pnl = capital * net
+                pnl = invested * net
                 if closed:
                     fees += quantity * exit_price * c
                     capital += pnl
@@ -278,9 +282,10 @@ def round_trip_table(
     low: pd.Series | None = None,
     close: pd.Series | None = None,
     execution: str = "next_open",
+    exposure: float = 1.0,
 ) -> pd.DataFrame:
     """Le righe di `round_trip_rows` come DataFrame (colonne `ROUND_TRIP_COLUMNS`, vuoti = NaN)."""
-    rows = round_trip_rows(trades, index, fee_bps, initial_capital, high, low, close, execution)
+    rows = round_trip_rows(trades, index, fee_bps, initial_capital, high, low, close, execution, exposure)
     table = pd.DataFrame(rows, columns=ROUND_TRIP_COLUMNS)
     numeric = [c_ for c_ in ROUND_TRIP_COLUMNS if c_ not in ("entry_time", "exit_time", "status")]
     table[numeric] = table[numeric].astype(float)             # None -> NaN, uguale con pandas 2 e 3

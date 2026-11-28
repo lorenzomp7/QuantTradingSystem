@@ -27,7 +27,15 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-from strategy.quant_model import BaseStrategy, StrategyParams, check_execution, compute_metrics, position_returns
+from strategy.quant_model import (
+    BaseStrategy,
+    StrategyParams,
+    check_execution,
+    check_position_size,
+    compute_metrics,
+    position_returns,
+    scale_exposure,
+)
 
 _OBJECTIVES = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct"}
 
@@ -115,6 +123,11 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     close di t-1 (`"close"`). `asset_returns` è il Buy & Hold della finestra
     con le stesse regole: compra sulla seconda barra (stessa esecuzione,
     commissione e slippage d'ingresso) e non vende.
+
+    Con `position_size_pct` < 100 i rendimenti si calcolano al 100%,
+    liquidazione finale compresa, e poi passano da `scale_exposure`: a ogni
+    BUY si investe quella quota della cassa, senza ribilanciare, come nel
+    backtest. Il Buy & Hold resta al 100%.
     """
     if not 0 <= start < stop <= len(data):
         raise ValueError(f"Finestra non valida: [{start}, {stop}) su {len(data)} barre.")
@@ -138,6 +151,10 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     last = abs(held.iloc[-1])
     turnover.iloc[-1] += last
     returns.iloc[-1] = (1 + returns.iloc[-1]) * (1 - slippage / 10_000 * last) * (1 - p.fee_bps / 10_000 * last) - 1
+    exposure = check_position_size(getattr(p, "position_size_pct", 100.0)) / 100
+    if exposure != 1.0:
+        entries = (held.diff().fillna(held) > 0).to_numpy()
+        returns = pd.Series(scale_exposure(returns.to_numpy(), entries, exposure), index=returns.index)
     return WindowResult(returns=returns, positions=held, turnover=turnover, close=close, asset_returns=asset_ret,
                         prices=prices, exit_slippage=slippage / 10_000)
 

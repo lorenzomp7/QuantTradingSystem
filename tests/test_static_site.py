@@ -129,6 +129,45 @@ def test_static_and_api_execution_param_equal(execution):
         static_api.backtest({**q, "execution": "vwap"}, None)
 
 
+def test_static_and_api_position_size_equal(monkeypatch):
+    import main
+
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "position_size_pct": "40"}
+    whole = {k: v for k, v in q.items() if k != "position_size_pct"}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+        api_costs = client.get("/api/backtest/costs", params=q).json()
+        api_whole = client.get("/api/backtest", params=whole).json()
+    mine = static_api.backtest(q, None)
+    assert mine == api and mine["metrics"]["params"]["position_size_pct"] == 40.0
+    assert static_api.costs(q, None) == api_costs
+    assert mine["metrics"]["total_return_pct"] != api_whole["metrics"]["total_return_pct"]
+    assert static_api.backtest(whole, None) == api_whole
+    # Stesso messaggio quando il predefinito è un bot che non investe.
+    monkeypatch.setattr(static_api, "DEFAULT_POSITION_SIZE_PCT", 0.0)
+    monkeypatch.setattr(main, "settings", __import__("dataclasses").replace(main.settings, position_size_pct=0.0))
+    with TestClient(main.app) as client:
+        detail = client.get("/api/backtest", params=whole).json()["detail"]
+    with pytest.raises(ValueError) as exc:
+        static_api.backtest(whole, None)
+    assert str(exc.value) == detail == "il bot non investe: indica position_size_pct"
+    assert static_api.backtest(q, None) == api
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "100.5", "nan", "inf", "x", "", " 40x"])
+def test_static_and_api_reject_the_same_position_sizes(value):
+    import main
+
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "position_size_pct": value}
+    with TestClient(main.app) as client:
+        assert client.get("/api/backtest", params=q).status_code == 422
+        assert client.get("/api/backtest/costs", params=q).status_code == 422
+    with pytest.raises(ValueError):
+        static_api.backtest(q, None)
+    with pytest.raises(ValueError):
+        static_api.costs(q, None)
+
+
 @pytest.mark.parametrize("value", [" close", "close ", "Close", ""])
 def test_static_and_api_reject_the_same_execution_values(value):
     import main
