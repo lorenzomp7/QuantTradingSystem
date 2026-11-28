@@ -20,7 +20,7 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`). L
 | Scopo | Comando |
 |---|---|
 | Dipendenze | `python -m pip install -r requirements-dev.txt` |
-| **Verifica standard** | `python -m pytest -q` (circa 3 s, gira anche in CI) |
+| **Verifica standard** | `python -m pytest -q` (circa 15 s, gira anche in CI) |
 | Avvio locale | `cp .env.example .env` poi `uvicorn main:app --reload --port 10000` |
 | Dati senza rete | `DATA_SOURCE=mock` |
 | Salute della fonte dati | `python -m utils.data_health` (usa la rete; esce con 1 se Yahoo non risponde) |
@@ -37,6 +37,8 @@ comandi davvero eseguiti e i loro esiti.
 
 - **Niente look-ahead**: la posizione al tempo t usa solo il segnale di t-1.
   Ogni modifica a segnali o backtest deve mantenerlo, con un test che lo provi.
+  Il controllo per troncamento dei dati è in `strategy/lookahead.py` (`assert_no_lookahead`) e
+  `tests/test_lookahead.py` lo applica a ogni strategia.
 - I costi di transazione restano in punti base (`fee_bps`) e vanno applicati
   a ogni cambio di posizione.
 - Le metriche (CAGR, Sharpe, Sortino, drawdown, win rate) vanno confrontate con

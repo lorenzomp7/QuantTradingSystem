@@ -41,6 +41,7 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
 ## 4. Test obbligatori (tests/test_quant_model.py)
 - Segnali uguali alla definizione su dati costruiti a mano (come `test_signals_match_sma_definition`).
 - Look-ahead: su una serie sempre crescente la prima barra con `signal == 1` non guadagna.
+- Look-ahead per troncamento (`tests/test_lookahead.py`): `assert_no_lookahead(strategia, dati_mock)` di `strategy/lookahead.py` deve passare. Il test `test_every_strategy_has_no_lookahead` lo applica da solo a ogni sottoclasse concreta di `BaseStrategy`; per indicatori ricorsivi (EMA, RSI) o segnali a stato misura con `check_recursive` la dipendenza dallo storico e riportala.
 - Esecuzione (`tests/test_execution.py`): su dati costruiti a mano il salto tra il close del
   segnale e l'open successivo non è guadagnato e i trade hanno data e open della barra d'esecuzione.
 - Costi: con `fee_bps > 0` il rendimento è più basso che con `fee_bps = 0`.
