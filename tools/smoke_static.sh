@@ -9,8 +9,10 @@
 # Yahoo). Lo serve in locale e, per due finestre (1280×800 e 390×844), controlla che:
 # stato e log arrivino dai file, i pulsanti di controllo siano sostituiti dal rimando a
 # GitHub Actions, il backtest calcolato nel browser dia gli stessi numeri del Python
-# locale, il grafico e la tabella dei costi compaiano, un parametro sbagliato mostri
-# l'errore e la pagina non abbia errori. Poi (punto 53 del Piano): state/logs.json che non
+# locale, il grafico e la tabella dei costi compaiano, la scheda del backtest (periodo
+# valutato, regola d'esecuzione, altre statistiche, campione piccolo, tabella dei trade)
+# mostri gli stessi dati del Python locale senza far scorrere la pagina di lato, un
+# parametro sbagliato mostri l'errore e la pagina non abbia errori. Poi (punto 53 del Piano): state/logs.json che non
 # arriva lascia in errore solo i Log e «Riprova» li ricarica dal clic; uno stato scritto 3 ore fa
 # dà «aggiornato 3 ore fa» e il badge IN RITARDO. Salva gli screenshot. Esce con 1 al primo
 # controllo fallito.
@@ -43,6 +45,106 @@ ab() { agent-browser --session "$SESSION" "$@"; }
 js() { ab --json eval "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["data"]["result"]) if d.get("success") else sys.exit("eval fallito: %s" % d.get("error")))'; }
 
 command -v agent-browser >/dev/null || fail "agent-browser non trovato: npm i -g agent-browser"
+
+# Scheda del backtest (punti 2, 4, 6, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
+BT_LOOK="$(cat <<'EOF'
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const shown = (id) => !$(id).hidden && $(id).offsetParent !== null;
+  const text = (id) => $(id).textContent.trim();
+  const details = $("more-stats"), wasOpen = details.open;
+  details.open = true;
+  const stats = Object.fromEntries([...document.querySelectorAll("#more-stats-body .stat")].map(e =>
+    [e.dataset.field, { value: e.querySelector("b").textContent, cls: e.className, text: e.textContent }]));
+  const win = [...document.querySelectorAll("#metrics .metric")].find(e => e.querySelector("small").textContent === "Win rate %");
+  const rows = [...document.querySelectorAll("#trades tbody tr")].map(r =>
+    ({ open: r.classList.contains("open"), cells: [...r.cells].map(c => c.textContent) }));
+  const c = window.Chart && Chart.getChart("chart");
+  let chart = null;
+  if (c) {
+    const ds = c.config.data.datasets[0], tip = c.config.options.plugins.tooltip.callbacks.afterBody;
+    chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0 };
+    for (let i = 1; i < ds.data.length; i++) {
+      const lines = tip([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
+      if (lines.includes("uscita")) { chart.exit++; if (grey) chart.exitGrey++; }
+      if (grey) chart.flat++;
+      if ((grey || lines.includes("liquidità")) && ds.data[i] !== ds.data[i - 1]) chart.movingFlat++;
+    }
+  }
+  const root = document.documentElement, box = $("trades");
+  return { period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
+    pending: shown("bt-pending") ? text("bt-pending") : "", sample: shown("bt-sample") ? text("bt-sample") : "",
+    closedAtFirst: !wasOpen, statsShown: $("more-stats-body").offsetParent !== null, stats, win: win ? win.textContent : "",
+    rows, heads: [...document.querySelectorAll("#trades thead th")].map(h => h.textContent),
+    summary: text("trades-summary"), more: shown("trades-more") ? text("trades-more") : "",
+    chart, pageOverflow: root.scrollWidth - root.clientWidth, tradesOverflow: box.scrollWidth - box.clientWidth,
+    tradesScrolls: getComputedStyle(box).overflowX, card: $("metrics").closest("section").innerText };
+})()
+EOF
+)"
+# check_backtest_card <etichetta> <JSON di BT_LOOK> <file con la risposta di /api/backtest>
+check_backtest_card() {
+  python3 - "$2" "$3" <<'EOF' || fail "$1 scheda del backtest diversa dai dati dell'API: $2"
+import json, re, sys
+g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+m, trips = body["metrics"], body["round_trips"]
+it = lambda s: float(s.replace(".", "").replace(",", ".").replace("+", ""))
+for word in ("null", "NaN", "undefined", "Infinity"):
+    assert not re.search(rf"\b{word}\b", g["card"]), "nella scheda c'è «%s»" % word
+assert g["pageOverflow"] <= 0, "la pagina scorre in orizzontale di %s px" % g["pageOverflow"]
+assert g["tradesScrolls"] == "auto", "la tabella dei trade deve scorrere nel suo riquadro"
+# Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
+assert g["period"].startswith("Valutato dal %s al %s" % (m["start"], m["end"])), g["period"]
+if m["warmup_bars"]:
+    assert "%d barr" % m["warmup_bars"] in g["period"] and "riscaldamento" in g["period"] and m["data_start"] in g["period"], g["period"]
+rule = {"next_open": "apertura della barra successiva", "close": "close della barra del segnale"}[m["params"]["execution"]]
+assert rule in g["execution"], g["execution"]
+assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
+# Campione piccolo e intervalli di confidenza (punto 35).
+assert bool(g["sample"]) == bool(m["sample_warning"]), g["sample"]
+if m["sample_warning"]:
+    assert "campione piccolo" in g["sample"] and "meno di 30 trade chiusi (%d)" % m["round_trips"] in g["sample"], g["sample"]
+assert ("IC 95%" in g["win"]) == bool(m.get("win_rate_ci95_pct")), g["win"]
+assert ("IC 95%" in g["stats"]["expectancy_pct"]["text"]) == bool(m.get("expectancy_ci95_pct")), g["stats"]["expectancy_pct"]
+# Altre statistiche (punti 6 e 33): chiuse all'apertura della pagina, con i campi dell'API.
+assert g["closedAtFirst"], "«Altre statistiche» deve essere chiusa all'apertura della pagina"
+assert g["statsShown"], "aperta «Altre statistiche», le caselle devono vedersi"
+fields = {"avg_trade_pct": 2, "expectancy_pct": 2, "profit_factor": 2, "accuracy_magnitude_pct": 2, "accuracy_frequency_pct": 2,
+          "fragility_ratio": 2, "best_trade_pct": 2, "worst_trade_pct": 2, "max_consecutive_wins": 0, "max_consecutive_losses": 0,
+          "exposure_pct": 2, "calmar_ratio": 3, "max_drawdown_duration_bars": 0}
+assert set(g["stats"]) == set(fields), sorted(g["stats"])
+for field, digits in fields.items():
+    shown, value = g["stats"][field]["value"], m[field]
+    if value is None:
+        assert shown == "—", (field, shown)
+    else:
+        assert abs(it(shown) - value) <= 0.5 * 10 ** -digits + 1e-9, (field, shown, value)
+e, pf = m["expectancy_pct"], m["profit_factor"]
+if e is not None and e < 0:
+    s = g["stats"]["expectancy_pct"]
+    assert "neg" in s["cls"] and s["value"].startswith("-") and "negativa" in s["text"], s
+if pf is not None:
+    s = g["stats"]["profit_factor"]
+    assert ("pos" in s["cls"]) == (pf >= 1.5) and ("≥ 1,5" in s["text"]) == (pf >= 1.5), s
+# Tabella dei trade (punto 6): prima il più recente, al massimo 10 righe, il trade aperto si riconosce.
+assert g["heads"] == ["Ingresso", "Uscita", "Barre", "Netto %", "P&L", "Stato"], g["heads"]
+assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
+assert bool(g["more"]) == (len(trips) > 10), g["more"]
+for row, trip in zip(g["rows"], reversed(trips)):
+    assert row["cells"][0] == trip["entry_time"] and row["cells"][2] == str(trip["bars"]), (row, trip)
+    assert abs(it(row["cells"][3]) - trip["net_pct"]) <= 0.005 + 1e-9 and abs(it(row["cells"][4]) - trip["pnl"]) <= 0.005 + 1e-9, (row, trip)
+    assert row["open"] == (trip["status"] == "open") and row["cells"][5] == {"open": "aperto", "closed": "chiuso"}[trip["status"]], (row, trip)
+    assert (trip["net_pct"] > 0) == row["cells"][3].startswith("+"), row
+# Grafico (punto 2): un marker per esecuzione; la barra d'uscita non è «liquidità» né grigia,
+# e dove il grafico dice liquidità l'equity è davvero ferma.
+c = g["chart"]
+if c:
+    closed = sum(t["status"] == "closed" for t in trips)
+    assert c["markers"] == m["num_trades"], (c, m["num_trades"])
+    assert c["exit"] == closed and c["exitGrey"] == 0 and c["movingFlat"] == 0, (c, closed)
+EOF
+}
 ! curl -s -o /dev/null --max-time 2 "$PAGE_URL/" || fail "la porta $PORT è già in uso: usa PORT=…"
 
 # ------------------------------------------------------------------ Sito
@@ -75,13 +177,14 @@ fi
 ok "sito statico in $SITE (Pyodide: $PYODIDE_URL)"
 
 # Numeri attesi: lo stesso modulo eseguito dal Python locale sullo stesso snapshot.
-EXPECTED="$(python - "$OUT_DIR/state/data/SPY.csv" <<'EOF'
+EXPECTED="$(python - "$OUT_DIR/state/data/SPY.csv" "$OUT_DIR/backtest.json" <<'EOF'
 import json, sys
 from pathlib import Path
 from web import static_api
 p = {"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "2y"}
 csv = Path(sys.argv[1]).read_text(encoding="utf-8")
 bt, co = static_api.backtest(p, csv), static_api.costs(p, csv)
+Path(sys.argv[2]).write_text(json.dumps(bt), encoding="utf-8")   # per il confronto con la scheda del backtest
 print(json.dumps({"ret": bt["metrics"]["total_return_pct"], "trades": bt["metrics"]["num_trades"],
                   "points": len(bt["equity_curve"]), "cells": len(co["rows"])}))
 EOF
@@ -144,7 +247,8 @@ import json, sys
 g, e, allow = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3] == "1"
 m = g["m"]
 assert len(m) >= 8, m
-assert float(m["Rendimento %"]) == e["ret"], (m["Rendimento %"], e["ret"])
+it = lambda s: float(s.replace(".", "").replace(",", "."))   # i numeri della pagina sono scritti all'italiana
+assert it(m["Rendimento %"]) == e["ret"], (m["Rendimento %"], e["ret"])
 assert int(m["Trade"]) == e["trades"], (m["Trade"], e["trades"])
 assert m["Dati"].startswith("snapshot al "), m["Dati"]
 assert g["cells"] == e["cells"], (g["cells"], e["cells"])
@@ -154,6 +258,9 @@ elif not allow:
     sys.exit("Chart.js non caricato dal CDN (ALLOW_NO_CHARTJS=1 o CHARTJS_FILE=…)")
 EOF
   ok "[$W×$H] backtest e costi nel browser identici al Python locale ($EXPECTED)"
+  card="$(js "$BT_LOOK")"
+  check_backtest_card "[$W×$H]" "$card" "$OUT_DIR/backtest.json"
+  ok "[$W×$H] scheda del backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "La pagina non scorre di lato.")' "$card")"
 
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
   [[ "$errors" == 0 ]] || { ab errors; fail "[$W×$H] errori JavaScript nella pagina: $errors"; }
@@ -163,6 +270,7 @@ msgs = json.load(sys.stdin)["data"]["messages"]
 print(len([m for m in msgs if m.get("type") == "error"]))')"
   [[ "$console_err" == 0 ]] || { ab console; fail "[$W×$H] errori in console: $console_err"; }
   ab screenshot "$OUT_DIR/static-${W}x${H}.png" >/dev/null
+  ab screenshot --full "$OUT_DIR/static-${W}x${H}-full.png" >/dev/null   # pagina intera, con «Altre statistiche» aperta
   ok "[$W×$H] pagina senza errori, screenshot in $OUT_DIR/static-${W}x${H}.png"
 done
 

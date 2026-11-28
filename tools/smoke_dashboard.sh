@@ -8,7 +8,10 @@
 #     API_KEY=… bash tools/smoke_dashboard.sh      # dashboard pubblicata su Pages + API sulla VM
 #
 # Per due finestre (1280×800 e 390×844): apre la dashboard, aspetta il backtest,
-# controlla che il grafico abbia dati e che la pagina non abbia errori, poi prova
+# controlla che il grafico abbia dati e che la pagina non abbia errori, confronta la scheda
+# del backtest con la risposta di /api/backtest (periodo valutato, regola d'esecuzione, altre
+# statistiche, campione piccolo, tabella dei trade, barra d'uscita nel grafico, niente
+# scorrimento laterale della pagina), poi prova
 # Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
 # (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
@@ -136,6 +139,106 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key), https://example.com no"
 fi
 
+# Scheda del backtest (punti 2, 4, 6, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
+BT_LOOK="$(cat <<'EOF'
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const shown = (id) => !$(id).hidden && $(id).offsetParent !== null;
+  const text = (id) => $(id).textContent.trim();
+  const details = $("more-stats"), wasOpen = details.open;
+  details.open = true;
+  const stats = Object.fromEntries([...document.querySelectorAll("#more-stats-body .stat")].map(e =>
+    [e.dataset.field, { value: e.querySelector("b").textContent, cls: e.className, text: e.textContent }]));
+  const win = [...document.querySelectorAll("#metrics .metric")].find(e => e.querySelector("small").textContent === "Win rate %");
+  const rows = [...document.querySelectorAll("#trades tbody tr")].map(r =>
+    ({ open: r.classList.contains("open"), cells: [...r.cells].map(c => c.textContent) }));
+  const c = window.Chart && Chart.getChart("chart");
+  let chart = null;
+  if (c) {
+    const ds = c.config.data.datasets[0], tip = c.config.options.plugins.tooltip.callbacks.afterBody;
+    chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0 };
+    for (let i = 1; i < ds.data.length; i++) {
+      const lines = tip([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
+      if (lines.includes("uscita")) { chart.exit++; if (grey) chart.exitGrey++; }
+      if (grey) chart.flat++;
+      if ((grey || lines.includes("liquidità")) && ds.data[i] !== ds.data[i - 1]) chart.movingFlat++;
+    }
+  }
+  const root = document.documentElement, box = $("trades");
+  return { period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
+    pending: shown("bt-pending") ? text("bt-pending") : "", sample: shown("bt-sample") ? text("bt-sample") : "",
+    closedAtFirst: !wasOpen, statsShown: $("more-stats-body").offsetParent !== null, stats, win: win ? win.textContent : "",
+    rows, heads: [...document.querySelectorAll("#trades thead th")].map(h => h.textContent),
+    summary: text("trades-summary"), more: shown("trades-more") ? text("trades-more") : "",
+    chart, pageOverflow: root.scrollWidth - root.clientWidth, tradesOverflow: box.scrollWidth - box.clientWidth,
+    tradesScrolls: getComputedStyle(box).overflowX, card: $("metrics").closest("section").innerText };
+})()
+EOF
+)"
+# check_backtest_card <etichetta> <JSON di BT_LOOK> <file con la risposta di /api/backtest>
+check_backtest_card() {
+  python3 - "$2" "$3" <<'EOF' || fail "$1 scheda del backtest diversa dai dati dell'API: $2"
+import json, re, sys
+g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+m, trips = body["metrics"], body["round_trips"]
+it = lambda s: float(s.replace(".", "").replace(",", ".").replace("+", ""))
+for word in ("null", "NaN", "undefined", "Infinity"):
+    assert not re.search(rf"\b{word}\b", g["card"]), "nella scheda c'è «%s»" % word
+assert g["pageOverflow"] <= 0, "la pagina scorre in orizzontale di %s px" % g["pageOverflow"]
+assert g["tradesScrolls"] == "auto", "la tabella dei trade deve scorrere nel suo riquadro"
+# Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
+assert g["period"].startswith("Valutato dal %s al %s" % (m["start"], m["end"])), g["period"]
+if m["warmup_bars"]:
+    assert "%d barr" % m["warmup_bars"] in g["period"] and "riscaldamento" in g["period"] and m["data_start"] in g["period"], g["period"]
+rule = {"next_open": "apertura della barra successiva", "close": "close della barra del segnale"}[m["params"]["execution"]]
+assert rule in g["execution"], g["execution"]
+assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
+# Campione piccolo e intervalli di confidenza (punto 35).
+assert bool(g["sample"]) == bool(m["sample_warning"]), g["sample"]
+if m["sample_warning"]:
+    assert "campione piccolo" in g["sample"] and "meno di 30 trade chiusi (%d)" % m["round_trips"] in g["sample"], g["sample"]
+assert ("IC 95%" in g["win"]) == bool(m.get("win_rate_ci95_pct")), g["win"]
+assert ("IC 95%" in g["stats"]["expectancy_pct"]["text"]) == bool(m.get("expectancy_ci95_pct")), g["stats"]["expectancy_pct"]
+# Altre statistiche (punti 6 e 33): chiuse all'apertura della pagina, con i campi dell'API.
+assert g["closedAtFirst"], "«Altre statistiche» deve essere chiusa all'apertura della pagina"
+assert g["statsShown"], "aperta «Altre statistiche», le caselle devono vedersi"
+fields = {"avg_trade_pct": 2, "expectancy_pct": 2, "profit_factor": 2, "accuracy_magnitude_pct": 2, "accuracy_frequency_pct": 2,
+          "fragility_ratio": 2, "best_trade_pct": 2, "worst_trade_pct": 2, "max_consecutive_wins": 0, "max_consecutive_losses": 0,
+          "exposure_pct": 2, "calmar_ratio": 3, "max_drawdown_duration_bars": 0}
+assert set(g["stats"]) == set(fields), sorted(g["stats"])
+for field, digits in fields.items():
+    shown, value = g["stats"][field]["value"], m[field]
+    if value is None:
+        assert shown == "—", (field, shown)
+    else:
+        assert abs(it(shown) - value) <= 0.5 * 10 ** -digits + 1e-9, (field, shown, value)
+e, pf = m["expectancy_pct"], m["profit_factor"]
+if e is not None and e < 0:
+    s = g["stats"]["expectancy_pct"]
+    assert "neg" in s["cls"] and s["value"].startswith("-") and "negativa" in s["text"], s
+if pf is not None:
+    s = g["stats"]["profit_factor"]
+    assert ("pos" in s["cls"]) == (pf >= 1.5) and ("≥ 1,5" in s["text"]) == (pf >= 1.5), s
+# Tabella dei trade (punto 6): prima il più recente, al massimo 10 righe, il trade aperto si riconosce.
+assert g["heads"] == ["Ingresso", "Uscita", "Barre", "Netto %", "P&L", "Stato"], g["heads"]
+assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
+assert bool(g["more"]) == (len(trips) > 10), g["more"]
+for row, trip in zip(g["rows"], reversed(trips)):
+    assert row["cells"][0] == trip["entry_time"] and row["cells"][2] == str(trip["bars"]), (row, trip)
+    assert abs(it(row["cells"][3]) - trip["net_pct"]) <= 0.005 + 1e-9 and abs(it(row["cells"][4]) - trip["pnl"]) <= 0.005 + 1e-9, (row, trip)
+    assert row["open"] == (trip["status"] == "open") and row["cells"][5] == {"open": "aperto", "closed": "chiuso"}[trip["status"]], (row, trip)
+    assert (trip["net_pct"] > 0) == row["cells"][3].startswith("+"), row
+# Grafico (punto 2): un marker per esecuzione; la barra d'uscita non è «liquidità» né grigia,
+# e dove il grafico dice liquidità l'equity è davvero ferma.
+c = g["chart"]
+if c:
+    closed = sum(t["status"] == "closed" for t in trips)
+    assert c["markers"] == m["num_trades"], (c, m["num_trades"])
+    assert c["exit"] == closed and c["exitGrey"] == 0 and c["movingFlat"] == 0, (c, closed)
+EOF
+}
+
 # ------------------------------------------------------------- Pagina e grafico
 CHARTJS_URL=""
 if [[ -n "${CHARTJS_FILE:-}" ]]; then
@@ -183,6 +286,15 @@ for vp in "1280 800" "390 844"; do
     ok "[$W×$H] grafico con $points punti"
   fi
 
+  # La scheda del backtest contro la risposta dell'API agli stessi parametri della pagina.
+  query="$(js '(() => { const v = (id) => encodeURIComponent(document.getElementById(id).value);
+    return `symbol=${v("bt-symbol")}&short_window=${v("bt-short")}&long_window=${v("bt-long")}&period=${v("bt-period")}`; })()' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+  curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest.json" || fail "[$W×$H] $API_URL/api/backtest?$query non risponde"
+  card="$(js "$BT_LOOK")"
+  check_backtest_card "[$W×$H]" "$card" "$OUT_DIR/backtest.json"
+  ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
+
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
   [[ "$errors" == 0 ]] || { ab errors; fail "[$W×$H] errori JavaScript nella pagina: $errors"; }
   console_err="$(ab --json console | python3 -c '
@@ -192,7 +304,8 @@ bad = [m for m in msgs if m.get("type") == "error" and "401" not in m.get("text"
 print(len(bad))')"
   [[ "$console_err" == 0 ]] || { ab console; fail "[$W×$H] errori in console: $console_err"; }
   ab screenshot "$OUT_DIR/dashboard-${W}x${H}.png" >/dev/null
-  ok "[$W×$H] pagina senza errori, screenshot in $OUT_DIR/dashboard-${W}x${H}.png"
+  ab screenshot --full "$OUT_DIR/dashboard-${W}x${H}-full.png" >/dev/null   # pagina intera, con «Altre statistiche» aperta
+  ok "[$W×$H] pagina senza errori, screenshot in $OUT_DIR/dashboard-${W}x${H}.png (pagina intera: …-full.png)"
 done
 
 # ------------------------------------- Sezioni indipendenti, offline, ritardo

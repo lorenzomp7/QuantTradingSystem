@@ -16,6 +16,25 @@ strategia di esempio **Moving Average Crossover**, backtest vettorizzato
 
 Il grafico del backtest mostra l’intero periodo simulato, confronta la strategia con il benchmark Buy & Hold e indica operazioni e periodi in liquidità. La configurazione predefinita del bot usa dati crypto intraday e dimensiona le posizioni in percentuale.
 
+La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul sito senza server):
+
+- **Periodo valutato**: «Valutato dal … al …» con le barre di riscaldamento escluse (`start`, `end`,
+  `warmup_bars`, `data_start`); il Buy & Hold del grafico è quello dell'API, sullo stesso periodo e capitale.
+- **Regola d'esecuzione** usata (`params.execution`): i marker ▲ BUY e ▼ SELL sono sulla barra
+  d'esecuzione. La barra d'uscita resta blu e nel tooltip è «uscita», non «liquidità»: lì l'equity
+  si muove ancora. Se il segnale cambia sull'ultima barra compare «Ordine in attesa» (`pending_order`).
+- **Otto metriche principali** e, richiudibili, le **Altre statistiche** sui trade netti di
+  commissioni: trade medio, expectancy (rossa e «negativa» se < 0) con intervallo al 95%, profit
+  factor (verde e «buono» se ≥ 1,5), accuracy per entità e per frequenza, fragility ratio, trade
+  migliore e peggiore, vincite e perdite consecutive, esposizione, Calmar, durata del drawdown.
+- **Campione piccolo**: badge quando i trade chiusi sono meno di 30 (`sample_warning`); accanto al
+  win rate il suo intervallo al 95%.
+- **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, stato; prima il
+  più recente, il trade ancora aperto è segnato «aperto»; oltre 10 righe c'è «Mostra tutti». Su
+  schermi stretti scorre la tabella, non la pagina.
+
+I numeri sono scritti all'italiana (`10.106,37`); un valore mancante è «—».
+
 ## Fase 1 — Struttura della directory
 
 ```
