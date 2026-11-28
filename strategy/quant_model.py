@@ -70,6 +70,24 @@ def check_bps(name: str, value: float) -> float:
     return float(value)
 
 
+def start_position(index: pd.Index, start) -> int:
+    """
+    Posizione della prima barra con indice >= `start` (0 se `start` è None).
+
+    `ValueError` se `start` non è una data o non è confrontabile con l'indice
+    (per esempio ha un fuso orario e l'indice no, o viceversa).
+    """
+    if start is None:
+        return 0
+    try:
+        return int(index.searchsorted(pd.Timestamp(start)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"start non confrontabile con le date dei dati: {start!r} (indice con fuso orario "
+            f"{getattr(index, 'tz', None)}). Usa una data con lo stesso fuso dell'indice."
+        ) from exc
+
+
 # ============================================================== Parametri
 @dataclass
 class StrategyParams:
@@ -257,7 +275,7 @@ class BaseStrategy(ABC):
         # Inizio della valutazione: dopo il riscaldamento e non prima di `start`.
         n = len(sig)
         warmup = int(self.warmup_bars())
-        first = 0 if start is None else int(sig.index.searchsorted(pd.Timestamp(start)))
+        first = start_position(sig.index, start)
         t0 = max(warmup, first)
         if t0 >= n:
             raise ValueError(

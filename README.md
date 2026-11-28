@@ -197,10 +197,14 @@ Per confrontare strategie diverse sullo stesso periodo: `backtest(data, start="2
 
 Sono dati sintetici: la tabella mostra che le due strategie funzionano con lo stesso
 backtest, non che una renda più dell'altra sul mercato vero. Sul mock SPY la griglia SMA
-(90 combinazioni) trova 30/71 con Sharpe 1,17; l'algoritmo genetico (seme 7, 113
-valutazioni) trova 30/70 con Sharpe 1,25, in campione. Senza un `start` comune ogni coppia è
-valutata dal proprio riscaldamento, quindi su un periodo diverso: `grid_search(…, start=…)`
-e `sma_grid_vectorized(…, start=…)` le mettono sulla stessa barra d'inizio.
+(90 combinazioni) trova 30/71 con Sharpe 1,23; l'algoritmo genetico (seme 7, 110
+valutazioni) trova 25/56 con Sharpe 1,35, in campione. Griglia, griglia vettorizzata e genetico
+valutano tutti i candidati dallo stesso inizio: la fine del riscaldamento più lungo dello spazio
+dei parametri (qui la barra 110 per la griglia, che arriva a long 111, e la 119 per il genetico,
+che arriva a 120), o `start` se è più tardi. Con lo stesso inizio del genetico
+(`start=data.index[119]`) la griglia dà 30/71 con Sharpe 1,24. Prima di questa regola ogni coppia
+era valutata dal proprio riscaldamento, cioè su periodi diversi (30/71 con 1,17 e 30/70 con 1,25).
+Una coppia in griglia può quindi dare un risultato diverso dal suo backtest da sola.
 
 ### Griglia di parametri: ciclo contro versione vettorizzata (punto 15)
 
@@ -241,6 +245,10 @@ anche a QTS. **Confronto da rieseguire**: i numeri che seguono sono della rev. 4
 eseguiva al close del segnale e sottraeva la commissione invece di moltiplicarla; con la nuova
 formula non sono stati ricalcolati. Sul mock BTC-USD 2 anni (SMA 20/50, 5 bps) l'equity finale
 differiva dello 0,0010%, sul mock SPY 5 anni (SMA 10/30, 10 bps) dello 0,0033%, con gli stessi trade.
+
+Nel walk-forward il Buy & Hold di ogni finestra segue le regole del backtest: compra sulla
+seconda barra della finestra con la stessa esecuzione, commissione e slippage, e non vende
+(prima era close su close senza costi).
 
 ```python
 from strategy.research import walk_forward

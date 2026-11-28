@@ -94,7 +94,7 @@ class WindowResult:
     positions: pd.Series      # posizione detenuta per barra (0 alla prima barra)
     turnover: pd.Series       # cambi di posizione, compresa la liquidazione finale
     close: pd.Series
-    asset_returns: pd.Series  # rendimento dell'asset per barra (0 alla prima)
+    asset_returns: pd.Series  # rendimento per barra del Buy & Hold della finestra (0 alla prima)
     prices: pd.Series         # prezzo d'esecuzione per barra (conta dove la posizione cambia)
     exit_slippage: float = 0.0  # slippage (frazione) sulla liquidazione di fine finestra
 
@@ -109,7 +109,9 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     le operazioni (come i fold di test di Vibe-Trading). Rendimenti e prezzi
     vengono da `position_returns`, la stessa formula del backtest: posizione in
     t = segnale di t-1, eseguito all'open di t (`execution="next_open"`) o al
-    close di t-1 (`"close"`).
+    close di t-1 (`"close"`). `asset_returns` è il Buy & Hold della finestra
+    con le stesse regole: compra sulla seconda barra (stessa esecuzione,
+    commissione e slippage d'ingresso) e non vende.
     """
     if not 0 <= start < stop <= len(data):
         raise ValueError(f"Finestra non valida: [{start}, {stop}) su {len(data)} barre.")
@@ -122,9 +124,13 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     held.iloc[0] = 0.0
     close = sig["close"].iloc[start:stop]
     open_ = sig["open"].iloc[start:stop] if "open" in sig.columns else None
-    asset_ret = close.pct_change().fillna(0.0)
     slippage = float(getattr(p, "slippage_bps", 0.0))
     returns, turnover, prices = position_returns(close, open_, held, p.fee_bps, execution, slippage)
+    # Buy & Hold della finestra, come nel backtest: compra sulla seconda barra con la stessa
+    # regola d'esecuzione, commissione e slippage d'ingresso, e non vende.
+    bench_held = pd.Series(1.0, index=close.index)
+    bench_held.iloc[0] = 0.0
+    asset_ret, _, _ = position_returns(close, open_, bench_held, p.fee_bps, execution, slippage)
     # Liquidazione a fine finestra: vendita al close dell'ultima barra, con commissione e slippage.
     last = abs(held.iloc[-1])
     turnover.iloc[-1] += last

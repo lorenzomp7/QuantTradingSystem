@@ -146,6 +146,21 @@ ROUND_TRIP_COLUMNS = ["entry_time", "exit_time", "entry_price", "exit_price", "b
                       "pnl", "fees", "quantity", "mae_pct", "mfe_pct", "status"]
 
 
+def time_formatter(index: Any):
+    """
+    Funzione che scrive una data dell'indice come testo.
+
+    Se tutte le barre sono a mezzanotte (dati giornalieri o più lenti) basta la
+    data, `YYYY-MM-DD`; con barre intraday serve anche l'ora, altrimenti barre
+    dello stesso giorno avrebbero la stessa etichetta: si usa `isoformat()`.
+    """
+    try:
+        daily = bool((index == index.normalize()).all())
+    except (AttributeError, TypeError):
+        daily = True
+    return (lambda ts: ts.strftime("%Y-%m-%d")) if daily else (lambda ts: ts.isoformat())
+
+
 def round_trip_table(
     trades: pd.DataFrame,
     index: pd.Index | None = None,

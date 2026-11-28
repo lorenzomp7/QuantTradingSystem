@@ -143,3 +143,70 @@ def test_grid_with_common_start_uses_one_period(data):
     assert direct.backtest(data, bars_per_year=252, start=start).metrics["bars"] == len(data) - 150
     with pytest.raises(ValueError):
         sma_grid_vectorized(data, shorts, longs, base_params=base, start="2100-01-01")
+
+
+# ------------------------------------- Inizio comune negli ottimizzatori
+def test_optimizers_use_longest_warmup_as_common_start(data):
+    from strategy.optimization import genetic_search
+
+    shorts, longs = [5, 10], [20, 60, 120]
+    base = StrategyParams(fee_bps=7)
+    common = data.index[119]                                   # riscaldamento più lungo: SMA 120
+    loop = grid_search(MovingAverageCrossover, data, {"short_window": shorts, "long_window": longs},
+                       base_params=base, bars_per_year=252)
+    vec = sma_grid_vectorized(data, shorts, longs, base_params=base, bars_per_year=252)
+    key = lambda r: (r["parameters"]["short_window"], r["parameters"]["long_window"])  # noqa: E731
+    by_vec = {key(r): r for r in vec}
+    assert len(loop) == len(vec) == 6
+    for r in loop:
+        s, l = key(r)
+        direct = MovingAverageCrossover(StrategyParams(short_window=s, long_window=l, fee_bps=7)).backtest(
+            data, bars_per_year=252, start=common).metrics
+        assert direct["bars"] == len(data) - 119               # tutte le coppie sullo stesso periodo
+        for k, v in r["metrics"].items():
+            assert v == direct[k], (key(r), k)
+            assert by_vec[key(r)]["metrics"][k] == pytest.approx(v, abs=0.011), (key(r), k)
+    # Da sola la 5/20 partirebbe 100 barre prima: risultato diverso da quello in griglia.
+    alone = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20, fee_bps=7)).backtest(
+        data, bars_per_year=252).metrics
+    assert alone["bars"] == len(data) - 19
+    # Uno `start` esplicito prima del riscaldamento più lungo non rompe l'inizio comune.
+    early = grid_search(MovingAverageCrossover, data, {"short_window": shorts, "long_window": longs},
+                        base_params=base, bars_per_year=252, start=data.index[30])
+    assert early == loop
+    assert sma_grid_vectorized(data, shorts, longs, base_params=base, bars_per_year=252, start=data.index[30]) == vec
+
+    # Genetico: inizio comune = riscaldamento più lungo dello spazio (long_window fino a 90 -> barra 89).
+    space = {"short_window": (3, 15), "long_window": (20, 90)}
+    kw = dict(base_params=base, population=8, generations=3, seed=2, bars_per_year=252)
+    ga = genetic_search(MovingAverageCrossover, data, space, **kw)
+    p = ga["best"]["parameters"]
+    direct = MovingAverageCrossover(StrategyParams(fee_bps=7, **p)).backtest(
+        data, bars_per_year=252, start=data.index[89]).metrics
+    assert ga["best"]["metrics"] == {k: direct[k] for k in ga["best"]["metrics"]}
+    assert ga["start"] == data.index[89].strftime("%Y-%m-%d")
+    # `start` esplicito anche nel genetico.
+    late = genetic_search(MovingAverageCrossover, data, space, start=data.index[200], **kw)
+    q = late["best"]["parameters"]
+    direct_late = MovingAverageCrossover(StrategyParams(fee_bps=7, **q)).backtest(
+        data, bars_per_year=252, start=data.index[200]).metrics
+    assert late["best"]["metrics"] == {k: direct_late[k] for k in late["best"]["metrics"]}
+    assert late["start"] == data.index[200].strftime("%Y-%m-%d")
+
+
+def test_start_with_timezone_raises_clear_error(data):
+    strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20))
+    aware = pd.Timestamp(data.index[100]).tz_localize("UTC")
+    with pytest.raises(ValueError, match="start"):
+        strat.backtest(data, start=aware)
+    with pytest.raises(ValueError, match="start"):
+        sma_grid_vectorized(data, [5], [20], base_params=StrategyParams(), start=aware)
+    with pytest.raises(ValueError, match="start"):
+        grid_search(MovingAverageCrossover, data, {"short_window": [5], "long_window": [20]},
+                    base_params=StrategyParams(), start=aware)
+    with pytest.raises(ValueError, match="start"):
+        strat.backtest(data, start="non una data")
+    # Indice con fuso orario e start con lo stesso fuso: funziona.
+    tz = data.copy()
+    tz.index = tz.index.tz_localize("UTC")
+    assert strat.backtest(tz, start=aware).metrics["bars"] == len(data) - 100

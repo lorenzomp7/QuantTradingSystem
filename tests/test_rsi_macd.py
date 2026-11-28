@@ -140,15 +140,17 @@ def test_grid_search_skips_invalid_combinations(data):
 
 def test_genetic_search_close_to_grid_optimum(data):
     space = {"short_window": (3, 30), "long_window": (31, 120)}
+    # Stesso inizio per griglia e genetico: il riscaldamento più lungo dello spazio (long_window 120),
+    # altrimenti la griglia (long_window fino a 111) partirebbe 9 barre prima.
+    start = data.index[119]
     grid = grid_search(MovingAverageCrossover, data,
                        {"short_window": list(range(3, 31, 3)), "long_window": list(range(31, 121, 10))},
-                       base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+                       base_params=StrategyParams(fee_bps=5), bars_per_year=252, start=start)
     ga = genetic_search(MovingAverageCrossover, data, space, base_params=StrategyParams(fee_bps=5),
                         population=24, generations=15, seed=7, bars_per_year=252)
+    assert ga["start"] == start.strftime("%Y-%m-%d")
     best_grid = grid[0]["score"]
-    # Tolleranza relativa con un minimo assoluto: con uno Sharpe migliore vicino a zero
-    # il 15% relativo sarebbe una soglia di pochi millesimi.
-    assert ga["best"]["score"] >= best_grid - max(0.15 * abs(best_grid), 0.15)
+    assert ga["best"]["score"] >= best_grid - 0.15 * abs(best_grid)
     s, l = ga["best"]["parameters"]["short_window"], ga["best"]["parameters"]["long_window"]
     assert 3 <= s <= 30 and 31 <= l <= 120 and isinstance(s, int)
     assert len(ga["history"]) == 15

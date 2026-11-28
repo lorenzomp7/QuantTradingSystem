@@ -144,8 +144,32 @@ def test_window_trade_prices_use_execution_bar_open(data):
 def test_walk_forward_oos_has_buy_and_hold(data):
     out = walk_forward(MovingAverageCrossover, data, CANDIDATES[:2], train_bars=400, test_bars=150,
                        max_folds=2, base_params=StrategyParams(), bars_per_year=252)
-    closes = [data["close"].iloc[400:550], data["close"].iloc[550:700]]
+    # Buy & Hold di ogni finestra come nel backtest: compra all'open della seconda barra della
+    # finestra, paga la commissione d'ingresso (5 bps) e non vende.
     expected = 1.0
-    for c in closes:
-        expected *= c.iloc[-1] / c.iloc[0]
+    for a, b in ((400, 550), (550, 700)):
+        expected *= data["close"].iloc[b - 1] / data["open"].iloc[a + 1] * (1 - 5 / 10_000)
     assert out["oos"]["buy_and_hold_return_pct"] == pytest.approx((expected - 1) * 100, abs=0.01)
+
+
+@pytest.mark.parametrize(("execution", "entry"), [("next_open", 13.0), ("close", 12.0)])
+def test_window_buy_and_hold_by_hand(execution, entry):
+    from strategy.research import _window_metrics
+    from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
+
+    # open  [10, 10, 10, 11, 13, 12, 9, 9.5], close [10, 10, 11, 12, 12.5, 10, 9, 10]; finestra = barre 3..7.
+    idx = pd.date_range("2024-01-01", periods=8, freq="D")
+    df = pd.DataFrame({"open": np.asarray(OPEN, dtype=float), "close": np.asarray(CLOSE, dtype=float), "sig": SIGNAL},
+                      index=idx)
+    c, s = 10 / 10_000, 20 / 10_000
+    strat = FixedSignal(StrategyParams(short_window=1, long_window=2, fee_bps=10, slippage_bps=20, execution=execution))
+    w = window_returns(strat, df, 3, 8)
+    # Il Buy & Hold compra sulla seconda barra della finestra (barra 4): all'open (13) con next_open,
+    # al close della barra 3 (12) con close; prezzo più slippage, commissione d'ingresso, nessuna vendita.
+    expected = 10.0 / (entry * (1 + s)) * (1 - c)
+    assert w.asset_returns.iloc[0] == 0.0
+    assert (1 + w.asset_returns).prod() == pytest.approx(expected)
+    assert w.asset_returns.iloc[1] == pytest.approx(12.5 / (entry * (1 + s)) * (1 - c) - 1)
+    assert w.asset_returns.iloc[2] == pytest.approx(10 / 12.5 - 1)
+    m, _ = _window_metrics(strat, df, 3, 8, 252)
+    assert m["buy_and_hold_return_pct"] == pytest.approx((expected - 1) * 100, abs=0.006)
