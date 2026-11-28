@@ -20,6 +20,11 @@ Regole di esecuzione rese uguali:
 * Vibe-Trading chiude la posizione aperta all'ultima barra (end_of_backtest)
   e paga la commissione: il confronto toglie la stessa commissione all'equity
   finale di QTS e non conta quella vendita tra i trade.
+* Buy & Hold: Vibe-Trading lo misura dalla barra 0, close su close e senza
+  costi. Il backtest di QTS invece lo fa partire dopo il riscaldamento degli
+  indicatori e gli addebita la commissione d'ingresso. Per confrontare la
+  stessa cosa, qui il Buy & Hold di QTS è ricalcolato con la regola di
+  Vibe-Trading: close[-1] / close[0] − 1 (l'output lo dichiara).
 
 Esce con 0 se le differenze rientrano nella tolleranza, 1 altrimenti.
 """
@@ -109,7 +114,8 @@ def qts_summary(data: pd.DataFrame, params: StrategyParams, bpy: int) -> Summary
         max_drawdown_pct=m["max_drawdown_pct"],
         buys=int(sides.get("BUY", 0)),
         sells=int(sides.get("SELL", 0)),
-        buy_and_hold_pct=m["buy_and_hold_return_pct"],
+        # Regola dell'altro motore: dalla barra 0, close su close, senza costi (vedi il docstring).
+        buy_and_hold_pct=float(data["close"].iloc[-1] / data["close"].iloc[0] - 1) * 100,
     )
 
 
@@ -231,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
               f"SMA {args.short}/{args.long}, fee {args.fee_bps} bps, capitale {args.capital:g}, "
               f"serie giornaliera 24/7 (365 barre/anno, motore crypto di Vibe-Trading)")
         print(format_table(rows, vibe.engine))
+        print("buy_and_hold_pct: per entrambi dalla barra 0, close su close e senza costi (regola di Vibe-Trading); "
+              "il backtest di QTS lo calcola dopo il riscaldamento e con la commissione d'ingresso.")
         print(f"Artefatti di Vibe-Trading: {run / 'artifacts'}")
     return 0 if all(r["ok"] for r in rows) else 1
 

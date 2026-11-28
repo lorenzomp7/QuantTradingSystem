@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from strategy.metrics import round_trip_stats, round_trip_table
 from strategy.quant_model import MovingAverageCrossover, StrategyParams, compute_metrics
-from tests.test_execution import CLOSE, OPEN, FixedSignal
+from tests.conftest import CLOSE, OPEN, FixedSignal
 from utils.data_fetcher import generate_mock_ohlcv
 from web import static_api
 
@@ -186,7 +186,7 @@ def test_trade_pnl_sums_to_equity_change(execution):
     assert len(rt) >= 5 and res.metrics["round_trips"] == int((rt["status"] == "closed").sum())
     assert rt["pnl"].sum() == pytest.approx(res.equity_curve.iloc[-1] - 10_000, rel=1e-9)
     assert (rt["fees"] > 0).all() and (rt["mae_pct"] <= 0).all() and (rt["mfe_pct"] >= 0).all()
-    # Il rendimento netto di ogni trade chiuso sta tra il peggiore e il migliore toccati.
+    # Il rendimento lordo di ogni trade chiuso sta tra il peggiore e il migliore toccati.
     closed = rt[rt["status"] == "closed"]
     assert (closed["gross_pct"] >= closed["mae_pct"] - 1e-9).all() and (closed["gross_pct"] <= closed["mfe_pct"] + 1e-9).all()
     assert (closed["net_pct"] < closed["gross_pct"]).all()

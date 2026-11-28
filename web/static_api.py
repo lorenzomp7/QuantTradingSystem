@@ -61,7 +61,7 @@ def parse_params(params: dict) -> tuple[str, str, StrategyParams]:
         raise ValueError("slippage_bps deve essere un numero") from exc
     if not 0 <= slippage <= 500:
         raise ValueError("slippage_bps deve essere tra 0 e 500")
-    execution = str(params.get("execution", "next_open")).strip()
+    execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
     strat = StrategyParams(

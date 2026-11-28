@@ -129,6 +129,21 @@ def test_static_and_api_execution_param_equal(execution):
         static_api.backtest({**q, "execution": "vwap"}, None)
 
 
+@pytest.mark.parametrize("value", [" close", "close ", "Close", ""])
+def test_static_and_api_reject_the_same_execution_values(value):
+    import main
+
+    # Né l'API né il sito statico ripuliscono il valore: spazi e maiuscole sono errori in entrambi.
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "execution": value}
+    with TestClient(main.app) as client:
+        assert client.get("/api/backtest", params=q).status_code == 422
+        assert client.get("/api/backtest/costs", params=q).status_code == 422
+    with pytest.raises(ValueError):
+        static_api.backtest(q, None)
+    with pytest.raises(ValueError):
+        static_api.costs(q, None)
+
+
 def test_execution_modes_give_different_results_on_mock_data():
     q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y"}
     nxt = static_api.backtest(q, None)

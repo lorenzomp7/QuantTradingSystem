@@ -24,7 +24,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from strategy.quant_model import BaseStrategy, _reference_price, _returns_core, check_execution
+from strategy.quant_model import BaseStrategy, _reference_price, _returns_core, check_close, check_execution
 
 _KEPT = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
 
@@ -37,6 +37,16 @@ def _score(metrics: dict, objective: str) -> float:
     if objective == "thesis":
         return 0.7 * metrics["total_return_pct"] / 100 + 0.3 * float(metrics["sharpe_ratio"])
     raise ValueError("objective deve essere 'sharpe', 'total_return' o 'thesis'.")
+
+
+def _require_open(data: pd.DataFrame, executions) -> None:
+    """
+    Senza colonna `open` l'esecuzione `next_open` non è possibile: errore
+    subito, invece di scartare in silenzio ogni combinazione (il backtest
+    solleva `ValueError`, che `_evaluate` legge come «combinazione non valida»).
+    """
+    if "open" not in data.columns and any(e == "next_open" for e in executions):
+        raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
 
 
 def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, start=None) -> dict | None:
@@ -73,6 +83,7 @@ def grid_search(
     barra, purché sia oltre il riscaldamento più lungo della griglia.
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
+    _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
     names = list(grid)
     out = []
     for values in itertools.product(*(grid[n] for n in names)):
@@ -106,6 +117,7 @@ def genetic_search(
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
+    _require_open(data, [getattr(base_params, "execution", "next_open")])
     names = list(space)
     types = {f.name: f.type for f in fields(base_params)}
     is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
@@ -186,8 +198,7 @@ def sma_grid_vectorized(
     if not pairs:
         return []
     execution = check_execution(getattr(base_params, "execution", "next_open"))
-    if execution == "next_open" and "open" not in data.columns:
-        raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
+    _require_open(data, [execution])
     close = data["close"].astype(float)
     n = len(close)
     windows = sorted({w for p in pairs for w in p})
@@ -213,6 +224,7 @@ def sma_grid_vectorized(
     held[:, 1:] = signal[:, :-1]
     held[bar[None, :] <= t0[:, None]] = 0.0                # senza posizione fino a t0 compresa
     close_np = close.to_numpy()
+    check_close(close_np[int(t0.min()):], close.index[int(t0.min()):])
     open_np = data["open"].to_numpy(dtype=float) if "open" in data.columns else None
     ref, _ = _reference_price(close_np, open_np, execution)
     ret, turnover, _ = _returns_core(close_np, ref, held, base_params.fee_bps / 10_000,

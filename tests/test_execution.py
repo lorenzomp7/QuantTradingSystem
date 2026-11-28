@@ -4,25 +4,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams, position_returns
+from strategy.optimization import genetic_search, grid_search, sma_grid_vectorized
+from strategy.quant_model import MovingAverageCrossover, StrategyParams, position_returns
 from strategy.research import _window_trades, window_returns
 from strategy.rsi_macd import RsiMacdParams
-
-OPEN = [10, 10, 10, 11, 13, 12, 9, 9.5]
-CLOSE = [10, 10, 11, 12, 12.5, 10, 9, 10]
-SIGNAL = [0, 0, 1, 1, 0, 0, 1, 1]
-
-
-class FixedSignal(BaseStrategy):
-    """Strategia di prova: il segnale è già nella colonna `sig` dei dati."""
-
-    name = "fixed_signal"
-
-    def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
-        df = data.copy()
-        df["signal"] = df["sig"].astype(int)
-        df["position"] = df["signal"].diff().fillna(0).astype(int)
-        return df
+from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
+from utils.data_fetcher import generate_mock_ohlcv
 
 
 def _frame(open_, close, signal) -> pd.DataFrame:
@@ -224,3 +211,80 @@ def test_sma_backtest_uses_open_of_next_bar():
     assert nxt.equity_curve.iloc[-1] == pytest.approx(cls.equity_curve.iloc[-1] / 1.01)
     first = nxt.trades.index[0]
     assert nxt.trades["price"].iloc[0] == df.loc[first, "open"]
+
+
+# ------------------------------------------- Validazione di costi e prezzi
+@pytest.mark.parametrize("bad", [-1, 10_000, 20_000, float("nan"), float("inf")])
+def test_fee_and_slippage_must_be_finite_and_below_10000_bps(bad):
+    with pytest.raises(ValueError):
+        StrategyParams(fee_bps=bad)
+    with pytest.raises(ValueError):
+        RsiMacdParams(fee_bps=bad)
+    close, open_, held = pd.Series(CLOSE, dtype=float), pd.Series(OPEN, dtype=float), pd.Series(SIGNAL, dtype=float)
+    with pytest.raises(ValueError):
+        position_returns(close, open_, held, fee_bps=bad)
+    with pytest.raises(ValueError):
+        position_returns(close, open_, held, fee_bps=0, slippage_bps=bad)
+    assert StrategyParams(fee_bps=9_999.0).fee_bps == 9_999.0
+
+
+def test_infinite_open_counts_as_missing():
+    open_ = list(OPEN)
+    open_[3] = np.inf
+    open_[5] = -np.inf
+    res = _run(open_=open_)
+    assert res.metrics["open_missing_bars"] == 2
+    assert list(res.trades["price"]) == [11.0, 12.5, 9.5]
+    assert np.isfinite(res.equity_curve.to_numpy()).all()
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -5.0])
+def test_bad_close_in_evaluated_period_raises(bad):
+    close = list(CLOSE)
+    close[4] = bad
+    for mode in ("next_open", "close"):
+        with pytest.raises(ValueError, match="close"):
+            _run(close=close, execution=mode)
+    with pytest.raises(ValueError, match="close"):
+        position_returns(pd.Series(close, dtype=float), pd.Series(OPEN, dtype=float), pd.Series(SIGNAL, dtype=float), 0)
+
+
+# ------------------------------------------------ Ottimizzatori e open
+def test_optimizers_raise_when_open_is_missing():
+    data = generate_mock_ohlcv("NOOPEN", period="1y").drop(columns=["open"])
+    grid = {"short_window": [5, 10], "long_window": [20, 40]}
+    space = {"short_window": (3, 10), "long_window": (20, 40)}
+    with pytest.raises(ValueError, match="execution='close'"):
+        grid_search(MovingAverageCrossover, data, grid, base_params=StrategyParams())
+    with pytest.raises(ValueError, match="execution='close'"):
+        genetic_search(MovingAverageCrossover, data, space, base_params=StrategyParams(), population=4, generations=1)
+    with pytest.raises(ValueError, match="execution='close'"):
+        sma_grid_vectorized(data, [5, 10], [20, 40], base_params=StrategyParams())
+    # Con execution="close" l'open non serve.
+    base = StrategyParams(execution="close")
+    assert len(grid_search(MovingAverageCrossover, data, grid, base_params=base)) == 4
+    assert len(sma_grid_vectorized(data, [5, 10], [20, 40], base_params=base)) == 4
+    out = genetic_search(MovingAverageCrossover, data, space, base_params=base, population=4, generations=1)
+    assert np.isfinite(out["best"]["score"])
+    # Se la griglia stessa prova `next_open`, l'open serve comunque.
+    with pytest.raises(ValueError, match="execution='close'"):
+        grid_search(MovingAverageCrossover, data, {**grid, "execution": ["close", "next_open"]}, base_params=base)
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+@pytest.mark.parametrize("bpy", [252, None])
+def test_vectorized_grid_matches_loop_in_both_modes(execution, bpy):
+    data = generate_mock_ohlcv("MODES", period="2y")
+    shorts, longs = [3, 9, 15], [20, 50, 90]
+    base = StrategyParams(fee_bps=7, slippage_bps=2, initial_capital=25_000, execution=execution)
+    loop = grid_search(MovingAverageCrossover, data, {"short_window": shorts, "long_window": longs},
+                       base_params=base, bars_per_year=bpy)
+    vec = sma_grid_vectorized(data, shorts, longs, base_params=base, bars_per_year=bpy)
+    key = lambda r: (r["parameters"]["short_window"], r["parameters"]["long_window"])  # noqa: E731
+    by_loop = {key(r): r for r in loop}
+    assert sorted(by_loop) == sorted(map(key, vec)) and len(vec) == 9
+    for r in vec:
+        assert r["score"] == pytest.approx(by_loop[key(r)]["score"], abs=1e-3)
+        for k, v in by_loop[key(r)]["metrics"].items():
+            assert r["metrics"][k] == pytest.approx(v, abs=0.011), (key(r), k)
+    assert key(vec[0]) == key(loop[0])

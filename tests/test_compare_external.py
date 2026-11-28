@@ -5,7 +5,7 @@ import json
 import pandas as pd
 import pytest
 
-from strategy.quant_model import StrategyParams
+from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from tools.compare_external import (
     Summary,
     compare,
@@ -71,3 +71,16 @@ def test_qts_summary_charges_final_close_when_in_position():
     s5 = qts_summary(d, p5, 365)
     assert s5.final_equity < s0.final_equity
     assert s0.buys >= s0.sells
+
+
+def test_qts_summary_benchmark_uses_the_other_engine_rule():
+    # Vibe-Trading misura il Buy & Hold dalla barra 0, close su close e senza costi: nel confronto
+    # QTS fa lo stesso, altrimenti la riga sarebbe sempre «DIVERSO» (il backtest di QTS parte dopo
+    # il riscaldamento e paga la commissione d'ingresso).
+    d = comparison_data("BTC-USD", "2y")
+    expected = (d["close"].iloc[-1] / d["close"].iloc[0] - 1) * 100
+    for fee in (0, 25):
+        s = qts_summary(d, StrategyParams(fee_bps=fee), 365)
+        assert s.buy_and_hold_pct == pytest.approx(expected)
+    own = MovingAverageCrossover(StrategyParams(fee_bps=25)).backtest(d, bars_per_year=365).metrics
+    assert abs(own["buy_and_hold_return_pct"] - expected) > 0.1

@@ -58,6 +58,18 @@ def check_execution(execution: str) -> str:
     return execution
 
 
+def check_bps(name: str, value: float) -> float:
+    """
+    Valida un costo in punti base: numero finito con 0 <= valore < 10000.
+
+    10000 bps sono il 100%: da lì in su `1 − costo` non è più positivo e
+    l'equity diventerebbe nulla o negativa; NaN e infinito la renderebbero NaN.
+    """
+    if not (np.isfinite(value) and 0 <= value < 10_000):
+        raise ValueError(f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}.")
+    return float(value)
+
+
 # ============================================================== Parametri
 @dataclass
 class StrategyParams:
@@ -76,10 +88,8 @@ class StrategyParams:
             raise ValueError("short_window deve essere strettamente minore di long_window.")
         if self.initial_capital <= 0:
             raise ValueError("initial_capital deve essere > 0.")
-        if self.fee_bps < 0:
-            raise ValueError("fee_bps non può essere negativo.")
-        if self.slippage_bps < 0:
-            raise ValueError("slippage_bps non può essere negativo.")
+        check_bps("fee_bps", self.fee_bps)
+        check_bps("slippage_bps", self.slippage_bps)
         check_execution(self.execution)
 
 
@@ -343,11 +353,24 @@ class MovingAverageCrossover(BaseStrategy):
 
 
 # ============================================================= Esecuzione
+def check_close(close: np.ndarray, index: pd.Index | None = None) -> None:
+    """`ValueError` se un close del periodo valutato non è finito o non è positivo."""
+    with np.errstate(invalid="ignore"):
+        bad = ~(np.isfinite(close) & (close > 0))
+    if bad.any():
+        i = int(np.argmax(bad))
+        where = f" ({index[i]})" if index is not None else ""
+        raise ValueError(
+            f"Prezzo close non valido nel periodo valutato: {int(bad.sum())} barre con close non finito o <= 0, "
+            f"la prima alla posizione {i}{where}."
+        )
+
+
 def _reference_price(close: np.ndarray, open_: np.ndarray | None, execution: str) -> tuple[np.ndarray, np.ndarray]:
     """
     Prezzo di riferimento R_t dell'ordine eseguito sulla barra t e barre senza open valido.
 
-    `next_open`: R_t = open(t); se l'open manca (NaN o <= 0) si ripiega su
+    `next_open`: R_t = open(t); se l'open manca (NaN, infinito o <= 0) si ripiega su
     close(t-1). `close`: R_t = close(t-1). Sulla prima barra non c'è un close
     precedente e si usa il close della barra stessa.
     """
@@ -359,7 +382,7 @@ def _reference_price(close: np.ndarray, open_: np.ndarray | None, execution: str
     if open_ is None:
         raise ValueError("Con execution='next_open' serve la serie degli open; senza open usa execution='close'.")
     with np.errstate(invalid="ignore"):
-        missing = ~(open_ > 0)                       # NaN o non positivo
+        missing = ~(np.isfinite(open_) & (open_ > 0))   # NaN, infinito o non positivo
     return np.where(missing, prev_close, open_), missing
 
 
@@ -411,14 +434,16 @@ def position_returns(
         flat              0
 
     con c = fee_bps / 10000, pagata in forma moltiplicativa sulla barra
-    d'esecuzione. Un open mancante (NaN o <= 0) è sostituito dal close
-    precedente. È la stessa formula usata da `backtest`, da
+    d'esecuzione. Un open mancante (NaN, infinito o <= 0) è sostituito dal
+    close precedente; un close non finito o <= 0 è un errore (`ValueError`),
+    perché renderebbe l'equity NaN o negativa. È la stessa formula usata da `backtest`, da
     `research.window_returns` e, in matrice, da `optimization.sma_grid_vectorized`.
     """
     check_execution(execution)
-    if fee_bps < 0 or slippage_bps < 0:
-        raise ValueError("fee_bps e slippage_bps non possono essere negativi.")
+    check_bps("fee_bps", fee_bps)
+    check_bps("slippage_bps", slippage_bps)
     c = close.to_numpy(dtype=float)
+    check_close(c, close.index)
     o = None if open_ is None else open_.to_numpy(dtype=float)
     ref, _ = _reference_price(c, o, execution)
     returns, turnover, price = _returns_core(c, ref, held.to_numpy(dtype=float), fee_bps / 10_000,
