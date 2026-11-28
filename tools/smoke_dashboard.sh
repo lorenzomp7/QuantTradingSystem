@@ -15,7 +15,8 @@
 # prima trattenuta 4 secondi non deve sostituire la seconda), il modulo del backtest (punto 7:
 # periodi non ammessi per le candele scelte non selezionabili, backtest intraday BTC-USD 5m/5d
 # con data e ora nelle etichette e avviso «dati simulati» se la fonte è mock, pulsante «Usa la
-# configurazione del bot» che porta nel modulo i valori di /api/status e lancia il backtest),
+# configurazione del bot» che porta nel modulo i valori di /api/status e lancia il backtest,
+# valori sbagliati fermati nel browser con l'errore in italiano, «5,5» letto come 5.5),
 # poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
 # (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
@@ -167,6 +168,7 @@ BT_LOOK="$(cat <<'EOF'
     const labels = c.config.data.labels;
     chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0,
               points: labels.length, distinct: new Set(labels).size, first: labels[0], last: labels[labels.length - 1],
+              title: tip.title([{ label: labels[0] }]), axis: c.config.options.scales.x.title.display ? c.config.options.scales.x.title.text : "",
               label: tip.label({ dataset: { label: "x" }, parsed: { y: 9589.57 } }), aria: $("chart").getAttribute("aria-label") };
     for (let i = 1; i < ds.data.length; i++) {
       const lines = tip.afterBody([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
@@ -226,8 +228,11 @@ if g["mock"]:
 assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
 assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
-# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO).
-assert g["period"].startswith("Valutato dal %s al %s" % (when(m["start"]), when(m["end"]))), g["period"]
+# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO),
+# e la pagina dice che è UTC: nella nota, nelle colonne dei trade e nel grafico.
+utc = " (ora UTC)" if intraday else ""
+assert g["period"].startswith("Valutato dal %s al %s%s: " % (when(m["start"]), when(m["end"]), utc)), g["period"]
+assert ("UTC" in g["card"]) == intraday, "«UTC» si scrive solo con candele intraday"
 assert not re.search(r"\dT\d", g["card"]), "nella scheda resta una data ISO con la T"
 if m["warmup_bars"]:
     assert "%d barr" % m["warmup_bars"] in g["period"].replace(".", "") and "riscaldamento" in g["period"] and when(m["data_start"]) in g["period"], g["period"]
@@ -266,7 +271,8 @@ if m["profit_factor"] is not None:
     good = it(s["value"]) >= 1.5
     assert ("pos" in s["cls"].split()) == good == ("≥ 1,5" in s["text"]) and ("sotto 1" in s["text"]) == (it(s["value"]) < 1), s
 # Tabella dei trade (punto 6): prima il più recente, al massimo 10 righe, il trade aperto si riconosce.
-assert g["heads"] == ["Ingresso", "Uscita", "Barre", "Netto %", "P&L", "Commissioni", "Stato"], g["heads"]
+zone = " (UTC)" if intraday and trips else ""
+assert g["heads"] == ["Ingresso" + zone, "Uscita" + zone, "Barre", "Netto %", "P&L", "Commissioni", "Stato"], g["heads"]
 assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
 assert bool(g["more"]) == (len(trips) > 10), g["more"]
 for row, trip in zip(g["rows"], reversed(trips)):
@@ -291,6 +297,8 @@ if c:
     assert c["points"] == c["distinct"] == len(curve), (c["points"], c["distinct"], len(curve))
     assert c["first"] == when(curve[0]["date"]) and c["last"] == when(curve[-1]["date"]), (c["first"], c["last"])
     assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
+    assert c["title"] == c["first"] + (" UTC" if intraday else "") and c["axis"] == ("Ora UTC" if intraday else ""), (c["title"], c["axis"])
+    assert ("(ora UTC)" in c["aria"]) == intraday, c["aria"]
 EOF
 }
 
@@ -437,6 +445,9 @@ set_advanced() {  # set_advanced <capitale> <commissione> <slippage> <esecuzione
 #    e il periodo (2 anni) passa al più lungo ammesso; lo stesso con 1 minuto e 1 ora.
 ab select '#bt-interval' --by value 5m >/dev/null
 five="$(js "$FORM")"
+moved="$(ab get text '#bt-period-auto')"
+[[ "$moved" == "Periodo portato a 60 giorni: è il massimo con candele da 5 minuti." ]] \
+  || fail "il cambio automatico del periodo non è detto in pagina: '$moved'"
 # Un periodo disattivato non si sceglie: il browser rifiuta il comando e il modulo resta com'è.
 ab select '#bt-period' --by value 1y >/dev/null 2>&1 || true
 tried="$(js "$FORM")"
@@ -487,7 +498,40 @@ ab screenshot "$OUT_DIR/dashboard-intraday.png" >/dev/null
 ab screenshot --full "$OUT_DIR/dashboard-intraday-full.png" >/dev/null
 ok "backtest intraday BTC-USD 5m/5d: $intraday"
 
-# 3) «Usa la configurazione del bot»: il modulo (portato prima su valori diversi) prende
+# 3) Valori del modulo controllati nel browser prima di chiedere il calcolo: «5,5» è cinque e
+#    mezzo (all'API va 5.5); un capitale ambiguo, una SMA breve non minore della lunga e un
+#    simbolo vuoto non partono e l'errore è in italiano, con i nomi dei campi.
+js '(() => { window.__btSent = []; window.__btFetch = window.fetch;
+  window.fetch = (u, o) => { if (String(u).includes("/api/backtest")) window.__btSent.push(String(u)); return window.__btFetch(u, o); };
+  document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
+ab fill '#bt-fee' '5,5' >/dev/null
+ab click '#bt-run' >/dev/null
+wait_backtest "commissione 5,5 bps"
+ab fill '#bt-capital' '10.000' >/dev/null; ab fill '#bt-short' '60' >/dev/null; ab fill '#bt-symbol' '' >/dev/null
+ab click '#bt-run' >/dev/null
+ab wait --fn 'document.getElementById("bt-params").textContent.startsWith("Errore")' >/dev/null || fail "il modulo sbagliato non dà un errore: $(ab get text '#bt-params')"
+ab screenshot --full "$OUT_DIR/dashboard-modulo-errore-full.png" >/dev/null   # 390×844, «Opzioni avanzate» aperte
+checked="$(js '(() => { window.fetch = window.__btFetch; const $ = (id) => document.getElementById(id);
+  return { sent: window.__btSent, error: $("bt-params").textContent, busy: $("bt-run").getAttribute("aria-disabled"),
+           invalid: ["bt-symbol", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage"].filter(id => $(id).getAttribute("aria-invalid") === "true"),
+           focus: document.activeElement.id, tiles: document.querySelectorAll("#metrics .metric").length,
+           overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }; })()')"
+python3 - "$checked" <<'EOF' || fail "controllo del modulo nel browser: $checked"
+import json, sys, urllib.parse as up
+u = json.loads(sys.argv[1])
+assert len(u["sent"]) == 2, "attese solo le due richieste del backtest con «5,5» (backtest e costi): %s" % u["sent"]
+for url in u["sent"]:
+    assert dict(up.parse_qsl(up.urlsplit(url).query))["fee_bps"] == "5.5", url
+assert u["error"] == ("Errore: Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD. SMA breve deve essere minore di SMA lunga (ora 60 e 50). "
+    "Capitale iniziale: «10.000» è ambiguo. Scrivi 10000 senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5)."), u["error"]
+assert u["invalid"] == ["bt-symbol", "bt-short", "bt-capital"] and u["focus"] == "bt-symbol", (u["invalid"], u["focus"])
+assert u["busy"] is None and u["tiles"] == 0, "dopo l'errore il pulsante è libero e non restano i numeri di prima"
+assert u["overflow"] <= 0, "con «Opzioni avanzate» aperte la pagina scorre di lato di %s px" % u["overflow"]
+EOF
+ok "modulo controllato nel browser: «5,5» parte come fee_bps=5.5; valori sbagliati non partono ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["error"][:70])' "$checked")…)"
+js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
+
+# 4) «Usa la configurazione del bot»: il modulo (portato prima su valori diversi) prende
 #    simbolo e parametri di /api/status e il backtest parte con quelli, verso backtest e costi.
 curl -fs --max-time 30 "$API_URL/api/status" -o "$OUT_DIR/status.json" || fail "$API_URL/api/status non risponde"
 ab fill '#bt-symbol' 'SPY' >/dev/null; ab fill '#bt-short' '7' >/dev/null; ab fill '#bt-long' '13' >/dev/null

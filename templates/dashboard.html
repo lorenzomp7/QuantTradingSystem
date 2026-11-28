@@ -23,6 +23,7 @@
   button.secondary { background:#374151; } button.danger { background:var(--red); }
   input, select { background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:7px 9px; font-size:14px; width:100%; }
   select:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  input[aria-invalid="true"], select[aria-invalid="true"] { border-color:#f87171; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:end; }
   .row label { font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; flex:1 1 90px; }
   .badge { padding:3px 10px; border-radius:99px; font-size:12px; font-weight:600; }
@@ -110,14 +111,16 @@
       <label>SMA breve<input id="bt-short" type="number" min="1" max="400" step="1" value="20"></label>
       <label>SMA lunga<input id="bt-long" type="number" min="2" max="500" step="1" value="50"></label>
     </div>
+    <div class="bt-note" id="bt-period-auto" hidden></div>
     <details id="bt-advanced" class="more" style="margin:8px 0 0;">
       <summary>Opzioni avanzate</summary>
       <div class="row">
-        <label>Capitale iniziale<input id="bt-capital" type="number" min="1" max="1000000000000" step="any" value="10000"></label>
-        <label>Commissione (bps)<input id="bt-fee" type="number" min="0" max="500" step="any" value="5"></label>
-        <label>Slippage (bps)<input id="bt-slippage" type="number" min="0" max="500" step="any" value="0"></label>
+        <label>Capitale iniziale<input id="bt-capital" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note" value="10000"></label>
+        <label>Commissione (bps)<input id="bt-fee" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note" value="5"></label>
+        <label>Slippage (bps)<input id="bt-slippage" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note" value="0"></label>
         <label>Esecuzione degli ordini<select id="bt-exec" aria-describedby="bt-exec-note"></select></label>
       </div>
+      <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
       <div class="bt-note" id="bt-exec-note">«Al close del segnale» compra e vende al prezzo che ha generato il segnale: nella realtà non si può, serve solo per confronto con i risultati di prima.</div>
     </details>
     <div class="row bt-actions">
@@ -129,7 +132,7 @@
     <div class="bt-alert" id="bt-mock" hidden><span class="badge warn">dati simulati</span><span>Dati simulati, non di mercato: serie di prova generata dal programma.</span></div>
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
-    <div class="bt-alert" id="bt-pending" role="status" hidden></div>
+    <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
     <div class="bt-alert" id="bt-sample" hidden></div>
     <details id="more-stats" class="more">
@@ -297,11 +300,69 @@ function longestPeriod(interval) {
   return ok.length ? ok.reduce((a, b) => (BT_PERIOD_DAYS[b] > BT_PERIOD_DAYS[a] ? b : a)) : null;
 }
 // Date dell'API: «2025-03-03» (candele giornaliere o più lunghe) resta com'è; con le candele
-// intraday arriva «2026-11-27T13:35:00» e si mostra «2026-11-27 13:35». È solo testo: nessuna
-// conversione di fuso, l'ora è quella dei dati. Ciò che non è una data si mostra com'è («—» se manca).
+// intraday arriva «2026-11-27T13:35:00» e si mostra «2026-11-27 13:35». È solo testo, nessuna
+// conversione di fuso: l'API dà l'ora in UTC senza offset, e la pagina lo scrive accanto
+// («ora UTC», vedi timeKind). Un offset diverso da zero non è UTC e resta visibile:
+// «2026-11-27 09:30 -05:00». Ciò che non è una data si mostra com'è («—» se manca).
+const STAMP = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+function stampOffset(m) {   // "" se UTC (nessun offset, Z, ±00:00), altrimenti «-05:00»
+  const o = m[3] && m[3] !== "Z" ? m[3].replace(/^([+-]\d{2}):?(\d{2})$/, "$1:$2") : "";
+  return /^[+-]00:00$/.test(o) ? "" : o;
+}
 function when(v) {
-  const m = typeof v === "string" ? /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/.exec(v) : null;
-  return m ? `${m[1]} ${m[2]}` : txt(v);
+  const m = typeof v === "string" ? STAMP.exec(v) : null;
+  if (!m) return txt(v);
+  const offset = stampOffset(m);
+  return `${m[1]} ${m[2]}` + (offset ? ` ${offset}` : "");
+}
+// Che data è: "date" (solo il giorno), "utc" (giorno e ora in UTC), "offset" (ora con un suo
+// offset, già scritto da when()); null se non è una data dell'API.
+function timeKind(v) {
+  if (typeof v !== "string") return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return "date";
+  const m = STAMP.exec(v);
+  return m ? (stampOffset(m) ? "offset" : "utc") : null;
+}
+
+// Valori del modulo del backtest, controllati prima di chiedere il calcolo: stessi limiti
+// dell'API (main.py, BacktestRequest) e del sito senza server (web/static_api.py), detti in
+// italiano con i nomi delle etichette. Restituisce { values, errors }: `values` sono i testi
+// da mandare (numeri con il punto decimale), `errors` un elenco di { field, text } nell'ordine
+// dei campi. Nei numeri la virgola e il punto sono entrambi decimali («5,5» = 5.5); non c'è
+// separatore delle migliaia, e «10.000» (punto e tre cifre) è rifiutato perché ambiguo.
+const FORM_NUMBERS = [
+  ["short_window", "SMA breve", 1, 400, true], ["long_window", "SMA lunga", 2, 500, true],
+  ["initial_capital", "Capitale iniziale", 1, 1e12, false], ["fee_bps", "Commissione (bps)", 0, 500, false],
+  ["slippage_bps", "Slippage (bps)", 0, 500, false]];
+function checkValues(raw) {
+  const text = (k) => (raw && typeof raw[k] === "string" ? raw[k].trim() : "");
+  const values = {}, errors = [], parsed = {};
+  values.symbol = text("symbol");
+  if (!values.symbol) errors.push({ field: "symbol", text: "Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD." });
+  else if (values.symbol.length > 20) errors.push({ field: "symbol", text: "Simbolo: al massimo 20 caratteri." });
+  for (const [field, label, min, max, whole] of FORM_NUMBERS) {
+    const t = text(field);
+    values[field] = t;
+    if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t)) {
+      errors.push({ field, text: `${label}: «${t}» è ambiguo. Scrivi ${t.replace(".", "")} senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).` });
+      continue;
+    }
+    const n = (whole ? /^\d+$/ : /^\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
+    if (!Number.isFinite(n) || n < min || n > max) {
+      errors.push({ field, text: `${label}: scrivi un numero ${whole ? "intero " : ""}tra ${num(min)} e ${num(max)}.` });
+      continue;
+    }
+    parsed[field] = n; values[field] = String(n);
+  }
+  if ("short_window" in parsed && "long_window" in parsed && parsed.short_window >= parsed.long_window)
+    errors.push({ field: "short_window", text: `SMA breve deve essere minore di SMA lunga (ora ${parsed.short_window} e ${parsed.long_window}).` });
+  const order = ["symbol", ...FORM_NUMBERS.map(f => f[0])];
+  errors.sort((a, b) => order.indexOf(a.field) - order.indexOf(b.field));
+  return { values, errors };
+}
+// «simbolo, candele e periodo»: elenco in italiano.
+function listText(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} e ${items[items.length - 1]}`;
 }
 // Il «detail» di un errore dell'API, come testo: una frase (i controlli del codice) oppure
 // l'elenco di FastAPI per i limiti dei parametri («fee_bps: Input should be…»).
@@ -404,15 +465,23 @@ async function readJson(r) {
   }
 }
 
-// Pyodide: caricato una volta sola, alla prima richiesta di backtest.
-let pyReady = null, pyLoaded = false;
+// Pyodide: caricato una volta sola, alla prima richiesta di backtest. pyReady è il carico in
+// corso (o riuscito); pyLoaded diventa vero solo quando un carico è arrivato in fondo.
+// Se un carico resta appeso oltre il tempo massimo, il tentativo dopo ne avvia un altro con un
+// indirizzo diverso (lo stesso import() resterebbe appeso allo stesso modo), ma quello di
+// prima non si butta: vale il primo che finisce, e l'altro si ferma senza creare un secondo Python.
+let pyReady = null, pyLoaded = false, pyTries = 0;
+const pyLoads = [];   // carichi ancora in corso
+let importPyodide = (url) => import(url);
 function loadPython() {
   if (pyReady) return pyReady;
-  pyReady = (async () => {
-    const base = STATIC.pyodide.replace(/\/?$/, "/");
+  const base = STATIC.pyodide.replace(/\/?$/, "/");
+  const stop = () => { if (pyLoaded) throw new Error("Python è già stato caricato da un altro tentativo"); };
+  const attempt = (async () => {
     let loadPyodide;
-    try { ({ loadPyodide } = await import(base + "pyodide.mjs")); }
+    try { ({ loadPyodide } = await importPyodide(base + "pyodide.mjs" + (pyTries ? `?tentativo=${pyTries}` : ""))); }
     catch (e) { throw new Error(`Pyodide non scaricabile da ${base} (${e.message || e})`); }
+    stop();
     const py = await loadPyodide({ indexURL: base });
     const manifest = await (await siteFile("py/manifest.json")).json();
     await py.loadPackage(manifest.packages);
@@ -429,12 +498,18 @@ function loadPython() {
     const json = py.pyimport("json");
     let index = { symbols: {} };
     try { const r = await siteFile("data/index.json"); if (r.ok) index = await r.json(); } catch (e) {}
+    stop();
     pyLoaded = true;
     return { py, api, json, index };
   })();
-  const mine = pyReady;
-  mine.catch(() => { if (pyReady === mine) pyReady = null; });
-  return pyReady;
+  pyTries++;
+  pyLoads.push(attempt);
+  attempt.catch(() => {}).finally(() => { pyLoads.splice(pyLoads.indexOf(attempt), 1); });
+  // Il primo carico che riesce, tra questo e quelli rimasti appesi; l'errore è quello di questo tentativo.
+  const mine = Promise.any([...pyLoads]).catch(() => attempt);
+  pyReady = mine;
+  mine.then(() => { pyReady = mine; }, () => { if (pyReady === mine) pyReady = null; });
+  return mine;
 }
 
 const csvCache = {};
@@ -647,6 +722,8 @@ function drawStatus(s) {
       : { "Intervallo loop": s.loop_interval_seconds + "s" }),
     Cicli: s.cycles,
     "Ultimo run": ago(s.last_run_at), "Ultimo segnale": sig.action ? `${sig.action} @ ${sig.close}` : null,
+    // Un BUY dovuto ma non inviato, con il motivo; la riga non c'è se non è successo (o lo stato è di una versione precedente).
+    ...(typeof sig.skipped === "string" && sig.skipped ? { "Ultimo ordine saltato": sig.skipped } : {}),
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
     Errore: s.last_error,
   });
@@ -762,25 +839,45 @@ fillSelect("bt-interval", BT_INTERVALS, "1d");
 fillSelect("bt-period", BT_PERIODS, "2y");
 fillSelect("bt-exec", { next_open: "All'apertura della barra successiva", close: "Al close del segnale (solo per confronto)" }, "next_open");
 // I periodi che l'API rifiuterebbe per l'intervallo scelto non si possono scegliere; se quello
-// scelto non è più ammesso si passa al più lungo ammesso.
-function syncPeriods() {
-  const interval = $("bt-interval").value, select = $("bt-period");
+// scelto non è più ammesso si passa al più lungo ammesso, e una riga sotto il modulo lo dice
+// (visibile, non annunciata: la regione viva della scheda è una sola). `byUser`: la persona
+// ha appena scelto candele o periodo, e se non c'è nulla da cambiare la riga sparisce.
+function syncPeriods(byUser = false) {
+  const interval = $("bt-interval").value, select = $("bt-period"), note = $("bt-period-auto");
   for (const option of [...select.options]) option.disabled = !periodAllowed(interval, option.value);
-  if (!periodAllowed(interval, select.value)) select.value = longestPeriod(interval) ?? select.value;
+  const longest = longestPeriod(interval);
+  if (!periodAllowed(interval, select.value) && longest !== null) {
+    select.value = longest;
+    note.textContent = `Periodo portato a ${BT_PERIODS[longest]}: è il massimo con candele da ${BT_INTERVALS[interval]}.`;
+    note.hidden = false;
+  } else if (byUser) { note.textContent = ""; note.hidden = true; }
 }
-$("bt-interval").addEventListener("change", syncPeriods);
-$("bt-period").addEventListener("change", syncPeriods);
+$("bt-interval").addEventListener("change", () => syncPeriods(true));
+$("bt-period").addEventListener("change", () => syncPeriods(true));
 syncPeriods();
 
 // Ciò che la pagina chiede all'API: sempre intervallo e periodo espliciti e tutti i parametri
-// del modulo. La stessa richiesta va a /api/backtest e a /api/backtest/costs. Prima si
-// riallineano i periodi: se il browser ha rimesso nel modulo i valori di prima di un
-// ricaricamento, una coppia candele/periodo non ammessa non parte.
-function formQuery() {
+// del modulo, controllati da checkValues() (numeri con il punto decimale). La stessa richiesta
+// va a /api/backtest e a /api/backtest/costs. Prima si riallineano i periodi: se il browser
+// ha rimesso nel modulo i valori di prima di un ricaricamento, una coppia candele/periodo
+// non ammessa non parte.
+const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "bt-long", initial_capital: "bt-capital",
+                   fee_bps: "bt-fee", slippage_bps: "bt-slippage" };
+function readForm() {
   syncPeriods();
-  return new URLSearchParams({ symbol: $("bt-symbol").value, interval: $("bt-interval").value, period: $("bt-period").value,
-    short_window: $("bt-short").value, long_window: $("bt-long").value, initial_capital: $("bt-capital").value,
-    fee_bps: $("bt-fee").value, slippage_bps: $("bt-slippage").value, execution: $("bt-exec").value });
+  const { values, errors } = checkValues(Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])));
+  const q = new URLSearchParams({ symbol: values.symbol, interval: $("bt-interval").value, period: $("bt-period").value,
+    short_window: values.short_window, long_window: values.long_window, initial_capital: values.initial_capital,
+    fee_bps: values.fee_bps, slippage_bps: values.slippage_bps, execution: $("bt-exec").value });
+  return { q, errors };
+}
+function formQuery() { return readForm().q; }
+// Segna i campi sbagliati (aria-invalid) e toglie il segno agli altri.
+function markInvalid(errors) {
+  const bad = new Set(errors.map(e => e.field));
+  for (const [field, id] of Object.entries(FORM_IDS)) {
+    if (bad.has(field)) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid");
+  }
 }
 
 // Pezzi della scheda del backtest che dipendono dall'ultimo risultato: si svuotano a ogni
@@ -816,27 +913,38 @@ function setBusy(busy) {
 // pulsante resta raggiungibile da tastiera e dice cosa sta succedendo).
 function runBacktest() {
   if (btBusy) return;
-  backtest();
+  backtest(true);
 }
 $("bt-run").addEventListener("click", runBacktest);
 
 // «Usa la configurazione del bot»: attivo quando lo stato del bot è arrivato e dice almeno un
 // parametro; altrimenti disattivato (aria-disabled), con il motivo scritto sotto.
 let botKnown = false;   // lo stato del bot è stato chiesto almeno una volta (bene o male)
+const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale e costi del bot ed esegue il backtest.";
 function syncBotButton() {
   const button = $("bt-bot"), note = $("bt-bot-note"), cfg = botConfig(lastStatus);
   const why = cfg ? "" : !botKnown ? "Configurazione del bot: in caricamento…"
     : sections.status && sections.status.state === "error" ? "Configurazione del bot non disponibile: lo stato del bot non si carica (vedi «Stato del bot»)."
+    : lastStatus ? "Configurazione del bot non disponibile: lo stato del bot non contiene parametri utilizzabili."
     : "Configurazione del bot non disponibile: il bot non ha ancora scritto il suo stato.";
   if (cfg && !btBusy) button.removeAttribute("aria-disabled"); else button.setAttribute("aria-disabled", "true");
-  // Il motivo si riscrive solo se cambia; dopo un clic riuscito resta la riga che dice cosa è stato caricato.
+  // Il motivo si riscrive solo se cambia; dopo un clic riuscito resta la riga che dice cosa è
+  // stato caricato, finché la persona non tocca il modulo (vedi sotto).
   if (why) { if (note.textContent !== why) note.textContent = why; note.dataset.kind = "why"; }
   else if (note.dataset.kind !== "loaded") {
-    const text = "Carica nel modulo simbolo, candele, periodo, SMA, capitale e costi del bot ed esegue il backtest.";
-    if (note.textContent !== text) note.textContent = text;
+    if (note.textContent !== BOT_READY) note.textContent = BOT_READY;
     note.dataset.kind = "ready";
   }
 }
+// Modulo toccato dopo «Usa la configurazione del bot»: non è più la configurazione del bot,
+// e la riga torna a dire cosa fa il pulsante.
+for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec"]) {
+  for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
+    if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
+  });
+}
+const BOT_FIELDS = { symbol: "simbolo", interval: "candele", period: "periodo", short_window: "SMA breve", long_window: "SMA lunga",
+                     initial_capital: "capitale", fee_bps: "commissione", slippage_bps: "slippage" };
 function useBotConfig() {
   const cfg = botConfig(lastStatus), note = $("bt-bot-note");
   if (!cfg || btBusy) return;
@@ -845,10 +953,12 @@ function useBotConfig() {
   set("bt-capital", cfg.initial_capital); set("bt-fee", cfg.fee_bps); set("bt-slippage", cfg.slippage_bps);
   $("bt-exec").value = "next_open";   // il bot non esegue mai al close del segnale
   note.dataset.kind = "loaded";
-  // Candele che il backtest non ha (2m, 90m): il resto è caricato, ma il backtest non parte da
-  // solo, perché non sarebbe quello della configurazione del bot.
-  if (cfg.interval !== undefined && !has(BT_INTERVALS, cfg.interval)) {
-    note.textContent = `Il bot usa candele da ${cfg.interval}, che il backtest non ha: simbolo, SMA, capitale e costi sono caricati; scegli candele e periodo ed esegui il backtest.`;
+  // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
+  // backtest non parte da solo, perché non sarebbe quello della configurazione del bot.
+  const odd = cfg.interval !== undefined && !has(BT_INTERVALS, cfg.interval) ? `candele da ${cfg.interval}`
+            : cfg.period !== undefined && !has(BT_PERIODS, cfg.period) ? `il periodo ${cfg.period}` : "";
+  if (odd) {
+    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale e costi sono caricati; scegli candele e periodo ed esegui il backtest.`;
     return;
   }
   let reduced = "";
@@ -861,9 +971,15 @@ function useBotConfig() {
       reduced = ` (il periodo ${cfg.period} del bot non è disponibile con candele da ${interval})`;
     }
   }
-  syncPeriods();
-  const q = formQuery();
-  note.textContent = `Configurazione del bot caricata: ${q.get("symbol")}, candele ${q.get("interval")}, periodo ${q.get("period")}${reduced}.`;
+  syncPeriods(true);
+  const got = Object.keys(BOT_FIELDS).filter(k => cfg[k] !== undefined).map(k => BOT_FIELDS[k]);
+  // Il bot può investire solo una parte della cassa a ogni ingresso; il backtest investe sempre tutto.
+  const size = lastStatus && lastStatus.params ? lastStatus.params.position_size_pct : null;
+  const sizing = typeof size === "number" && Number.isFinite(size) && size !== 100
+    ? ` Attenzione: il bot investe il ${num(size)}% della cassa a ogni ingresso, il backtest il 100%.` : "";
+  note.textContent = (got.length === Object.keys(BOT_FIELDS).length
+    ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${reduced}.`
+    : `Configurazione del bot caricata in parte: solo ${listText(got)} (lo stato del bot non dice altro)${reduced}. Il resto del modulo è rimasto com'era.`) + sizing;
   backtest();
 }
 $("bt-bot").addEventListener("click", useBotConfig);
@@ -882,8 +998,12 @@ async function backtestGet(path, q) {
   sent.catch(() => {});   // se vince il tempo massimo, l'esito tardivo non interessa più
   try { return await within(sent, ms); }
   catch (e) {
-    // Python non ha finito di caricarsi: il prossimo tentativo riparte da capo, non aspetta quello appeso.
-    if (loading && !pyLoaded && e instanceof LoadError && e.kind === "timeout") pyReady = null;
+    // Python non ha finito di caricarsi: il prossimo tentativo ne avvia un altro (vedi loadPython),
+    // senza buttare quello appeso, che se arriva in fondo viene usato.
+    if (loading && !pyLoaded && e instanceof LoadError && e.kind === "timeout") {
+      pyReady = null;
+      throw new LoadError("python", `Python non si è caricato nel browser entro ${ms / 1000} secondi. Riprova; se succede ancora, ricarica la pagina.`);
+    }
     throw e;
   }
 }
@@ -891,13 +1011,15 @@ async function backtestGet(path, q) {
 // non è JSON: l'API ha risposto, non è «non raggiungibile»), rete, oppure Python nel browser.
 function failureText(e) {
   if (e instanceof LoadError && e.kind === "timeout") return `Errore: ${e.message}. Riprova.`;
+  if (e instanceof LoadError && e.kind === "python") return `Errore: ${e.message}`;
   if (e instanceof LoadError && e.kind === "invalid") return "Errore: risposta non valida.";
   return `${STATIC ? "Calcolo nel browser non riuscito" : "API non raggiungibile"}: ${reason(e)}`;
 }
 
-async function backtest() {
+// `byUser`: chiesto con il pulsante; se il modulo ha un valore sbagliato il fuoco va su quel campo.
+async function backtest(byUser = false) {
   const seq = ++btSeq;
-  const q = formQuery();
+  const { q, errors } = readForm();
   // L'errore è scritto come testo, mai come markup (può contenere il «detail» del server),
   // nella riga annunciata dagli screen reader.
   const fail = (text) => {
@@ -905,6 +1027,17 @@ async function backtest() {
     $("metrics").textContent = "";
     $("bt-params").textContent = text; $("bt-params").className = "bt-note error";
   };
+  // Valori sbagliati nel modulo: nessuna richiesta (né al server né a Python nel browser);
+  // l'errore dice in italiano quale campo correggere.
+  markInvalid(errors);
+  if (errors.length) {
+    setBusy(false);
+    fail("Errore: " + errors.map(e => e.text).join(" "));
+    // Un campo sbagliato dentro «Opzioni avanzate» chiuse non si vedrebbe: il blocco si apre.
+    if (errors.some(e => ["initial_capital", "fee_bps", "slippage_bps"].includes(e.field))) $("bt-advanced").open = true;
+    if (byUser === true) $(FORM_IDS[errors[0].field]).focus();
+    return;
+  }
   clearBacktest();
   setBusy(true);
   $("metrics").innerHTML = STATIC && !pyLoaded ? "<small>Preparo Python nel browser (la prima volta scarica circa 20 MB)…</small>" : "<small>Calcolo in corso…</small>";
@@ -970,7 +1103,8 @@ function drawNotes(body) {
   $("bt-mock").hidden = body.data_source !== "mock";
 
   const warmup = typeof m.warmup_bars === "number" && m.warmup_bars > 0 ? m.warmup_bars : 0;
-  $("bt-period-note").textContent = `Valutato dal ${when(m.start)} al ${when(m.end)}: ${num(m.bars)} barre` +
+  // Con candele intraday le ore sono UTC (l'API le dà senza offset): la nota lo dice.
+  $("bt-period-note").textContent = `Valutato dal ${when(m.start)} al ${when(m.end)}${timeKind(m.end) === "utc" ? " (ora UTC)" : ""}: ${num(m.bars)} barre` +
     (warmup ? ` (${warmup === 1 ? "1 barra di riscaldamento esclusa" : `${num(warmup)} barre di riscaldamento escluse`}, dati dal ${when(m.data_start)})` : "") + ".";
   $("bt-period-note").hidden = false;
 
@@ -1047,7 +1181,8 @@ function drawTrades() {
     `<tr${t.status === "open" ? ' class="open"' : ""}><td>${esc(when(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
     `<td>${esc(num(t.bars))}</td><td${tone(t.net_pct)}>${esc(signed(t.net_pct, 2))}</td><td${tone(t.pnl)}>${esc(signed(t.pnl, 2))}</td>` +
     `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td></tr>`).join("");
-  $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso</th><th scope="col">Uscita</th>` +
+  const utc = all.some(t => timeKind(t.entry_time) === "utc") ? " (UTC)" : "";   // intraday: l'ora è UTC
+  $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso${utc}</th><th scope="col">Uscita${utc}</th>` +
     `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Commissioni</th>` +
     `<th scope="col">Stato</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
@@ -1056,6 +1191,7 @@ $("trades-more").addEventListener("click", () => { showAllTrades = !showAllTrade
 function drawChart(body) {
   // Etichette dell'asse e titolo del tooltip: la data, con l'ora se le candele sono intraday (vedi when()).
   const pts = body.equity_curve, labels = pts.map(p => when(p.date));
+  const utc = pts.length > 0 && timeKind(pts[0].date) === "utc";   // intraday: l'ora è UTC, e il grafico lo dice
   const execution = body.metrics.params ? body.metrics.params.execution : null;
   // Marker sui trade: BUY triangolo verde, SELL triangolo rosso capovolto. Le date dei trade
   // sono quelle della barra d'esecuzione (con next_open la barra dopo il segnale).
@@ -1070,7 +1206,7 @@ function drawChart(body) {
   // Senza Chart.js (CDN non raggiungibile) non c'è nessun grafico: il nome del canvas non ne descrive uno.
   if (window.Chart) {
     $("chart").setAttribute("aria-label", `Grafico dell'equity: strategia ${txt(body.symbol)} e Buy & Hold, ` +
-      `dal ${txt(labels[0])} al ${txt(labels[labels.length - 1])}. I trade sono nella tabella qui sotto.`);
+      `dal ${txt(labels[0])} al ${txt(labels[labels.length - 1])}${utc ? " (ora UTC)" : ""}. I trade sono nella tabella qui sotto.`);
     chart = new Chart($("chart"), { type: "line",
       data: { labels, datasets: [
         { label: `Strategia ${txt(body.symbol)}`, data: pts.map(p => p.equity), borderColor: "#3b82f6", borderWidth: 2,
@@ -1082,10 +1218,11 @@ function drawChart(body) {
       ] },
       // Assi e tooltip scrivono i numeri con num(), come il resto della scheda.
       options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
-                 scales: { x: { ticks: { color: "#8b95a1", maxTicksLimit: 8 } },
+                 scales: { x: { ticks: { color: "#8b95a1", maxTicksLimit: 8 }, title: { display: utc, text: "Ora UTC", color: "#8b95a1" } },
                            y: { ticks: { color: "#8b95a1", callback: (v) => num(v) } } },
                  plugins: { legend: { labels: { color: "#e6e9ed" } },
                    tooltip: { callbacks: {
+                     title: (items) => (items.length ? items[0].label + (utc ? " UTC" : "") : ""),
                      label: (item) => `${item.dataset.label}: ${num(item.parsed.y, 2)}`,
                      afterBody: (items) => {
                        const i = items[0].dataIndex;

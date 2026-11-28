@@ -24,12 +24,23 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   si possono scegliere (con `5m` oltre 60 giorni, con `1m` oltre 7, con `1h` oltre 2 anni) e il
   periodo passa al più lungo ammesso. La pagina manda sempre `interval` e `period` espliciti e gli
   altri parametri del modulo, uguali per `/api/backtest` e `/api/backtest/costs`. All'apertura
-  propone SPY, candele giornaliere, 2 anni.
+  propone SPY, candele giornaliere, 2 anni. Quando è la pagina a cambiare il periodo lo scrive
+  sotto il modulo («Periodo portato a 60 giorni: è il massimo con candele da 5 minuti»).
+- **Valori controllati nel browser** prima di chiedere il calcolo, con le stesse frasi in italiano
+  con il server e nel sito senza server («Commissione (bps): scrivi un numero tra 0 e 500», «SMA
+  breve deve essere minore di SMA lunga»): il campo sbagliato è segnato e la richiesta non parte.
+  Nei numeri virgola e punto sono entrambi decimali (`5,5` parte come `5.5`); non c'è separatore
+  delle migliaia, e `10.000` è rifiutato come ambiguo (si scrive `10000`). Ciò che solo il calcolo
+  può rifiutare (dati insufficienti, troppe barre) arriva dal server con il suo testo.
 - **«Usa la configurazione del bot»**: porta nel modulo simbolo e parametri di `/api/status`
   (`params`, senza `position_size_pct`; nel sito senza server da `state/status.json`) ed esegue il
   backtest. Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se
-  il bot usa candele che il backtest non ha (`2m`, `90m`) il resto si carica ma il backtest non
-  parte da solo.
+  il bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
+  backtest non parte da solo. La riga dice cosa è stato caricato (anche quando lo stato ha solo
+  alcuni parametri) e avverte se il bot investe meno del 100% della cassa (`position_size_pct`),
+  che il backtest non considera; torna neutra appena si tocca il modulo. Nel sito senza server lo
+  snapshot dei prezzi è solo giornaliero: con le candele intraday del bot questo backtest gira su
+  **dati simulati**, e la pagina lo dichiara.
 - **A cosa si riferiscono i numeri**: «Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 ·
   capitale 10.000 · commissione 5 bps · slippage 0 bps», con simbolo, candele e periodo presi dalla
   risposta. È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
@@ -41,8 +52,14 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
 - **Dati simulati**: se `data_source` è `mock` compare l'avviso «Dati simulati, non di mercato». Nel
   sito senza server il riquadro «Dati» riporta la data dello snapshot solo quando il calcolo l'ha usato.
 - **Candele intraday**: note, asse e tooltip del grafico e tabella dei trade mostrano data e ora
-  (`2026-11-27 13:35`, l'ora dei dati, senza conversioni di fuso); con candele giornaliere o più
-  lunghe resta la sola data.
+  in **UTC**, come le dà l'API (`2026-11-27 13:35`; per SPY la seduta va dalle 14:30 alle 21:00
+  UTC, 13:30–20:00 con l'ora legale di New York). La pagina lo scrive: «(ora UTC)» nella nota del periodo, «Ingresso (UTC)» e «Uscita (UTC)» nella
+  tabella, «Ora UTC» sotto l'asse e nel tooltip. Non converte il fuso; un'ora con un offset diverso
+  da zero lo mostra accanto (`09:30 -05:00`). Con candele giornaliere o più lunghe resta la sola data.
+- **Stato del bot**: se l'ultimo BUY dovuto non è stato inviato compare «Ultimo ordine saltato» con
+  il motivo (`last_signal.skipped`).
+- **Sito senza server**: se Python non si carica entro 300 secondi il tentativo dopo ne avvia un
+  altro senza buttare il primo: si usa quello che arriva in fondo per primo, una volta sola.
 - **Periodo valutato**: «Valutato dal … al …» con le barre di riscaldamento escluse (`start`, `end`,
   `warmup_bars`, `data_start`); il Buy & Hold del grafico è quello dell'API, sullo stesso periodo e capitale.
 - **Regola d'esecuzione** usata (`params.execution`): i marker ▲ BUY e ▼ SELL sono sulla barra

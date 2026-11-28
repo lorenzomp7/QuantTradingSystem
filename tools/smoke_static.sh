@@ -74,6 +74,7 @@ BT_LOOK="$(cat <<'EOF'
     const labels = c.config.data.labels;
     chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0,
               points: labels.length, distinct: new Set(labels).size, first: labels[0], last: labels[labels.length - 1],
+              title: tip.title([{ label: labels[0] }]), axis: c.config.options.scales.x.title.display ? c.config.options.scales.x.title.text : "",
               label: tip.label({ dataset: { label: "x" }, parsed: { y: 9589.57 } }), aria: $("chart").getAttribute("aria-label") };
     for (let i = 1; i < ds.data.length; i++) {
       const lines = tip.afterBody([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
@@ -133,8 +134,11 @@ if g["mock"]:
 assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
 assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
-# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO).
-assert g["period"].startswith("Valutato dal %s al %s" % (when(m["start"]), when(m["end"]))), g["period"]
+# Con candele intraday le date hanno l'ora, scritta in modo leggibile (mai la stringa ISO),
+# e la pagina dice che è UTC: nella nota, nelle colonne dei trade e nel grafico.
+utc = " (ora UTC)" if intraday else ""
+assert g["period"].startswith("Valutato dal %s al %s%s: " % (when(m["start"]), when(m["end"]), utc)), g["period"]
+assert ("UTC" in g["card"]) == intraday, "«UTC» si scrive solo con candele intraday"
 assert not re.search(r"\dT\d", g["card"]), "nella scheda resta una data ISO con la T"
 if m["warmup_bars"]:
     assert "%d barr" % m["warmup_bars"] in g["period"].replace(".", "") and "riscaldamento" in g["period"] and when(m["data_start"]) in g["period"], g["period"]
@@ -173,7 +177,8 @@ if m["profit_factor"] is not None:
     good = it(s["value"]) >= 1.5
     assert ("pos" in s["cls"].split()) == good == ("≥ 1,5" in s["text"]) and ("sotto 1" in s["text"]) == (it(s["value"]) < 1), s
 # Tabella dei trade (punto 6): prima il più recente, al massimo 10 righe, il trade aperto si riconosce.
-assert g["heads"] == ["Ingresso", "Uscita", "Barre", "Netto %", "P&L", "Commissioni", "Stato"], g["heads"]
+zone = " (UTC)" if intraday and trips else ""
+assert g["heads"] == ["Ingresso" + zone, "Uscita" + zone, "Barre", "Netto %", "P&L", "Commissioni", "Stato"], g["heads"]
 assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
 assert bool(g["more"]) == (len(trips) > 10), g["more"]
 for row, trip in zip(g["rows"], reversed(trips)):
@@ -198,6 +203,8 @@ if c:
     assert c["points"] == c["distinct"] == len(curve), (c["points"], c["distinct"], len(curve))
     assert c["first"] == when(curve[0]["date"]) and c["last"] == when(curve[-1]["date"]), (c["first"], c["last"])
     assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
+    assert c["title"] == c["first"] + (" UTC" if intraday else "") and c["axis"] == ("Ora UTC" if intraday else ""), (c["title"], c["axis"])
+    assert ("(ora UTC)" in c["aria"]) == intraday, c["aria"]
 EOF
 }
 ! curl -s -o /dev/null --max-time 2 "$PAGE_URL/" || fail "la porta $PORT è già in uso: usa PORT=…"
@@ -518,10 +525,18 @@ EOF
 ok "«Usa la configurazione del bot»: $(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print(u["note"], "→", u["row"], "Etichette:", u["labels"])' "$bot")"
 ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 2y >/dev/null
 
-# Parametri sbagliati: l'errore di validazione arriva dal Python nel browser, come il 422 dell'API.
+# Parametri sbagliati: il modulo li ferma nel browser con la stessa frase della modalità con il
+# server (Python non viene chiamato); ciò che il modulo non può sapere arriva dal Python nel
+# browser, come il 422 dell'API (qui: una sola barra giornaliera non basta per la media lunga).
 ab fill '#bt-short' '60' >/dev/null
 ab fill '#bt-long' '50' >/dev/null
 js 'backtest().then(() => document.getElementById("bt-params").textContent)' >"$OUT_DIR/invalid.txt"
-grep -q "Errore" "$OUT_DIR/invalid.txt" || fail "SMA breve ≥ lunga doveva dare un errore: $(cat "$OUT_DIR/invalid.txt")"
-ok "parametri sbagliati: $(cat "$OUT_DIR/invalid.txt")"
+grep -q "Errore: SMA breve deve essere minore di SMA lunga (ora 60 e 50)." "$OUT_DIR/invalid.txt" \
+  || fail "SMA breve ≥ lunga doveva dare l'errore del modulo: $(cat "$OUT_DIR/invalid.txt")"
+ok "parametri sbagliati, fermati dal modulo: $(cat "$OUT_DIR/invalid.txt")"
+ab fill '#bt-short' '20' >/dev/null
+ab select '#bt-period' --by value 1d >/dev/null
+js 'backtest().then(() => document.getElementById("bt-params").textContent)' >"$OUT_DIR/invalid.txt"
+grep -q "Errore: Dati insufficienti" "$OUT_DIR/invalid.txt" || fail "un giorno di candele giornaliere doveva dare l'errore di Python: $(cat "$OUT_DIR/invalid.txt")"
+ok "parametri che solo il calcolo può rifiutare, errore dal Python nel browser: $(cat "$OUT_DIR/invalid.txt")"
 echo "Prova della dashboard statica superata."
