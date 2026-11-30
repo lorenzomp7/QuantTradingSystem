@@ -18,6 +18,8 @@ Regole rese uguali a QTS (`execution="next_open"`):
 * nessuna operazione prima di `start_index`: il primo ordine nasce al close di
   quella barra. Backtesting.py non chiama `next()` sulla barra 0, per questo
   davanti alla serie c'è una barra in più, uguale alla prima, che non conta;
+* un ordine cancellato dalla libreria (margine insufficiente) è un errore,
+  non un avviso ignorato;
 * posizione aperta a fine serie: non si chiude (`finalize_trades=False`);
   l'ordine nato sull'ultima barra non si esegue e torna in `pending_order`;
 * le medie sono l'indicatore SMA della libreria (`backtesting.test.SMA`), il
@@ -40,6 +42,10 @@ PAD_BARS = 1           # barra aggiunta in testa: `next()` parte dalla barra 1
 
 def main(argv: list[str]) -> int:
     job = common.parse_args("backtesting", argv)
+    return common.run(job, execute)
+
+
+def execute(job: common.Job) -> int:
     backtesting = common.require(job, "backtesting")
     lib_test = common.require(job, "backtesting.test")
     pd = common.require(job, "pandas")
@@ -75,11 +81,15 @@ def main(argv: list[str]) -> int:
             else:
                 state["pending"] = None
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         test = backtesting.Backtest(feed, Runner, cash=job.cash, commission=job.fee, trade_on_close=False,
                                     exclusive_orders=False, finalize_trades=False)
         stats = test.run()
+    # Un ordine cancellato (per esempio per margine insufficiente) cambierebbe i trade in silenzio.
+    canceled = [str(w.message) for w in caught if "cancel" in str(w.message).lower()]
+    if canceled:
+        common.fail(job, "runner_error", "ordini cancellati da Backtesting.py: " + "; ".join(canceled[:3]))
 
     strategy = stats["_strategy"]
     trades = []

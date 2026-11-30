@@ -89,8 +89,10 @@ def test_qts_summary_benchmark_uses_the_other_engine_rule():
 # ===================================================================================
 # Backtesting.py e Backtrader (punto 11 del Piano): parti che non richiedono le librerie
 # ===================================================================================
+import importlib.util  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -184,26 +186,61 @@ def test_compare_trades_flags_date_side_and_price_differences():
     assert (d["count_qts"], d["count_other"]) == (3, 2) and d["first_difference"]["index"] == 2
     assert d["first_difference"]["other"] is None
 
-    # Le righe della tabella: ogni differenza diventa «DIVERSO».
-    reference = {"trades": qts, "final_equity": 11_483.25, "pending_order": None, "max_drawdown_pct": -4.0,
+    # Le righe della tabella: ogni differenza vera diventa «DIVERSO».
+    c = 5 / 10_000
+    k = 1 - c ** 2                    # scarto noto per ingresso: commissione moltiplicativa in QTS
+    reference = {"trades": qts, "equity": [10_000.0, 10_400.0, 9_984.0, 11_483.25], "entry_counts": [0, 1, 1, 2],
+                 "final_equity": 11_483.25, "pending_order": None, "max_drawdown_pct": -4.0,
                  "benchmark_final": 9_000.0}
-    def rows_for(trades, final=11_483.25, pending=None, bh=9_000.0, equity=(10_000.0, 10_400.0, 9_984.0)):
-        result = ce.EngineResult("backtesting", "0.6.5", list(trades), [*equity, final], final, pending)
-        bench = ce.EngineResult("backtesting", "0.6.5", [], [10_000.0, bh], bh, None)
-        return {r["misura"]: r for r in ce.compare_engine(reference, result, bench, tolerance_pct=0.1)}
-    good = rows_for(same, final=11_483.25 * 1.0005, bh=9_000.0 * 0.9995)
+
+    def engine_curve(ref):
+        return [v / k ** n for v, n in zip(ref["equity"], ref["entry_counts"])]
+
+    def rows_for(trades=same, pending=None, bh=9_000.0 / k, curve=None, ref=reference, fee=c):
+        curve = engine_curve(ref) if curve is None else curve
+        result = ce.EngineResult("backtesting", "0.6.6", list(trades), curve, curve[-1], pending)
+        bench = ce.EngineResult("backtesting", "0.6.6", [], [10_000.0, bh], bh, None)
+        return {r["misura"]: r for r in ce.compare_engine(ref, result, bench, fee=fee, tolerance_pct=0.1)}
+
+    def bad(**kw):
+        return {name for name, r in rows_for(**kw).items() if not r["ok"]}
+
+    good = rows_for()
     assert all(r["ok"] for r in good.values()), good
-    assert good["final_equity"]["differenza"] == pytest.approx(0.05)           # scarto reale, in %
-    assert {k for k, r in rows_for(late).items() if not r["ok"]} == {"trade_times"}
-    assert {k for k, r in rows_for(flipped).items() if not r["ok"]} == {"trade_sides"}
-    assert {k for k, r in rows_for(priced).items() if not r["ok"]} == {"trade_price_max_rel"}
-    assert {k for k, r in rows_for(qts[:2]).items() if not r["ok"]} == {"num_trades"}
-    assert {k for k, r in rows_for(qts, final=11_483.25 * 1.002).items() if not r["ok"]} == {"final_equity"}
-    assert {k for k, r in rows_for(qts, bh=9_020.0).items() if not r["ok"]} == {"buy_and_hold_final"}
-    assert {k for k, r in rows_for(qts, pending="SELL").items() if not r["ok"]} == {"pending_order"}
-    assert {k for k, r in rows_for(qts, equity=(10_000.0, 12_000.0, 9_000.0)).items() if not r["ok"]} == {"max_drawdown_pct"}
-    table = ce.format_engine_table(list(rows_for(late).values()), "Backtesting.py")
+    # Righe grezze solo informative; decidono quelle corrette con (1 − c²)^ingressi.
+    assert good["final_equity"]["informativa"] and good["buy_and_hold_final"]["informativa"]
+    assert not good["final_equity_corretta"]["informativa"]
+    assert good["final_equity"]["differenza"] == pytest.approx((1 / k ** 2 - 1) * 100)   # scarto reale, in %
+    assert abs(good["final_equity_corretta"]["differenza"]) < 1e-12
+    assert abs(good["curva_max_rel_corretta"]["differenza"]) < 1e-12
+    assert abs(good["buy_and_hold_corretto"]["differenza"]) < 1e-12
+    assert bad(trades=late) == {"trade_times"}
+    assert bad(trades=flipped) == {"trade_sides"}
+    assert bad(trades=priced) == {"trade_price_max_rel"}
+    assert bad(trades=qts[:2]) == {"num_trades"}
+    assert bad(pending="SELL") == {"pending_order"}
+    last_off = engine_curve(reference)
+    last_off[-1] *= 1 + 2e-6
+    assert bad(curve=last_off) == {"final_equity_corretta", "curva_max_rel_corretta"}
+    mid_off = engine_curve(reference)
+    mid_off[1] *= 1 + 2e-6
+    assert bad(curve=mid_off) == {"curva_max_rel_corretta"}
+    assert "curva_max_rel_corretta" in bad(curve=engine_curve(reference)[1:])           # lunghezza diversa
+    dip = engine_curve(reference)
+    dip[2] = 9_000.0
+    assert bad(curve=dip) == {"max_drawdown_pct", "curva_max_rel_corretta"}
+    # Commissione del Buy & Hold sbagliata di 1e-5: lo 0,1% grezzo non la vede, la riga corretta sì.
+    assert bad(bh=9_000.0 / k * (1 + 1e-5)) == {"buy_and_hold_corretto"}
+    assert rows_for(bh=9_000.0 / k * (1 + 1e-5))["buy_and_hold_final"]["ok"]
+    # 50 bps e 60 ingressi: lo scarto grezzo supera lo 0,1% senza alcun errore, l'esito resta ok.
+    c50 = 50 / 10_000
+    many = {**reference, "entry_counts": [0, 20, 40, 60]}
+    curve50 = [v / (1 - c50 ** 2) ** n for v, n in zip(many["equity"], many["entry_counts"])]
+    rows50 = rows_for(ref=many, curve=curve50, fee=c50, bh=9_000.0 / (1 - c50 ** 2))
+    assert rows50["final_equity"]["differenza"] > 0.1 and all(r["ok"] for r in rows50.values())
+    table = ce.format_engine_table(list(rows_for(trades=late).values()), "Backtesting.py")
     assert "DIVERSO" in table and "trade_times" in table and "Backtesting.py" in table
+    assert "info" in table and "final_equity_corretta" in table
 
 
 def test_qts_reference_uses_common_start():
@@ -219,6 +256,11 @@ def test_qts_reference_uses_common_start():
     assert ref["benchmark_final"] == pytest.approx(float(own.benchmark_curve.iloc[-1]))
     assert ref["pending_order"] == own.metrics["pending_order"]
     assert len(ref["trades"]) == len(own.trades) > 2
+    # Ingressi eseguiti fino a ogni barra: servono a correggere lo scarto noto c² della curva.
+    counts = ref["entry_counts"]
+    assert len(counts) == len(ref["equity"]) and counts[0] == 0
+    assert all(b - a in (0, 1) for a, b in zip(counts, counts[1:]))
+    assert counts[-1] == sum(t["side"] == "BUY" for t in ref["trades"])
     first = ref["trades"][0]
     assert first["time"] >= data.index[start + 1].strftime(ce.TIME_FORMAT)      # primo ordine possibile: start + 1
     assert first["price"] == float(data["open"].loc[pd.Timestamp(first["time"])])   # prezzo pieno, non arrotondato
@@ -231,6 +273,16 @@ def test_qts_reference_uses_common_start():
     assert [(t["time"][:10], t["side"], t["price"]) for t in ref["trades"]] == [
         ("2024-01-04", "BUY", 11.0), ("2024-01-06", "SELL", 12.0), ("2024-01-08", "BUY", 9.5)]
     assert ref["final_equity"] == pytest.approx(11_483.25, abs=0.005)
+    assert ref["entry_counts"] == [0, 0, 0, 1, 1, 1, 1, 2]
+    # Inizio non comune: il messaggio dice da quale barra parte davvero QTS e perché.
+    with pytest.raises(ValueError, match="riscaldamento"):
+        ce.qts_reference(MovingAverageCrossover(params), data, 5)
+    with pytest.raises(ValueError) as err:
+        ce.qts_reference(FixedSignal(StrategyParams(short_window=1, long_window=2)),
+                         hand.iloc[[0, 1, 2, 3, 2, 5, 6, 7]].set_axis(idx[[0, 1, 2, 3, 2, 5, 6, 7]]), 4)
+    assert "riscaldamento" not in str(err.value) and "date" in str(err.value)
+    with pytest.raises(ValueError, match="fuori"):
+        ce.qts_reference(MovingAverageCrossover(params), data, len(data))
 
 
 @pytest.mark.parametrize("engine", ["backtesting", "backtrader"])
@@ -272,7 +324,8 @@ def test_requirements_compare_is_not_referenced_by_runtime_files():
     assert "AGPL-3.0" in header and "GPLv3+" in header and "ambiente separato" in header
     assert "solo strumenti di prova" in header.lower()
     pins = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
-    assert "backtesting>=0.6,<0.7" in pins and any(p.startswith("backtrader==") for p in pins)
+    assert pins == ["backtesting==0.6.6", "backtrader==1.9.78.123"]
+    assert "pandas 2.3.3" in header and "3.1.1" in header             # versioni di pandas provate
     for name in ("requirements.txt", "requirements-dev.txt", "Dockerfile"):
         runtime = (ROOT / name).read_text(encoding="utf-8").lower()
         for word in ("requirements-compare", "backtesting", "backtrader"):
@@ -308,3 +361,181 @@ def test_vibe_path_is_still_the_default(capsys):
     with pytest.raises(SystemExit) as err:
         ce.main([])
     assert err.value.code == 2 and "--vibe-python" in capsys.readouterr().err
+
+
+
+# ------------------------------------------------- Serie, codici d'uscita, errori
+def test_engine_series_are_really_different():
+    daily, intraday = ce.engine_data("BTC-USD", "2y-1d"), ce.engine_data("BTC-USD", "5d-5m")
+    assert len(daily) == 730 and len(intraday) == 1440
+    assert (daily.index.to_series().diff().dropna() == pd.Timedelta(days=1)).all()
+    assert (intraday.index.to_series().diff().dropna() == pd.Timedelta(minutes=5)).all()
+
+
+def _fake_report(engine, ok=True):
+    row = {"misura": "num_trades", "QTS": 1, "altro": 1 if ok else 2, "differenza": 0 if ok else 1, "unita": "",
+           "ok": ok, "informativa": False}
+    return {"engine": engine, "label": ce.ENGINES[engine]["label"], "version": "x", "bars": 1, "start_index": 50,
+            "rows": [row], "ok": ok, "first_trade_difference": None}
+
+
+@pytest.fixture
+def fake_engines(monkeypatch):
+    """Motori finti: per ognuno «ok», «diverso», «errore» o «mancante»; registra le chiamate."""
+    behaviour, calls = {}, []
+    monkeypatch.setattr(ce, "engine_available", lambda python, engine: True)
+
+    def fake(engine, python, data, params, tolerance_pct=0.1, workdir=None, bars_per_year=None):
+        calls.append(engine)
+        what = behaviour.get(engine, "ok")
+        if what == "errore":
+            raise RuntimeError("Il runner di prova ha fallito: JSON illeggibile")
+        if what == "mancante":
+            raise ce.MissingLibrary(ce.ENGINES[engine]["module"])
+        return _fake_report(engine, ok=what == "ok")
+
+    monkeypatch.setattr(ce, "compare_with_engine", fake)
+    return behaviour, calls
+
+
+ALL_TWO = ["--engine", "backtesting", "backtrader", "--series", "2y-1d"]
+
+
+def test_exit_codes_ok_different_error_and_mixed(fake_engines, capsys):
+    behaviour, calls = fake_engines
+    assert ce.main(ALL_TWO) == 0 and calls == ["backtesting", "backtrader"]
+    behaviour["backtesting"] = "diverso"
+    assert ce.main(ALL_TWO) == ce.EXIT_DIFFERENT == 1
+    # Un errore non è «DIVERSO»: codice 3, e l'altro motore gira lo stesso.
+    behaviour.clear()
+    behaviour["backtesting"] = "errore"
+    calls.clear()
+    assert ce.main(ALL_TWO) == ce.EXIT_ERROR == 3
+    assert calls == ["backtesting", "backtrader"]
+    err = capsys.readouterr().err
+    assert "JSON illeggibile" in err and "Traceback" not in err
+    # Caso misto: una differenza vera conta più di un errore (1 > 3 > 2 > 0).
+    behaviour["backtrader"] = "diverso"
+    assert ce.main(ALL_TWO) == 1
+    behaviour.clear()
+    behaviour["backtrader"] = "mancante"
+    assert ce.main(ALL_TWO) == ce.EXIT_MISSING == 2
+    behaviour["backtesting"] = "errore"
+    assert ce.main(ALL_TWO) == 3
+
+
+def test_errors_are_written_in_json_too(fake_engines, capsys):
+    behaviour, _ = fake_engines
+    behaviour["backtesting"] = "errore"
+    assert ce.main([*ALL_TWO, "--json"]) == 3
+    out = json.loads(capsys.readouterr().out)
+    by_engine = {r["engine"]: r for r in out["engines"]}
+    assert by_engine["backtesting"]["error"] == "runner_error" and "illeggibile" in by_engine["backtesting"]["message"]
+    assert by_engine["backtrader"]["ok"] is True and out["exit_code"] == 3
+
+
+@pytest.mark.parametrize("argv, words", [
+    (["--long", "2000"], "barre"),
+    (["--short", "50", "--long", "20"], "short_window"),
+    (["--fee-bps", "-5"], "fee_bps"),
+    (["--capital", "0"], "initial_capital"),
+    (["--compare-python", "/non/esiste/python"], "non trovato"),
+])
+def test_bad_parameters_stop_before_running(argv, words, capsys, monkeypatch):
+    monkeypatch.setattr(ce, "compare_with_engine", lambda *a, **k: pytest.fail("non doveva girare"))
+    with pytest.raises(SystemExit) as err:
+        ce.main(["--engine", "backtesting", *argv])
+    assert err.value.code == 2
+    stderr = capsys.readouterr().err
+    assert words in stderr and "Traceback" not in stderr and "non installato" not in stderr
+    with pytest.raises(SystemExit):
+        ce.main(["--engine", "backtesting", "--json", *argv])
+    assert words in json.loads(capsys.readouterr().out)["message"]
+
+
+def test_vibe_error_is_reported_with_code_3(tmp_path, capsys):
+    code = ce.main(["--vibe-python", str(tmp_path / "manca" / "python"), "--workdir", str(tmp_path / "w")])
+    assert code == 3
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def _fake_runner(tmp_path, body, name):
+    script = tmp_path / f"fake_runner_{name}.py"
+    script.write_text("import json, sys\n" + body, encoding="utf-8")
+    return script
+
+
+def test_run_engine_ignores_stale_result_and_cleans_temp_dirs(tmp_path, monkeypatch):
+    data = generate_mock_ohlcv("BTC-USD", "1y", "1d")
+    config = ce.runner_config(StrategyParams(), start_index=50)
+    # Un result.json vecchio nella cartella di lavoro e un runner che non scrive nulla: errore, non il vecchio.
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "result.json").write_text(json.dumps({"engine": "backtesting", "version": "vecchio", "trades": [],
+                                                  "equity": [1.0], "final_equity": 1.0, "pending_order": None}))
+    silent = _fake_runner(tmp_path, "sys.exit(0)\n", "silent")
+    monkeypatch.setitem(ce.ENGINES, "backtesting", {**ce.ENGINES["backtesting"], "runner": silent})
+    with pytest.raises(RuntimeError, match="non ha scritto"):
+        ce.run_engine("backtesting", sys.executable, data, config, workdir=work)
+    # JSON illeggibile: errore chiaro.
+    garbled = _fake_runner(tmp_path, "open(sys.argv[3], 'w').write('{non json')\n", "garbled")
+    monkeypatch.setitem(ce.ENGINES, "backtesting", {**ce.ENGINES["backtesting"], "runner": garbled})
+    with pytest.raises(RuntimeError, match="illeggibile"):
+        ce.run_engine("backtesting", sys.executable, data, config, workdir=work)
+    # Python inesistente: detto come tale, non come libreria mancante.
+    with pytest.raises(RuntimeError, match="non trovato"):
+        ce.run_engine("backtesting", str(tmp_path / "manca"), data, config, workdir=work)
+    # Senza workdir: nessuna cartella lasciata in giro, né con successo né con errore.
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    good = _fake_runner(tmp_path, "json.dump({'engine': 'backtesting', 'version': '0', 'trades': [], "
+                                  "'equity': [1.0], 'final_equity': 1.0, 'pending_order': None}, "
+                                  "open(sys.argv[3], 'w'))\n", "good")
+    monkeypatch.setitem(ce.ENGINES, "backtesting", {**ce.ENGINES["backtesting"], "runner": good})
+    assert ce.run_engine("backtesting", sys.executable, data, config).final_equity == 1.0
+    monkeypatch.setitem(ce.ENGINES, "backtesting", {**ce.ENGINES["backtesting"], "runner": silent})
+    with pytest.raises(RuntimeError):
+        ce.run_engine("backtesting", sys.executable, data, config)
+    assert list(temp.iterdir()) == []
+
+
+def _runner_common():
+    spec = importlib.util.spec_from_file_location("qts_runner_common", RUNNERS / "common.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module             # le dataclass cercano il modulo qui
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_runner_load_frame_reads_prices_exactly(tmp_path):
+    common = _runner_common()
+    data = generate_mock_ohlcv("BTC-USD", "5d", "5m")
+    config = ce.runner_config(StrategyParams(), start_index=50)
+    csv, cfg = ce.write_runner_inputs(tmp_path, data, config)
+    job = common.Job("backtesting", csv, config, tmp_path / "result.json")
+    frame = common.load_frame(job)
+    for column in ("open", "high", "low", "close"):
+        np.testing.assert_array_equal(frame[column].to_numpy(), data[column].to_numpy())   # bit per bit
+    assert list(frame["time"]) == list(data.index.strftime(ce.TIME_FORMAT))
+
+
+def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path):
+    common = _runner_common()
+    data = generate_mock_ohlcv("BTC-USD", "1y", "1d")
+    data.iloc[7, data.columns.get_loc("high")] = np.nan
+    config = ce.runner_config(StrategyParams(), start_index=50)
+    csv, _ = ce.write_runner_inputs(tmp_path, data, config)
+    out = tmp_path / "result.json"
+    with pytest.raises(SystemExit) as err:
+        common.load_frame(common.Job("backtrader", csv, config, out))
+    assert err.value.code == 4
+    payload = json.loads(out.read_text())
+    assert payload["error"] == "runner_error" and "OHLC" in payload["message"] and "high" in payload["message"]
+    # Configurazione che non esiste: errore nel JSON e codice 4, senza traceback e senza importare la libreria.
+    for name in ("backtesting_runner.py", "backtrader_runner.py"):
+        out.unlink(missing_ok=True)
+        proc = subprocess.run([sys.executable, str(RUNNERS / name), str(csv), str(tmp_path / "manca.json"), str(out)],
+                              capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 4 and "Traceback" not in proc.stderr, proc.stderr
+        assert json.loads(out.read_text())["error"] == "runner_error"

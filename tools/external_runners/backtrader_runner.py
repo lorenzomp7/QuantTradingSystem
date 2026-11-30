@@ -16,6 +16,10 @@ Regole rese uguali a QTS (`execution="next_open"`):
   Dentro `next_open()` della barra t+1 gli indicatori sono ancora quelli della
   barra t, quindi il segnale è quello di t: nessun look-ahead. Della barra t+1
   si legge solo l'open, che è il prezzo d'esecuzione;
+* la barra di ogni trade si ricava da `order.executed.dt` (data registrata dal
+  broker), non dal contatore delle barre della strategia;
+* la barra di ogni trade si ricava da `order.executed.dt` (data registrata dal
+  broker), non dal contatore delle barre della strategia;
 * quantità = liquidità / (open · (1 + fee)), frazionaria; commissione in
   percentuale del controvalore, in ingresso e in uscita, slippage 0;
 * nessuna operazione prima di `start_index`: il primo ordine si esegue
@@ -44,6 +48,11 @@ SIZE_MARGIN = 1e-12
 
 def main(argv: list[str]) -> int:
     job = common.parse_args("backtrader", argv)
+    return common.run(job, execute)
+
+
+def execute(job: common.Job) -> int:
+    pd = common.require(job, "pandas")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")                  # SyntaxWarning nei sorgenti della libreria
         bt = common.require(job, "backtrader")
@@ -89,7 +98,15 @@ def main(argv: list[str]) -> int:
 
         def notify_order(self, order):
             if order.status == order.Completed:
-                self.fills.append({"bar": len(self.data) - 1, "side": "BUY" if order.isbuy() else "SELL",
+                # Barra d'esecuzione dalla data che il broker registra, non dal contatore della strategia:
+                # così la data del trade è un controllo indipendente.
+                when = pd.Timestamp(bt.num2date(order.executed.dt)).round("s")
+                try:
+                    bar = int(frame.index.get_loc(when))
+                except KeyError:
+                    self.problems.append(f"ordine eseguito in una data assente dai dati: {when}")
+                    return
+                self.fills.append({"bar": bar, "side": "BUY" if order.isbuy() else "SELL",
                                    "price": float(order.executed.price), "size": abs(float(order.executed.size))})
             elif order.status in (order.Canceled, order.Margin, order.Rejected, order.Expired):
                 self.problems.append(f"ordine {order.getstatusname()} sulla barra {len(self.data) - 1}")

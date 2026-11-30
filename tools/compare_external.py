@@ -8,15 +8,25 @@ Motori: Vibe-Trading (`--engine vibe`, predefinito), Backtesting.py
 (`--engine backtesting`) e Backtrader (`--engine backtrader`); `--engine all`
 li esegue tutti e tre.
 
-Esce con 0 se le differenze rientrano nella tolleranza, 1 se una riga è
-«DIVERSO», 2 se un motore richiesto non è installato.
+Codici d'uscita:
+* 0  tutte le righe rientrano nelle tolleranze;
+* 1  almeno una riga è «DIVERSO» (differenza vera tra QTS e un motore);
+* 2  uso sbagliato (parametri non validi, Python del confronto inesistente:
+     messaggio di argparse) oppure libreria del motore non installata;
+* 3  errore che ha impedito un confronto (runner fallito, tempo scaduto,
+     risultato illeggibile, OHLC incompleti, inizio non comune).
+Con più motori e serie vince, nell'ordine, 1, poi 3, poi 2. Un motore che
+fallisce non ferma gli altri. Con `--json` anche gli errori sono nel JSON
+(`{"error", "message"}`), insieme a `exit_code`.
 
 Backtesting.py e Backtrader
 ---------------------------
 Licenze: Backtesting.py è AGPL-3.0, Backtrader GPLv3+. Sono solo strumenti di
 prova: stanno in `requirements-compare.txt`, in un ambiente separato, e girano
 in un sottoprocesso (`tools/external_runners/`). Non entrano in
-`requirements.txt`, nell'immagine Docker né nel sito statico.
+`requirements.txt` né nel sito statico; l'immagine Docker contiene i runner e
+`requirements-compare.txt` (il Dockerfile copia tutta la repo) ma non installa
+né esegue le librerie.
 
     python3 -m venv ~/.venvs/qts-compare
     ~/.venvs/qts-compare/bin/pip install -r requirements-compare.txt
@@ -43,8 +53,14 @@ Regole rese uguali:
   ha la modalità `buy_and_hold` (compra all'open di `start_index + 1`, paga la
   commissione, non vende) confrontata con `benchmark_curve` di QTS.
 * Tolleranze: numero, lato e data dei trade esatti; prezzo eseguito relativo
-  <= 1e-9; equity finale e Buy & Hold finale relativo <= 0,1%; max drawdown
-  <= 0,1 punti (le curve partono dalla stessa barra).
+  <= 1e-9; max drawdown <= 0,1 punti (le curve partono dalla stessa barra).
+  Equity: lo scarto noto c² per ingresso si toglie moltiplicando l'equity del
+  motore per (1 − c²)^ingressi (1 ingresso per il Buy & Hold); equity finale,
+  curva intera e Buy & Hold corretti devono coincidere entro 1e-6 relativo.
+  Le righe grezze (`final_equity`, `buy_and_hold_final`) sono solo informative:
+  con 50 bps e decine di ingressi superano lo 0,1% senza alcun errore, mentre
+  lo 0,1% non vedrebbe una commissione sbagliata sul Buy & Hold.
+* OHLC completi: un valore mancante o non finito è un errore del runner.
 
 Vibe-Trading
 ------------
@@ -76,6 +92,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -252,7 +269,11 @@ SERIES = {"2y-1d": ("2y", "1d"), "5d-5m": ("5d", "5m")}
 RUNNER_MODES = ("sma", "buy_and_hold", "signal_column")
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 PRICE_RTOL = 1e-9            # prezzo eseguito: differenza relativa massima
-EXIT_DIFFERENT, EXIT_MISSING = 1, 2
+CORRECTED_RTOL = 1e-6        # equity corretta per lo scarto noto (1 − c²)^ingressi: differenza relativa massima
+# Codici d'uscita. Con più motori e serie vince il più grave per chi legge: una differenza vera (1),
+# poi un errore che ha impedito un confronto (3), poi una libreria o un Python mancante (2).
+EXIT_OK, EXIT_DIFFERENT, EXIT_MISSING, EXIT_ERROR = 0, 1, 2, 3
+EXIT_PRIORITY = (EXIT_DIFFERENT, EXIT_ERROR, EXIT_MISSING, EXIT_OK)
 INSTALL_HINT = (
     "pip install -r requirements-compare.txt in un ambiente separato e QTS_COMPARE_PYTHON=<python di "
     "quell'ambiente> (o --compare-python)"
@@ -275,6 +296,11 @@ class EngineResult:
     equity: list[float] = field(repr=False)
     final_equity: float
     pending_order: str | None
+
+
+def worst_exit(*codes: int) -> int:
+    """Il codice d'uscita più importante tra quelli dati (ordine: 1, 3, 2, 0)."""
+    return next((c for c in EXIT_PRIORITY if c in codes), EXIT_OK)
 
 
 def common_start_index(params: StrategyParams) -> int:
@@ -339,14 +365,22 @@ def qts_reference(strategy: BaseStrategy, data: pd.DataFrame, start_index: int,
     Il backtest di QTS con l'inizio comune (`start=data.index[start_index]`),
     nella forma dei risultati dei runner: prezzi non arrotondati, ora come testo.
     """
+    if not 0 <= start_index < len(data) - 1:
+        raise ValueError(f"start_index {start_index} fuori dalla serie ({len(data)} barre): "
+                         "serve almeno una barra dopo l'inizio per eseguire un ordine.")
     res = strategy.backtest(data, bars_per_year=bars_per_year, start=data.index[start_index])
-    if len(res.equity_curve) != len(data) - start_index:
-        raise ValueError(
-            f"start_index {start_index} è dentro il riscaldamento della strategia "
-            f"({strategy.warmup_bars()} barre): l'inizio non sarebbe comune."
-        )
+    actual = len(data) - len(res.equity_curve)          # barra da cui QTS parte davvero
+    if actual != start_index:
+        warmup = int(strategy.warmup_bars())
+        why = (f"è dentro il riscaldamento della strategia ({warmup} barre)" if actual == warmup > start_index
+               else "le date dell'indice non sono crescenti o sono duplicate")
+        raise ValueError(f"Inizio non comune: QTS parte dalla barra {actual} invece che da {start_index}, "
+                         f"perché {why}.")
     equity = [float(v) for v in res.equity_curve]
+    held = res.signals["in_market"].to_numpy()[-len(equity):]
+    entries = [int(h == 1 and (i == 0 or held[i - 1] == 0)) for i, h in enumerate(held)]
     return {
+        "entry_counts": [int(v) for v in pd.Series(entries).cumsum()],
         "trades": [{"time": ts.strftime(TIME_FORMAT), "side": str(row["side"]), "price": float(row["price"])}
                    for ts, row in res.trades.iterrows()],
         "equity": equity,
@@ -385,17 +419,36 @@ def parse_runner_result(payload: dict) -> EngineResult:
 
 def run_engine(engine: str, python: str, data: pd.DataFrame, config: dict, workdir: Path | None = None,
                extra_env: dict | None = None, timeout: int = 600) -> EngineResult:
-    """Lancia il runner del motore nel Python del confronto e ne legge il risultato."""
-    work = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix=f"qts-{engine}-"))
+    """
+    Lancia il runner del motore nel Python del confronto e ne legge il risultato.
+
+    Senza `workdir` lavora in una cartella temporanea che cancella alla fine,
+    anche in caso d'errore. `RuntimeError` se il Python non esiste, il runner
+    supera `timeout`, non scrive il risultato o lo scrive illeggibile.
+    """
+    if workdir is None:
+        with tempfile.TemporaryDirectory(prefix=f"qts-{engine}-") as tmp:
+            return run_engine(engine, python, data, config, Path(tmp), extra_env, timeout)
+    work = Path(workdir)
     csv, cfg = write_runner_inputs(work, data, config)
     out = work / "result.json"
-    out.unlink(missing_ok=True)
-    proc = subprocess.run([python, str(ENGINES[engine]["runner"]), str(csv), str(cfg), str(out)],
-                          env={**os.environ, **(extra_env or {})}, capture_output=True, text=True, timeout=timeout)
+    out.unlink(missing_ok=True)                 # mai leggere il risultato di un'esecuzione precedente
+    try:
+        proc = subprocess.run([python, str(ENGINES[engine]["runner"]), str(csv), str(cfg), str(out)],
+                              env={**os.environ, **(extra_env or {})}, capture_output=True, text=True,
+                              timeout=timeout)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"Python del confronto non trovato: {python}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Il runner di {engine} ha superato {timeout} s") from exc
     if not out.exists():
         raise RuntimeError(f"Il runner di {engine} non ha scritto il risultato (codice {proc.returncode}):\n"
                            f"{proc.stdout[-1500:]}\n{proc.stderr[-1500:]}")
-    return parse_runner_result(json.loads(out.read_text(encoding="utf-8")))
+    try:
+        payload = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Risultato di {engine} illeggibile ({out}): {exc}") from exc
+    return parse_runner_result(payload)
 
 
 def engine_available(python: str, engine: str, timeout: int = 120) -> bool:
@@ -406,6 +459,11 @@ def engine_available(python: str, engine: str, timeout: int = 120) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0
+
+
+def python_exists(python: str) -> bool:
+    """True se `python` è un eseguibile esistente (percorso o nome nel PATH)."""
+    return shutil.which(python) is not None or (Path(python).is_file() and os.access(python, os.X_OK))
 
 
 def resolve_compare_python(arg: str | None) -> str:
@@ -434,21 +492,41 @@ def compare_trades(qts: list[dict], other: list[dict], price_rtol: float = PRICE
             "max_price_rel_diff": worst, "first_difference": first}
 
 
-def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineResult,
-                   tolerance_pct: float = 0.1, price_rtol: float = PRICE_RTOL) -> list[dict]:
-    """Una riga per grandezza: valore di QTS, del motore, differenza reale e `ok`."""
+def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineResult, fee: float,
+                   tolerance_pct: float = 0.1, price_rtol: float = PRICE_RTOL,
+                   corrected_rtol: float = CORRECTED_RTOL) -> list[dict]:
+    """
+    Una riga per grandezza: valore di QTS, del motore, differenza reale e `ok`.
+
+    Scarto noto: QTS paga la commissione come equity·(1 − c), i motori comprano
+    liquidità / (open·(1 + c)); ogni ingresso li separa di un fattore 1 − c².
+    Le righe `final_equity` e `buy_and_hold_final` mostrano lo scarto grezzo e
+    sono solo informative (con 50 bps e decine di ingressi supera lo 0,1% senza
+    alcun errore). Decidono le righe corrette, motore · (1 − c²)^ingressi,
+    entro `corrected_rtol`: così una commissione sbagliata anche di poco si vede.
+    """
     t = compare_trades(reference["trades"], result.trades, price_rtol)
     other_dd = max_drawdown_pct(result.equity)
+    k = 1 - fee ** 2
 
-    def rel_pct(a: float, b: float) -> float:
-        return (b / a - 1) * 100 if a else float("inf")
+    def rel(a: float, b: float) -> float:
+        return b / a - 1 if a else float("inf")
 
-    def row(name, a, b, diff, ok, unit=""):
-        return {"misura": name, "QTS": a, "altro": b, "differenza": diff, "unita": unit, "ok": bool(ok)}
+    def row(name, a, b, diff, ok, unit="", info=False):
+        return {"misura": name, "QTS": a, "altro": b, "differenza": diff, "unita": unit,
+                "ok": True if info else bool(ok), "informativa": info}
 
-    eq = rel_pct(reference["final_equity"], result.final_equity)
-    bh = rel_pct(reference["benchmark_final"], buy_and_hold.final_equity)
+    entries = reference["entry_counts"][-1]
+    final_fixed = result.final_equity * k ** entries
+    if len(result.equity) == len(reference["equity"]):
+        curve_gap = max(abs(rel(a, b * k ** n)) for a, b, n in
+                        zip(reference["equity"], result.equity, reference["entry_counts"]))
+    else:
+        curve_gap = float("inf")
+    bh_fixed = buy_and_hold.final_equity * k
     dd = other_dd - reference["max_drawdown_pct"]
+    eq_raw = rel(reference["final_equity"], result.final_equity) * 100
+    bh_raw = rel(reference["benchmark_final"], buy_and_hold.final_equity) * 100
     return [
         row("num_trades", t["count_qts"], t["count_other"], t["count_other"] - t["count_qts"],
             t["count_qts"] == t["count_other"]),
@@ -458,9 +536,14 @@ def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineRe
             t["side_mismatches"] == 0, "diversi"),
         row("trade_price_max_rel", 0.0, t["max_price_rel_diff"], t["max_price_rel_diff"],
             t["max_price_rel_diff"] <= price_rtol, "rel"),
-        row("final_equity", reference["final_equity"], result.final_equity, eq, abs(eq) <= tolerance_pct, "%"),
-        row("buy_and_hold_final", reference["benchmark_final"], buy_and_hold.final_equity, bh,
-            abs(bh) <= tolerance_pct, "%"),
+        row("final_equity", reference["final_equity"], result.final_equity, eq_raw, None, "%", info=True),
+        row("final_equity_corretta", reference["final_equity"], final_fixed, rel(reference["final_equity"], final_fixed),
+            abs(rel(reference["final_equity"], final_fixed)) <= corrected_rtol, "rel"),
+        row("curva_max_rel_corretta", 0.0, curve_gap, curve_gap, curve_gap <= corrected_rtol, "rel"),
+        row("buy_and_hold_final", reference["benchmark_final"], buy_and_hold.final_equity, bh_raw, None, "%",
+            info=True),
+        row("buy_and_hold_corretto", reference["benchmark_final"], bh_fixed, rel(reference["benchmark_final"], bh_fixed),
+            abs(rel(reference["benchmark_final"], bh_fixed)) <= corrected_rtol, "rel"),
         row("max_drawdown_pct", reference["max_drawdown_pct"], other_dd, dd, abs(dd) <= tolerance_pct, "punti"),
         row("pending_order", reference["pending_order"], result.pending_order,
             0 if reference["pending_order"] == result.pending_order else 1,
@@ -474,12 +557,13 @@ def format_engine_table(rows: list[dict], label: str) -> str:
             return str(v)
         return f"{v:d}" if isinstance(v, (int, bool)) else f"{v:.6g}" if abs(v) < 1 else f"{v:.4f}"
 
-    lines = [f"{'misura':<21}{'QTS':>16}{label:>18}{'differenza':>15} {'unità':<8} esito"]
+    lines = [f"{'misura':<23}{'QTS':>16}{label:>18}{'differenza':>15} {'unità':<8} esito"]
     for r in rows:
         diff = r["differenza"]
         shown = f"{diff:d}" if isinstance(diff, int) else f"{diff:+.3e}"
-        lines.append(f"{r['misura']:<21}{cell(r['QTS']):>16}{cell(r['altro']):>18}{shown:>15} {r['unita']:<8} "
-                     f"{'ok' if r['ok'] else 'DIVERSO'}")
+        verdict = "info" if r.get("informativa") else "ok" if r["ok"] else "DIVERSO"
+        lines.append(f"{r['misura']:<23}{cell(r['QTS']):>16}{cell(r['altro']):>18}{shown:>15} {r['unita']:<8} "
+                     f"{verdict}")
     return "\n".join(lines)
 
 
@@ -492,38 +576,49 @@ def compare_with_engine(engine: str, python: str, data: pd.DataFrame, params: St
     result = run_engine(engine, python, data, runner_config(params, start), workdir / "sma" if workdir else None)
     bench = run_engine(engine, python, data, runner_config(params, start, mode="buy_and_hold"),
                        workdir / "buy_and_hold" if workdir else None)
-    rows = compare_engine(reference, result, bench, tolerance_pct)
+    rows = compare_engine(reference, result, bench, params.fee_bps / 10_000, tolerance_pct)
     return {"engine": engine, "label": ENGINES[engine]["label"], "version": result.version, "bars": len(data),
             "start_index": start, "rows": rows, "ok": all(r["ok"] for r in rows),
             "first_trade_difference": compare_trades(reference["trades"], result.trades)["first_difference"]}
 
 
 def run_engines(args, engines: list[str], params: StrategyParams) -> tuple[int, list[dict]]:
-    """Confronto con Backtesting.py e Backtrader su ogni serie. Restituisce (codice d'uscita, risultati)."""
+    """
+    Confronto con Backtesting.py e Backtrader su ogni serie. Restituisce (codice d'uscita, risultati).
+
+    Un errore su un motore o una serie diventa una voce `{"error", "message"}` e il codice 3,
+    senza fermare gli altri confronti.
+    """
     python = resolve_compare_python(args.compare_python)
-    code, reports = 0, []
+    codes, reports = [EXIT_OK], []
     for engine in engines:
         label = ENGINES[engine]["label"]
         if not engine_available(python, engine):
             print(f"{label}: {MissingLibrary(ENGINES[engine]['module'])} (Python usato: {python})", file=sys.stderr)
             reports.append({"engine": engine, "label": label, "missing": True})
-            code = max(code, EXIT_MISSING) if code != EXIT_DIFFERENT else code
+            codes.append(EXIT_MISSING)
             continue
         for series in args.series:
-            data = engine_data(args.symbol, series)
             work = args.workdir / engine / series if args.workdir else None
-            bpy = bars_per_year(SERIES[series][1], "crypto")
             try:
+                data = engine_data(args.symbol, series)
+                bpy = bars_per_year(SERIES[series][1], "crypto")
                 report = compare_with_engine(engine, python, data, params, args.tolerance, work, bpy)
             except MissingLibrary as exc:
                 print(f"{label}: {exc} (Python usato: {python})", file=sys.stderr)
                 reports.append({"engine": engine, "label": label, "missing": True})
-                code = max(code, EXIT_MISSING) if code != EXIT_DIFFERENT else code
+                codes.append(EXIT_MISSING)
                 break
+            except Exception as exc:  # noqa: BLE001 - un motore rotto non ferma gli altri
+                message = str(exc) or repr(exc)
+                print(f"{label} · serie {series}: errore, confronto non eseguito: {message}", file=sys.stderr)
+                reports.append({"engine": engine, "label": label, "series": series, "error": "runner_error",
+                                "message": message})
+                codes.append(EXIT_ERROR)
+                continue
             report["series"] = series
             reports.append(report)
-            if not report["ok"]:
-                code = EXIT_DIFFERENT
+            codes.append(EXIT_OK if report["ok"] else EXIT_DIFFERENT)
             if not args.json:
                 print(f"\n{label} {report['version']} · serie {series}: mock {args.symbol}, {report['bars']} barre, "
                       f"inizio comune alla barra {report['start_index']}, SMA {args.short}/{args.long}, "
@@ -531,7 +626,7 @@ def run_engines(args, engines: list[str], params: StrategyParams) -> tuple[int, 
                 print(format_engine_table(report["rows"], label))
                 if report["first_trade_difference"]:
                     print(f"Primo trade diverso: {json.dumps(report['first_trade_difference'], default=str)}")
-    return code, reports
+    return worst_exit(*codes), reports
 
 
 # -------------------------------------------------------------------- CLI
@@ -585,35 +680,80 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     wanted = ["vibe", *ENGINES] if "all" in args.engine else list(dict.fromkeys(args.engine))
-    params = StrategyParams(short_window=args.short, long_window=args.long,
-                            initial_capital=args.capital, fee_bps=args.fee_bps)
+    engines = [e for e in wanted if e != "vibe"]
+    params = validate_args(ap, args, engines)
 
     if wanted == ["vibe"]:                      # percorso storico: stessa uscita di prima
-        code, vibe = run_vibe_comparison(args, ap, params)
+        try:
+            code, vibe = run_vibe_comparison(args, ap, params)
+        except Exception as exc:  # noqa: BLE001
+            return report_error(args, "Vibe-Trading", exc)
         if args.json:
             print(json.dumps(vibe, indent=2, default=float))
         return code
 
-    code, out = 0, {}
-    engines = [e for e in wanted if e != "vibe"]
+    codes, out = [EXIT_OK], {}
     if engines:
         code, out["engines"] = run_engines(args, engines, params)
+        codes.append(code)
     if "vibe" in wanted:
         if args.vibe_python:
             if args.workdir:
                 args.workdir = args.workdir / "vibe"
             if not args.json:
                 print("\nVibe-Trading")
-            vibe_code, out["vibe"] = run_vibe_comparison(args, ap, params)
-            code = EXIT_DIFFERENT if EXIT_DIFFERENT in (code, vibe_code) else code
+            try:
+                vibe_code, out["vibe"] = run_vibe_comparison(args, ap, params)
+            except Exception as exc:  # noqa: BLE001
+                print(f"Vibe-Trading: errore, confronto non eseguito: {exc}", file=sys.stderr)
+                out["vibe"] = {"error": "runner_error", "message": str(exc) or repr(exc)}
+                vibe_code = EXIT_ERROR
+            codes.append(vibe_code)
         else:
             print("Vibe-Trading: non eseguito, manca --vibe-python (o VIBE_TRADING_PYTHON): "
                   "pip install vibe-trading-ai in un ambiente separato con Python >= 3.11", file=sys.stderr)
             out["vibe"] = {"missing": True}
-            code = code or EXIT_MISSING
+            codes.append(EXIT_MISSING)
+    code = worst_exit(*codes)
     if args.json:
-        print(json.dumps(out, indent=2, default=float))
+        print(json.dumps({**out, "exit_code": code}, indent=2, default=float))
     return code
+
+
+def report_error(args, label: str, exc: Exception) -> int:
+    """Errore che ha impedito il confronto: messaggio senza traceback, JSON con --json, codice 3."""
+    message = str(exc) or repr(exc)
+    print(f"{label}: errore, confronto non eseguito: {message}", file=sys.stderr)
+    if args.json:
+        print(json.dumps({"error": "runner_error", "message": message, "exit_code": EXIT_ERROR}, indent=2))
+    return EXIT_ERROR
+
+
+def validate_args(ap: argparse.ArgumentParser, args, engines: list[str]) -> StrategyParams:
+    """Parametri controllati prima di eseguire qualunque cosa; un errore esce con 2 (uso sbagliato)."""
+    def usage(message: str):
+        if args.json:
+            print(json.dumps({"error": "usage", "message": message, "exit_code": EXIT_MISSING}, indent=2))
+        ap.error(message)
+
+    try:
+        params = StrategyParams(short_window=args.short, long_window=args.long,
+                                initial_capital=args.capital, fee_bps=args.fee_bps)
+    except ValueError as exc:
+        usage(f"parametri non validi: {exc} (short_window={args.short}, long_window={args.long}, "
+              f"fee_bps={args.fee_bps}, initial_capital={args.capital})")
+    if not (args.tolerance >= 0):
+        usage("--tolerance deve essere >= 0")
+    if engines:
+        for series in args.series:
+            bars = len(engine_data(args.symbol, series))
+            if common_start_index(params) >= bars - 1:
+                usage(f"--long {args.long} troppo lungo per la serie {series}: {bars} barre, l'inizio comune "
+                      f"(barra {common_start_index(params)}) deve lasciare almeno una barra per eseguire un ordine")
+        python = resolve_compare_python(args.compare_python)
+        if not python_exists(python):
+            usage(f"Python del confronto non trovato: {python} (--compare-python o QTS_COMPARE_PYTHON)")
+    return params
 
 
 if __name__ == "__main__":

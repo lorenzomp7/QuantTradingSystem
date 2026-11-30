@@ -15,7 +15,12 @@ in cui sono installate le librerie di `requirements-compare.txt`:
   voce per barra da `start_index`), `final_equity`, `pending_order`.
 
 Codici d'uscita: 0 risultato scritto, 2 uso sbagliato, 3 libreria mancante,
-4 errore del motore. Con 3 e 4 il JSON contiene `error` e `message`.
+4 errore (configurazione illeggibile, dati incompleti, eccezione del motore). Con 3 e
+4 il JSON contiene `error` e `message`, mai un traceback.
+
+Il confronto richiede OHLC completi: un open, high, low o close mancante o non
+finito è un errore (QTS ripiega sul close precedente se manca l'open, i motori no,
+quindi il confronto non sarebbe alla pari).
 
 Questo file non importa le librerie esterne e usa solo la libreria standard
 finché non serve pandas (che arriva con Backtesting.py).
@@ -64,7 +69,12 @@ def parse_args(engine: str, argv: list[str]) -> Job:
         print(f"uso: python {engine}_runner.py dati.csv config.json risultato.json", file=sys.stderr)
         raise SystemExit(EXIT_USAGE)
     csv, config, out = (Path(a) for a in argv)
-    job = Job(engine=engine, csv=csv, config=json.loads(config.read_text(encoding="utf-8")), out=out)
+    job = Job(engine=engine, csv=csv, config={}, out=out)
+    try:
+        job.config = json.loads(config.read_text(encoding="utf-8"))
+        job.config["mode"], job.config["start_index"], job.config["fee"], job.config["initial_capital"]
+    except Exception as exc:  # noqa: BLE001 - qualunque problema va nel JSON, senza traceback
+        fail(job, "runner_error", f"configurazione illeggibile ({config}): {exc!r}")
     if job.mode not in MODES:
         fail(job, "runner_error", f"mode non valido: {job.mode!r} (ammessi: {', '.join(MODES)})")
     if job.config.get("execution", "next_open") != "next_open" or float(job.config.get("slippage", 0.0)) != 0.0:
@@ -91,15 +101,37 @@ def require(job: Job, module: str):
         fail(job, "missing_library", f"{module} non importabile: {exc}", code=EXIT_MISSING, library=module)
 
 
+def run(job: Job, work) -> int:
+    """Esegue `work(job)`: un'eccezione qualsiasi diventa `runner_error` nel JSON e il codice 4."""
+    try:
+        return work(job)
+    except Exception as exc:  # noqa: BLE001
+        fail(job, "runner_error", repr(exc))
+
+
 def load_frame(job: Job):
-    """Il CSV come DataFrame con indice di date; l'ora originale resta in `time_text` per i trade."""
+    """
+    Il CSV come DataFrame con indice di date; l'ora originale resta nella colonna `time`.
+
+    I prezzi devono tornare identici, bit per bit, a quelli di QTS: con pandas 2 serve
+    `float_precision="round_trip"` (il parser predefinito può sbagliare l'ultima cifra), pandas 3
+    legge già esatto e quell'opzione è deprecata.
+    """
     pd = require(job, "pandas")
-    frame = pd.read_csv(job.csv, dtype={"time": str}, float_precision="round_trip")   # prezzi identici a QTS
+    exact = {"float_precision": "round_trip"} if int(pd.__version__.split(".")[0]) < 3 else {}
+    frame = pd.read_csv(job.csv, dtype={"time": str}, **exact)
     missing = [c for c in ("time", *PRICE_COLUMNS) if c not in frame.columns]
     if job.mode == "signal_column" and job.config.get("signal_column") not in frame.columns:
         missing.append(str(job.config.get("signal_column")))
     if missing:
         fail(job, "runner_error", f"colonne mancanti nel CSV: {', '.join(missing)}")
+    ohlc = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    bad = ~(ohlc.notna() & ohlc.abs().lt(float("inf")))
+    if bad.any().any():
+        detail = ", ".join(f"{col} {int(n)} barre (la prima alla riga {int(bad[col].to_numpy().argmax())})"
+                           for col, n in bad.sum().items() if n)
+        fail(job, "runner_error", f"OHLC incompleti: valori mancanti o non finiti in {detail}. "
+                                  "Il confronto richiede OHLC completi.")
     if not 0 <= job.start_index < len(frame):
         fail(job, "runner_error", f"start_index {job.start_index} fuori dalla serie ({len(frame)} barre)")
     frame.index = pd.DatetimeIndex(pd.to_datetime(frame["time"]), name="date")

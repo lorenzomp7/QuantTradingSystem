@@ -11,6 +11,9 @@ Senza, sono saltati con il motivo (la CI non installa `requirements-compare.txt`
 Backtesting.py è AGPL-3.0 e Backtrader GPLv3+: solo strumenti di prova. Nessuna rete: dati mock.
 """
 
+import json
+import subprocess
+
 import pandas as pd
 import pytest
 
@@ -37,13 +40,13 @@ def compare_python(engine: str) -> str:
     return python
 
 
-def _matches_qts(engine: str, series: str, tmp_path) -> None:
+def _matches_qts(engine: str, series: str, tmp_path, params: StrategyParams = PARAMS) -> None:
     python = compare_python(engine)
     data = ce.engine_data("BTC-USD", series)
     # I dati non sono addomesticati: l'open è diverso dal close precedente, quindi sbagliare la
     # barra o il prezzo d'esecuzione si vedrebbe.
     assert (data["open"].iloc[1:].to_numpy() != data["close"].iloc[:-1].to_numpy()).mean() > 0.99
-    report = ce.compare_with_engine(engine, python, data, PARAMS, TOLERANCE_PCT, workdir=tmp_path)
+    report = ce.compare_with_engine(engine, python, data, params, TOLERANCE_PCT, workdir=tmp_path)
     rows = {r["misura"]: r for r in report["rows"]}
     table = ce.format_engine_table(report["rows"], report["label"])
     print(f"\n{report['label']} {report['version']} · {series} · {report['bars']} barre\n{table}")
@@ -53,15 +56,19 @@ def _matches_qts(engine: str, series: str, tmp_path) -> None:
     assert rows["trade_times"]["differenza"] == 0, (table, report["first_trade_difference"])
     assert rows["trade_sides"]["differenza"] == 0, (table, report["first_trade_difference"])
     assert rows["trade_price_max_rel"]["differenza"] <= 1e-9, (table, report["first_trade_difference"])
-    assert abs(rows["final_equity"]["differenza"]) <= TOLERANCE_PCT, table
+    # Equity: decide la riga corretta per lo scarto noto (1 − c²)^ingressi, con 1e-6; la grezza è informativa.
+    assert abs(rows["final_equity_corretta"]["differenza"]) <= 1e-6, table
+    assert abs(rows["curva_max_rel_corretta"]["differenza"]) <= 1e-6, table
+    assert abs(rows["buy_and_hold_corretto"]["differenza"]) <= 1e-6, table
     assert abs(rows["max_drawdown_pct"]["differenza"]) <= TOLERANCE_PCT, table
     assert rows["pending_order"]["ok"], table
     assert report["ok"], table
     # Lo scarto atteso è dell'ordine di c² per ingresso (commissione moltiplicativa in QTS): molto
     # sotto la tolleranza. Se un giorno fosse cento volte tanto, una regola non è più uguale.
     entries = (rows["num_trades"]["QTS"] + 1) // 2
-    c = PARAMS.fee_bps / 10_000
+    c = params.fee_bps / 10_000
     assert abs(rows["final_equity"]["differenza"]) / 100 <= 100 * entries * c ** 2, table
+    assert rows["final_equity"]["informativa"]
 
 
 @pytest.mark.parametrize("series", SERIES)
@@ -72,6 +79,42 @@ def test_backtesting_py_matches_qts(series, tmp_path):
 @pytest.mark.parametrize("series", SERIES)
 def test_backtrader_matches_qts(series, tmp_path):
     _matches_qts("backtrader", series, tmp_path)
+
+
+@pytest.mark.parametrize("engine", list(ce.ENGINES))
+def test_high_fee_intraday_matches_after_known_correction(engine, tmp_path):
+    # 50 bps sulla serie a 5 minuti: lo scarto grezzo n·c² si avvicina allo 0,1% senza alcun errore;
+    # la riga corretta resta entro 1e-6 e decide l'esito.
+    _matches_qts(engine, "5d-5m", tmp_path, StrategyParams(short_window=20, long_window=50, fee_bps=50))
+
+
+@pytest.mark.parametrize("engine", list(ce.ENGINES))
+def test_runner_refuses_missing_ohlc(engine, tmp_path):
+    python = compare_python(engine)
+    data = ce.engine_data("BTC-USD", "2y-1d")
+    data.iloc[100, data.columns.get_loc("low")] = float("nan")
+    with pytest.raises(RuntimeError, match="OHLC"):
+        ce.run_engine(engine, python, data, ce.runner_config(PARAMS, 50), tmp_path)
+
+
+def test_runner_reads_prices_exactly_in_compare_environment(tmp_path):
+    # Stessa lettura del CSV con il pandas dell'ambiente separato (anche pandas 3, senza round_trip).
+    python = compare_python("backtesting")
+    data = ce.engine_data("BTC-USD", "5d-5m")
+    config = ce.runner_config(PARAMS, 50)
+    csv, _ = ce.write_runner_inputs(tmp_path, data, config)
+    expected = tmp_path / "expected.json"
+    expected.write_text(json.dumps({c: data[c].tolist() for c in ("open", "high", "low", "close")}))
+    snippet = (
+        "import json, sys, warnings; from pathlib import Path; warnings.simplefilter('error', FutureWarning); "
+        "sys.path.insert(0, sys.argv[1]); import common; "
+        "job = common.Job('backtesting', Path(sys.argv[2]), json.loads(sys.argv[3]), Path(sys.argv[4])); "
+        "f = common.load_frame(job); e = json.load(open(sys.argv[5])); "
+        "sys.exit(0 if all(f[c].tolist() == e[c] for c in e) else 1)"
+    )
+    proc = subprocess.run([python, "-c", snippet, str(ce.RUNNERS), str(csv), json.dumps(config),
+                           str(tmp_path / "out.json"), str(expected)], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.mark.parametrize("series", SERIES)
@@ -131,6 +174,7 @@ def test_hand_made_series_matches_expected_trades(engine, tmp_path):
     c = 10 / 10_000
     assert res.final_equity == pytest.approx(10_000 * (CLOSE[-1] / OPEN[3]) / (1 + c), rel=1e-6)
     assert res.final_equity == pytest.approx(10_000 * (CLOSE[-1] / OPEN[3]) * (1 - c), rel=2 * c ** 2)   # QTS
+    assert res.final_equity * (1 - c ** 2) == pytest.approx(10_000 * (CLOSE[-1] / OPEN[3]) * (1 - c), rel=1e-9)
 
     # Ordine nato sull'ultima barra: non si esegue, resta in attesa come `pending_order` di QTS.
     for signal, pending, sides in (([0, 0, 1, 1, 0, 0, 0, 1], "BUY", ["BUY", "SELL"]),
