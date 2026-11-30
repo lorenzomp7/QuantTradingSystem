@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from strategy.indicators import macd_histogram, rsi, stochastic_k
-from strategy.quant_model import BaseStrategy, check_bps, check_execution, check_position_size
+from strategy.quant_model import EXIT_LIMITS, BaseStrategy, check_bps, check_execution, check_exit_level, check_position_size
 
 # Ampiezza di base delle gaussiane, moltiplicata per `sigma`.
 _RSI_WIDTH = 10.0
@@ -67,6 +67,9 @@ class RsiMacdParams:
     execution: str = "next_open"   # "next_open" (open della barra dopo il segnale) o "close"
     slippage_bps: float = 0.0      # slippage sul prezzo d'esecuzione, a sfavore
     position_size_pct: float = 100.0   # quota della cassa investita a ogni BUY
+    stop_loss_pct: float | None = None     # uscite protettive del backtest (None = spente)
+    take_profit_pct: float | None = None
+    trailing_pct: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("rsi_window", "macd_fast", "macd_slow", "macd_signal", "sto_k", "norm_window"):
@@ -90,6 +93,8 @@ class RsiMacdParams:
         check_bps("slippage_bps", self.slippage_bps)
         check_execution(self.execution)
         check_position_size(self.position_size_pct)
+        for name in EXIT_LIMITS:
+            check_exit_level(name, getattr(self, name))
 
 
 class RsiMacdFuzzy(BaseStrategy):

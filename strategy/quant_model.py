@@ -91,6 +91,36 @@ def check_position_size(value: float) -> float:
     return float(value)
 
 
+# Limiti dei livelli d'uscita, in % del prezzo d'ingresso eseguito: (massimo, massimo compreso).
+EXIT_LIMITS = {"stop_loss_pct": (100.0, False), "take_profit_pct": (1000.0, True), "trailing_pct": (100.0, False)}
+EXIT_REASONS = ("signal", "stop_loss", "take_profit", "trailing_stop")
+
+
+def check_exit_level(name: str, value: float | None) -> float | None:
+    """
+    Valida un livello d'uscita (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`).
+
+    None = spento. Altrimenti numero finito con 0 < valore < 100 (stop e
+    trailing: al 100% lo stop sarebbe a prezzo zero) o 0 < valore <= 1000 (target).
+    """
+    if value is None:
+        return None
+    hi, inclusive = EXIT_LIMITS[name]
+    try:
+        ok = bool(np.isfinite(value)) and value > 0 and (value <= hi if inclusive else value < hi)
+    except TypeError:
+        ok = False
+    if not ok:
+        bound = f"{hi:g} (compreso)" if inclusive else f"{hi:g} (escluso)"
+        raise ValueError(f"{name} deve essere None o un numero finito tra 0 (escluso) e {bound}, ricevuto {value!r}.")
+    return float(value)
+
+
+def exit_levels(params) -> dict:
+    """I livelli d'uscita attivi dei parametri (vuoto se sono tutti spenti)."""
+    return {k: float(getattr(params, k)) for k in EXIT_LIMITS if getattr(params, k, None) is not None}
+
+
 def resolve_position_size(requested: float | None, bot_default: float) -> float:
     """
     Quota della cassa per un backtest chiesto da API o dal sito senza server.
@@ -136,6 +166,10 @@ class StrategyParams:
     execution: str = "next_open"    # "next_open" (open della barra dopo il segnale) o "close"
     slippage_bps: float = 0.0       # slippage sul prezzo d'esecuzione, a sfavore (consigliato 5)
     position_size_pct: float = 100.0  # quota della cassa investita a ogni BUY (come POSITION_SIZE_PCT del bot)
+    # Uscite protettive del backtest, in % del prezzo d'ingresso eseguito (None = spente). Il bot non le applica.
+    stop_loss_pct: float | None = None
+    take_profit_pct: float | None = None
+    trailing_pct: float | None = None
 
     def __post_init__(self) -> None:
         if self.short_window < 1 or self.long_window < 2:
@@ -148,6 +182,8 @@ class StrategyParams:
         check_bps("slippage_bps", self.slippage_bps)
         check_execution(self.execution)
         check_position_size(self.position_size_pct)
+        for name in EXIT_LIMITS:
+            check_exit_level(name, getattr(self, name))
 
 
 @dataclass
@@ -174,7 +210,10 @@ class BacktestResult:
 
         `trades` elenca le singole esecuzioni (BUY e SELL); `round_trips` i
         trade completi con rendimento netto, PnL, commissioni, MAE/MFE e
-        `status` ("closed" o "open" per quello ancora aperto a fine periodo).
+        `status` ("closed" o "open" per quello ancora aperto a fine periodo) ed
+        `exit_reason` (`signal`, `stop_loss`, `take_profit`, `trailing_stop`;
+        None per il trade aperto). Con un'uscita nella barra d'ingresso BUY e
+        SELL hanno la stessa data (prima il BUY).
         Le date sono `YYYY-MM-DD` con dati giornalieri e `isoformat()` (data e
         ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
         barre di un giorno.
@@ -234,8 +273,8 @@ class BacktestResult:
             for key, value in row.items():
                 if key in ("entry_time", "exit_time"):
                     item[key] = fmt(value) if pd.notna(value) else None
-                elif key == "status":
-                    item[key] = value
+                elif key in ("status", "exit_reason"):
+                    item[key] = value if isinstance(value, str) else None
                 elif pd.isna(value):
                     item[key] = None
                 elif key == "bars":
@@ -323,6 +362,16 @@ class BaseStrategy(ABC):
         Il Buy & Hold resta al 100% del capitale. La quantità fissa del bot
         (`TRADE_QUANTITY`) qui non è modellata.
 
+        `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (None = spenti)
+        aggiungono uscite protettive, calcolate da `position_path`: livelli in %
+        del prezzo d'ingresso eseguito, regola prudente se una candela tocca
+        stop e target, uscita all'open se apre oltre il livello, nessun rientro
+        finché il segnale non torna a 0. Servono le colonne `high` e `low`.
+        **Il bot non applica stop**: un backtest con stop non descrive il bot
+        attuale. Il Buy & Hold resta senza stop. Con stop attivi le metriche
+        hanno anche `exit_reasons` (conteggio dei trade chiusi per motivo);
+        senza, la chiave non c'è.
+
         Con `confidence=True` le metriche hanno anche `expectancy_ci95_pct` e
         `win_rate_ci95_pct` (bootstrap, vedi `metrics.trade_confidence`);
         altrimenti li aggiunge solo `BacktestResult.to_dict()`.
@@ -349,20 +398,25 @@ class BaseStrategy(ABC):
         # nessuna posizione fino a t0 compresa.
         held_all = sig["signal"].shift(1).fillna(0.0).astype(float)
         held_all.iloc[: t0 + 1] = 0.0
-        sig["in_market"] = held_all.astype(int)
 
         close = sig["close"].iloc[t0:]
         open_ = sig["open"].iloc[t0:] if "open" in sig.columns else None
-        held = held_all.iloc[t0:]
+        high = sig["high"].iloc[t0:] if "high" in sig.columns else None
+        low = sig["low"].iloc[t0:] if "low" in sig.columns else None
         slippage = float(getattr(p, "slippage_bps", 0.0))
+        levels = exit_levels(p)
 
         # Rendimenti, cambi di posizione e prezzo eseguito: commissione sulla barra d'esecuzione.
-        strat_ret, turnover, price = position_returns(close, open_, held, p.fee_bps, execution, slippage)
+        # Con stop attivi la posizione effettiva può chiudersi prima del segnale.
+        path = position_path(close, open_, held_all.iloc[t0:], p.fee_bps, execution, slippage,
+                             high=high, low=low, **levels)
+        strat_ret, turnover, price, held = path.returns, path.turnover, path.price, path.held
+        held_all.iloc[t0:] = held.to_numpy()
+        sig["in_market"] = held_all.astype(int)
         # Quota della cassa investita a ogni BUY: al 100% (predefinito) non si tocca nulla.
         exposure = check_position_size(getattr(p, "position_size_pct", 100.0)) / 100
         if exposure != 1.0:
-            entries = (held.to_numpy() > 0) & (turnover.to_numpy() > 0)
-            strat_ret = pd.Series(scale_exposure(strat_ret.to_numpy(), entries, exposure), index=strat_ret.index)
+            strat_ret = pd.Series(scale_exposure(strat_ret.to_numpy(), path.entries, exposure), index=strat_ret.index)
         equity = p.initial_capital * (1 + strat_ret).cumprod()
         equity.name = "equity"
 
@@ -373,11 +427,12 @@ class BaseStrategy(ABC):
         benchmark = p.initial_capital * (1 + bench_ret).cumprod()
         benchmark.name = "benchmark"
 
-        trades = _trades_from_positions(held, price, execution)
+        trades = path_trades(path, execution)
 
-        # Segnale cambiato sull'ultima barra: ordine in attesa, non un trade.
+        # Segnale cambiato sull'ultima barra: ordine in attesa, non un trade. Una posizione chiusa
+        # da uno stop con il segnale ancora a 1 non è un BUY in attesa (serve un nuovo segnale).
         diff = int(sig["signal"].iloc[-1]) - int(held.iloc[-1])
-        pending = "BUY" if diff > 0 else "SELL" if diff < 0 else None
+        pending = "BUY" if diff > 0 and not path.blocked_at_end else "SELL" if diff < 0 else None
 
         metrics = compute_metrics(
             strategy_returns=strat_ret,
@@ -393,10 +448,11 @@ class BaseStrategy(ABC):
         )
         round_trips = round_trip_table(
             trades, equity.index, p.fee_bps, initial_capital=p.initial_capital,
-            high=sig["high"].iloc[t0:] if "high" in sig.columns else None,
-            low=sig["low"].iloc[t0:] if "low" in sig.columns else None,
-            close=close, execution=execution, exposure=exposure,
+            high=high, low=low, close=close, execution=execution, exposure=exposure,
         )
+        if levels:
+            closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
+            metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EXIT_REASONS}
         metrics["warmup_bars"] = warmup
         metrics["data_start"] = time_formatter(sig.index)(sig.index[0])
         metrics["pending_order"] = pending
@@ -499,6 +555,180 @@ def _returns_core(close: np.ndarray, ref: np.ndarray, held: np.ndarray, fee: flo
     return returns, turnover, price
 
 
+@dataclass
+class PositionPath:
+    """
+    Percorso della posizione calcolato da `position_path`.
+
+    `returns`, `turnover` e `price` come `position_returns`; `held` è la
+    posizione effettiva a fine barra (0 dopo un'uscita protettiva);
+    `exit_reason` = {posizione della barra: motivo} delle uscite protettive;
+    `same_bar` = {posizione della barra: prezzo d'ingresso eseguito} dei trade
+    aperti e chiusi nella stessa barra di rendimento (turnover 2: BUY e poi
+    SELL, `price` è quello della vendita); `blocked_at_end` è vero se
+    l'ultima barra è fuori per uno stop mentre il segnale era ancora a 1.
+    """
+
+    returns: pd.Series
+    turnover: pd.Series
+    price: pd.Series
+    held: pd.Series
+    exit_reason: dict = field(default_factory=dict)
+    same_bar: dict = field(default_factory=dict)
+    blocked_at_end: bool = False
+
+    @property
+    def entries(self) -> np.ndarray:
+        """Barre con un BUY eseguito (anche quelle con ingresso e uscita nella stessa barra)."""
+        mask = (self.held.to_numpy() > 0) & (self.turnover.to_numpy() > 0)
+        if self.same_bar:
+            mask[list(self.same_bar)] = True
+        return mask
+
+
+def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
+    """
+    Uscite protettive: {barra: (prezzo di riferimento X, motivo)}. Ciclo solo sui
+    tratti in posizione, fermandosi al primo tocco di ogni tratto.
+
+    Ingresso P_in = R_a·(1 + s) sulla barra a. SL = P_in(1 − sl), TP = P_in(1 + tp),
+    picco_t = max(P_in, H_a … H_{t−1}) (il massimo della barra t entra da t+1),
+    TR_t = picco_t(1 − tr), L_t = max degli stop attivi. Per ogni barra, in ordine:
+    gap all'apertura (O ≤ L o O ≥ TP: uscita all'open; non sulla barra d'ingresso
+    con `next_open`, che apre con l'ordine), minimo ≤ L (allo stop, anche se il
+    massimo tocca il target: regola prudente), massimo ≥ TP (al target).
+    """
+    n = len(c)
+    out = {}
+    prev = np.concatenate(([0.0], held[:-1]))
+    starts = np.flatnonzero((held > 0) & (prev == 0))
+    for a in starts:
+        p_in = ref[a] * (1 + slip)
+        stop_fixed = p_in * (1 - sl) if sl is not None else None
+        target = p_in * (1 + tp) if tp is not None else None
+        peak = p_in
+        t = a
+        while t < n and held[t] > 0:
+            trail = peak * (1 - tr) if tr is not None else None
+            if trail is not None and (stop_fixed is None or trail > stop_fixed):
+                level, why = trail, "trailing_stop"
+            else:
+                level, why = stop_fixed, "stop_loss"
+            hit = None
+            if t > a or execution == "close":                 # gap all'apertura
+                if level is not None and o[t] <= level:
+                    hit = (o[t], why)
+                elif target is not None and o[t] >= target:
+                    hit = (o[t], "take_profit")
+            if hit is None and level is not None and l[t] <= level:
+                hit = (level, why)
+            if hit is None and target is not None and h[t] >= target:
+                hit = (target, "take_profit")
+            if hit is not None:
+                out[t] = hit
+                break
+            peak = max(peak, h[t])
+            t += 1
+    return out
+
+
+def position_path(
+    close: pd.Series,
+    open_: pd.Series | None,
+    held: pd.Series,
+    fee_bps: float,
+    execution: str = "next_open",
+    slippage_bps: float = 0.0,
+    *,
+    high: pd.Series | None = None,
+    low: pd.Series | None = None,
+    stop_loss_pct: float | None = None,
+    take_profit_pct: float | None = None,
+    trailing_pct: float | None = None,
+) -> PositionPath:
+    """
+    Unica fonte di rendimenti, costi, prezzi e posizione effettiva del backtest.
+
+    `held` è la posizione voluta dal segnale (h_t = segnale di t-1). Senza
+    stop (tutti None) il risultato è quello di `_returns_core`, la formula di
+    `position_returns`, e nessun codice delle uscite protettive viene eseguito.
+
+    Con stop attivi (servono `high` e `low`, altrimenti `ValueError`):
+    * le percentuali si misurano dal prezzo d'ingresso eseguito P_in = R_a·(1 + s);
+    * trailing: picco = max(P_in, massimi delle barre **precedenti** del trade), niente
+      look-ahead; lo stop effettivo è il più alto tra fisso e trailing;
+    * a ogni barra: open oltre il livello -> uscita all'open (gap); minimo allo stop ->
+      uscita allo stop, anche se il massimo tocca il target (regola prudente); massimo al
+      target -> uscita al target;
+    * con `next_open` la barra d'ingresso controlla solo minimo e massimo; con `close`
+      anche il gap, perché tutta la barra è in posizione;
+    * la barra dell'uscita da segnale non si controlla (si vende all'open, prima del resto);
+    * dopo l'uscita si resta fuori finché il segnale non torna a 0: un tratto con segnale 1
+      dà al massimo un trade;
+    * l'uscita è una vendita normale al prezzo X: eseguita a X·(1 − s), con commissione.
+      Se avviene nella barra d'ingresso (`same_bar`) il rendimento della barra è
+      (X(1 − s)/P_in)·(1 − c)² − 1 e il turnover 2.
+    Massimo o minimo mancanti (NaN) valgono max(O, C) e min(O, C); un open mancante vale
+    il close precedente, come nel prezzo di riferimento.
+    """
+    check_execution(execution)
+    check_bps("fee_bps", fee_bps)
+    check_bps("slippage_bps", slippage_bps)
+    sl = check_exit_level("stop_loss_pct", stop_loss_pct)
+    tp = check_exit_level("take_profit_pct", take_profit_pct)
+    tr = check_exit_level("trailing_pct", trailing_pct)
+    c = close.to_numpy(dtype=float)
+    check_close(c, close.index)
+    o = None if open_ is None else open_.to_numpy(dtype=float)
+    ref, _ = _reference_price(c, o, execution)
+    fee, slip = fee_bps / 10_000, slippage_bps / 10_000
+    h_req = held.to_numpy(dtype=float)
+    idx = close.index
+
+    if sl is None and tp is None and tr is None:
+        returns, turnover, price = _returns_core(c, ref, h_req, fee, slip)
+        return PositionPath(pd.Series(returns, index=idx), pd.Series(turnover, index=idx),
+                            pd.Series(price, index=idx), held)
+
+    if high is None or low is None:
+        raise ValueError("Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low'.")
+    prev_close = np.concatenate((c[:1], c[:-1]))
+    if o is None:
+        opens = prev_close
+    else:
+        with np.errstate(invalid="ignore"):
+            opens = np.where(np.isfinite(o) & (o > 0), o, prev_close)
+    hi = high.to_numpy(dtype=float)
+    lo = low.to_numpy(dtype=float)
+    hi = np.where(np.isnan(hi), np.maximum(opens, c), hi)
+    lo = np.where(np.isnan(lo), np.minimum(opens, c), lo)
+    h_bin = (h_req > 0).astype(float)
+    frac = [None if v is None else v / 100 for v in (sl, tp, tr)]      # da percentuali a frazioni
+    exits = _protective_exits(c, opens, hi, lo, ref, h_bin, execution, slip, *frac)
+
+    h_eff = h_req.copy()
+    ref_eff = ref.copy()
+    starts = set(np.flatnonzero((h_bin > 0) & (np.concatenate(([0.0], h_bin[:-1])) == 0)).tolist())
+    same_bar = {}
+    for t, (x, _) in exits.items():
+        end = t
+        while end < len(h_eff) and h_bin[end] > 0:
+            end += 1
+        h_eff[t:end] = 0.0
+        ref_eff[t] = x
+        if t in starts:
+            same_bar[t] = float(ref[t] * (1 + slip))
+    returns, turnover, price = _returns_core(c, ref_eff, h_eff, fee, slip)
+    for t, p_in in same_bar.items():
+        fill = exits[t][0] * (1 - slip)
+        returns[t] = (1 + returns[t]) * (fill / p_in) * (1 - fee) ** 2 - 1
+        turnover[t] = 2.0
+        price[t] = fill
+    blocked = bool(len(h_eff) and h_bin[-1] > 0 and h_eff[-1] == 0)
+    return PositionPath(pd.Series(returns, index=idx), pd.Series(turnover, index=idx), pd.Series(price, index=idx),
+                        pd.Series(h_eff, index=idx), {t: r for t, (_, r) in exits.items()}, same_bar, blocked)
+
+
 def position_returns(
     close: pd.Series,
     open_: pd.Series | None,
@@ -523,20 +753,12 @@ def position_returns(
     con c = fee_bps / 10000, pagata in forma moltiplicativa sulla barra
     d'esecuzione. Un open mancante (NaN, infinito o <= 0) è sostituito dal
     close precedente; un close non finito o <= 0 è un errore (`ValueError`),
-    perché renderebbe l'equity NaN o negativa. È la stessa formula usata da `backtest`, da
-    `research.window_returns` e, in matrice, da `optimization.sma_grid_vectorized`.
+    perché renderebbe l'equity NaN o negativa. È `position_path` senza stop: la stessa formula
+    usata da `backtest`, da `research.window_returns` e, in matrice, da
+    `optimization.sma_grid_vectorized`.
     """
-    check_execution(execution)
-    check_bps("fee_bps", fee_bps)
-    check_bps("slippage_bps", slippage_bps)
-    c = close.to_numpy(dtype=float)
-    check_close(c, close.index)
-    o = None if open_ is None else open_.to_numpy(dtype=float)
-    ref, _ = _reference_price(c, o, execution)
-    returns, turnover, price = _returns_core(c, ref, held.to_numpy(dtype=float), fee_bps / 10_000,
-                                             slippage_bps / 10_000)
-    idx = close.index
-    return (pd.Series(returns, index=idx), pd.Series(turnover, index=idx), pd.Series(price, index=idx))
+    path = position_path(close, open_, held, fee_bps, execution, slippage_bps)
+    return path.returns, path.turnover, path.price
 
 
 def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
@@ -583,6 +805,39 @@ def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
     level[inside] = before[trade[inside]] * value[inside]
     previous = np.concatenate(([1.0], level[:-1]))
     return level / previous - 1
+
+
+def path_trades(path: PositionPath, execution: str) -> pd.DataFrame:
+    """
+    Esecuzioni (BUY e SELL) di un `PositionPath`, con colonna `reason`.
+
+    Senza uscite protettive è `_trades_from_positions` con `reason = "signal"`.
+    Con stop: un'uscita protettiva ha la data della barra in cui avviene (anche
+    con `execution="close"`, dove gli ordini da segnale hanno la data della
+    barra del segnale) e il suo prezzo eseguito; un trade aperto e chiuso nella
+    stessa barra dà due righe, BUY prima del SELL.
+    """
+    if not path.exit_reason:
+        trades = _trades_from_positions(path.held, path.price, execution)
+        trades["reason"] = "signal"
+        return trades
+    held = path.held.to_numpy()
+    price = path.price.to_numpy()
+    prev = np.concatenate(([0.0], held[:-1]))
+    rows = []                                          # (barra, ordine, data, lato, prezzo, motivo)
+    for i in np.flatnonzero(held != prev):
+        buy = held[i] > prev[i]
+        protective = not buy and i in path.exit_reason
+        when = i if execution == "next_open" or protective else max(i - 1, 0)
+        rows.append((i, 0 if buy else 1, when, "BUY" if buy else "SELL", price[i],
+                     path.exit_reason[i] if protective else "signal"))
+    for i, p_in in path.same_bar.items():
+        rows.append((i, 0, i if execution == "next_open" else max(i - 1, 0), "BUY", p_in, "signal"))
+        rows.append((i, 1, i, "SELL", price[i], path.exit_reason[i]))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    index = path.held.index
+    return pd.DataFrame({"side": [r[3] for r in rows], "price": np.array([r[4] for r in rows], dtype=float),
+                         "reason": [r[5] for r in rows]}, index=index[[r[2] for r in rows]])
 
 
 def _trades_from_positions(held: pd.Series, price: pd.Series, execution: str) -> pd.DataFrame:

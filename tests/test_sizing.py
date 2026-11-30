@@ -14,6 +14,7 @@ from strategy.quant_model import MovingAverageCrossover, StrategyParams, scale_e
 from strategy.research import window_returns
 from strategy.rsi_macd import RsiMacdParams
 from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
+import utils.data_fetcher as df_mod
 from utils.data_fetcher import MarketDataFetcher, generate_mock_ohlcv
 
 
@@ -95,7 +96,9 @@ def test_sum_of_pnl_equals_equity_change_with_partial_size():
         np.testing.assert_allclose(rt["quantity"] * rt["entry_price"] / (1 - c), cash * size / 100, rtol=1e-9)
 
 
-def test_full_size_is_bit_identical():
+def test_full_size_is_bit_identical(monkeypatch):
+    # La serie mock finisce «adesso»: orologio fermo, così i valori di riferimento non dipendono dal giorno.
+    monkeypatch.setattr(df_mod, "utc_now", lambda: pd.Timestamp("2026-11-27 13:37:11"))
     data = _mock()
     for execution in ("next_open", "close"):
         base = StrategyParams(short_window=10, long_window=30, fee_bps=5, slippage_bps=3, execution=execution)

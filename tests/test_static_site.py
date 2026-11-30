@@ -168,6 +168,50 @@ def test_static_and_api_reject_the_same_position_sizes(value):
         static_api.costs(q, None)
 
 
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+def test_static_and_api_stops_equal(execution):
+    import main
+
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "execution": execution,
+         "stop_loss_pct": "3", "take_profit_pct": "6", "trailing_pct": "5"}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+        api_costs = client.get("/api/backtest/costs", params=q).json()
+        plain = client.get("/api/backtest", params={k: v for k, v in q.items() if not k.endswith("_pct")}).json()
+    mine = static_api.backtest(q, None)
+    assert mine == api and static_api.costs(q, None) == api_costs
+    m = api["metrics"]
+    assert (m["params"]["stop_loss_pct"], m["params"]["take_profit_pct"], m["params"]["trailing_pct"]) == (3, 6, 5)
+    assert sum(v for k, v in m["exit_reasons"].items() if k != "signal") > 0
+    assert m["total_return_pct"] != plain["metrics"]["total_return_pct"] and "exit_reasons" not in plain["metrics"]
+    assert {r["exit_reason"] for r in api["round_trips"]} - {None} <= {"signal", "stop_loss", "take_profit",
+                                                                     "trailing_stop"}
+    assert api_costs["rows"][0]["total_return_pct"] == m["total_return_pct"]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("stop_loss_pct", "0"), ("stop_loss_pct", "100"), ("stop_loss_pct", "-2"), ("stop_loss_pct", "nan"),
+    ("stop_loss_pct", "x"), ("take_profit_pct", "0"), ("take_profit_pct", "1000.01"), ("take_profit_pct", "inf"),
+    ("trailing_pct", "100"), ("trailing_pct", "0"), ("trailing_pct", ""),
+])
+def test_static_and_api_reject_the_same_stop_values(name, value):
+    import main
+
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", name: value}
+    with TestClient(main.app) as client:
+        assert client.get("/api/backtest", params=q).status_code == 422
+        assert client.get("/api/backtest/costs", params=q).status_code == 422
+    with pytest.raises(ValueError):
+        static_api.backtest(q, None)
+    with pytest.raises(ValueError):
+        static_api.costs(q, None)
+    # Ai limiti ammessi entrambi rispondono, e uguale.
+    ok = {**q, name: {"take_profit_pct": "1000"}.get(name, "99.5")}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=ok)
+    assert r.status_code == 200 and static_api.backtest(ok, None) == r.json()
+
+
 @pytest.mark.parametrize("value", [" close", "close ", "Close", ""])
 def test_static_and_api_reject_the_same_execution_values(value):
     import main

@@ -21,7 +21,7 @@ punteggio, finale riservato), riscritte sul backtest vettorizzato di QTS.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -33,6 +33,8 @@ from strategy.quant_model import (
     check_execution,
     check_position_size,
     compute_metrics,
+    exit_levels,
+    position_path,
     position_returns,
     scale_exposure,
 )
@@ -108,6 +110,8 @@ class WindowResult:
     asset_returns: pd.Series  # rendimento per barra del Buy & Hold della finestra (0 alla prima)
     prices: pd.Series         # prezzo d'esecuzione per barra (conta dove la posizione cambia)
     exit_slippage: float = 0.0  # slippage (frazione) sulla liquidazione di fine finestra
+    exit_reason: dict = field(default_factory=dict)  # uscite protettive {barra: motivo}
+    same_bar: dict = field(default_factory=dict)     # ingresso e uscita nella stessa barra {barra: prezzo d'ingresso}
 
 
 def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop: int) -> WindowResult:
@@ -128,6 +132,11 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     liquidazione finale compresa, e poi passano da `scale_exposure`: a ogni
     BUY si investe quella quota della cassa, senza ribilanciare, come nel
     backtest. Il Buy & Hold resta al 100%.
+
+    Stop loss, take profit e trailing stop dei parametri valgono anche qui:
+    la posizione viene da `position_path`, come nel backtest (`positions` è
+    quella effettiva), e la liquidazione finale riguarda solo una posizione
+    ancora aperta.
     """
     if not 0 <= start < stop <= len(data):
         raise ValueError(f"Finestra non valida: [{start}, {stop}) su {len(data)} barre.")
@@ -141,7 +150,11 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     close = sig["close"].iloc[start:stop]
     open_ = sig["open"].iloc[start:stop] if "open" in sig.columns else None
     slippage = float(getattr(p, "slippage_bps", 0.0))
-    returns, turnover, prices = position_returns(close, open_, held, p.fee_bps, execution, slippage)
+    path = position_path(close, open_, held, p.fee_bps, execution, slippage,
+                         high=sig["high"].iloc[start:stop] if "high" in sig.columns else None,
+                         low=sig["low"].iloc[start:stop] if "low" in sig.columns else None, **exit_levels(p))
+    returns, turnover, prices, held = path.returns, path.turnover.copy(), path.price, path.held
+    entries = path.entries                     # prima della liquidazione, che tocca il turnover
     # Buy & Hold della finestra, come nel backtest: compra sulla seconda barra con la stessa
     # regola d'esecuzione, commissione e slippage d'ingresso, e non vende.
     bench_held = pd.Series(1.0, index=close.index)
@@ -153,10 +166,10 @@ def window_returns(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop:
     returns.iloc[-1] = (1 + returns.iloc[-1]) * (1 - slippage / 10_000 * last) * (1 - p.fee_bps / 10_000 * last) - 1
     exposure = check_position_size(getattr(p, "position_size_pct", 100.0)) / 100
     if exposure != 1.0:
-        entries = (held.diff().fillna(held) > 0).to_numpy()
         returns = pd.Series(scale_exposure(returns.to_numpy(), entries, exposure), index=returns.index)
     return WindowResult(returns=returns, positions=held, turnover=turnover, close=close, asset_returns=asset_ret,
-                        prices=prices, exit_slippage=slippage / 10_000)
+                        prices=prices, exit_slippage=slippage / 10_000, exit_reason=path.exit_reason,
+                        same_bar=path.same_bar)
 
 
 def _window_trades(w: WindowResult) -> pd.DataFrame:
@@ -164,14 +177,24 @@ def _window_trades(w: WindowResult) -> pd.DataFrame:
     Trade della finestra: una riga per ogni cambio della posizione detenuta,
     sulla barra d'esecuzione e al prezzo eseguito P_t (l'open della barra con
     `next_open`). La liquidazione di fine finestra avviene al close dell'ultima
-    barra, meno lo slippage.
+    barra, meno lo slippage. `reason` è il motivo (`signal` o quello dell'uscita
+    protettiva); un trade aperto e chiuso nella stessa barra dà BUY e SELL.
     """
-    change = w.positions.diff().fillna(w.positions)
-    rows = [(ts, "BUY" if c > 0 else "SELL", w.prices.loc[ts]) for ts, c in change[change != 0].items()]
-    if w.positions.iloc[-1] > 0:
-        rows.append((w.close.index[-1], "SELL", w.close.iloc[-1] * (1 - w.exit_slippage)))
+    held = w.positions.to_numpy()
+    prev = np.concatenate(([0.0], held[:-1]))
+    prices = w.prices.to_numpy()
+    rows = [(i, 0 if held[i] > prev[i] else 1, "BUY" if held[i] > prev[i] else "SELL", prices[i],
+             w.exit_reason.get(i, "signal") if held[i] < prev[i] else "signal")
+            for i in np.flatnonzero(held != prev)]
+    for i, p_in in w.same_bar.items():
+        rows += [(i, 0, "BUY", p_in, "signal"), (i, 1, "SELL", prices[i], w.exit_reason[i])]
+    rows.sort(key=lambda r: (r[0], r[1]))
+    rows = [(w.close.index[r[0]],) + r[2:] for r in rows]
+    if held[-1] > 0:
+        rows.append((w.close.index[-1], "SELL", w.close.iloc[-1] * (1 - w.exit_slippage), "signal"))
     idx = pd.DatetimeIndex([r[0] for r in rows], name=w.close.index.name)
-    return pd.DataFrame({"side": [r[1] for r in rows], "price": [r[2] for r in rows]}, index=idx)
+    return pd.DataFrame({"side": [r[1] for r in rows], "price": [r[2] for r in rows],
+                         "reason": [r[3] for r in rows]}, index=idx)
 
 
 def _window_metrics(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop: int,

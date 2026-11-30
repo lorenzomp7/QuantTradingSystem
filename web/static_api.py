@@ -99,6 +99,19 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
             raise ValueError("position_size_pct deve essere un numero") from exc
         if not 0 < size <= 100:                                # come Query(gt=0, le=100); NaN compreso
             raise ValueError("position_size_pct deve essere maggiore di 0 e al massimo 100")
+    exits = {}                                                 # come i Query dell'API: gt=0, lt=100 (le=1000)
+    for name, hi, inclusive in (("stop_loss_pct", 100.0, False), ("take_profit_pct", 1000.0, True),
+                                ("trailing_pct", 100.0, False)):
+        if params.get(name) is None:
+            continue
+        try:
+            value = float(params[name])
+        except ValueError as exc:
+            raise ValueError(f"{name} deve essere un numero") from exc
+        if not (0 < value and (value <= hi if inclusive else value < hi)):     # NaN compreso
+            raise ValueError(f"{name} deve essere maggiore di 0 e " + (f"al massimo {hi:g}" if inclusive
+                                                                       else f"minore di {hi:g}"))
+        exits[name] = value
     execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
@@ -110,6 +123,7 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
         execution=execution,
         slippage_bps=slippage,
         position_size_pct=resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT),
+        **exits,
     )
     return symbol, period, interval, strat
 

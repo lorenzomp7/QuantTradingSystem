@@ -31,6 +31,7 @@ from strategy.quant_model import (
     _returns_core,
     check_close,
     check_execution,
+    exit_levels,
     start_position,
 )
 
@@ -243,7 +244,8 @@ def sma_grid_vectorized(
 
     Con `position_size_pct` diverso da 100 la matrice non basta (la quota
     investita dipende dalla storia di ogni coppia): la funzione passa il lavoro
-    a `grid_search`, con le stesse coppie e lo stesso `start`.
+    a `grid_search`, con le stesse coppie e lo stesso `start`. Lo stesso con
+    stop loss, take profit o trailing stop attivi (uscite che dipendono dal percorso).
     """
     from strategy.metrics import effective_bars_per_year
 
@@ -251,7 +253,7 @@ def sma_grid_vectorized(
     pairs = [(s, l) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= len(data)]
     if not pairs:
         return []
-    if float(getattr(base_params, "position_size_pct", 100.0)) != 100.0:
+    if float(getattr(base_params, "position_size_pct", 100.0)) != 100.0 or exit_levels(base_params):
         from strategy.quant_model import MovingAverageCrossover
 
         grid = {"short_window": [int(s) for s in shorts], "long_window": [int(l) for l in longs]}

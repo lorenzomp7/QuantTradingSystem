@@ -38,7 +38,8 @@ def test_three_trades_net_by_hand():
     net = [1.10 * (1 - c) ** 2 - 1, 0.95 * (1 - c) ** 2 - 1, 0.98 * (1 - c) ** 2 - 1]
     table = round_trip_table(trades, idx, fee_bps=10, initial_capital=10_000)
     assert list(table.columns) == ["entry_time", "exit_time", "entry_price", "exit_price", "bars", "gross_pct",
-                                   "net_pct", "pnl", "fees", "quantity", "mae_pct", "mfe_pct", "status"]
+                                   "net_pct", "pnl", "fees", "quantity", "mae_pct", "mfe_pct", "status",
+                                   "exit_reason"]
     assert list(table["status"]) == ["closed"] * 3 and list(table["bars"]) == [2, 1, 3]
     np.testing.assert_allclose(table["gross_pct"], [10.0, -5.0, -2.0])
     np.testing.assert_allclose(table["net_pct"], [n * 100 for n in net])
@@ -113,7 +114,9 @@ def test_open_trade_listed_not_counted():
         "pnl": round(10_000 * (12 / 11 * (1 - c) ** 2 - 1), 2),
         "fees": round(10_000 * c + 10_000 * (1 - c) / 11 * 12 * c, 2),
         "quantity": round(10_000 * (1 - c) / 11, 6),
-        "mae_pct": round((10.5 / 11 - 1) * 100, 4), "mfe_pct": round((13.5 / 11 - 1) * 100, 4), "status": "closed"}
+        "mae_pct": round((10.5 / 11 - 1) * 100, 4), "mfe_pct": round((13.5 / 11 - 1) * 100, 4), "status": "closed",
+        "exit_reason": "signal"}
+    assert out["round_trips"][1]["exit_reason"] is None                # trade ancora aperto
     assert len(out["trades"]) == 3                                     # `trades` resta com'era
 
 
