@@ -1,0 +1,308 @@
+"""Segnale, dimensionamento, rischio ed esecuzione separati (punto 9 del Piano): `core/pipeline.py`."""
+
+import ast
+import json
+import math
+import random
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from config import Settings
+from core import pipeline
+from core.engine import TradingEngine
+from core.pipeline import (
+    AccountView,
+    DataGuard,
+    Executor,
+    FixedQuantitySizer,
+    NoRisk,
+    OrderIntent,
+    PercentOfCashSizer,
+    RiskContext,
+    RiskDecision,
+    Sizing,
+    Target,
+    account_view,
+    sizer_from_settings,
+    target_from_signal,
+)
+from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
+from utils.data_fetcher import DataInfo, MarketDataFetcher, utc_now
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+# ------------------------------------------------- Riferimento: il codice di prima
+_OLD_MAX_FIT_STEPS = 100
+
+
+def _old_fit_quantity(qty, fill, fee_bps, budget):
+    """Copia di `core.engine.fit_quantity` prima della separazione (commit dd1d23b)."""
+    for _ in range(_OLD_MAX_FIT_STEPS):
+        if qty <= 0:
+            return 0.0
+        notional = qty * fill
+        if notional + notional * fee_bps / 10_000 <= budget:
+            return qty
+        nxt = round(qty - 1e-6, 6)
+        qty = nxt if nxt < qty else math.nextafter(qty, 0.0)
+    return 0.0
+
+
+def _old_buy_quantity(cash, price, fee_bps, slippage_bps, pct_setting, symbol="X"):
+    """
+    Copia di `TradingEngine._buy_quantity` prima della separazione (ramo percentuale), con
+    cassa e costi passati come argomenti. Restituisce (quantità, motivo del salto).
+    """
+    pct = min(max(pct_setting, 0.0), 100.0) / 100
+    slip = slippage_bps / 10_000
+    fill = price * (1 + slip)
+    budget = cash * pct
+    qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
+    if qty <= 0:
+        return 0.0, (f"Liquidità insufficiente per comprare {symbol} @ {price!r}: "
+                     f"disponibili {budget:.2f}")
+    fitted = _old_fit_quantity(qty, fill, fee_bps, budget)
+    if fitted <= 0:
+        return fitted, (f"BUY non dimensionabile: la quantità {qty!r} di {symbol} @ {fill!r} "
+                        f"(fee {fee_bps} bps) non entra in {budget!r} dopo {_OLD_MAX_FIT_STEPS} riduzioni")
+    return fitted, None
+
+
+def _info(requested="mock", source="mock", last_bar=None, interval="1h"):
+    return DataInfo(symbol="X", interval=interval, requested_source=requested, source=source, rows=100,
+                    last_bar=str(utc_now()) if last_bar is None else last_bar, fetched_at=0.0)
+
+
+# ------------------------------------------------------------ Dimensionamento
+def test_percent_sizer_matches_old_buy_quantity():
+    rng = random.Random(20261130)
+    cases = []
+    for _ in range(4_000):
+        cash = rng.choice([0.0, 0.004, 1.0, rng.uniform(0, 50), rng.uniform(0, 1e5), rng.uniform(0, 1e9),
+                           10_000.0, 9_810.900682507578])
+        price = rng.choice([rng.uniform(1e-7, 1e-5), rng.uniform(0.01, 10), rng.uniform(10, 1e3),
+                            rng.uniform(1e3, 1e5), 1.5464e-06, 60_827.1796875])
+        fee = rng.choice([0.0, 5.0, 10.0, rng.uniform(0, 100), 9_999.0])
+        slip = rng.choice([0.0, 3.0, 12.5, rng.uniform(0, 200)])
+        pct = rng.choice([100.0, 37.5, 0.0, -5.0, 150.0, rng.uniform(0, 100)])
+        cases.append((cash, price, fee, slip, pct))
+    for cash, price, fee, slip, pct in cases:
+        sizer = PercentOfCashSizer(pct)
+        account = AccountView(cash=cash, position=0.0, fee_bps=fee, slippage_bps=slip)
+        got = sizer.size(Target("X", 1.0), price, account)
+        want_qty, want_reason = _old_buy_quantity(cash, price, fee, slip, pct)
+        if want_reason is None:
+            assert got.skipped is None and got.intent is not None, (cash, price, fee, slip, pct)
+            assert got.intent.quantity == want_qty                         # uguaglianza esatta
+            assert (got.intent.side, got.intent.symbol, got.intent.reference_price) == ("BUY", "X", price)
+        else:
+            assert got.intent is None and got.skipped == want_reason, (cash, price, fee, slip, pct)
+
+    # Anche attraverso il motore, con un PaperBroker vero: `_buy_quantity` dà lo stesso numero.
+    for cash, price, fee, slip, pct in cases[:400]:
+        if fee >= 10_000:
+            continue
+        cfg = replace(Settings(), data_source="mock", position_size_pct=pct, trade_quantity=0.0)
+        broker = PaperBroker(initial_cash=10_000, fee_bps=fee, slippage_bps=slip)
+        broker.cash = cash
+        eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=broker)
+        want_qty, want_reason = _old_buy_quantity(cash, price, fee, slip, pct, symbol=cfg.symbol)
+        assert eng._buy_quantity(price) == want_qty
+        assert eng._buy_skip_reason == want_reason
+
+
+def test_percent_sizer_without_cash_gives_the_old_reason():
+    got = PercentOfCashSizer(100).size(Target("X", 1.0), 10.0, AccountView(None, 0.0, 5.0, 0.0))
+    assert got == Sizing(None, "BUY saltato: il broker non espone la liquidità disponibile")
+
+
+def test_fixed_quantity_sizer_wins_over_percent():
+    cfg = replace(Settings(), trade_quantity=0.25, position_size_pct=37.5)
+    sizer = sizer_from_settings(cfg)
+    assert isinstance(sizer, FixedQuantitySizer) and sizer.quantity == 0.25
+    account = AccountView(cash=1.0, position=0.0, fee_bps=5.0, slippage_bps=0.0)   # la cassa non conta
+    got = sizer.size(Target("X", 1.0), 60_000.0, account)
+    assert got.skipped is None and got.intent == OrderIntent("X", "BUY", 0.25, 60_000.0, "signal")
+    assert isinstance(sizer_from_settings(replace(cfg, trade_quantity=0.0)), PercentOfCashSizer)
+    assert sizer_from_settings(replace(cfg, trade_quantity=0.0)).pct == 37.5
+    with pytest.raises(ValueError):
+        FixedQuantitySizer(0)
+
+
+def test_zero_percent_gives_skip_reason():
+    got = PercentOfCashSizer(0.0).size(Target("BTC-USD", 1.0), 123.5, AccountView(10_000.0, 0.0, 5.0, 0.0))
+    assert got.intent is None
+    assert got.skipped == "Liquidità insufficiente per comprare BTC-USD @ 123.5: disponibili 0.00"
+
+
+def test_target_and_intent_values():
+    assert target_from_signal("X", 1) == Target("X", 1.0, "signal")
+    assert target_from_signal("X", 0) == Target("X", 0.0, "signal")
+    for bad in (-0.1, 1.5, math.nan, math.inf, True):
+        with pytest.raises(ValueError):
+            Target("X", bad)
+    with pytest.raises(ValueError):
+        target_from_signal("X", -1)
+    # Peso tra 0 e 1: si compra quella frazione del budget (con 1 il conto è identico a prima).
+    full = PercentOfCashSizer(100).size(Target("X", 1.0), 10.0, AccountView(1_000.0, 0.0, 0.0, 0.0))
+    half = PercentOfCashSizer(100).size(Target("X", 0.5), 10.0, AccountView(1_000.0, 0.0, 0.0, 0.0))
+    assert (full.intent.quantity, half.intent.quantity) == (100.0, 50.0)
+
+
+def test_account_view_reads_the_exact_cash():
+    b = PaperBroker(initial_cash=10_000, fee_bps=7, slippage_bps=3)
+    b.place_order("X", "BUY", 0.123457, 101.0)
+    view = account_view(b, "X", fee_bps=1.0, slippage_bps=2.0)
+    assert view == AccountView(cash=b.cash, position=0.123457, fee_bps=7.0, slippage_bps=3.0)
+    assert view.cash != b.get_account()["cash"]                     # quella del conto è arrotondata
+
+    class NoCashAttr:
+        def get_position(self, symbol):
+            return 2.0
+
+        def get_account(self):
+            return {"cash": "12.5"}
+
+    assert account_view(NoCashAttr(), "X", fee_bps=1.0, slippage_bps=2.0) == AccountView(12.5, 2.0, 1.0, 2.0)
+
+    class Placeholder(NoCashAttr):
+        def get_account(self):
+            raise NotImplementedError
+
+    assert account_view(Placeholder(), "X", fee_bps=1.0, slippage_bps=2.0).cash is None
+
+
+# ------------------------------------------------------------------ Rischio
+def test_data_guard_blocks_on_fallback_and_stale_data():
+    guard = DataGuard()
+    target = Target("X", 1.0)
+    ok = guard.review(target, RiskContext(_info()))
+    assert ok == RiskDecision(target, None)
+    fallback = guard.review(target, RiskContext(_info(requested="yahoo")))
+    assert fallback.blocked == "dati mock al posto di yahoo: nessun ordine"
+    stale = guard.review(target, RiskContext(_info(last_bar="2020-01-01 00:00:00")))
+    assert stale.blocked.startswith("dati vecchi (ultima candela 2020-01-01 00:00:00")
+    assert guard.review(None, RiskContext(_info(requested="yahoo"))).blocked     # anche senza target
+    assert NoRisk().review(target, RiskContext(_info(requested="yahoo"))) == RiskDecision(target, None)
+
+
+# --------------------------------------------------------------- Esecuzione
+def test_executor_does_not_repeat_a_rejected_order_with_same_cash():
+    b = PaperBroker(initial_cash=100, fee_bps=0)
+    ex = Executor(b)
+    big = OrderIntent("X", "BUY", 10.0, 50.0, "signal")
+    assert ex.repeated(big) is None
+    first = ex.execute(big)
+    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0)
+    assert ex.repeated(big) == "BUY non ripetuto: 10.0 X già rifiutato dal broker con la stessa liquidità"
+    assert b.rejected_count == 1
+    # Un altro importo o un'altra cassa: si riprova.
+    assert ex.repeated(OrderIntent("X", "BUY", 9.0, 50.0, "signal")) is None
+    ok = ex.execute(OrderIntent("X", "BUY", 1.0, 50.0, "signal"))
+    assert ok.status == STATUS_FILLED and ex.last_rejection is None
+    assert ex.repeated(big) is None
+    # Le vendite non toccano la memoria del rifiuto, come prima.
+    ex.last_rejection = ("BUY", 10.0, 50.0)
+    ex.execute(OrderIntent("X", "SELL", 1.0, 50.0, "signal"))
+    assert ex.last_rejection == ("BUY", 10.0, 50.0)
+
+
+def test_pipeline_rejected_status_matches_the_broker():
+    assert pipeline._REJECTED == STATUS_REJECTED
+
+
+# ------------------------------------------------------------------- Motore
+def _always(eng, monkeypatch, signal=1):
+    monkeypatch.setattr(eng.strategy, "latest_signal",
+                        lambda data: {"timestamp": "t", "close": 1.0, "signal": signal, "action": "BUY"})
+
+
+SIGNAL_KEYS = {"action", "close", "crossover", "data_source", "evaluated_at", "order", "orders_blocked",
+               "signal", "signal_bar_close", "skipped", "sma_long", "sma_short", "timestamp"}
+STATUS_KEYS = {"account", "cycles", "data", "data_interval", "data_period", "data_source", "last_data_source_used",
+               "last_error", "last_run_at", "last_signal", "loop_interval_seconds", "params", "running",
+               "started_at", "strategy", "symbol"}
+
+
+def test_run_cycle_signal_dict_keys_unchanged():
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"))
+    for _ in range(3):
+        sig = eng.run_cycle()
+        assert set(sig) == SIGNAL_KEYS
+    status = eng.status()
+    assert set(status) == STATUS_KEYS and set(status["last_signal"]) == SIGNAL_KEYS
+    assert json.loads(json.dumps(status, default=str))["cycles"] == 3
+
+
+def test_engine_accepts_custom_sizer_and_risk(monkeypatch):
+    class AlwaysBlock:
+        def review(self, target, context):
+            return RiskDecision(target, "fermo per prova")
+
+    cfg = replace(Settings(), data_source="mock", trade_quantity=0.0, position_size_pct=100.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"),
+                        broker=PaperBroker(initial_cash=10_000, fee_bps=0), sizer=FixedQuantitySizer(0.5),
+                        risk=AlwaysBlock())
+    _always(eng, monkeypatch)
+    sig = eng.run_cycle()
+    assert sig["orders_blocked"] == "fermo per prova" and sig["order"] is None and sig["action"] == "HOLD"
+
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"),
+                        broker=PaperBroker(initial_cash=10_000, fee_bps=0), sizer=FixedQuantitySizer(0.5),
+                        risk=NoRisk())
+    _always(eng, monkeypatch)
+    sig = eng.run_cycle()
+    assert sig["action"] == "BUY" and sig["order"]["quantity"] == 0.5 and sig["orders_blocked"] is None
+    assert eng._buy_quantity(100.0) == 0.5
+    _always(eng, monkeypatch, signal=0)
+    sig = eng.run_cycle()
+    assert sig["action"] == "SELL" and sig["order"]["quantity"] == 0.5
+    # Il costruttore di sempre funziona ancora, con i quattro argomenti posizionali.
+    TradingEngine(cfg, None, MarketDataFetcher(source="mock"), PaperBroker())
+
+
+def test_engine_rejection_memory_survives_like_before(monkeypatch):
+    # bot_once legge e scrive `engine._last_rejection`: resta un attributo del motore.
+    cfg = replace(Settings(), data_source="mock", trade_quantity=1e9)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
+    _always(eng, monkeypatch)
+    eng.run_cycle()
+    assert eng._last_rejection == ("BUY", 1e9, 100.0)
+    restored = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
+    _always(restored, monkeypatch)
+    restored._last_rejection = tuple(["BUY", 1e9, 100.0])
+    sig = restored.run_cycle()
+    assert sig["order"] is None and "già rifiutato" in sig["skipped"] and restored.broker.rejected_count == 0
+
+
+# ---------------------------------------------------------------- Purezza
+_FORBIDDEN = ("config", "fastapi", "starlette", "uvicorn", "requests", "httpx", "urllib", "http", "socket",
+              "yfinance", "ccxt", "alpaca", "datetime", "time", "utils.data_fetcher", "execution",
+              "core.engine", "main", "web")
+
+
+def test_pipeline_module_has_no_config_or_network_imports():
+    tree = ast.parse((ROOT / "core" / "pipeline.py").read_text(encoding="utf-8"))
+    top_level = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            top_level.append(node.module or "")
+        elif isinstance(node, ast.If):                       # solo `if TYPE_CHECKING:` è ammesso
+            assert ast.unparse(node.test) == "TYPE_CHECKING"
+    for name in top_level:
+        assert not any(name == f or name.startswith(f + ".") for f in _FORBIDDEN), name
+    # Importato da solo, non si porta dietro configurazione, rete, broker o motore.
+    code = ("import sys, json; import core.pipeline; "
+            "print(json.dumps(sorted(m for m in sys.modules if m.split('.')[0] in "
+            "{'config','fastapi','yfinance','requests','execution','utils','main','web'} "
+            "or m == 'core.engine')))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert json.loads(out.stdout) == []
