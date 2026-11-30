@@ -337,6 +337,7 @@ def test_from_state_ignores_unknown_order_fields():
     state = json.loads(json.dumps(b.to_state()))
     state["orders"][0]["venue"] = "campo di una versione futura"
     state["rejected_orders"].append({**state["orders"][0], "status": "rejected", "liquidity": "x"})
+    state["rejected_count"] = 1            # il conto dei rifiuti non può essere minore dell'elenco
     c = PaperBroker.from_state(state)
     assert c.orders[0].price == b.orders[0].price and not hasattr(c.orders[0], "venue")
     assert c.get_account()["cash"] == b.get_account()["cash"]

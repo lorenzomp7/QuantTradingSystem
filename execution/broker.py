@@ -205,7 +205,7 @@ def _state_mapping(name: str, value, strict: bool) -> dict[str, float]:
     return {str(k): _state_number(f"{name}[{k}]", v, strict=strict) for k, v in value.items()}
 
 
-def _state_orders(name: str, value) -> list[Order]:
+def _state_orders(name: str, value, status: str) -> list[Order]:
     if not isinstance(value, list):
         raise ValueError(f"Stato del broker non valido: {name} deve essere un elenco, ricevuto {value!r}.")
     out = []
@@ -219,6 +219,10 @@ def _state_orders(name: str, value) -> list[Order]:
                                  f"ricevuto {getattr(order, attr)!r}.")
         for attr in ("quantity", "price"):
             _state_number(f"{name}[{i}].{attr}", getattr(order, attr), strict=True)
+        # Su disco solo ordini chiusi: eseguiti nel registro, rifiutati tra i rifiutati.
+        if order.status != status:
+            raise ValueError(f"Stato del broker non valido: {name}[{i}].status deve essere {status!r}, "
+                             f"ricevuto {order.status!r}.")
         out.append(order)
     return out
 
@@ -233,6 +237,21 @@ def _positive_real(value) -> bool:
         return math.isfinite(value) and value > 0
     except OverflowError:       # intero troppo grande per un float
         return False
+
+
+def _check_side(side) -> str:
+    """Lato dell'ordine in maiuscolo; `ValueError` se non è "BUY" o "SELL" (anche se non è un testo)."""
+    up = side.upper() if isinstance(side, str) else None
+    if up not in {"BUY", "SELL"}:
+        raise ValueError(f"Side non valido: {side!r}")
+    return up
+
+
+def _check_numbers(*values) -> None:
+    """`ValueError` se un valore non è un numero reale (testo, None, booleano, elenco…)."""
+    for value in values:
+        if not isinstance(value, numbers.Real) or isinstance(value, bool):
+            raise ValueError(f"Atteso un numero, ricevuto {value!r}")
 
 
 def _finite_or_zero(value) -> float:
@@ -288,12 +307,8 @@ class PaperBroker(BaseBroker):
         quantità o prezzo che non sono numeri. `timestamp` (ISO 8601) è l'ora
         dell'ordine per chi ha un orologio simulato; senza, è adesso.
         """
-        side = side.upper()
-        if side not in {"BUY", "SELL"}:
-            raise ValueError(f"Side non valido: {side}")
-        for name, value in (("quantity", quantity), ("price", price)):
-            if not isinstance(value, numbers.Real) or isinstance(value, bool):
-                raise ValueError(f"{name} deve essere un numero, ricevuto {value!r}")
+        side = _check_side(side)
+        _check_numbers(quantity, price)
         stamp = {} if timestamp is None else {"timestamp": timestamp}
 
         with self._lock:
@@ -308,6 +323,8 @@ class PaperBroker(BaseBroker):
                 return self._reject(order, f"Ordine non valido: {' e '.join(invalid)} "
                                            "(devono essere numeri finiti maggiori di 0)", keep=False)
 
+            # Da qui solo float: un np.int64 o una Fraction non devono finire così nello stato.
+            quantity, price = float(quantity), float(price)
             # Prezzo eseguito: quello di mercato spostato a sfavore dello slippage.
             slip = self.slippage_bps / 10_000
             fill = price * (1 + slip) if side == "BUY" else price * (1 - slip)
@@ -360,9 +377,8 @@ class PaperBroker(BaseBroker):
         (che è un `ValueError` e porta l'ordine in `.order`). Resta per chi
         preferisce l'eccezione; il motore usa `place_order`.
         """
-        side = side.upper()
-        if side not in {"BUY", "SELL"}:
-            raise ValueError(f"Side non valido: {side}")
+        side = _check_side(side)
+        _check_numbers(quantity, price)        # prima del confronto: un testo darebbe TypeError
         if quantity <= 0 or price <= 0:
             raise ValueError("quantity e price devono essere > 0")
         order = self.place_order(symbol, side, quantity, price)
@@ -374,8 +390,16 @@ class PaperBroker(BaseBroker):
         return self.positions.get(symbol, 0.0)
 
     def mark_price(self, symbol: str, price: float) -> None:
-        """Aggiorna il prezzo di mercato per la valorizzazione del portafoglio."""
-        self.last_prices[symbol] = price
+        """
+        Aggiorna il prezzo di mercato per la valorizzazione del portafoglio.
+        `ValueError` se non è un numero finito > 0: uno 0 o un NaN qui rende lo
+        stato salvato non più caricabile (il ciclo dopo si fermerebbe).
+        """
+        _check_numbers(price)
+        if not _positive_real(price):
+            raise ValueError(f"Prezzo di mercato non valido per {symbol}: {_short(price)} "
+                             "(atteso un numero finito maggiore di 0)")
+        self.last_prices[symbol] = float(price)
 
     def set_costs(self, fee_bps: float | None = None, slippage_bps: float | None = None) -> dict:
         """
@@ -442,12 +466,15 @@ class PaperBroker(BaseBroker):
         b.cash = _state_number("cash", state["cash"])
         b.positions = _state_mapping("positions", state.get("positions", {}), strict=False)
         b.last_prices = _state_mapping("last_prices", state.get("last_prices", {}), strict=True)
-        b.orders = _state_orders("orders", state.get("orders", []))
-        b.rejected_orders.extend(_state_orders("rejected_orders", state.get("rejected_orders", [])))
+        b.orders = _state_orders("orders", state.get("orders", []), STATUS_FILLED)
+        b.rejected_orders.extend(_state_orders("rejected_orders", state.get("rejected_orders", []), STATUS_REJECTED))
         count = state.get("rejected_count", len(b.rejected_orders))
         if not (isinstance(count, int) and not isinstance(count, bool) and count >= 0):
             raise ValueError("Stato del broker non valido: rejected_count deve essere un intero "
                              f"non negativo, ricevuto {count!r}.")
+        if count < len(b.rejected_orders):
+            raise ValueError(f"Stato del broker non valido: rejected_count ({count}) è minore degli ordini "
+                             f"in rejected_orders ({len(b.rejected_orders)}).")
         b.rejected_count = count
         # La riconciliazione controlla che i conti tornino, non che abbiano senso:
         # un registro coerente ma con quantità o cassa negative va rifiutato prima.

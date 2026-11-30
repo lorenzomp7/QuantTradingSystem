@@ -170,6 +170,10 @@ def test_corrupted_state_is_reported_and_not_reset(env, damage):
     lambda st: "stato",
     lambda st: {**st, "cycles": "abc"},
     lambda st: {**st, "cycles": None},
+    lambda st: {**st, "cycles": True},
+    lambda st: {**st, "cycles": "12"},
+    lambda st: {**st, "cycles": 3.7},
+    lambda st: {**st, "cycles": -5},
     lambda st: {**st, "last_rejection": 5},
     lambda st: {**st, "last_rejection": "BUY"},
 ])
@@ -202,3 +206,64 @@ def test_corrupted_logs_do_not_stop_the_cycle(env, content):
     assert isinstance(logs, list) and logs
     assert any("logs.json" in l["message"] and l["level"] == "WARNING" for l in logs)
     assert (env / "equity.csv").read_text().count("\n") == 3
+
+
+@pytest.mark.parametrize("content", ["{}", "[]", "null", "0", "false", '""'])
+def test_empty_but_valid_broker_json_is_not_a_fresh_start(env, content):
+    # Un broker.json che esiste è sempre uno stato da caricare: «vuoto» non vuol dire «nuovo conto».
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    (env / "broker.json").write_text(content)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    assert (env / "broker.json").read_text() == content
+    status = json.loads((env / "status.json").read_text())
+    assert "Stato salvato non valido" in status["last_error"] and status["cycles"] == 1
+
+
+def _last_close(monkeypatch, close):
+    orig = df_mod.MarketDataFetcher.get_ohlcv_with_info
+
+    def fake(self, symbol, period, interval):
+        df, info = orig(self, symbol, period, interval)
+        df = df.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = close
+        return df, info
+
+    monkeypatch.setattr(df_mod.MarketDataFetcher, "get_ohlcv_with_info", fake)
+
+
+@pytest.mark.parametrize("close", [0.0, -5.0, float("nan")])
+def test_invalid_price_fails_the_run_and_keeps_the_state_loadable(env, monkeypatch, close):
+    _open_position(env)
+    import core.engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 0, "action": "SELL"})
+    with monkeypatch.context() as m:
+        _last_close(m, close)
+        assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert "Prezzo dell'ultima barra non valido" in status["last_error"]
+    broker = PaperBroker.from_state(json.loads((env / "broker.json").read_text()))
+    assert broker.last_prices == {"BTC-USD": 60_000.0} and broker.rejected_count == 0
+    assert bot_once.main(["--state-dir", str(env)]) == 0          # il ciclo dopo riparte
+    assert json.loads((env / "status.json").read_text())["last_error"] is None
+
+
+def test_unloadable_broker_state_is_not_written(env, monkeypatch):
+    # Ultima difesa: se lo stato appena prodotto non si ricarica, broker.json resta quello di prima.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    before = (env / "broker.json").read_text()
+    from core.engine import TradingEngine
+
+    def corrupt(self):
+        self.broker.last_prices["BTC-USD"] = 0.0
+        return {}
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    assert (env / "broker.json").read_text() == before
+    status = json.loads((env / "status.json").read_text())
+    assert "Stato del broker non salvato" in status["last_error"]
+    assert "last_prices" in status["last_error"]
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("Stato del broker non salvato" in l["message"] and l["level"] == "ERROR" for l in logs)

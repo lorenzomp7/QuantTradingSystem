@@ -2,7 +2,11 @@
 
 import json
 import math
+import os
+from fractions import Fraction
 from pathlib import Path
+
+import numpy as np
 
 import pytest
 
@@ -29,7 +33,9 @@ STATE_KEYS = {"version", "initial_cash", "fee_bps", "slippage_bps", "cash", "pos
               "orders", "rejected_orders", "rejected_count"}
 ORDER_KEYS = {"symbol", "side", "quantity", "price", "id", "status", "timestamp", "reason",
               "reference_price", "fee_bps"}
-REAL_BOT_STATE = Path("/tmp/botstate/broker.json")     # copia dello stato vero del bot, se c'è
+# Copie dello stato vero del bot (branch `bot-state`), lette e mai scritte: percorsi separati da
+# os.pathsep in QTS_REAL_BOT_STATE, per esempio QTS_REAL_BOT_STATE=/tmp/botstate/broker.json.
+REAL_BOT_STATES = [Path(p) for p in os.environ.get("QTS_REAL_BOT_STATE", "").split(os.pathsep) if p]
 
 
 # ------------------------------------------------------------ place_order
@@ -267,15 +273,19 @@ def test_state_saved_before_this_change_still_loads():
     assert reconcile_broker(again).ok and again.get_account() == b.get_account()
 
 
-@pytest.mark.skipif(not REAL_BOT_STATE.exists(), reason="copia dello stato vero del bot non presente")
-def test_real_bot_state_still_loads():
-    text = REAL_BOT_STATE.read_text(encoding="utf-8")         # sola lettura
+@pytest.mark.skipif(not REAL_BOT_STATES, reason="QTS_REAL_BOT_STATE non impostata")
+@pytest.mark.parametrize("path", REAL_BOT_STATES, ids=str)
+def test_real_bot_state_still_loads(path):
+    assert path.exists(), f"{path} (da QTS_REAL_BOT_STATE) non esiste"
+    text = path.read_text(encoding="utf-8")                   # sola lettura
     b = PaperBroker.from_state(json.loads(text))
     assert reconcile_broker(b).ok
     saved = json.loads(text)
     assert set(b.to_state()) == STATE_KEYS and b.to_state()["cash"] == saved["cash"]
     assert len(b.orders) == len(saved["orders"]) and b.positions == saved["positions"]
-    assert REAL_BOT_STATE.read_text(encoding="utf-8") == text
+    assert all(o["status"] == STATUS_FILLED for o in saved["orders"])
+    assert all(o["status"] == STATUS_REJECTED for o in saved.get("rejected_orders", []))
+    assert path.read_text(encoding="utf-8") == text
 
 
 def test_state_round_trip_has_no_new_required_keys():
@@ -295,3 +305,79 @@ def test_state_round_trip_has_no_new_required_keys():
     # con il prezzo eseguito, quindi qui basta che il caricamento non chieda campi nuovi.
     loaded = PaperBroker.from_state(minimal)
     assert loaded.rejected_count == 0 and len(loaded.orders) == 1 and loaded.orders[0].status == STATUS_FILLED
+
+
+# ------------------------------------------- Correzioni dopo QA e revisione
+def _state_with_both() -> dict:
+    b = PaperBroker(initial_cash=1_000, fee_bps=5)
+    b.place_order("X", "BUY", 1, 100)
+    b.place_order("X", "BUY", 100, 100)
+    return json.loads(json.dumps(b.to_state()))
+
+
+@pytest.mark.parametrize("change,field", [
+    (lambda st: st["orders"][0].update(status="rejected", reason="x"), "orders[0].status"),
+    (lambda st: st["orders"][0].update(status="new"), "orders[0].status"),
+    (lambda st: st["orders"][0].update(status="open"), "orders[0].status"),
+    (lambda st: st["rejected_orders"][0].update(status="filled"), "rejected_orders[0].status"),
+    (lambda st: st["rejected_orders"][0].update(status="canceled"), "rejected_orders[0].status"),
+    (lambda st: st.update(rejected_count=0), "rejected_count"),
+])
+def test_from_state_requires_terminal_statuses_in_the_right_list(change, field):
+    state = _state_with_both()
+    assert PaperBroker.from_state(json.loads(json.dumps(state))).rejected_count == 1
+    change(state)
+    with pytest.raises(ValueError) as exc:
+        PaperBroker.from_state(state)
+    assert type(exc.value) is ValueError and field in str(exc.value)
+
+
+@pytest.mark.parametrize("side", [None, 5, ["BUY"], b"BUY"])
+def test_place_order_with_non_text_side_is_a_value_error(side):
+    b = PaperBroker(initial_cash=100, fee_bps=0)
+    for call in (b.place_order, b.submit_order):
+        with pytest.raises(ValueError) as exc:
+            call("X", side, 1, 50)
+        assert type(exc.value) is ValueError and "Side" in str(exc.value)
+    assert b.rejected_count == 0 and not b.orders
+
+
+@pytest.mark.parametrize("quantity,price", [("1", 50), (1, "50"), (None, 50), (1, [50]), (True, 50)])
+def test_submit_order_with_non_numbers_is_a_value_error(quantity, price):
+    b = PaperBroker(initial_cash=100, fee_bps=0)
+    with pytest.raises(ValueError) as exc:                    # non TypeError
+        b.submit_order("X", "BUY", quantity, price)
+    assert not isinstance(exc.value, OrderRejected)
+    with pytest.raises(ValueError):
+        b.place_order("X", "BUY", quantity, price)
+    assert b.rejected_count == 0 and not b.orders
+
+
+@pytest.mark.parametrize("quantity,price", [
+    (np.int64(2), np.float64(50.5)), (Fraction(3, 2), Fraction(101, 2)), (np.float32(1.5), np.int32(50)),
+])
+def test_orders_store_plain_floats(quantity, price):
+    b = PaperBroker(initial_cash=1_000, fee_bps=5, slippage_bps=2)
+    filled = b.place_order("X", "BUY", quantity, price)
+    rejected = b.place_order("X", "BUY", quantity * 1_000, price)
+    sold = b.submit_order("X", "SELL", quantity, price)
+    for order in (filled, rejected, sold):
+        for attr in ("quantity", "price", "reference_price"):
+            assert type(getattr(order, attr)) is float, (attr, type(getattr(order, attr)))
+    state = json.loads(json.dumps(b.to_state()))              # senza default=str: tutto numeri JSON
+    assert type(state["orders"][0]["quantity"]) is float
+    assert all(type(v) is float for v in state["positions"].values())
+    assert PaperBroker.from_state(state).get_account() == b.get_account()
+
+
+@pytest.mark.parametrize("price", [0, 0.0, -5, math.nan, math.inf, -math.inf, "100", None, True])
+def test_mark_price_rejects_invalid_prices(price):
+    b = PaperBroker(initial_cash=1_000, fee_bps=0)
+    b.place_order("X", "BUY", 1, 100)
+    with pytest.raises(ValueError) as exc:
+        b.mark_price("X", price)
+    assert type(exc.value) is ValueError
+    assert b.last_prices == {"X": 100.0}
+    PaperBroker.from_state(json.loads(json.dumps(b.to_state())))
+    b.mark_price("X", np.float64(101.5))
+    assert b.last_prices == {"X": 101.5} and type(b.last_prices["X"]) is float

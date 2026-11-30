@@ -15,6 +15,7 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -175,7 +176,11 @@ class TradingEngine:
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
             )
             price = float(data["close"].iloc[-1])  # ultimo prezzo disponibile
-            self.last_data_info = info
+            if not (math.isfinite(price) and price > 0):
+                # Errore del ciclo, prima di valorizzare il conto o inviare ordini: un prezzo 0 o
+                # NaN in `last_prices` renderebbe lo stato salvato non più caricabile.
+                raise ValueError(f"Prezzo dell'ultima barra non valido per {self.symbol}: {price!r} "
+                                 "(atteso un numero finito maggiore di 0)")
 
             # Con candele intraday l'ultima barra è ancora "in formazione": il
             # segnale si calcola solo sulle candele chiuse, per non far
@@ -197,6 +202,8 @@ class TradingEngine:
             # segnale ma non si inviano ordini (punto 1 del Piano).
             decision = self.risk.review(target, RiskContext(data_info=info, price=price))
             blocked, target = decision.blocked, decision.target
+            # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
+            self.last_data_info = info
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
@@ -205,9 +212,11 @@ class TradingEngine:
                 sizing = self._size_buy(price, target, position)
                 if sizing.intent is not None:
                     # Stesso ordine già rifiutato con la stessa cassa: non ripeterlo a ogni ciclo.
-                    skipped = self.executor.repeated(sizing.intent)
+                    key = self.executor.rejection_key(sizing.intent)
+                    skipped = self.executor.repeated(sizing.intent, key)
                     if skipped is None:
-                        order = self.executor.execute(sizing.intent)  # rifiutato: resta tra i rifiutati
+                        # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
+                        order = self.executor.execute(sizing.intent, key=key)
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
@@ -254,7 +263,8 @@ class TradingEngine:
         out = info.to_dict()
         age = bar_age(info.last_bar)
         out["age_seconds"] = round(age.total_seconds()) if age is not None else None
-        out["orders_blocked"] = order_block_reason(info)
+        # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso).
+        out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
         return out
 
     def _cash(self) -> float | None:
@@ -262,7 +272,9 @@ class TradingEngine:
 
     def _size_buy(self, price: float, target: Target, position: float | None = None):
         """Dimensiona l'acquisto per `target` con il `Sizer` del motore; annota il motivo se salta."""
-        account = account_view(self.broker, self.symbol, position=position,
+        # Si legge solo ciò che serve: con un broker vero ogni lettura è una richiesta di rete.
+        account = account_view(self.broker, self.symbol, position=position, read_position=False,
+                               read_cash=getattr(self.sizer, "needs_cash", True),
                                fee_bps=self.strategy.params.fee_bps, slippage_bps=self.cfg.slippage_bps)
         sizing = self.sizer.size(target, price, account)
         self._buy_skip_reason = None if sizing.intent is not None else sizing.skipped

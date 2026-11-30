@@ -154,6 +154,22 @@ def test_target_and_intent_values():
     assert (full.intent.quantity, half.intent.quantity) == (100.0, 50.0)
 
 
+def test_account_view_reads_only_what_is_asked():
+    class Counting(PaperBroker):
+        calls = 0
+
+        def get_position(self, symbol):
+            Counting.calls += 1
+            return super().get_position(symbol)
+
+    b = Counting(initial_cash=100, fee_bps=3)
+    view = account_view(b, "X", fee_bps=1.0, slippage_bps=2.0, position=0.0)
+    assert view.position == 0.0 and Counting.calls == 0
+    view = account_view(b, "X", fee_bps=1.0, slippage_bps=2.0, read_cash=False, read_position=False)
+    assert view == AccountView(None, None, 3.0, 0.0) and Counting.calls == 0
+    assert FixedQuantitySizer(1).needs_cash is False and PercentOfCashSizer(10).needs_cash is True
+
+
 def test_account_view_reads_the_exact_cash():
     b = PaperBroker(initial_cash=10_000, fee_bps=7, slippage_bps=3)
     b.place_order("X", "BUY", 0.123457, 101.0)
@@ -306,3 +322,171 @@ def test_pipeline_module_has_no_config_or_network_imports():
             "or m == 'core.engine')))")
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
     assert json.loads(out.stdout) == []
+
+
+# ------------------------------------------- Correzioni dopo QA e revisione
+def _with_last_close(eng, monkeypatch, close=None, last_bar=None):
+    """Il fetcher del motore restituisce l'ultima chiusura `close` e/o l'ultima candela `last_bar`."""
+    orig = eng.fetcher.get_ohlcv_with_info
+
+    def fake(symbol, period, interval):
+        df, info = orig(symbol, period, interval)
+        if close is not None:
+            df = df.copy()
+            df.iloc[-1, df.columns.get_loc("close")] = close
+        if last_bar is not None:
+            info = replace(info, last_bar=last_bar)
+        return df, info
+
+    monkeypatch.setattr(eng.fetcher, "get_ohlcv_with_info", fake)
+
+
+@pytest.mark.parametrize("close", [0.0, -5.0, math.nan, math.inf])
+@pytest.mark.parametrize("signal", [0, 1])
+def test_invalid_last_price_is_a_cycle_error(monkeypatch, close, signal):
+    # Prima un prezzo 0 o NaN finiva in mark_price e lo stato salvato non si caricava più.
+    cfg = replace(Settings(), data_source="mock", trade_quantity=0.0, position_size_pct=50.0)
+    broker = PaperBroker(initial_cash=10_000, fee_bps=5)
+    broker.place_order(cfg.symbol, "BUY", 1.0, 100.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=broker)
+    _always(eng, monkeypatch, signal=signal)
+    _with_last_close(eng, monkeypatch, close=close)
+    before = json.dumps(broker.to_state())
+    with pytest.raises(ValueError, match="Prezzo dell'ultima barra non valido"):
+        eng.run_cycle()
+    assert "Prezzo dell'ultima barra non valido" in eng.last_error
+    assert json.dumps(broker.to_state()) == before and broker.rejected_count == 0
+    PaperBroker.from_state(json.loads(before))
+    assert eng.cycles == 0 and eng.last_signal is None
+
+
+def test_data_info_is_kept_only_after_the_risk_review(monkeypatch):
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"))
+    eng.run_cycle()
+    good = eng.status()["data"]
+    _with_last_close(eng, monkeypatch, last_bar="non è una data")
+    with pytest.raises(Exception):
+        eng.run_cycle()                                     # DataGuard non sa leggere l'ultima candela
+    status = eng.status()                                   # ma lo stato si legge ancora
+    assert status["data"]["last_bar"] == good["last_bar"] and status["last_error"]
+
+
+def _count_calls(broker):
+    calls = {"get_account": 0, "get_position": 0}
+    for name in calls:
+        method = getattr(broker, name)
+
+        def counted(*a, _m=method, _n=name, **k):
+            calls[_n] += 1
+            return _m(*a, **k)
+
+        setattr(broker, name, counted)
+    return calls
+
+
+@pytest.mark.parametrize("trade_quantity", [0.5, 0.0])
+def test_no_extra_broker_calls(monkeypatch, trade_quantity):
+    # Con un broker vero ogni chiamata è una richiesta di rete: come prima, un BUY legge la
+    # posizione una volta e il conto una volta (chiave del rifiuto); il dimensionamento nessuna.
+    cfg = replace(Settings(), data_source="mock", trade_quantity=trade_quantity, position_size_pct=50.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=10_000))
+    calls = _count_calls(eng.broker)
+    eng._buy_quantity(100.0)
+    assert calls == {"get_account": 0, "get_position": 0}
+    _always(eng, monkeypatch, signal=1)
+    assert eng.run_cycle()["action"] == "BUY"
+    assert calls == {"get_account": 1, "get_position": 1}
+    _always(eng, monkeypatch, signal=0)
+    assert eng.run_cycle()["action"] == "SELL"
+    assert calls == {"get_account": 1, "get_position": 2}
+
+
+def test_flat_signal_never_sells_and_long_signal_never_adds(monkeypatch):
+    cfg = replace(Settings(), data_source="mock", trade_quantity=0.5)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=10_000))
+    _always(eng, monkeypatch, signal=0)
+    for _ in range(5):
+        sig = eng.run_cycle()
+        assert sig["order"] is None and sig["action"] == "HOLD" and sig["skipped"] is None
+    assert eng.broker.rejected_count == 0 and eng.broker.orders == []
+    _always(eng, monkeypatch, signal=1)
+    assert eng.run_cycle()["action"] == "BUY"
+    for _ in range(5):
+        sig = eng.run_cycle()
+        assert sig["order"] is None and sig["action"] == "HOLD"
+    assert len(eng.broker.orders) == 1 and eng.broker.rejected_count == 0
+    assert eng.broker.get_position(cfg.symbol) == 0.5
+
+
+def test_blocked_orders_are_logged_as_warning(monkeypatch, caplog):
+    cfg = replace(Settings(), data_source="mock")
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=10_000),
+                        risk=_Fixed(lambda target: RiskDecision(target, "fermo per prova")))
+    _always(eng, monkeypatch)
+    with caplog.at_level("INFO"):
+        eng.run_cycle()
+    hits = [r for r in caplog.records if r.getMessage().startswith("Ordini sospesi")]
+    assert len(hits) == 1 and hits[0].levelname == "WARNING"
+    assert hits[0].getMessage() == f"Ordini sospesi su {cfg.symbol}: fermo per prova"
+
+
+class _Fixed:
+    """RiskManager di prova: applica `change` al target e non guarda altro."""
+
+    def __init__(self, change):
+        self.change = change
+
+    def review(self, target, context):
+        return self.change(target)
+
+
+def test_run_cycle_follows_the_target_of_the_risk_manager(monkeypatch):
+    cfg = replace(Settings(), data_source="mock", trade_quantity=0.0, position_size_pct=100.0)
+
+    def engine(change, cash=10_000.0):
+        eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"),
+                            broker=PaperBroker(initial_cash=cash, fee_bps=0), risk=_Fixed(change))
+        _always(eng, monkeypatch, signal=1)
+        return eng
+
+    full = engine(lambda t: RiskDecision(t)).run_cycle()["order"]["quantity"]
+    half = engine(lambda t: RiskDecision(replace(t, weight=t.weight / 2))).run_cycle()
+    assert half["action"] == "BUY" and half["order"]["quantity"] == pytest.approx(full / 2, rel=1e-5)
+    none = engine(lambda t: RiskDecision(None)).run_cycle()
+    assert none["order"] is None and none["action"] == "HOLD" and none["orders_blocked"] is None
+    # Peso 0 deciso dal rischio: da fermo nessun ordine, con una posizione aperta si esce.
+    zero = engine(lambda t: RiskDecision(replace(t, weight=0.0)))
+    assert zero.run_cycle()["order"] is None
+    zero.broker.place_order(cfg.symbol, "BUY", 1.0, 100.0)
+    out = zero.run_cycle()
+    assert out["action"] == "SELL" and out["order"]["quantity"] == 1.0
+    # E un target None con una posizione aperta la lascia com'è.
+    keep = engine(lambda t: RiskDecision(None))
+    keep.broker.place_order(cfg.symbol, "BUY", 1.0, 100.0)
+    _always(keep, monkeypatch, signal=0)
+    assert keep.run_cycle()["order"] is None and keep.broker.get_position(cfg.symbol) == 1.0
+
+
+def test_status_orders_blocked_comes_from_the_risk_manager(monkeypatch):
+    cfg = replace(Settings(), data_source="mock")
+    blocked = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"),
+                            risk=_Fixed(lambda t: RiskDecision(t, "fermo per prova")))
+    sig = blocked.run_cycle()
+    assert blocked.status()["data"]["orders_blocked"] == sig["orders_blocked"] == "fermo per prova"
+    # Dati di ripiego con NoRisk: il segnale non è bloccato e lo stato non dice il contrario.
+    loose = TradingEngine(replace(cfg, data_source="yahoo"), fetcher=MarketDataFetcher(source="mock"),
+                          risk=NoRisk())
+    _with_last_close(loose, monkeypatch)
+    import utils.data_fetcher as df_mod
+
+    monkeypatch.setattr(df_mod, "fetch_yahoo",
+                        lambda *a, **k: (_ for _ in ()).throw(df_mod.DataFetchError("no")))
+    loose.fetcher = MarketDataFetcher(source="yahoo")
+    sig = loose.run_cycle()
+    assert sig["data_source"] == "mock" and sig["orders_blocked"] is None
+    assert loose.status()["data"]["fallback"] is True and loose.status()["data"]["orders_blocked"] is None
+    # Con il DataGuard di sempre, invece, il ripiego blocca e lo stato lo dice.
+    guard = TradingEngine(replace(cfg, data_source="yahoo"), fetcher=MarketDataFetcher(source="yahoo"))
+    sig = guard.run_cycle()
+    assert sig["orders_blocked"] and guard.status()["data"]["orders_blocked"] == sig["orders_blocked"]

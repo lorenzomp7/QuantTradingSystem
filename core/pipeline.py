@@ -59,32 +59,42 @@ def target_from_signal(symbol: str, signal) -> Target:
 
 @dataclass(frozen=True)
 class AccountView:
-    """Quello che serve per dimensionare: cassa esatta (None se il broker non la espone), posizione, costi."""
+    """
+    Quello che serve per dimensionare: cassa esatta e posizione (None se il
+    broker non le espone o se non sono state lette), costi del broker.
+    """
 
     cash: float | None
-    position: float
+    position: float | None
     fee_bps: float
     slippage_bps: float
 
 
 def account_view(broker: Any, symbol: str, *, fee_bps: float, slippage_bps: float,
-                 position: float | None = None) -> AccountView:
+                 position: float | None = None, read_cash: bool = True,
+                 read_position: bool = True) -> AccountView:
     """
     Vista del conto per `symbol`. La cassa è quella esatta del broker
     (`broker.cash`) se c'è: quella di `get_account()` è arrotondata a 2
     decimali e, arrotondata per eccesso, un BUY al 100% chiederebbe più del
     disponibile. Commissione e slippage sono quelli del broker; `fee_bps` e
     `slippage_bps` valgono solo se il broker non li ha.
+
+    Con un broker vero ogni lettura è una richiesta di rete: `position` già
+    nota evita `get_position`, e `read_cash=False` / `read_position=False`
+    lasciano None ciò che non serve.
     """
-    cash = getattr(broker, "cash", None)
-    if cash is None:
+    cash = getattr(broker, "cash", None) if read_cash else None
+    if cash is None and read_cash:
         try:
             cash = float(broker.get_account()["cash"])
         except (NotImplementedError, KeyError):
             cash = None
+    if position is None and read_position:
+        position = broker.get_position(symbol)
     return AccountView(
         cash=cash,
-        position=broker.get_position(symbol) if position is None else position,
+        position=position,
         fee_bps=getattr(broker, "fee_bps", fee_bps),
         slippage_bps=getattr(broker, "slippage_bps", slippage_bps),
     )
@@ -116,6 +126,9 @@ def exit_intent(target: Target, position: float, price: float) -> OrderIntent:
 
 # ---------------------------------------------------------- Dimensionamento
 class Sizer(Protocol):
+    # Facoltativo: False se il dimensionatore non usa la cassa (il motore allora non la legge).
+    needs_cash: bool
+
     def size(self, target: Target, price: float, account: AccountView) -> Sizing:
         """Quantità da comprare per entrare in `target` al prezzo `price`."""
         ...
@@ -151,6 +164,8 @@ class PercentOfCashSizer:
     quantità nel budget (di norma `fit_quantity`).
     """
 
+    needs_cash = True
+
     def __init__(self, pct: float, fit: Callable[[float, float, float, float], float] | None = None) -> None:
         self.pct = pct
         self._fit = fit or fit_quantity
@@ -180,6 +195,8 @@ class PercentOfCashSizer:
 
 class FixedQuantitySizer:
     """Compra sempre `quantity` unità, per il peso del target (`TRADE_QUANTITY`); la cassa non conta."""
+
+    needs_cash = False
 
     def __init__(self, quantity: float) -> None:
         if not (isinstance(quantity, (int, float)) and not isinstance(quantity, bool)
@@ -267,18 +284,24 @@ class Executor:
         except (NotImplementedError, KeyError):
             return None
 
-    def _key(self, intent: OrderIntent) -> tuple:
+    def rejection_key(self, intent: OrderIntent) -> tuple:
+        """(lato, quantità, cassa del conto): una lettura del conto, da riusare in `repeated` ed `execute`."""
         return (intent.side, intent.quantity, self.cash())
 
-    def repeated(self, intent: OrderIntent) -> str | None:
+    def repeated(self, intent: OrderIntent, key: tuple | None = None) -> str | None:
         """Motivo per non inviare `intent` (stesso BUY già rifiutato con la stessa cassa), o None."""
-        if intent.side == "BUY" and intent.quantity > 0 and self._key(intent) == self.last_rejection:
-            return (f"BUY non ripetuto: {intent.quantity} {intent.symbol} già rifiutato dal broker "
-                    "con la stessa liquidità")
+        if intent.side == "BUY" and intent.quantity > 0:
+            if (key if key is not None else self.rejection_key(intent)) == self.last_rejection:
+                return (f"BUY non ripetuto: {intent.quantity} {intent.symbol} già rifiutato dal broker "
+                        "con la stessa liquidità")
         return None
 
-    def execute(self, intent: OrderIntent, *, timestamp: str | None = None) -> "Order":
-        key = self._key(intent) if intent.side == "BUY" else None
+    def execute(self, intent: OrderIntent, *, key: tuple | None = None, timestamp: str | None = None) -> "Order":
+        """Invia `intent`. Per un BUY `key` è la chiave del rifiuto già letta (altrimenti la si legge)."""
+        if intent.side == "BUY" and key is None:
+            key = self.rejection_key(intent)
+        elif intent.side != "BUY":
+            key = None
         order = self.broker.place_order(intent.symbol, intent.side, intent.quantity, intent.reference_price,
                                         timestamp=timestamp)
         if key is not None:

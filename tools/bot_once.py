@@ -130,17 +130,20 @@ def run(state_dir: Path, enabled: bool) -> int:
         # è uno stato non valido come gli altri, da scrivere sulla pagina, non un errore più avanti.
         if not isinstance(prev, dict):
             raise ValueError(f"status.json deve contenere un oggetto, trovato {type(prev).__name__}")
-        try:
-            prev_cycles = int(prev.get("cycles", 0))
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"status.json: cycles deve essere un numero intero, trovato {prev.get('cycles')!r}") from None
+        prev_cycles = prev.get("cycles", 0)
+        if not (isinstance(prev_cycles, int) and not isinstance(prev_cycles, bool) and prev_cycles >= 0):
+            raise ValueError(f"status.json: cycles deve essere un intero non negativo, trovato {prev_cycles!r}")
         prev_rejection = prev.get("last_rejection") or None
         if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
             raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
-        broker_state = _read_json(state_dir / "broker.json", None)
-        broker = (PaperBroker.from_state(broker_state) if broker_state
-                  else PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
-                                   slippage_bps=cfg.slippage_bps))
+        # Conto nuovo solo se broker.json non c'è: un file che esiste si carica sempre, e uno
+        # «vuoto» ({}, null, "") è uno stato non valido, non una ripartenza dal capitale iniziale.
+        broker_path = state_dir / "broker.json"
+        if broker_path.exists():
+            broker = PaperBroker.from_state(json.loads(broker_path.read_text(encoding="utf-8")))
+        else:
+            broker = PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
+                                 slippage_bps=cfg.slippage_bps)
         # Per i prossimi ordini valgono commissione e slippage della configurazione, anche se
         # lo stato è nato con altri valori: gli ordini salvati non cambiano (vedi set_costs).
         for name, (old, new) in broker.set_costs(fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps).items():
@@ -177,6 +180,17 @@ def run(state_dir: Path, enabled: bool) -> int:
     except Exception as exc:
         code, error = 1, f"{type(exc).__name__}: {exc}"
         logger.error("Ciclo non riuscito: %s", error)
+    # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
+    # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
+    broker_state = broker.to_state()
+    try:
+        PaperBroker.from_state(json.loads(json.dumps(broker_state)))
+    except Exception as exc:
+        broker_state = None
+        code = 1
+        problem = f"Stato del broker non salvato (non si ricaricherebbe): {type(exc).__name__}: {exc}"
+        logger.error("%s", problem)
+        error = f"{error}; {problem}" if error else problem
     finally:
         logging.getLogger().removeHandler(handler)
 
@@ -191,7 +205,8 @@ def run(state_dir: Path, enabled: bool) -> int:
     })
     if status["data"] is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
-    _write_json(state_dir / "broker.json", broker.to_state())
+    if broker_state is not None:
+        _write_json(state_dir / "broker.json", broker_state)
     _write_json(state_dir / "status.json", status)
     logs = old_logs + handler.get_logs(limit=MAX_LOGS)
     _write_json(state_dir / "logs.json", logs[-MAX_LOGS:])
