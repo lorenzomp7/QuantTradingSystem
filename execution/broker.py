@@ -14,6 +14,7 @@ lette SOLO da variabili d'ambiente (mai committate su GitHub).
 from __future__ import annotations
 
 import math
+import numbers
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
@@ -42,6 +43,22 @@ ORDER_STATUSES = (
     STATUS_CANCELED, STATUS_REJECTED, STATUS_PENDING_CANCEL,
 )
 TERMINAL_STATUSES = frozenset({STATUS_FILLED, STATUS_CANCELED, STATUS_REJECTED})
+# Passaggi ammessi da ogni stato; dagli stati finali non si esce. Un ordine nasce `new`: il
+# PaperBroker lo chiude subito (`filled` o `rejected`), un broker vero lo apre e lo esegue
+# anche a pezzi (`partially_filled` può ripetersi) o lo annulla.
+ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
+    STATUS_NEW: frozenset({STATUS_OPEN, STATUS_FILLED, STATUS_REJECTED, STATUS_CANCELED}),
+    STATUS_OPEN: frozenset({STATUS_PARTIALLY_FILLED, STATUS_FILLED, STATUS_PENDING_CANCEL,
+                            STATUS_CANCELED, STATUS_REJECTED}),
+    STATUS_PARTIALLY_FILLED: frozenset({STATUS_PARTIALLY_FILLED, STATUS_FILLED, STATUS_PENDING_CANCEL,
+                                        STATUS_CANCELED}),
+    STATUS_PENDING_CANCEL: frozenset({STATUS_CANCELED, STATUS_FILLED}),
+    STATUS_FILLED: frozenset(),
+    STATUS_CANCELED: frozenset(),
+    STATUS_REJECTED: frozenset(),
+}
+# Stati che non hanno senso senza un motivo.
+_REASON_REQUIRED = frozenset({STATUS_REJECTED, STATUS_CANCELED})
 
 
 @dataclass
@@ -65,6 +82,25 @@ class Order:
         if self.status not in ORDER_STATUSES:
             raise ValueError(f"Stato ordine non valido: {self.status!r} (attesi: {ORDER_STATUSES})")
 
+    def transition(self, status: str, reason: str | None = None) -> "Order":
+        """
+        Porta l'ordine nello stato `status` se `ORDER_TRANSITIONS` lo ammette,
+        altrimenti `ValueError` e l'ordine resta com'è. `rejected` e `canceled`
+        vogliono un `reason`. Restituisce l'ordine stesso.
+        """
+        if status not in ORDER_STATUSES:
+            raise ValueError(f"Stato ordine non valido: {status!r} (attesi: {ORDER_STATUSES})")
+        if status not in ORDER_TRANSITIONS[self.status]:
+            allowed = sorted(ORDER_TRANSITIONS[self.status]) or "nessuno: stato finale"
+            raise ValueError(f"Passaggio di stato non ammesso per l'ordine {self.id}: "
+                             f"{self.status} -> {status} (ammessi: {allowed})")
+        if status in _REASON_REQUIRED and not (isinstance(reason, str) and reason.strip()):
+            raise ValueError(f"Il passaggio a {status} richiede un motivo (reason).")
+        self.status = status
+        if reason is not None:
+            self.reason = reason
+        return self
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -82,6 +118,23 @@ class BaseBroker(ABC):
 
     @abstractmethod
     def submit_order(self, symbol: str, side: str, quantity: float, price: float) -> Order: ...
+
+    def place_order(self, symbol: str, side: str, quantity: float, price: float, *,
+                    timestamp: str | None = None) -> Order:
+        """
+        Invia l'ordine e restituisce sempre un `Order`: un rifiuto è un ordine
+        con stato `rejected` e il motivo, non un'eccezione. È il metodo che usa
+        il motore (`core.pipeline.Executor`).
+
+        Predefinito per i broker che conoscono solo `submit_order` (i segnaposto
+        Alpaca e ccxt, i broker di prova): lo chiama e trasforma `OrderRejected`
+        nel suo ordine. `timestamp` (ISO 8601) è l'ora dell'ordine per chi ha un
+        orologio simulato; qui si ignora, perché `submit_order` non la riceve.
+        """
+        try:
+            return self.submit_order(symbol, side, quantity, price)
+        except OrderRejected as exc:
+            return exc.order
 
     @abstractmethod
     def get_position(self, symbol: str) -> float: ...
@@ -174,6 +227,28 @@ def _positive_number(value) -> bool:
     return _finite_number(value) and value > 0
 
 
+def _positive_real(value) -> bool:
+    """Numero di un ordine in arrivo (anche di NumPy) finito e maggiore di 0."""
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:       # intero troppo grande per un float
+        return False
+
+
+def _finite_or_zero(value) -> float:
+    try:
+        number = float(value)
+    except OverflowError:
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _short(value) -> str:
+    """Valore per un messaggio, senza le centinaia di cifre di un intero enorme."""
+    text = repr(value)
+    return text if len(text) <= 40 else f"{text[:20]}… ({len(text)} cifre)"
+
+
 class PaperBroker(BaseBroker):
     """
     Broker simulato: esegue gli ordini all'istante.
@@ -198,36 +273,61 @@ class PaperBroker(BaseBroker):
         self.rejected_count = 0
         self._lock = threading.Lock()
 
-    def submit_order(self, symbol: str, side: str, quantity: float, price: float) -> Order:
+    def place_order(self, symbol: str, side: str, quantity: float, price: float, *,
+                    timestamp: str | None = None) -> Order:
+        """
+        Esegue l'ordine all'istante e restituisce sempre un `Order`: `filled`,
+        oppure `rejected` con il motivo quando il mercato o il conto non lo
+        permettono (liquidità insufficiente, niente da vendere, quantità o
+        prezzo non positivi o non finiti). Un ordine rifiutato non tocca cassa
+        né posizioni: si conta in `rejected_count` e si tiene in `rejected_orders`
+        (tranne quello con quantità o prezzo non validi, che lo stato su disco
+        non saprebbe rappresentare: solo contato e scritto nei log).
+
+        `ValueError` solo per un errore di programmazione: `side` sconosciuto,
+        quantità o prezzo che non sono numeri. `timestamp` (ISO 8601) è l'ora
+        dell'ordine per chi ha un orologio simulato; senza, è adesso.
+        """
         side = side.upper()
         if side not in {"BUY", "SELL"}:
             raise ValueError(f"Side non valido: {side}")
-        if quantity <= 0 or price <= 0:
-            raise ValueError("quantity e price devono essere > 0")
+        for name, value in (("quantity", quantity), ("price", price)):
+            if not isinstance(value, numbers.Real) or isinstance(value, bool):
+                raise ValueError(f"{name} deve essere un numero, ricevuto {value!r}")
+        stamp = {} if timestamp is None else {"timestamp": timestamp}
 
         with self._lock:
-            held = self.positions.get(symbol, 0.0)
-            if side == "SELL":
-                quantity = min(quantity, held)  # long-only: niente short
-                if quantity <= 0:
-                    raise ValueError(f"Nessuna posizione da vendere su {symbol}")
+            invalid = [f"{label} {_short(value)}" for label, value in (("quantità", quantity), ("prezzo", price))
+                       if not _positive_real(value)]
+            if invalid:
+                # Contato tra i rifiutati ma non tenuto in `rejected_orders`: quell'elenco va su
+                # disco, e lo stato v1 accetta solo ordini con quantità e prezzo finiti e > 0
+                # (con NaN o infinito non sarebbe nemmeno un JSON che il browser legge).
+                order = Order(symbol=symbol, side=side, quantity=_finite_or_zero(quantity),
+                              price=_finite_or_zero(price), fee_bps=self.fee_bps, status=STATUS_NEW, **stamp)
+                return self._reject(order, f"Ordine non valido: {' e '.join(invalid)} "
+                                           "(devono essere numeri finiti maggiori di 0)", keep=False)
 
             # Prezzo eseguito: quello di mercato spostato a sfavore dello slippage.
             slip = self.slippage_bps / 10_000
             fill = price * (1 + slip) if side == "BUY" else price * (1 - slip)
+            held = self.positions.get(symbol, 0.0)
+            if side == "SELL":
+                requested = quantity
+                quantity = min(quantity, held)  # long-only: niente short
+                if quantity <= 0:
+                    order = Order(symbol=symbol, side=side, quantity=requested, price=fill, reference_price=price,
+                                  fee_bps=self.fee_bps, status=STATUS_NEW, **stamp)
+                    return self._reject(order, f"Nessuna posizione da vendere su {symbol}")
+
+            order = Order(symbol=symbol, side=side, quantity=quantity, price=fill, reference_price=price,
+                          fee_bps=self.fee_bps, status=STATUS_NEW, **stamp)
             notional = quantity * fill
             fee = notional * self.fee_bps / 10_000
             if side == "BUY":
                 if notional + fee > self.cash:
-                    rejected = Order(
-                        symbol=symbol, side=side, quantity=quantity, price=fill, reference_price=price,
-                        fee_bps=self.fee_bps, status=STATUS_REJECTED,
-                        reason=f"Liquidità insufficiente: servono {notional + fee:.2f}, disponibili {self.cash:.2f}",
-                    )
-                    self.rejected_orders.append(rejected)
-                    self.rejected_count += 1
-                    logger.warning("[PAPER] ordine rifiutato: %s", rejected.reason)
-                    raise OrderRejected(rejected)
+                    return self._reject(
+                        order, f"Liquidità insufficiente: servono {notional + fee:.2f}, disponibili {self.cash:.2f}")
                 self.cash -= notional + fee
                 self.positions[symbol] = held + quantity
             else:
@@ -235,12 +335,39 @@ class PaperBroker(BaseBroker):
                 self.positions[symbol] = held - quantity
 
             self.last_prices[symbol] = price     # il portafoglio si valorizza al prezzo di mercato
-            order = Order(symbol=symbol, side=side, quantity=quantity, price=fill, reference_price=price,
-                          fee_bps=self.fee_bps)
+            order.transition(STATUS_FILLED)
             self.orders.append(order)
 
         logger.info("[PAPER] %s %.4f %s @ %.4f (mercato %.4f, slippage %s bps, fee %.2f)",
                     side, quantity, symbol, fill, price, self.slippage_bps, fee)
+        return order
+
+    def _reject(self, order: Order, reason: str, keep: bool = True) -> Order:
+        """
+        Chiude l'ordine come rifiutato e lo conta; con `keep` lo tiene anche tra
+        gli ultimi rifiutati (`rejected_orders`). Si chiama con il lock preso.
+        """
+        order.transition(STATUS_REJECTED, reason=reason)
+        if keep:
+            self.rejected_orders.append(order)
+        self.rejected_count += 1
+        logger.warning("[PAPER] ordine rifiutato: %s", order.reason)
+        return order
+
+    def submit_order(self, symbol: str, side: str, quantity: float, price: float) -> Order:
+        """
+        Come `place_order`, ma un ordine rifiutato solleva `OrderRejected`
+        (che è un `ValueError` e porta l'ordine in `.order`). Resta per chi
+        preferisce l'eccezione; il motore usa `place_order`.
+        """
+        side = side.upper()
+        if side not in {"BUY", "SELL"}:
+            raise ValueError(f"Side non valido: {side}")
+        if quantity <= 0 or price <= 0:
+            raise ValueError("quantity e price devono essere > 0")
+        order = self.place_order(symbol, side, quantity, price)
+        if order.status == STATUS_REJECTED:
+            raise OrderRejected(order)
         return order
 
     def get_position(self, symbol: str) -> float:
