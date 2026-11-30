@@ -27,6 +27,7 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`). L
 | Prova della dashboard nel browser | `bash tools/smoke_dashboard.sh`; `PAGES=1` per pagina e API su origini diverse come su GitHub Pages (agent-browser; senza CDN: `ALLOW_NO_CHARTJS=1` o `CHARTJS_FILE=…/chart.umd.js`) |
 | Prova della dashboard statica (Pages senza VM) | `bash tools/smoke_static.sh` (Pyodide dal CDN; senza rete `PYODIDE_DIR=` cartella estratta dalla release di Pyodide 314.0.8) |
 | Confronto con Vibe-Trading | `python tools/compare_external.py --vibe-python <python con vibe-trading-ai>` (ambiente separato, Python ≥ 3.11) |
+| Confronto con Backtesting.py e Backtrader | `QTS_COMPARE_PYTHON=<python con requirements-compare.txt> python tools/compare_external.py --engine backtesting backtrader` (ambiente separato; test: `python -m pytest -q -m external`, saltati se le librerie mancano) |
 | Benchmark della griglia | `python tools/bench_grid.py` (ciclo contro vettorizzata; profilo: `flameox capture --provider py-spy --operation rank_cpu_hotspots -- python tools/bench_grid.py --mode loop --repeat 1`) |
 | Schede delle app di riferimento | `bash tools/analyze_apps.sh` (sul computer con il telefono via adb; REA, JADX, Apktool; vedi `docs/app-analizzate/README.md`) |
 
@@ -46,9 +47,14 @@ comandi davvero eseguiti e i loro esiti.
 - Il broker predefinito è e resta `paper`: non abilitare ordini reali, non
   aggiungere chiavi API ai file e non cambiare `deploy/compose.yml` né i workflow di deploy senza richiesta.
 - I test non devono usare la rete: usa i dati mock.
-- Per confrontare il backtest con librerie esterne (Vibe-Trading, backtesting.py, Backtrader)
-  usa stessi dati, commissioni e regole di esecuzione, e riporta le differenze:
-  `tools/compare_external.py` lo fa già per Vibe-Trading.
+- Per confrontare il backtest con librerie esterne (Vibe-Trading, Backtesting.py, Backtrader)
+  usa stessi dati, commissioni, capitale, inizio e regole di esecuzione, e riporta le differenze:
+  `tools/compare_external.py` lo fa per tutti e tre (`--engine vibe|backtesting|backtrader|all`;
+  regole e tolleranze nel suo docstring). Backtesting.py (AGPL-3.0) e Backtrader (GPLv3+) sono
+  solo strumenti di prova: stanno in `requirements-compare.txt`, in un ambiente separato, e
+  girano in sottoprocesso dai runner di `tools/external_runners/`. Mai in `requirements.txt`,
+  `requirements-dev.txt`, `Dockerfile` o nei file del sito statico, e nessun codice copiato da loro.
+  Se un confronto dà «DIVERSO», non allargare le tolleranze: trova la regola che non coincide.
 - Il sito senza server esegue `strategy/` e `utils/` nel browser (Pyodide 314.0.8, che ha
   pandas 3 mentre il server usa pandas 2): niente import di rete o di FastAPI a livello di
   modulo nei file di `PY_FILES` (`tools/build_static_site.py`), e `web/static_api.py` deve

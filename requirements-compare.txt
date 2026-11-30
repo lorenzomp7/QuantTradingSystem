@@ -1,0 +1,16 @@
+# Motori esterni per il confronto del backtest (tools/compare_external.py, punto 11 del Piano).
+#
+# SOLO STRUMENTI DI PROVA, da installare in un ambiente separato:
+#
+#     python3 -m venv ~/.venvs/qts-compare
+#     ~/.venvs/qts-compare/bin/pip install -r requirements-compare.txt
+#     QTS_COMPARE_PYTHON=~/.venvs/qts-compare/bin/python python -m pytest -q -m external
+#
+# Licenze: Backtesting.py è AGPL-3.0, Backtrader è GPLv3+. Per questo non stanno in
+# requirements.txt né in requirements-dev.txt, non entrano nell'immagine Docker né nel sito
+# statico, e QTS non ne copia il codice: i runner in tools/external_runners/ le importano
+# soltanto, in un sottoprocesso. Non distribuirle insieme all'app.
+#
+# Versioni fissate: quelle con cui il confronto è stato verificato.
+backtesting>=0.6,<0.7
+backtrader==1.9.78.123
