@@ -109,6 +109,10 @@ def test_static_backtest_matches_the_api_on_mock_data(symbol):
     assert mine["metrics"] == api["metrics"]
     assert mine["equity_curve"] == api["equity_curve"] and mine["trades"] == api["trades"]
     assert mine["data_source"] == "mock"
+    # Ipotesi, impronta dei dati e metriche del Buy & Hold (Piano 20, 24 e 51): uguali, chiave per chiave.
+    assert mine["assumptions"] == api["assumptions"] and mine["assumptions"]["data_warning"] is True
+    assert mine["benchmark_metrics"] == api["benchmark_metrics"]
+    assert mine == api
     assert static_api.costs(q, None)["rows"] == api_costs["rows"]
 
 
@@ -140,6 +144,8 @@ def test_static_and_api_position_size_equal(monkeypatch):
         api_whole = client.get("/api/backtest", params=whole).json()
     mine = static_api.backtest(q, None)
     assert mine == api and mine["metrics"]["params"]["position_size_pct"] == 40.0
+    assert mine["assumptions"]["sizing"] == api["assumptions"]["sizing"] == {"position_size_pct": 40.0,
+                                                                             "trade_quantity_modeled": False}
     assert static_api.costs(q, None) == api_costs
     assert mine["metrics"]["total_return_pct"] != api_whole["metrics"]["total_return_pct"]
     assert static_api.backtest(whole, None) == api_whole
@@ -180,6 +186,10 @@ def test_static_and_api_stops_equal(execution):
         plain = client.get("/api/backtest", params={k: v for k, v in q.items() if not k.endswith("_pct")}).json()
     mine = static_api.backtest(q, None)
     assert mine == api and static_api.costs(q, None) == api_costs
+    assert mine["assumptions"]["stops"] == api["assumptions"]["stops"] == {"stop_loss_pct": 3, "take_profit_pct": 6,
+                                                                           "trailing_pct": 5}
+    assert mine["assumptions"]["execution"] == api["assumptions"]["execution"]
+    assert mine["assumptions"]["execution"]["mode"] == execution
     m = api["metrics"]
     assert (m["params"]["stop_loss_pct"], m["params"]["take_profit_pct"], m["params"]["trailing_pct"]) == (3, 6, 5)
     assert sum(v for k, v in m["exit_reasons"].items() if k != "signal") > 0
@@ -246,6 +256,17 @@ def test_static_backtest_uses_the_snapshot_and_slices_the_period():
     assert out["equity_curve"][0]["date"] == out["metrics"]["start"] > out["metrics"]["data_start"]
     full = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "max"}, csv)
     assert len(full["equity_curve"]) > len(out["equity_curve"])
+    # Dati veri dello snapshot: niente avviso; l'impronta è quella delle barre usate, riscaldamento compreso.
+    from web.report import dataset_sha256
+
+    a = out["assumptions"]
+    assert a["data_source"] == "snapshot" and a["data_warning"] is False
+    used, _ = static_api.load_data("SPY", "1y", csv)
+    assert a["dataset_rows"] == len(used) and a["dataset_sha256"] == dataset_sha256(used)
+    assert full["assumptions"]["dataset_sha256"] != a["dataset_sha256"]
+    # Stesso snapshot, stesso periodo: stessa impronta e stesso risultato.
+    again = static_api.backtest({"symbol": "SPY", "short_window": "20", "long_window": "50", "period": "1y"}, csv)
+    assert again == out
 
 
 @pytest.mark.parametrize("q", [
@@ -277,7 +298,7 @@ def test_build_static_site(tmp_path):
     assert "window.QTS_STATIC" in config and "https://example.org/actions" in config
     assert "QTS_API" not in config
     manifest = json.loads((out / "py" / "manifest.json").read_text())
-    assert "web/static_api.py" in manifest["files"] and "strategy/quant_model.py" in manifest["files"]
+    assert {"web/static_api.py", "web/report.py", "strategy/quant_model.py"} <= set(manifest["files"])
     for f in manifest["files"]:
         assert (out / "py" / f).is_file(), f
     assert manifest["packages"] == ["numpy", "pandas"]

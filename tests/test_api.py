@@ -130,3 +130,131 @@ def test_unexpected_errors_return_502_with_cors(monkeypatch, path):
         assert r.status_code == 502
         assert r.headers["access-control-allow-origin"] == origin
         assert "RuntimeError" in r.json()["detail"]
+
+
+# --------------------------------------- «Esegui un ciclo» a prova di doppio tocco (Piano 54)
+@pytest.fixture
+def counted_cycles(monkeypatch):
+    """run_cycle finto che conta le chiamate (e può durare `delay` secondi o fallire con `error`)."""
+    import time
+
+    calls = {"n": 0, "delay": 0.0, "error": None}
+
+    def fake_cycle():
+        calls["n"] += 1
+        n = calls["n"]
+        time.sleep(calls["delay"])
+        if calls["error"]:
+            raise calls["error"]
+        return {"action": "HOLD", "close": 100.0 + n, "cycle": n}
+
+    monkeypatch.setattr(main.engine, "run_cycle", fake_cycle)
+    main._idempotency.clear()
+    yield calls
+    main._idempotency.clear()
+
+
+def test_run_once_with_the_same_key_runs_one_cycle(counted_cycles):
+    with TestClient(main.app) as client:
+        first = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "chiave-1"})
+        again = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "chiave-1"})
+        other = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "chiave-2"})
+    assert first.status_code == again.status_code == other.status_code == 200
+    assert again.json() == first.json() == {"action": "HOLD", "close": 101.0, "cycle": 1}
+    assert other.json()["cycle"] == 2 and counted_cycles["n"] == 2
+
+
+def test_run_once_without_a_key_works_as_before(counted_cycles):
+    with TestClient(main.app) as client:
+        a = client.post("/api/bot/run-once", headers=AUTH)
+        b = client.post("/api/bot/run-once", headers=AUTH)
+    assert (a.json()["cycle"], b.json()["cycle"]) == (1, 2) and counted_cycles["n"] == 2
+
+
+@pytest.mark.parametrize("key", ["", "x" * 65, "con spazi", "accentà", "a_b", "a/b", "a.b"])
+def test_run_once_rejects_a_malformed_key(counted_cycles, key):
+    with TestClient(main.app) as client:
+        r = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": key.encode("utf-8")})
+        # Senza la chiave dell'API vince il 401: la memoria delle chiavi non si riempie da fuori.
+        anon = client.post("/api/bot/run-once", headers={"Idempotency-Key": key.encode("utf-8")})
+    assert r.status_code == 422 and "Idempotency-Key" in r.json()["detail"]
+    assert anon.status_code == 401 and counted_cycles["n"] == 0 and not main._idempotency
+
+
+def test_run_once_accepts_a_uuid_and_64_characters(counted_cycles):
+    with TestClient(main.app) as client:
+        for key in ("3f2b8c1e-6a0d-4c7e-9b1a-2d4e6f8a0b1c", "A" * 64, "x"):
+            assert client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": key}).status_code == 200
+    assert counted_cycles["n"] == 3
+
+
+def test_run_once_key_is_forgotten_after_30_seconds(counted_cycles, monkeypatch):
+    now = {"t": 1000.0}
+    monkeypatch.setattr(main, "_clock", lambda: now["t"])
+    with TestClient(main.app) as client:
+        def post():
+            return client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"}).json()["cycle"]
+
+        assert post() == 1
+        now["t"] += 29.9
+        assert post() == 1
+        now["t"] += 0.2                                          # 30,1 s dalla fine del primo ciclo
+        assert post() == 2
+    assert counted_cycles["n"] == 2
+
+
+def test_run_once_memory_keeps_at_most_100_keys(counted_cycles):
+    with TestClient(main.app) as client:
+        for i in range(101):
+            client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": f"k{i}"})
+        assert len(main._idempotency) == main.IDEMPOTENCY_MAX_KEYS == 100
+        assert "k0" not in main._idempotency and "k100" in main._idempotency
+        # La più vecchia è stata dimenticata: con la sua chiave parte un ciclo nuovo.
+        assert client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k0"}).json()["cycle"] == 102
+
+
+def test_run_once_errors_are_repeated_not_rerun(counted_cycles):
+    counted_cycles["error"] = RuntimeError("Un ciclo è già in esecuzione.")
+    with TestClient(main.app) as client:
+        a = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
+        b = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
+        counted_cycles["error"] = ValueError("rete")
+        c = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k2"})
+    assert a.status_code == b.status_code == 409 and a.json() == b.json()
+    assert c.status_code == 502 and "Ciclo fallito" in c.json()["detail"]
+    assert counted_cycles["n"] == 2
+
+
+def test_run_once_second_request_waits_for_the_first_instead_of_409(counted_cycles):
+    # Doppio tocco: la seconda richiesta arriva mentre il primo ciclo è ancora in corso.
+    import asyncio
+
+    import httpx
+
+    counted_cycles["delay"] = 0.3
+
+    async def both():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://api.test") as client:
+            post = lambda key: client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": key})  # noqa: E731
+            same = await asyncio.gather(post("doppio"), post("doppio"))
+            different = await asyncio.gather(post("uno"), post("due"))
+            return same, different
+
+    (a, b), (c, d) = asyncio.run(both())
+    assert a.status_code == b.status_code == 200 and a.json() == b.json()
+    # Con chiavi diverse sono due comandi: il secondo, a ciclo in corso, ha il 409 di sempre
+    # (qui il finto run_cycle non ha il lucchetto: i cicli partono entrambi).
+    assert c.json() != d.json()
+    assert counted_cycles["n"] == 3
+
+
+def test_cors_preflight_allows_the_idempotency_key():
+    pages = main.settings.cors_origins[0]
+    with TestClient(main.app) as client:
+        pre = client.options("/api/bot/run-once", headers={
+            "Origin": pages, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "x-api-key, idempotency-key"})
+    assert pre.status_code == 200
+    allowed = pre.headers["access-control-allow-headers"].lower()
+    assert "x-api-key" in allowed and "idempotency-key" in allowed

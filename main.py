@@ -10,7 +10,7 @@ Avvia un server FastAPI che espone:
     GET  /api/status          -> stato del bot, ultimo segnale, account
     POST /api/bot/start       -> avvia il loop di trading        (protetto)
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
-    POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto)
+    POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
@@ -32,7 +32,10 @@ Avvio locale:
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -55,6 +58,7 @@ from utils.data_fetcher import (
     resolve_backtest_range,
 )
 from utils.logger import get_logger, memory_handler, setup_logging
+from web.report import report
 
 __version__ = "1.0.0"
 
@@ -98,7 +102,8 @@ if settings.cors_origins:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["X-API-Key"],
+        # Idempotency-Key: «Esegui un ciclo» della dashboard (Piano 54); le origini restano quelle di CORS_ORIGINS.
+        allow_headers=["X-API-Key", "Idempotency-Key"],
     )
 
 
@@ -167,14 +172,88 @@ async def stop_bot() -> dict:
             "detail": "Bot fermato" if stopped else "Bot non in esecuzione"}
 
 
-@app.post("/api/bot/run-once", tags=["bot"], dependencies=[Depends(require_api_key)])
-async def run_once() -> dict:
+# «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header
+# Idempotency-Key nuovo a ogni comando: una seconda richiesta con la stessa chiave entro 30 s
+# dalla fine del ciclo riceve la risposta della prima (errori compresi) senza eseguire un altro
+# ciclo, e se il primo è ancora in corso ne aspetta l'esito invece di ricevere 409. Memoria nel
+# processo, al massimo 100 chiavi (le più vecchie già concluse escono per prime). Senza header
+# tutto come prima. La chiave si guarda solo dopo il controllo di X-API-Key.
+IDEMPOTENCY_TTL_SECONDS = 30.0
+IDEMPOTENCY_MAX_KEYS = 100
+_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
+_clock = time.monotonic   # sostituibile nei test
+
+
+class _OnceEntry:
+    """Un comando con la sua chiave: l'esito (status, corpo) quando il ciclo è finito."""
+
+    __slots__ = ("done_at", "future", "result")
+
+    def __init__(self, future: asyncio.Future) -> None:
+        self.done_at: float | None = None
+        self.future = future
+        self.result: tuple[int, dict] | None = None
+
+
+_idempotency: OrderedDict[str, _OnceEntry] = OrderedDict()
+
+
+async def _cycle() -> tuple[int, dict]:
+    """Un ciclo del bot come (status HTTP, corpo): 409 se un ciclo è già in corso, 502 se fallisce."""
     try:
-        return await asyncio.to_thread(engine.run_cycle)
+        return 200, await asyncio.to_thread(engine.run_cycle)
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        return status.HTTP_409_CONFLICT, {"detail": str(exc)}
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Ciclo fallito: {exc}") from exc
+        return status.HTTP_502_BAD_GATEWAY, {"detail": f"Ciclo fallito: {exc}"}
+
+
+def _forget_old_keys(now: float) -> None:
+    """Toglie le chiavi concluse da più di 30 s e, oltre il tetto, le più vecchie concluse."""
+    expired = [k for k, e in _idempotency.items()
+               if e.done_at is not None and now - e.done_at > IDEMPOTENCY_TTL_SECONDS]
+    for key in expired:
+        del _idempotency[key]
+    done = [k for k, e in _idempotency.items() if e.done_at is not None]
+    while len(_idempotency) >= IDEMPOTENCY_MAX_KEYS and done:
+        del _idempotency[done.pop(0)]
+
+
+async def _cycle_once(key: str) -> tuple[int, dict]:
+    _forget_old_keys(_clock())
+    entry = _idempotency.get(key)
+    if entry is not None:
+        logger.info("run-once ripetuto con la stessa Idempotency-Key: nessun nuovo ciclo")
+        return entry.result if entry.result is not None else await asyncio.shield(entry.future)
+    if len(_idempotency) >= IDEMPOTENCY_MAX_KEYS:   # 100 cicli ancora in corso: non succede con un bot solo
+        return status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Troppi comandi in corso: riprova tra poco."}
+    entry = _idempotency[key] = _OnceEntry(asyncio.get_running_loop().create_future())
+    result: tuple[int, dict] = (status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Ciclo interrotto: riprova."})
+    try:
+        result = await _cycle()
+    except BaseException:
+        _idempotency.pop(key, None)        # richiesta annullata: chi aspettava riceve 503, la chiave si libera
+        raise
+    else:
+        entry.result, entry.done_at = result, _clock()
+    finally:
+        if not entry.future.done():
+            entry.future.set_result(result)
+    return result
+
+
+@app.post("/api/bot/run-once", tags=["bot"], dependencies=[Depends(require_api_key)])
+async def run_once(idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> dict:
+    if idempotency_key is None:
+        code, body = await _cycle()
+    elif not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+        raise HTTPException(status_code=422,
+                            detail="Idempotency-Key: da 1 a 64 caratteri tra lettere, cifre e trattini.")
+    else:
+        code, body = await _cycle_once(idempotency_key)
+    if code != 200:
+        raise HTTPException(status_code=code, detail=body["detail"])
+    return body
 
 
 @app.get("/api/signals", tags=["bot"])
@@ -263,8 +342,10 @@ async def run_backtest(req: BacktestRequest = Depends()) -> dict:
 
     def _job() -> dict:
         data, bpy, tail = req.load()
-        out = MovingAverageCrossover(req.params).backtest(data, bars_per_year=bpy).to_dict()
+        result = MovingAverageCrossover(req.params).backtest(data, bars_per_year=bpy)
+        out = result.to_dict()
         out.update(tail)
+        out.update(report(result, tail, bpy, data))   # ipotesi, impronta dei dati e metriche del Buy & Hold
         return out
 
     return await run_job(_job, "Backtest")

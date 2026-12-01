@@ -631,3 +631,161 @@ def test_symbol_spaces_are_handled_the_same_way(symbol, status):
             else:
                 with pytest.raises(ValueError):
                     fn(q, None)
+
+
+# ------------------------------------------- Ipotesi del backtest e impronta dei dati (Piano 20 e 24)
+ASSUMPTION_KEYS = {"data_source", "data_warning", "period_start", "period_end", "data_start", "warmup_bars", "bars",
+                   "execution", "fee_bps", "slippage_bps", "sizing", "stops", "annualization", "initial_capital",
+                   "engine", "dataset_sha256", "dataset_rows"}
+
+
+def _hand_ohlcv(unit: str = "ns") -> pd.DataFrame:
+    """Cinque barre scritte a mano: l'impronta non dipende dal generatore mock né dalla versione di pandas."""
+    idx = pd.DatetimeIndex(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08"]).as_unit(unit)
+    return pd.DataFrame({"open": [10.0, 10.5, 11.0, 10.75, 11.25], "high": [11.0, 11.0, 11.5, 11.0, 12.0],
+                         "low": [9.5, 10.0, 10.5, 10.25, 11.0], "close": [10.5, 10.75, 11.25, 10.5, 11.75],
+                         "volume": [1000, 1200, 900, 1100, 1500]}, index=idx)
+
+
+def test_backtest_answer_lists_its_assumptions():
+    q = {"symbol": "SPY", "period": "2y", "short_window": "10", "long_window": "30", "fee_bps": "7",
+         "slippage_bps": "3", "position_size_pct": "40", "stop_loss_pct": "5"}
+    with TestClient(main.app) as client:
+        body = client.get("/api/backtest", params=q).json()
+    a, m = body["assumptions"], body["metrics"]
+    assert set(a) == ASSUMPTION_KEYS
+    # Dati mock (i test non usano la rete): l'avviso è acceso.
+    assert a["data_source"] == "mock" and a["data_warning"] is True
+    assert (a["period_start"], a["period_end"], a["data_start"]) == (m["start"], m["end"], m["data_start"])
+    assert a["warmup_bars"] == m["warmup_bars"] == 29 and a["bars"] == m["bars"]
+    assert a["dataset_rows"] == m["bars"] + m["warmup_bars"]
+    assert a["execution"]["mode"] == "next_open" and "apertura della barra successiva" in a["execution"]["rule"]
+    assert (a["fee_bps"], a["slippage_bps"], a["initial_capital"]) == (7.0, 3.0, 10_000.0)
+    assert a["sizing"] == {"position_size_pct": 40.0, "trade_quantity_modeled": False}
+    assert a["stops"] == {"stop_loss_pct": 5.0, "take_profit_pct": None, "trailing_pct": None}
+    assert a["annualization"] == {"bars_per_year": 252, "method": "market"}
+    assert a["engine"] == "vectorized"
+    assert len(a["dataset_sha256"]) == 64 and int(a["dataset_sha256"], 16) >= 0
+
+
+def test_assumptions_say_how_the_year_was_measured(frozen_now):
+    # Serie mock intraday di un'azione: il fattore non è quello di borsa, si misura dalle date.
+    q = {"symbol": "SPY", "interval": "5m", "period": "5d", "short_window": "10", "long_window": "30"}
+    with TestClient(main.app) as client:
+        body = client.get("/api/backtest", params=q).json()
+    bpy = body["metrics"]["bars_per_year"]
+    assert body["assumptions"]["annualization"] == {"bars_per_year": bpy, "method": "measured"}
+    q["execution"] = "close"
+    rule = static_api.backtest(q, None)["assumptions"]["execution"]
+    assert rule["mode"] == "close" and "solo per confronto" in rule["rule"]
+
+
+@pytest.mark.parametrize("source,warning", [("mock", True), ("yahoo", False), ("snapshot", False)])
+def test_data_warning_follows_the_source(source, warning):
+    from strategy.quant_model import MovingAverageCrossover, StrategyParams
+    from web.report import backtest_assumptions
+
+    data = generate_mock_ohlcv("SPY", "1y", "1d")
+    result = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20)).backtest(data, bars_per_year=252)
+    a = backtest_assumptions(result, {"data_source": source}, 252, data)
+    assert a["data_source"] == source and a["data_warning"] is warning
+
+
+def test_yahoo_fallback_to_mock_is_flagged(monkeypatch):
+    # Yahoo non risponde e il fetcher ripiega sulla serie mock: la risposta lo dice con l'avviso.
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def fallback(symbol, period, interval):
+        data, info = real(symbol, period, interval)
+        return data, replace(info, requested_source="yahoo", source="mock")
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", fallback)
+    with TestClient(main.app) as client:
+        a = client.get("/api/backtest", params={"symbol": "SPY", "period": "1y"}).json()["assumptions"]
+    assert a["data_source"] == "mock" and a["data_warning"] is True
+
+
+def test_dataset_fingerprint_is_canonical():
+    from web.report import dataset_sha256
+
+    data = _hand_ohlcv()
+    # Valore fissato: lo stesso con pandas 2 e 3 (e in Pyodide), qualunque sia l'unità dell'indice.
+    assert dataset_sha256(data) == GOLDEN_SHA256
+    for unit in ("us", "ms", "s"):
+        assert dataset_sha256(_hand_ohlcv(unit)) == GOLDEN_SHA256, unit
+    # Volume intero o float, colonne in altro ordine, colonne in più, -0.0: stessa impronta.
+    same = data.astype({"volume": "float64"})[["close", "volume", "open", "low", "high"]].assign(extra=1)
+    assert dataset_sha256(same) == GOLDEN_SHA256
+    # Dopo un giro in CSV (come lo snapshot del sito statico) i dati sono gli stessi, e anche l'impronta.
+    import io
+    back = pd.read_csv(io.StringIO(data.to_csv()), index_col=0, parse_dates=True)
+    assert dataset_sha256(back) == GOLDEN_SHA256
+    # Un prezzo diverso, una barra in meno o una data diversa cambiano l'impronta.
+    changed = data.copy()
+    changed.iloc[2, 3] = 11.26
+    shifted = data.copy()
+    shifted.index = shifted.index + pd.Timedelta(hours=1)
+    assert len({dataset_sha256(x) for x in (data, changed, data.iloc[:-1], shifted)}) == 4
+    # NaN con un altro contenuto di bit e -0.0: stessa impronta del NaN e dello 0 canonici.
+    import numpy as np
+    a, b = data.copy(), data.copy()
+    other_nan = np.frombuffer(np.array([0x7FF8000000000001], dtype="<u8").tobytes(), dtype="<f8")[0]
+    a.iloc[0, 4], b.iloc[0, 4] = np.nan, other_nan
+    assert dataset_sha256(a) == dataset_sha256(b)
+    a.iloc[1, 4], b.iloc[1, 4] = 0.0, -0.0
+    assert dataset_sha256(a) == dataset_sha256(b)
+
+
+GOLDEN_SHA256 = "f42741c8714810ccf7d6fab085c7c0b4d14962abe7dde40203be9c44483fdda5"
+
+
+def test_same_dataset_gives_the_same_fingerprint_and_the_same_result():
+    q = {"symbol": "SPY", "period": "2y", "short_window": "10", "long_window": "30"}
+    with TestClient(main.app) as client:
+        first = client.get("/api/backtest", params=q).json()
+        main.engine.fetcher.clear_cache()
+        again = client.get("/api/backtest", params=q).json()
+        other = client.get("/api/backtest", params={**q, "symbol": "QQQ"}).json()
+    assert first == again
+    assert other["assumptions"]["dataset_sha256"] != first["assumptions"]["dataset_sha256"]
+
+
+# ------------------------------------------------- Metriche del Buy & Hold (Piano 51)
+BENCH_KEYS = {"total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "max_drawdown_pct"}
+
+
+def test_backtest_answer_has_the_buy_and_hold_metrics():
+    with TestClient(main.app) as client:
+        body = client.get("/api/backtest", params={"symbol": "SPY", "period": "2y"}).json()
+    b, m = body["benchmark_metrics"], body["metrics"]
+    assert set(b) == BENCH_KEYS
+    assert b["total_return_pct"] == m["buy_and_hold_return_pct"]
+    # Ricalcolo a mano dalla curva del Buy & Hold della risposta (stessi arrotondamenti a 2 decimali).
+    bench = pd.Series([p["benchmark"] for p in body["equity_curve"]])
+    assert b["max_drawdown_pct"] == pytest.approx((bench / bench.cummax() - 1).min() * 100, abs=0.02)
+    assert b["max_drawdown_pct"] < 0 and b["annual_volatility_pct"] > 0
+
+
+def test_always_invested_strategy_equals_buy_and_hold():
+    # Segnale sempre 1 e nessun riscaldamento: la strategia compra sulla barra 1 come il Buy & Hold,
+    # con la stessa commissione, e non vende mai. Le metriche devono coincidere.
+    from strategy.quant_model import StrategyParams
+    from tests.conftest import FixedSignal
+    from web.report import benchmark_metrics
+
+    data = generate_mock_ohlcv("SPY", "2y", "1d").assign(sig=1)
+    result = FixedSignal(StrategyParams(fee_bps=5, slippage_bps=2)).backtest(data, bars_per_year=252)
+    b, m = benchmark_metrics(result), result.metrics
+    assert {k: m[k] for k in BENCH_KEYS} == b
+
+
+def test_strategy_in_cash_has_a_smaller_drawdown_than_buy_and_hold():
+    from strategy.quant_model import StrategyParams
+    from tests.conftest import FixedSignal
+    from web.report import benchmark_metrics
+
+    data = generate_mock_ohlcv("SPY", "2y", "1d").assign(sig=0)
+    result = FixedSignal(StrategyParams()).backtest(data, bars_per_year=252)
+    b = benchmark_metrics(result)
+    assert result.metrics["max_drawdown_pct"] == 0.0 > b["max_drawdown_pct"]
+    assert result.metrics["annual_volatility_pct"] == 0.0 < b["annual_volatility_pct"]

@@ -34,6 +34,7 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
+from web.report import report
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -168,8 +169,10 @@ def _run(params: dict, csv_text: str | None):
 def backtest(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest."""
     strategy, data, bpy, tail = _run(params, csv_text)
-    out = strategy.backtest(data, bars_per_year=bpy).to_dict()
+    result = strategy.backtest(data, bars_per_year=bpy)
+    out = result.to_dict()
     out.update(tail)
+    out.update(report(result, tail, bpy, data))   # come /api/backtest: ipotesi, impronta e Buy & Hold
     return out
 
 

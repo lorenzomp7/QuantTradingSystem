@@ -29,7 +29,7 @@ PY_FILES = [
     "strategy/__init__.py", "strategy/quant_model.py", "strategy/metrics.py", "strategy/research.py",
     "strategy/indicators.py", "strategy/rsi_macd.py",
     "utils/__init__.py", "utils/data_fetcher.py", "utils/logger.py",
-    "web/__init__.py", "web/static_api.py",
+    "web/__init__.py", "web/report.py", "web/static_api.py",
 ]
 PYODIDE_PACKAGES = ["numpy", "pandas"]
 PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"
