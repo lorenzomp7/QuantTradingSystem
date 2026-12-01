@@ -117,6 +117,53 @@ def test_walk_forward_expanding_training(data):
     assert out["folds"][1]["training_start"] == data.index[0].strftime("%Y-%m-%d")
 
 
+@pytest.mark.parametrize("training", ["rolling", "expanding"])
+def test_walk_forward_training_starts_after_longest_warmup(data, training):
+    from strategy.research import _window_metrics
+
+    # Riscaldamento più lungo: SMA 100 → barra 99. Ogni fold valuta i candidati da max(inizio, 99).
+    out = walk_forward(MovingAverageCrossover, data, CANDIDATES, train_bars=300, test_bars=150, holdout_bars=150,
+                       max_folds=3, objective="sharpe", training=training,
+                       base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    for fold, boundary in zip(out["folds"] + [out["holdout"]], (300, 450, 600, len(data) - 150)):
+        start = 0 if training == "expanding" else boundary - 300
+        first = max(start, 99)
+        assert fold["training_start"] == data.index[start].strftime("%Y-%m-%d")
+        assert fold["training_evaluated_from"] == data.index[first].strftime("%Y-%m-%d")
+        for row in fold["training"]:
+            strat = MovingAverageCrossover(StrategyParams(fee_bps=5, **row["parameters"]))
+            m, _ = _window_metrics(strat, data, first, boundary, 252)
+            assert row["score"] == m["sharpe_ratio"]       # tutti sullo stesso tratto, dopo il riscaldamento
+    # Il primo fold «rolling» parte dalla barra 0 ma è valutato dalla 99; il terzo parte dalla 300.
+    assert out["folds"][0]["training_evaluated_from"] == data.index[99].strftime("%Y-%m-%d")
+    if training == "rolling":
+        assert out["folds"][2]["training_evaluated_from"] == out["folds"][2]["training_start"]
+
+
+def test_walk_forward_short_training_after_warmup_is_a_clear_error(data):
+    # SMA 150: riscaldamento di 149 barre, il primo training ne ha 150 → resta 1 barra valutabile.
+    with pytest.raises(ValueError, match=r"long_window.: 150.*riscaldamento di 149 barre, ne resta 1 da valutare"):
+        walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 150}], train_bars=150,
+                     test_bars=100, max_folds=2, base_params=StrategyParams())
+    # Con 2 barre valutabili si può (il riscaldamento lo decide il candidato più lento).
+    out = walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 149}], train_bars=150,
+                       test_bars=100, max_folds=1, base_params=StrategyParams())
+    assert out["folds"][0]["training_evaluated_from"] == data.index[148].strftime("%Y-%m-%d")
+
+
+def test_walk_forward_altered_test_bars_do_not_change_earlier_choices(data):
+    kwargs = dict(train_bars=300, test_bars=150, holdout_bars=150, max_folds=4, objective="sharpe",
+                  base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    a = walk_forward(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    changed = data.copy()
+    changed.iloc[600:, :] = changed.iloc[600:, :].to_numpy()[::-1] * 0.6    # dal test del terzo fold in poi
+    b = walk_forward(MovingAverageCrossover, changed, CANDIDATES, **kwargs)
+    for i in (0, 1, 2):                      # i fold con training prima della barra 600: stesse scelte e punteggi
+        assert a["folds"][i]["chosen"] == b["folds"][i]["chosen"]
+        assert a["folds"][i]["training"] == b["folds"][i]["training"]
+    assert a["folds"][2]["test"] != b["folds"][2]["test"]
+
+
 # ----------------------------------------------------------------- API
 def test_costs_endpoint():
     import main

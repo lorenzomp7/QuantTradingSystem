@@ -261,12 +261,14 @@ def walk_forward(
     """
     Scelta dei parametri sul training, poi test fuori campione con parametri congelati.
 
-    Nota: qui ogni candidato è valutato dall'inizio del training, comprese le barre
-    piatte del suo riscaldamento se il training parte prima che sia pronto (primo
-    fold, o tutti con `training="expanding"`): le finestre lunghe ne escono un po'
-    penalizzate. `holdout_validation` invece parte dal riscaldamento più lungo; qui
-    non è stato cambiato perché cambierebbe scelte e risultati fuori campione già
-    pubblicati e la lunghezza dei primi training «rolling».
+    Come in `holdout_validation`, in ogni fold tutti i candidati si valutano sullo
+    stesso tratto del training, da `training_evaluated_from`: max(inizio del
+    training, barra in cui è pronto il candidato con il riscaldamento più lungo,
+    `warmup_bars()`). Gli indicatori usano lo storico precedente, che non entra
+    nelle metriche: le finestre lunghe non pagano barre piatte di riscaldamento
+    (conta nel primo fold e, con `training="expanding"`, in tutti). Se in un
+    training restano meno di 2 barre valutabili è un errore. `training_start` resta
+    l'inizio dei dati del training; il test non cambia.
 
     `candidates` è un elenco di modifiche a `base_params` (es. `{"short_window": 10,
     "long_window": 50}`). Per ogni fold vince il candidato con il punteggio migliore
@@ -296,12 +298,20 @@ def walk_forward(
     key = _OBJECTIVES[objective]
     idx = data.index
     fmt = time_formatter(idx)        # solo la data con barre giornaliere, data e ora in intraday
+    warmup, slowest = _longest_warmup(strategy_cls, base, candidates)
 
     def fit_and_test(boundary: int, end: int) -> tuple[dict, WindowResult]:
         start = 0 if training == "expanding" else boundary - train_bars
+        first = max(start, warmup)               # stesso tratto valutato per tutti i candidati
+        if boundary - first < 2:
+            left = max(boundary - first, 0)
+            raise ValueError(f"Il candidato {slowest} non è valutabile sul training {fmt(idx[start])} – "
+                             f"{fmt(idx[boundary - 1])} ({boundary - start} barre): riscaldamento di {warmup} "
+                             f"barre, ne resta{'' if left == 1 else 'no'} {left} da valutare "
+                             f"(servono almeno 2); aumenta train_bars o togli le finestre più lunghe.")
         results = []
         for c in candidates:
-            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, start, boundary, bars_per_year)
+            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, first, boundary, bars_per_year)
             score = m[key]
             if score is None or not np.isfinite(score):
                 raise ValueError(f"Il candidato {c} non ha un punteggio finito sul training.")
@@ -311,8 +321,8 @@ def walk_forward(
         chosen = max(results, key=lambda r: r["score"])["parameters"]  # il primo vince a parità
         test_m, test_w = _window_metrics(strategy_cls(replace(base, **chosen)), data, boundary, end, bars_per_year)
         return {
-            "training_start": fmt(idx[start]), "training_end": fmt(idx[boundary - 1]),
-            "test_start": fmt(idx[boundary]), "test_end": fmt(idx[end - 1]),
+            "training_start": fmt(idx[start]), "training_evaluated_from": fmt(idx[first]),
+            "training_end": fmt(idx[boundary - 1]), "test_start": fmt(idx[boundary]), "test_end": fmt(idx[end - 1]),
             "training": results, "chosen": chosen,
             "test": {k: test_m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio",
                                             "max_drawdown_pct", "num_trades", "buy_and_hold_return_pct")},
