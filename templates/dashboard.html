@@ -120,6 +120,13 @@
         <label>Slippage (bps)<input id="bt-slippage" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note" value="0"></label>
         <label>Esecuzione degli ordini<select id="bt-exec" aria-describedby="bt-exec-note"></select></label>
       </div>
+      <div class="row">
+        <label>Quota investita (%)<input id="bt-size" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" value="100"></label>
+        <label>Stop loss (%)<input id="bt-stop" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
+        <label>Take profit (%)<input id="bt-target" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
+        <label>Trailing stop (%)<input id="bt-trailing" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
+      </div>
+      <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Gli stop valgono solo nel backtest: il bot non li applica.</div>
       <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
       <div class="bt-note" id="bt-exec-note">«Al close del segnale» compra e vende al prezzo che ha generato il segnale: nella realtà non si può, serve solo per confronto con i risultati di prima.</div>
     </details>
@@ -132,6 +139,7 @@
     <div class="bt-alert" id="bt-mock" hidden><span class="badge warn">dati simulati</span><span>Dati simulati, non di mercato: serie di prova generata dal programma.</span></div>
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
+    <div class="bt-note" id="bt-stops" hidden></div>
     <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
     <div class="bt-alert" id="bt-sample" hidden></div>
@@ -140,7 +148,7 @@
       <div class="metrics" id="more-stats-body">—</div>
     </details>
     <div style="position:relative; height:300px;"><canvas id="chart" role="img" aria-label="Grafico dell'equity: nessun grafico disegnato"></canvas></div>
-    <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione</small>
+    <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione · <span style="color:var(--green)">◆</span> BUY e SELL sulla stessa barra (uscita nella barra d'ingresso)</small>
     <h2 style="margin-top:16px;">Trade</h2>
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
@@ -268,14 +276,23 @@ function ciText(ci, format = num) {
 // Per ogni barra della curva: "long" (posizione detenuta), "flat" (liquidità, equity ferma)
 // o "exit". La barra d'uscita ha in_market = 0 ma l'equity si muove ancora: con next_open dal
 // close precedente all'open a cui si vende, con close per la commissione di vendita.
-function barKinds(pts) {
-  return pts.map((p, i) => p.in_market ? "long" : i > 0 && pts[i - 1].in_market ? "exit" : "flat");
+// `protective` ({ indice: motivo }) sono le barre delle uscite di stop, target e trailing
+// (Piano 37): l'uscita avviene dentro la barra, che è «uscita» anche se in_market resta 0
+// (entrata e uscita nella stessa barra) o se la barra prima era in liquidità (con close).
+function barKinds(pts, protective = {}) {
+  return pts.map((p, i) => protective[i] ? "exit" : p.in_market ? "long" : i > 0 && pts[i - 1].in_market ? "exit" : "flat");
 }
-function positionText(kind, execution) {
+function positionText(kind, execution, reason) {
   if (kind === "long") return "Posizione: LONG";
   if (kind === "flat") return "Posizione: liquidità";
+  if (typeof reason === "string" && reason !== "signal") return `Posizione: uscita per ${reasonText(reason)}`;
   return execution === "next_open" ? "Posizione: uscita all'apertura (investito fino all'open)"
        : execution === "close" ? "Posizione: uscita (commissione di vendita)" : "Posizione: uscita";
+}
+// Motivo d'uscita di un trade (`exit_reason` di round_trips, `exit_reasons` delle metriche), in parole.
+const EXIT_REASONS = { signal: "segnale", stop_loss: "stop loss", take_profit: "take profit", trailing_stop: "trailing stop" };
+function reasonText(r) {
+  return typeof r === "string" && Object.prototype.hasOwnProperty.call(EXIT_REASONS, r) ? EXIT_REASONS[r] : txt(r);
 }
 
 // Modulo del backtest: intervalli e periodi di /api/backtest (BACKTEST_INTERVALS e
@@ -330,26 +347,38 @@ function timeKind(v) {
 // da mandare (numeri con il punto decimale), `errors` un elenco di { field, text } nell'ordine
 // dei campi. Nei numeri la virgola e il punto sono entrambi decimali («5,5» = 5.5); non c'è
 // separatore delle migliaia, e «10.000» (punto e tre cifre) è rifiutato perché ambiguo.
+// Le ultime quattro (Piano 13 e 37) hanno un estremo escluso; gli stop sono facoltativi (vuoto =
+// spento, e non si mandano). Colonne: campo, etichetta, minimo, massimo, intero, minimo escluso,
+// massimo escluso, facoltativo (con ciò che si spegne).
 const FORM_NUMBERS = [
   ["short_window", "SMA breve", 1, 400, true], ["long_window", "SMA lunga", 2, 500, true],
   ["initial_capital", "Capitale iniziale", 1, 1e12, false], ["fee_bps", "Commissione (bps)", 0, 500, false],
-  ["slippage_bps", "Slippage (bps)", 0, 500, false]];
+  ["slippage_bps", "Slippage (bps)", 0, 500, false],
+  ["position_size_pct", "Quota investita (%)", 0, 100, false, true, false],
+  ["stop_loss_pct", "Stop loss (%)", 0, 100, false, true, true, "lo stop loss"],
+  ["take_profit_pct", "Take profit (%)", 0, 1000, false, true, false, "il take profit"],
+  ["trailing_pct", "Trailing stop (%)", 0, 100, false, true, true, "il trailing stop"]];
 function checkValues(raw) {
   const text = (k) => (raw && typeof raw[k] === "string" ? raw[k].trim() : "");
   const values = {}, errors = [], parsed = {};
   values.symbol = text("symbol");
   if (!values.symbol) errors.push({ field: "symbol", text: "Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD." });
   else if (values.symbol.length > 20) errors.push({ field: "symbol", text: "Simbolo: al massimo 20 caratteri." });
-  for (const [field, label, min, max, whole] of FORM_NUMBERS) {
+  for (const [field, label, min, max, whole, minOut = false, maxOut = false, off = ""] of FORM_NUMBERS) {
     const t = text(field);
     values[field] = t;
+    if (off && t === "") continue;   // stop spento
     if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t)) {
       errors.push({ field, text: `${label}: «${t}» è ambiguo. Scrivi ${t.replace(".", "")} senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).` });
       continue;
     }
     const n = (whole ? /^\d+$/ : /^\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
-    if (!Number.isFinite(n) || n < min || n > max) {
-      errors.push({ field, text: `${label}: scrivi un numero ${whole ? "intero " : ""}tra ${num(min)} e ${num(max)}.` });
+    if (!Number.isFinite(n) || (minOut ? n <= min : n < min) || (maxOut ? n >= max : n > max)) {
+      const range = minOut || maxOut
+        ? `${minOut ? "maggiore di" : "almeno"} ${num(min)} e ${maxOut ? "minore di" : "al massimo"} ${num(max)}`
+        : `tra ${num(min)} e ${num(max)}`;
+      errors.push({ field, text: `${label}: scrivi un numero ${whole ? "intero " : ""}${range}` +
+        (off ? `, oppure lascia il campo vuoto per spegnere ${off}.` : ".") });
       continue;
     }
     parsed[field] = n; values[field] = String(n);
@@ -379,13 +408,17 @@ function detailText(detail, status) {
 // Configurazione del bot per il modulo del backtest, dallo stato (/api/status o
 // state/status.json): solo i campi presenti e leggibili. Uno stato scritto da una versione
 // precedente non ha interval e period in params: valgono data_interval e data_period.
-// position_size_pct non c'è: il backtest non lo usa.
+// position_size_pct è la quota che il bot investe, limitata a [0, 100] come fa il bot (uno stato
+// scritto prima che /api/status la limitasse può avere il valore grezzo); trade_quantity c'è solo
+// se il bot compra una quantità fissa (> 0), che il backtest non modella.
 function botConfig(s) {
   if (!s || typeof s !== "object") return null;
   const p = s.params && typeof s.params === "object" ? s.params : {}, out = {};
   const isNum = (v) => typeof v === "number" && Number.isFinite(v);
   if (typeof s.symbol === "string" && s.symbol.trim()) out.symbol = s.symbol.trim();
   for (const k of ["short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps"]) if (isNum(p[k])) out[k] = p[k];
+  if (isNum(p.position_size_pct)) out.position_size_pct = Math.min(Math.max(p.position_size_pct, 0), 100);
+  if (isNum(p.trade_quantity) && p.trade_quantity > 0) out.trade_quantity = p.trade_quantity;
   const interval = p.interval ?? s.data_interval, period = p.period ?? s.data_period;
   if (typeof interval === "string" && interval) out.interval = interval;
   if (typeof period === "string" && period) out.period = period;
@@ -861,14 +894,21 @@ syncPeriods();
 // va a /api/backtest e a /api/backtest/costs. Prima si riallineano i periodi: se il browser
 // ha rimesso nel modulo i valori di prima di un ricaricamento, una coppia candele/periodo
 // non ammessa non parte.
+// La quota investita va sempre (100 all'apertura: il backtest iniziale è quello di sempre); gli
+// stop solo se compilati, perché vuoti sono spenti.
 const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "bt-long", initial_capital: "bt-capital",
-                   fee_bps: "bt-fee", slippage_bps: "bt-slippage" };
+                   fee_bps: "bt-fee", slippage_bps: "bt-slippage", position_size_pct: "bt-size", stop_loss_pct: "bt-stop",
+                   take_profit_pct: "bt-target", trailing_pct: "bt-trailing" };
+const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct"];
+const STOP_FIELDS = ["stop_loss_pct", "take_profit_pct", "trailing_pct"];
 function readForm() {
   syncPeriods();
   const { values, errors } = checkValues(Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])));
   const q = new URLSearchParams({ symbol: values.symbol, interval: $("bt-interval").value, period: $("bt-period").value,
     short_window: values.short_window, long_window: values.long_window, initial_capital: values.initial_capital,
-    fee_bps: values.fee_bps, slippage_bps: values.slippage_bps, execution: $("bt-exec").value });
+    fee_bps: values.fee_bps, slippage_bps: values.slippage_bps, execution: $("bt-exec").value,
+    position_size_pct: values.position_size_pct });
+  for (const k of STOP_FIELDS) if (values[k]) q.set(k, values[k]);
   return { q, errors };
 }
 function formQuery() { return readForm().q; }
@@ -887,7 +927,7 @@ const TRADE_ROWS = 10;
 const CHART_LABEL = $("chart").getAttribute("aria-label");
 let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
-  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "trades-more"]) $(id).hidden = true;
+  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "trades-more"]) $(id).hidden = true;
   for (const id of ["more-stats-body", "trades", "costs"]) $(id).textContent = "—";
   $("trades-summary").textContent = "";
   $("bt-params").textContent = ""; $("bt-params").className = "bt-note";
@@ -920,7 +960,7 @@ $("bt-run").addEventListener("click", runBacktest);
 // «Usa la configurazione del bot»: attivo quando lo stato del bot è arrivato e dice almeno un
 // parametro; altrimenti disattivato (aria-disabled), con il motivo scritto sotto.
 let botKnown = false;   // lo stato del bot è stato chiesto almeno una volta (bene o male)
-const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale e costi del bot ed esegue il backtest.";
+const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi e quota investita del bot (stop spenti) ed esegue il backtest.";
 function syncBotButton() {
   const button = $("bt-bot"), note = $("bt-bot-note"), cfg = botConfig(lastStatus);
   const why = cfg ? "" : !botKnown ? "Configurazione del bot: in caricamento…"
@@ -938,27 +978,40 @@ function syncBotButton() {
 }
 // Modulo toccato dopo «Usa la configurazione del bot»: non è più la configurazione del bot,
 // e la riga torna a dire cosa fa il pulsante.
-for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec"]) {
+for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec",
+                  "bt-size", "bt-stop", "bt-target", "bt-trailing"]) {
   for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
     if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
   });
 }
 const BOT_FIELDS = { symbol: "simbolo", interval: "candele", period: "periodo", short_window: "SMA breve", long_window: "SMA lunga",
-                     initial_capital: "capitale", fee_bps: "commissione", slippage_bps: "slippage" };
+                     initial_capital: "capitale", fee_bps: "commissione", slippage_bps: "slippage", position_size_pct: "quota investita" };
 function useBotConfig() {
   const cfg = botConfig(lastStatus), note = $("bt-bot-note");
   if (!cfg || btBusy) return;
   const set = (id, v) => { if (v !== undefined) $(id).value = String(v); };
   set("bt-symbol", cfg.symbol); set("bt-short", cfg.short_window); set("bt-long", cfg.long_window);
   set("bt-capital", cfg.initial_capital); set("bt-fee", cfg.fee_bps); set("bt-slippage", cfg.slippage_bps);
+  // Quota del bot (Piano 13): il backtest l'accetta tra 0 (escluso) e 100. Con 0 il bot non compra: resta quella del modulo.
+  if (cfg.position_size_pct > 0) set("bt-size", cfg.position_size_pct);
   $("bt-exec").value = "next_open";   // il bot non esegue mai al close del segnale
+  // Gli stop sono solo del backtest (Piano 37): il bot non li ha, quindi si spengono.
+  const cleared = ["bt-stop", "bt-target", "bt-trailing"].some(id => $(id).value.trim() !== "");
+  for (const id of ["bt-stop", "bt-target", "bt-trailing"]) { $(id).value = ""; $(id).removeAttribute("aria-invalid"); }
   note.dataset.kind = "loaded";
+  // Come il bot compra: quota investita (scritta solo se diversa da 100), quantità fissa che il
+  // backtest non modella, oppure nessun acquisto (quota 0). Poi gli stop svuotati.
+  const size = cfg.position_size_pct;
+  const sizeText = size > 0 && shown(size, 4) !== 100 ? `, quota investita ${num(size)}%` : "";
+  const sizing = (cfg.trade_quantity ? " Il bot compra una quantità fissa: il backtest usa la quota in percentuale." : "")
+    + (size === 0 && !cfg.trade_quantity ? ` Il bot non investe (quota 0%): il backtest usa la quota del modulo, ${$("bt-size").value.trim()}%.` : "")
+    + (cleared ? " Stop svuotati: il bot non li usa." : "");
   // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
   // backtest non parte da solo, perché non sarebbe quello della configurazione del bot.
   const odd = cfg.interval !== undefined && !has(BT_INTERVALS, cfg.interval) ? `candele da ${cfg.interval}`
             : cfg.period !== undefined && !has(BT_PERIODS, cfg.period) ? `il periodo ${cfg.period}` : "";
   if (odd) {
-    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale e costi sono caricati; scegli candele e periodo ed esegui il backtest.`;
+    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale, costi e quota sono caricati; scegli candele e periodo ed esegui il backtest.` + sizing;
     return;
   }
   let reduced = "";
@@ -973,12 +1026,8 @@ function useBotConfig() {
   }
   syncPeriods(true);
   const got = Object.keys(BOT_FIELDS).filter(k => cfg[k] !== undefined).map(k => BOT_FIELDS[k]);
-  // Il bot può investire solo una parte della cassa a ogni ingresso; il backtest investe sempre tutto.
-  const size = lastStatus && lastStatus.params ? lastStatus.params.position_size_pct : null;
-  const sizing = typeof size === "number" && Number.isFinite(size) && size !== 100
-    ? ` Attenzione: il bot investe il ${num(size)}% della cassa a ogni ingresso, il backtest il 100%.` : "";
   note.textContent = (got.length === Object.keys(BOT_FIELDS).length
-    ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${reduced}.`
+    ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${sizeText}${reduced}.`
     : `Configurazione del bot caricata in parte: solo ${listText(got)} (lo stato del bot non dice altro)${reduced}. Il resto del modulo è rimasto com'era.`) + sizing;
   backtest();
 }
@@ -1034,7 +1083,7 @@ async function backtest(byUser = false) {
     setBusy(false);
     fail("Errore: " + errors.map(e => e.text).join(" "));
     // Un campo sbagliato dentro «Opzioni avanzate» chiuse non si vedrebbe: il blocco si apre.
-    if (errors.some(e => ["initial_capital", "fee_bps", "slippage_bps"].includes(e.field))) $("bt-advanced").open = true;
+    if (errors.some(e => ADVANCED_FIELDS.includes(e.field))) $("bt-advanced").open = true;
     if (byUser === true) $(FORM_IDS[errors[0].field]).focus();
     return;
   }
@@ -1098,8 +1147,16 @@ function drawNotes(body) {
   const sma = typeof params.short_window === "number" && typeof params.long_window === "number"
     ? `${num(params.short_window)}/${num(params.long_window)}` : "—";
   $("bt-params").className = "bt-note";
+  // Quota investita (Piano 13): detta solo se non è 100, così la riga di sempre non cambia.
+  const size = typeof params.position_size_pct === "number" && shown(params.position_size_pct, 4) !== 100
+    ? ` · quota investita ${num(params.position_size_pct)}%` : "";
   $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · candele ${txt(body.interval)} · periodo ${txt(body.period)} · SMA ${sma}` +
-    ` · capitale ${num(params.initial_capital)} · commissione ${num(params.fee_bps)} bps · slippage ${num(params.slippage_bps)} bps.`;
+    ` · capitale ${num(params.initial_capital)} · commissione ${num(params.fee_bps)} bps · slippage ${num(params.slippage_bps)} bps${size}.`;
+  // Stop attivi in questo backtest (Piano 37), dalla risposta: valgono solo qui, il bot non li applica.
+  const stops = [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
+    .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${num(params[k])}%`);
+  $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. Gli stop valgono solo nel backtest: il bot non li applica.` : "";
+  $("bt-stops").hidden = !stops.length;
   $("bt-mock").hidden = body.data_source !== "mock";
 
   const warmup = typeof m.warmup_bars === "number" && m.warmup_bars > 0 ? m.warmup_bars : 0;
@@ -1152,6 +1209,11 @@ function drawMoreStats(m) {
     box("calmar_ratio", "Calmar", num(m.calmar_ratio, 3)),
     box("max_drawdown_duration_bars", "Durata max drawdown (barre)", num(m.max_drawdown_duration_bars)),
     box("num_trades", "Ordini eseguiti (BUY e SELL)", num(m.num_trades)),
+    // Con gli stop attivi l'API conta i trade chiusi per motivo d'uscita (Piano 37); senza, il campo non c'è.
+    ...(m.exit_reasons && typeof m.exit_reasons === "object" && !Array.isArray(m.exit_reasons) ? [box("exit_reasons",
+      "Uscite per motivo (trade chiusi)", Object.entries(m.exit_reasons)
+        .filter(([, n]) => typeof n === "number" && Number.isFinite(n) && n > 0)
+        .map(([r, n]) => `${reasonText(r)} ${num(n)}`).join(" · ") || "nessuna")] : []),
   ].join("");
 }
 
@@ -1180,11 +1242,12 @@ function drawTrades() {
   const rows = (showAllTrades ? all : all.slice(0, TRADE_ROWS)).map(t =>
     `<tr${t.status === "open" ? ' class="open"' : ""}><td>${esc(when(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
     `<td>${esc(num(t.bars))}</td><td${tone(t.net_pct)}>${esc(signed(t.net_pct, 2))}</td><td${tone(t.pnl)}>${esc(signed(t.pnl, 2))}</td>` +
-    `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td></tr>`).join("");
+    `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td>` +
+    `<td>${esc(t.status === "open" ? "—" : reasonText(t.exit_reason))}</td></tr>`).join("");
   const utc = all.some(t => timeKind(t.entry_time) === "utc") ? " (UTC)" : "";   // intraday: l'ora è UTC
   $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso${utc}</th><th scope="col">Uscita${utc}</th>` +
     `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Commissioni</th>` +
-    `<th scope="col">Stato</th></tr></thead><tbody>${rows}</tbody></table>`;
+    `<th scope="col">Stato</th><th scope="col">Motivo</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 $("trades-more").addEventListener("click", () => { showAllTrades = !showAllTrades; drawTrades(); });
 
@@ -1194,13 +1257,28 @@ function drawChart(body) {
   const utc = pts.length > 0 && timeKind(pts[0].date) === "utc";   // intraday: l'ora è UTC, e il grafico lo dice
   const execution = body.metrics.params ? body.metrics.params.execution : null;
   // Marker sui trade: BUY triangolo verde, SELL triangolo rosso capovolto. Le date dei trade
-  // sono quelle della barra d'esecuzione (con next_open la barra dopo il segnale).
-  const tradeAt = Object.fromEntries((Array.isArray(body.trades) ? body.trades : []).map(t => [t.date, t.side]));
-  const side = pts.map(p => tradeAt[p.date]);
+  // sono quelle della barra d'esecuzione (con next_open la barra dopo il segnale). Con un'uscita
+  // nella barra d'ingresso (stop, target o trailing con next_open) BUY e SELL hanno la stessa
+  // data: un rombo verde bordato di rosso, e il tooltip elenca i due ordini.
+  const tradesAt = {};
+  for (const t of Array.isArray(body.trades) ? body.trades : []) {
+    if (t && typeof t.date === "string") (tradesAt[t.date] = tradesAt[t.date] || []).push(txt(t.side));
+  }
+  const side = pts.map(p => (has(tradesAt, p.date) ? tradesAt[p.date] : []));
+  // Motivo delle uscite non di segnale, per data dell'uscita (round_trips): la barra dove scatta
+  // lo stop è un'uscita anche se in_market non lo dice (vedi barKinds).
+  const why = {};
+  for (const t of Array.isArray(body.round_trips) ? body.round_trips : []) {
+    if (t && t.status === "closed" && typeof t.exit_time === "string" && typeof t.exit_reason === "string" && t.exit_reason !== "signal")
+      why[t.exit_time] = t.exit_reason;
+  }
+  const protective = {};
+  pts.forEach((p, i) => { if (has(why, p.date) && side[i].includes("SELL")) protective[i] = why[p.date]; });
   const color = (s) => s === "BUY" ? "#22c55e" : s === "SELL" ? "#ef4444" : "transparent";
+  const both = (s) => s.length > 1;
   // Tratto in liquidità (equity ferma): grigio tratteggiato. La barra d'uscita no: lì
   // in_market è già 0 ma l'equity si muove ancora (vedi barKinds), quindi resta blu.
-  const kinds = barKinds(pts);
+  const kinds = barKinds(pts, protective);
   const flat = (ctx) => kinds[ctx.p1DataIndex] === "flat";
   if (chart) { chart.destroy(); chart = null; }
   // Senza Chart.js (CDN non raggiungibile) non c'è nessun grafico: il nome del canvas non ne descrive uno.
@@ -1210,9 +1288,11 @@ function drawChart(body) {
     chart = new Chart($("chart"), { type: "line",
       data: { labels, datasets: [
         { label: `Strategia ${txt(body.symbol)}`, data: pts.map(p => p.equity), borderColor: "#3b82f6", borderWidth: 2,
-          pointRadius: side.map(s => s ? 5 : 0), pointHoverRadius: 6, pointStyle: side.map(s => s ? "triangle" : "circle"),
-          pointRotation: side.map(s => s === "SELL" ? 180 : 0),
-          pointBackgroundColor: side.map(color), pointBorderColor: side.map(color),
+          pointRadius: side.map(s => both(s) ? 6 : s.length ? 5 : 0), pointHoverRadius: 7,
+          pointStyle: side.map(s => both(s) ? "rectRot" : s.length ? "triangle" : "circle"),
+          pointRotation: side.map(s => s.length === 1 && s[0] === "SELL" ? 180 : 0),
+          pointBackgroundColor: side.map(s => color(s[0])), pointBorderColor: side.map(s => color(both(s) ? s[1] : s[0])),
+          pointBorderWidth: side.map(s => both(s) ? 2 : 1),
           segment: { borderColor: ctx => flat(ctx) ? "#6b7280" : undefined, borderDash: ctx => flat(ctx) ? [4, 4] : undefined } },
         { label: "Buy & Hold", data: pts.map(p => p.benchmark), borderColor: "#f59e0b", borderWidth: 1.5, pointRadius: 0 },
       ] },
@@ -1226,7 +1306,9 @@ function drawChart(body) {
                      label: (item) => `${item.dataset.label}: ${num(item.parsed.y, 2)}`,
                      afterBody: (items) => {
                        const i = items[0].dataIndex;
-                       return [positionText(kinds[i], execution), side[i] ? `Trade: ${side[i]}` : ""].filter(Boolean);
+                       // Un ordine per riga; un SELL di stop, target o trailing dice il suo motivo.
+                       return [positionText(kinds[i], execution, protective[i]),
+                               ...side[i].map(s => `Trade: ${s}` + (s === "SELL" && protective[i] ? ` (${reasonText(protective[i])})` : ""))];
                      } } } } } });
   }
 }

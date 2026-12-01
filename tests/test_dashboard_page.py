@@ -331,14 +331,15 @@ function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
     markup: [...Object.values(els), ...Object.values(els).flatMap(e => e.children)].map(e => e.innerHTML).join("\n"),
   });
   // La scheda del backtest: testo, markup e visibilità di ogni suo pezzo.
-  const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
+  const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "more-stats-body",
                   "trades", "trades-summary", "trades-more", "costs", "bt-run", "bt-mock", "bt-bot", "bt-bot-note", "bt-period-auto"];
   const bt = () => ({ ...Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
     busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded"), cls: el(id).className }])),
     cardBusy: el("metrics").closest().getAttribute("aria-busy") });
   // Il modulo del backtest: valore di ogni campo e periodi non selezionabili.
   const FORM = { symbol: "bt-symbol", interval: "bt-interval", period: "bt-period", short_window: "bt-short", long_window: "bt-long",
-                 initial_capital: "bt-capital", fee_bps: "bt-fee", slippage_bps: "bt-slippage", execution: "bt-exec" };
+                 initial_capital: "bt-capital", fee_bps: "bt-fee", slippage_bps: "bt-slippage", execution: "bt-exec",
+                 position_size_pct: "bt-size", stop_loss_pct: "bt-stop", take_profit_pct: "bt-target", trailing_pct: "bt-trailing" };
   const form = () => ({ ...Object.fromEntries(Object.entries(FORM).map(([k, id]) => [k, el(id).value])),
     disabled: el("bt-period").options.filter(o => o.disabled).map(o => o.value),
     options: Object.fromEntries(["bt-interval", "bt-period", "bt-exec"].map(id => [id, el(id).options.map(o => [o.value, o.textContent])])) });
@@ -356,7 +357,7 @@ function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
     const c = live[live.length - 1].config, d = c.data.datasets[0], o = c.options, n = d.data.length;
     const each = (f) => Array.from({ length: n }, (_, i) => f(i));
     return { live: live.length, made: charts.length, labels: c.data.labels, equity: d.data, benchmark: c.data.datasets[1].data,
-      radius: d.pointRadius, style: d.pointStyle, rotation: d.pointRotation, fill: d.pointBackgroundColor,
+      radius: d.pointRadius, style: d.pointStyle, rotation: d.pointRotation, fill: d.pointBackgroundColor, border: d.pointBorderColor,
       line: each(i => i === 0 ? null : d.segment.borderColor({ p1DataIndex: i }) ?? "blu"),
       dash: each(i => i === 0 ? null : !!d.segment.borderDash({ p1DataIndex: i })),
       tips: each(i => o.plugins.tooltip.callbacks.afterBody([{ dataIndex: i }])),
@@ -392,7 +393,7 @@ const LOGS = (message = "primo") => [{ timestamp: "2026-11-28T10:00:00+00:00", l
 // Risposta di /api/backtest con la forma vera (presa dall'API con dati mock), accorciata.
 const TRIP = (extra = {}) => ({ entry_time: "2025-05-21", exit_time: "2025-06-16", entry_price: 86.6046, exit_price: 83.1577,
   bars: 18, gross_pct: -3.98, net_pct: -4.076, pnl: -407.6, fees: 9.8, quantity: 115.409617, mae_pct: -7.844, mfe_pct: 0.4934,
-  status: "closed", ...extra });
+  status: "closed", exit_reason: "signal", ...extra });
 const BT = (metrics = {}, extra = {}) => ({
   metrics: { start: "2025-03-03", end: "2026-11-27", bars: 455, bars_per_year: 252, initial_capital: 10000.0,
     final_equity: 10106.37, total_return_pct: 1.06, cagr_pct: 0.59, annual_volatility_pct: 13.87, sharpe_ratio: 0.112,
@@ -411,7 +412,7 @@ const BT = (metrics = {}, extra = {}) => ({
                  { date: "2025-03-06", equity: 9892.4, benchmark: 9995.0, in_market: 0 }],
   trades: [{ date: "2025-03-04", side: "BUY", price: 86.6046 }, { date: "2025-03-05", side: "SELL", price: 83.1577 }],
   round_trips: [TRIP(), TRIP({ entry_time: "2025-11-18", exit_time: "2026-03-06", bars: 74, net_pct: 5.4905, pnl: 520.86 }),
-                TRIP({ entry_time: "2026-08-25", exit_time: "2026-11-27", bars: 68, net_pct: 5.3806, pnl: 516.02, status: "open" })],
+                TRIP({ entry_time: "2026-08-25", exit_time: "2026-11-27", bars: 68, net_pct: 5.3806, pnl: 516.02, status: "open", exit_reason: null })],
   symbol: "SPY", interval: "1d", period: "2y", data_source: "mock", ...extra });
 
 // Pagina aperta con il primo caricamento già riuscito.
@@ -901,7 +902,7 @@ def test_page_retry_does_not_wait_for_the_periodic_request(page):
 
 
 # ------------------------------------------------- Scheda del backtest (Piano 2, 4, 6, 33, 35)
-BT_PARTS = ("bt-mock", "bt-bot-note", "metrics", "bt-params", "bt-period-note", "bt-execution", "bt-pending", "bt-sample", "more-stats-body",
+BT_PARTS = ("bt-mock", "bt-bot-note", "metrics", "bt-params", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "more-stats-body",
             "trades", "trades-summary", "trades-more", "costs", "bt-run")
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1035,6 +1036,19 @@ def test_bar_kinds_tell_the_exit_bar_from_cash():
         "Posizione: LONG", "Posizione: liquidità",
         "Posizione: uscita all'apertura (investito fino all'open)", "Posizione: uscita (commissione di vendita)"]
     assert "liquidità" not in run_js('positionText("exit", "boh")')
+    # Uscite di stop, target e trailing (Piano 37): la barra dell'uscita è «uscita» anche quando in_market
+    # resta 0 (entrata e uscita nella stessa barra) e il testo dice il motivo, non «all'apertura».
+    assert run_js("barKinds([0, 0, 0, 1, 0].map(in_market => ({ in_market })), { 1: 'stop_loss' })") == \
+        ["flat", "exit", "flat", "long", "exit"]
+    assert run_js("barKinds([0, 1, 0].map(in_market => ({ in_market })), {})") == ["flat", "long", "exit"]
+    assert run_js("""[positionText("exit", "next_open", "stop_loss"), positionText("exit", "close", "take_profit"),
+      positionText("exit", "next_open", "trailing_stop"), positionText("exit", "next_open", "signal"),
+      positionText("long", "next_open", "stop_loss")]""") == [
+        "Posizione: uscita per stop loss", "Posizione: uscita per take profit", "Posizione: uscita per trailing stop",
+        "Posizione: uscita all'apertura (investito fino all'open)", "Posizione: LONG"]
+    assert run_js("""[reasonText("signal"), reasonText("stop_loss"), reasonText("take_profit"), reasonText("trailing_stop"),
+      reasonText(null), reasonText(undefined), reasonText("toString"), reasonText("altro")]""") == \
+        ["segnale", "stop loss", "take profit", "trailing stop", "—", "—", "toString", "altro"]
 
 
 def test_backtest_main_tiles_show_each_metric_under_its_own_label(page):
@@ -1347,18 +1361,18 @@ def test_backtest_trade_table_marks_the_open_trade(page):
     assert not u["trades"]["hidden"]
     head = re.search(r"<thead>.*?</thead>", table, re.S).group(0)
     assert [text_of(h).strip() for h in re.findall(r"<th[^>]*>.*?</th>", head)] == \
-        ["Ingresso", "Uscita", "Barre", "Netto %", "P&amp;L", "Commissioni", "Stato"]
+        ["Ingresso", "Uscita", "Barre", "Netto %", "P&amp;L", "Commissioni", "Stato", "Motivo"]
     rows = trade_rows(u)
     assert len(rows) == 5
     # Prima il più recente: il trade aperto, riconoscibile dalla parola e non solo dal colore.
     # La sua «uscita» non è una vendita: è valorizzato all'ultimo close.
     assert 'class="open"' in rows[0]
-    assert cells(rows[0]) == ["2026-08-25", "— (ultimo close)", "68", "+5,38", "+516,02", "9,80", "aperto"]
+    assert cells(rows[0]) == ["2026-08-25", "— (ultimo close)", "68", "+5,38", "+516,02", "9,80", "aperto", "—"]
     assert "open" not in rows[4]
-    assert cells(rows[4]) == ["2025-05-21", "2025-06-16", "18", "-4,08", "-407,60", "9,80", "chiuso"]
+    assert cells(rows[4]) == ["2025-05-21", "2025-06-16", "18", "-4,08", "-407,60", "9,80", "chiuso", "segnale"]
     tones = lambda row: re.findall(r"<td( class=\"(?:pos|neg)\")?>", row)
-    assert tones(rows[0]) == ["", "", "", ' class="pos"', ' class="pos"', "", ""]
-    assert tones(rows[4]) == ["", "", "", ' class="neg"', ' class="neg"', "", ""]
+    assert tones(rows[0]) == ["", "", "", ' class="pos"', ' class="pos"', "", "", ""]
+    assert tones(rows[4]) == ["", "", "", ' class="neg"', ' class="neg"', "", "", ""]
     # Netto % e P&L di segno diverso: ogni cella ha il colore del suo numero.
     assert cells(rows[3])[3:6] == ["+0,30", "-12,50", "1.234,50"]
     assert tones(rows[3])[3:5] == [' class="pos"', ' class="neg"']
@@ -1421,7 +1435,7 @@ def test_backtest_missing_values_are_dashes(page):
         assert "<b>—</b>" in s and "neg" not in s and "pos" not in s and "negativa" not in s, s
     assert u["bt-period-note"]["text"] == "Valutato dal — al 2026-11-27: 455 barre."
     rows = trade_rows(u)
-    assert cells(rows[1]) == ["2025-05-21", "—", "—", "—", "—", "—", "aperto"]
+    assert cells(rows[1]) == ["2025-05-21", "—", "—", "—", "—", "—", "aperto", "—"]
     assert "neg" not in rows[0] and "pos" not in rows[0]
     # Risposta senza tabella dei trade (un'API più vecchia): la scheda lo dice, e non lo
     # confonde con un periodo senza trade.
@@ -1443,10 +1457,13 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
       await p.respond("/api/backtest", 200, BT({ start: evil, end: evil, data_start: evil, pending_order: evil, warmup_bars: evil,
         bars: evil, round_trips: evil, open_trades: evil, expectancy_pct: evil, profit_factor: evil, win_rate_pct: evil, total_return_pct: evil,
         num_trades: evil, max_consecutive_wins: evil, expectancy_ci95_pct: [evil, evil], win_rate_ci95_pct: evil,
-        sample_warning: evil, params: { execution: evil, short_window: evil, long_window: evil, initial_capital: evil, fee_bps: evil, slippage_bps: evil } },
+        sample_warning: evil, exit_reasons: { [evil]: 2, stop_loss: evil, take_profit: 1 },
+        params: { execution: evil, short_window: evil, long_window: evil, initial_capital: evil, fee_bps: evil, slippage_bps: evil,
+                  position_size_pct: evil, stop_loss_pct: evil, take_profit_pct: 5, trailing_pct: evil } },
         { symbol: evil, interval: evil, period: evil, data_source: evil, data_as_of: evil,
           equity_curve: [{ date: evil, equity: 1, benchmark: 1, in_market: 0 }], trades: [{ date: evil, side: evil }],
-          round_trips: [TRIP({ entry_time: evil, exit_time: evil, status: evil, bars: evil, net_pct: evil, pnl: evil, fees: evil })] }));
+          round_trips: [TRIP({ entry_time: evil, exit_time: evil, status: evil, bars: evil, net_pct: evil, pnl: evil, fees: evil, exit_reason: evil }),
+                        TRIP({ exit_time: evil, exit_reason: evil })] }));
       await p.respond("/api/backtest/costs", 200, { rows: [{ fee_multiplier: evil, slippage_bps: evil, total_return_pct: evil, sharpe_ratio: evil }],
         break_even_brackets: [{ fee_multiplier_interval: [evil, evil], slippage_bps: evil }] });
       const first = { ...p.bt(), aria: p.chart().aria };
@@ -1472,6 +1489,10 @@ def test_backtest_fields_are_never_inserted_as_markup(page):
     # Le note sono scritte come testo (textContent): il campo si legge com'è, senza diventare markup.
     for part in ("bt-pending", "bt-period-note", "bt-execution", "bt-params"):
         assert u[0][part]["html"] == "" and evil_text in u[0][part]["text"], part
+    escaped = '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'
+    assert f"<td>{escaped}</td></tr>" in u[0]["trades"]["html"], "motivo d'uscita sconosciuto: mostrato com'è, con l'escape"
+    assert f"{escaped} 2" in u[0]["more-stats-body"]["html"], "exit_reasons: anche un motivo sconosciuto passa da esc()"
+    assert u[0]["bt-stops"]["html"] == "" and not u[0]["bt-stops"]["hidden"], "la nota degli stop è testo"
     assert u[1]["bt-params"]["text"].startswith("Errore: ") and u[1]["bt-params"]["html"] == ""
 
 
@@ -1552,6 +1573,24 @@ def test_backtest_form_has_its_fields_and_the_advanced_block():
     assert "Dati simulati, non di mercato" in re.search(r'<div[^>]*id="bt-mock"[^>]*hidden>(.*?)</div>', HTML, re.S).group(1)
 
 
+def test_position_size_and_stop_fields_are_in_the_advanced_block():
+    # Piano 13 e 37: quota investita (100 all'apertura) e stop (vuoti = spenti), testo con la tastiera decimale.
+    block = re.search(r'<details id="bt-advanced"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    for field, label, value in (("bt-size", "Quota investita (%)", "100"), ("bt-stop", "Stop loss (%)", ""),
+                                ("bt-target", "Take profit (%)", ""), ("bt-trailing", "Trailing stop (%)", "")):
+        assert HTML.count(f'id="{field}"') == 1, field
+        tag = re.search(rf'<label>{re.escape(label)}<input id="{field}"[^>]*>', block)
+        assert tag, f"{field} deve stare in «Opzioni avanzate» con l'etichetta {label}"
+        tag = tag.group(0)
+        assert 'type="text"' in tag and 'inputmode="decimal"' in tag and f'value="{value}"' in tag, tag
+        assert "bt-decimal-note" in tag and "bt-stops-help" in tag, tag
+    help_text = re.search(r'<div[^>]*id="bt-stops-help"[^>]*>(.*?)</div>', block, re.S).group(1)
+    assert "vuoti" in help_text and "solo nel backtest" in help_text, help_text
+    # La nota del risultato con gli stop attivi è nella scheda, nascosta all'apertura, e non è una regione viva.
+    tag = re.search(r'<div[^>]*id="bt-stops"[^>]*>', HTML).group(0)
+    assert "hidden" in tag and "aria-live" not in tag and "role=" not in tag, tag
+
+
 @needs_node
 def test_backtest_intervals_and_periods_are_the_ones_the_api_accepts():
     from utils.data_fetcher import BACKTEST_INTERVALS, BACKTEST_PERIODS, check_backtest_range
@@ -1606,8 +1645,13 @@ def test_bot_config_reads_the_status_with_fallbacks_for_an_old_state_file():
             "data_interval": "1h", "data_period": "1mo"}
     got = run_js("botConfig(%s)" % json.dumps(full))
     assert got == {"symbol": "BTC-USD", "short_window": 20, "long_window": 50, "initial_capital": 10000, "fee_bps": 5,
-                   "slippage_bps": 0, "interval": "5m", "period": "5d"}
-    assert "position_size_pct" not in got
+                   "slippage_bps": 0, "position_size_pct": 100, "interval": "5m", "period": "5d"}
+    # Quota limitata a [0, 100] come fa il bot (uno stato vecchio può avere il valore grezzo); quantità fissa solo se > 0.
+    sized = lambda **p: run_js("botConfig(%s)" % json.dumps({"symbol": "SPY", "params": p}))
+    assert sized(position_size_pct=150) == {"symbol": "SPY", "position_size_pct": 100}
+    assert sized(position_size_pct=-3, trade_quantity=0) == {"symbol": "SPY", "position_size_pct": 0}
+    assert sized(position_size_pct=40, trade_quantity=2.5) == {"symbol": "SPY", "position_size_pct": 40, "trade_quantity": 2.5}
+    assert sized(position_size_pct="40", trade_quantity=-1) == {"symbol": "SPY"}
     # Stato scritto prima che esistessero i campi nuovi: candele e periodo dal primo livello.
     old = {"symbol": "SPY", "params": {"short_window": 10, "long_window": 30, "fee_bps": 5}, "data_interval": "1d", "data_period": "2y"}
     assert run_js("botConfig(%s)" % json.dumps(old)) == {"symbol": "SPY", "short_window": 10, "long_window": 30, "fee_bps": 5,
@@ -1619,7 +1663,8 @@ def test_bot_config_reads_the_status_with_fallbacks_for_an_old_state_file():
 
 
 FIRST_QUERY = {"symbol": "SPY", "interval": "1d", "period": "2y", "short_window": "20", "long_window": "50",
-               "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open"}
+               "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open",
+               "position_size_pct": "100"}
 
 
 def test_backtest_request_always_carries_interval_period_and_costs_and_costs_ask_the_same(page):
@@ -1650,10 +1695,10 @@ def test_backtest_request_always_carries_interval_period_and_costs_and_costs_ask
     assert costs == first, "i costi si calcolano sugli stessi parametri del backtest"
     assert {k: form[k] for k in FIRST_QUERY} == FIRST_QUERY
     assert later == {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": "5", "long_window": "9",
-                     "initial_capital": "2500.5", "fee_bps": "7.5", "slippage_bps": "5", "execution": "close"}
+                     "initial_capital": "2500.5", "fee_bps": "7.5", "slippage_bps": "5", "execution": "close",
+                     "position_size_pct": "100"}
     assert later_costs == later
     assert static == FIRST_QUERY
-    assert "position_size_pct" not in function_body("formQuery")
     # Elenchi: ogni opzione ha il codice dell'API come valore e un nome leggibile.
     assert form["options"]["bt-exec"][0][0] == "next_open" and form["options"]["bt-exec"][1][0] == "close"
     assert "solo per confronto" in form["options"]["bt-exec"][1][1]
@@ -1717,16 +1762,16 @@ def test_use_bot_config_fills_the_form_and_runs_the_backtest(page):
     assert not before["bt-bot"]["busy"], "arrivato lo stato il pulsante è attivo"
     assert before["sent"] == 0
     want = {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": "12", "long_window": "26",
-            "initial_capital": "2500", "fee_bps": "7.5", "slippage_bps": "5", "execution": "next_open"}
+            "initial_capital": "2500", "fee_bps": "7.5", "slippage_bps": "5", "execution": "next_open", "position_size_pct": "50"}
     assert after["query"] == want and after["sent"] == 1, "il backtest parte subito, con i valori dello stato"
-    assert {k: after["form"][k] for k in want} == want
-    assert "position_size_pct" not in after["query"]
+    assert {k: after["form"][k] for k in want} == want, "anche la quota investita del bot (Piano 13)"
     assert after["form"]["disabled"] == ["3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"], "i periodi seguono le candele del bot"
     assert after["bt-run"]["busy"] and after["bt-bot"]["busy"], "durante il calcolo i due pulsanti sono occupati"
-    assert after["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
-        "Attenzione: il bot investe il 50% della cassa a ogni ingresso, il backtest il 100%.")
+    assert after["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 50%."
+    assert "il backtest il 100%" not in SCRIPT, "l'avviso di prima non è più vero: il backtest usa la quota del bot"
     assert old["query"] == {"symbol": "QQQ", "interval": "1h", "period": "1mo", "short_window": "10", "long_window": "30",
-                            "initial_capital": "777", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open"}
+                            "initial_capital": "777", "fee_bps": "5", "slippage_bps": "0", "execution": "next_open",
+                            "position_size_pct": "100"}
     assert partial["query"]["interval"] == "1wk" and partial["query"]["period"] == "5y" and partial["query"]["symbol"] == "QQQ"
     # Stato con solo alcuni parametri: la riga dice quali sono stati caricati.
     assert partial["bt-bot-note"]["text"] == \
@@ -2038,23 +2083,57 @@ def test_daily_backtest_does_not_talk_about_utc(page):
     assert oc["title"] == "2026-11-27 09:30 -05:00" and not (oc["xTitle"] or {}).get("display")
 
 
-def test_bot_note_says_when_the_bot_sizes_positions_differently(page):
-    half, full, odd = page("""
+def test_bot_note_says_how_the_bot_sizes_positions(page):
+    # La quota investita del bot va nel modulo e nella richiesta (Piano 13); con una quantità fissa
+    # (TRADE_QUANTITY) la riga lo dice; gli stop non sono del bot: «Usa la configurazione» li svuota.
+    half, full, odd, fixed, none, old = page("""
       const out = [];
-      for (const size of [50, 100, "x"]) {
-        const p = await loaded({}, STATUS({ symbol: "BTC-USD", params: { short_window: 12, long_window: 26, fee_bps: 5, slippage_bps: 0,
-          initial_capital: 10000, position_size_pct: size, interval: "5m", period: "5d" } }));
+      const base = { short_window: 12, long_window: 26, fee_bps: 5, slippage_bps: 0, initial_capital: 10000, interval: "5m", period: "5d" };
+      for (const extra of [{ position_size_pct: 50 }, { position_size_pct: 100, trade_quantity: 0 }, { position_size_pct: "x" },
+                           { position_size_pct: 30, trade_quantity: 2.5 }, { position_size_pct: 0, trade_quantity: 0 },
+                           { position_size_pct: 150 }]) {
+        const p = await loaded({}, STATUS({ symbol: "BTC-USD", params: { ...base, ...extra } }));
         await p.backtested(BT());
+        p.el("bt-size").value = "75"; p.el("bt-stop").value = "2"; p.el("bt-target").value = ""; p.el("bt-trailing").value = "3,5";
         p.el("bt-bot").click(); await p.settle();
-        out.push({ ...p.bt(), query: p.query("/api/backtest?") });
+        out.push({ ...p.bt(), query: p.query("/api/backtest?"), form: p.form(), sent: p.open("/api/backtest?").length });
       }
       return out;
     """)
-    assert half["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
-        "Attenzione: il bot investe il 50% della cassa a ogni ingresso, il backtest il 100%.")
-    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d."
-    assert odd["bt-bot-note"]["text"] == full["bt-bot-note"]["text"]
-    assert "position_size_pct" not in half["query"]
+    assert half["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 50%. "
+                                           "Stop svuotati: il bot non li usa.")
+    assert half["query"]["position_size_pct"] == "50" and half["form"]["position_size_pct"] == "50"
+    for view in (half, full, odd, fixed, none, old):
+        assert view["sent"] == 1
+        assert not {"stop_loss_pct", "take_profit_pct", "trailing_pct"} & set(view["query"]), view["query"]
+        assert [view["form"][k] for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")] == ["", "", ""]
+    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. Stop svuotati: il bot non li usa."
+    assert full["query"]["position_size_pct"] == "100"
+    # Quota illeggibile: il resto è caricato, la quota del modulo resta com'era (75) e la riga lo dice.
+    assert odd["query"]["position_size_pct"] == "75"
+    assert odd["bt-bot-note"]["text"].startswith("Configurazione del bot caricata in parte: solo simbolo, candele, periodo, SMA breve, "
+                                                 "SMA lunga, capitale, commissione e slippage (lo stato del bot non dice altro).")
+    # Quantità fissa: il backtest non la modella e usa la quota in percentuale (quella del bot, se c'è).
+    assert fixed["query"]["position_size_pct"] == "30"
+    assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 30%. "
+        "Il bot compra una quantità fissa: il backtest usa la quota in percentuale. Stop svuotati: il bot non li usa.")
+    # Il bot non investe (quota 0): il backtest non può usare 0, resta la quota del modulo.
+    assert none["query"]["position_size_pct"] == "75"
+    assert none["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
+        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%. Stop svuotati: il bot non li usa.")
+    # Uno stato scritto prima che /api/status limitasse la quota (150): il bot investiva il 100%.
+    assert old["query"]["position_size_pct"] == "100"
+
+
+def test_bot_note_without_stops_to_clear_does_not_talk_about_them(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ symbol: "SPY", params: { short_window: 20, long_window: 50, fee_bps: 5, slippage_bps: 0,
+        initial_capital: 10000, position_size_pct: 100, trade_quantity: 0, interval: "1d", period: "2y" } }));
+      await p.backtested(BT());
+      p.el("bt-bot").click(); await p.settle();
+      return p.bt();
+    """)
+    assert u["bt-bot-note"]["text"] == "Configurazione del bot caricata: SPY, candele 1d, periodo 2y."
 
 
 def test_bot_period_the_backtest_does_not_have_loads_the_rest_and_does_not_run(page):
@@ -2171,7 +2250,9 @@ def test_no_timer_is_left_alive_after_an_answer(page):
 
 
 # ------------------------------------------------ Validazione nel browser, in italiano
-VALID = {"symbol": "SPY", "short_window": "20", "long_window": "50", "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0"}
+VALID = {"symbol": "SPY", "short_window": "20", "long_window": "50", "initial_capital": "10000", "fee_bps": "5", "slippage_bps": "0",
+         "position_size_pct": "100"}
+NO_STOPS = {"stop_loss_pct": "", "take_profit_pct": "", "trailing_pct": ""}
 
 
 def check_form(**changes):
@@ -2181,7 +2262,7 @@ def check_form(**changes):
 @needs_node
 def test_form_values_are_checked_in_italian_before_sending():
     ok = check_form()
-    assert ok["errors"] == [] and ok["values"] == VALID
+    assert ok["errors"] == [] and ok["values"] == {**VALID, **NO_STOPS}
     one = lambda **c: [(e["field"], e["text"]) for e in check_form(**c)["errors"]]
     assert one(symbol="  ") == [("symbol", "Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD.")]
     assert one(symbol="X" * 21) == [("symbol", "Simbolo: al massimo 20 caratteri.")]
@@ -2200,7 +2281,31 @@ def test_form_values_are_checked_in_italian_before_sending():
     # Più errori insieme, nell'ordine dei campi.
     assert [f for f, _ in one(symbol="", short_window="x", fee_bps="x")] == ["symbol", "short_window", "fee_bps"]
     # Ciò che non è un testo (campo mancante) è un errore, non un'eccezione.
-    assert len(run_js("checkValues({})")["errors"]) == 6 and len(run_js("checkValues(null)")["errors"]) == 6
+    assert len(run_js("checkValues({})")["errors"]) == 7 and len(run_js("checkValues(null)")["errors"]) == 7, \
+        "gli stop vuoti sono spenti, non un errore; la quota investita invece serve"
+
+
+@needs_node
+def test_position_size_and_stops_are_checked_with_the_api_limits():
+    # Stessi limiti di BacktestRequest: quota 0 < v ≤ 100; stop e trailing 0 < v < 100; target 0 < v ≤ 1000; stop vuoti = spenti.
+    one = lambda **c: [(e["field"], e["text"]) for e in check_form(**c)["errors"]]
+    got = check_form(position_size_pct="50,5", stop_loss_pct=" 2,5 ", take_profit_pct="1000", trailing_pct="99.9")
+    assert got["errors"] == [] and got["values"] == {**VALID, "position_size_pct": "50.5", "stop_loss_pct": "2.5",
+                                                     "take_profit_pct": "1000", "trailing_pct": "99.9"}
+    assert check_form(position_size_pct="100", stop_loss_pct="   ")["values"]["stop_loss_pct"] == ""
+    for bad in ("", "0", "0,0", "100,01", "101", "-5", "x", "1e2"):
+        assert one(position_size_pct=bad) == [("position_size_pct",
+            "Quota investita (%): scrivi un numero maggiore di 0 e al massimo 100.")], bad
+    for field, label, what in (("stop_loss_pct", "Stop loss (%)", "lo stop loss"), ("trailing_pct", "Trailing stop (%)", "il trailing stop")):
+        for bad in ("0", "100", "150", "-1", "abc", "5%"):
+            assert one(**{field: bad}) == [(field, f"{label}: scrivi un numero maggiore di 0 e minore di 100, "
+                                                   f"oppure lascia il campo vuoto per spegnere {what}.")], (field, bad)
+    for bad in ("0", "1000,5", "1001", "-2"):
+        assert one(take_profit_pct=bad) == [("take_profit_pct", "Take profit (%): scrivi un numero maggiore di 0 e al massimo 1.000, "
+                                                                "oppure lascia il campo vuoto per spegnere il take profit.")], bad
+    # Ordine dei campi: quelli di «Opzioni avanzate» dopo gli altri, nell'ordine in cui compaiono.
+    assert [f for f, _ in one(symbol="", trailing_pct="0", position_size_pct="0", stop_loss_pct="x")] == \
+        ["symbol", "position_size_pct", "stop_loss_pct", "trailing_pct"]
 
 
 @needs_node
@@ -2327,3 +2432,130 @@ def test_python_load_failure_can_be_retried_and_a_stale_failure_does_not_break_a
     assert failed["bt-params"]["text"].startswith("Calcolo nel browser non riuscito: ") and "Pyodide non scaricabile" in failed["bt-params"]["text"]
     assert failed["ready"] is None and not failed["bt-run"]["busy"]
     assert again["loaded"] is True and again["made"] == 1 and again["bt-params"]["text"].startswith("Risultati per PY1")
+
+
+# ------------------------------- Quota investita e stop nella dashboard (Piano 13 e 37)
+# Risposta vera di /api/backtest (SPY 1d, dati mock) con quota 50 e stop loss 1%, accorciata: il primo trade
+# entra ed esce sulla stessa barra (BUY e SELL con la stessa data), il secondo esce per trailing stop.
+STOPS = """BT({ exit_reasons: { signal: 1, stop_loss: 1, take_profit: 0, trailing_stop: 1 }, round_trips: 3, open_trades: 0, num_trades: 6,
+    params: { short_window: 20, long_window: 50, initial_capital: 10000.0, fee_bps: 5.0, risk_free_rate: 0.0, execution: "next_open",
+              slippage_bps: 0.0, position_size_pct: 50.0, stop_loss_pct: 1.0, take_profit_pct: null, trailing_pct: 2.5 } },
+  { equity_curve: [{ date: "2025-05-22", equity: 10000.0, benchmark: 10000.0, in_market: 0 },
+                   { date: "2025-05-23", equity: 9945.05, benchmark: 9840.0, in_market: 0 },
+                   { date: "2025-05-26", equity: 9945.05, benchmark: 9815.0, in_market: 0 },
+                   { date: "2025-05-27", equity: 9930.0, benchmark: 9800.0, in_market: 1 },
+                   { date: "2025-05-28", equity: 9920.0, benchmark: 9790.0, in_market: 0 },
+                   { date: "2025-05-29", equity: 9920.0, benchmark: 9850.0, in_market: 0 },
+                   { date: "2025-05-30", equity: 9940.0, benchmark: 9870.0, in_market: 1 },
+                   { date: "2025-06-02", equity: 9950.0, benchmark: 9880.0, in_market: 0 }],
+    trades: [{ date: "2025-05-23", side: "BUY", price: 86.6046 }, { date: "2025-05-23", side: "SELL", price: 85.7385 },
+             { date: "2025-05-27", side: "BUY", price: 86.0 }, { date: "2025-05-28", side: "SELL", price: 85.5 },
+             { date: "2025-05-30", side: "BUY", price: 86.2 }, { date: "2025-06-02", side: "SELL", price: 86.4 }],
+    round_trips: [TRIP({ entry_time: "2025-05-23", exit_time: "2025-05-23", bars: 1, exit_reason: "stop_loss" }),
+                  TRIP({ entry_time: "2025-05-27", exit_time: "2025-05-28", bars: 2, exit_reason: "trailing_stop" }),
+                  TRIP({ entry_time: "2025-05-30", exit_time: "2025-06-02", bars: 2, exit_reason: "signal" })] })"""
+
+
+def test_position_size_and_stops_go_to_backtest_costs_and_the_static_site(page):
+    sent, costs, empty, static, again = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("bt-size").value = "50"; p.el("bt-stop").value = "2,5"; p.el("bt-target").value = "10"; p.el("bt-trailing").value = "";
+      p.el("bt-run").click(); await p.settle();
+      const sent = p.query("/api/backtest?");
+      await p.respond("/api/backtest", 200, BT());
+      const costs = p.query("/api/backtest/costs");
+      await p.respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
+      // Svuotati: gli stop non partono più (spenti); la quota resta.
+      p.el("bt-stop").value = " "; p.el("bt-target").value = "";
+      p.el("bt-run").click(); await p.settle();
+      const empty = p.query("/api/backtest?");
+      await p.backtested(BT());
+      const s = makePage({ staticSite: true }); await s.settle();
+      let got = null;
+      s.ctx.__seen = (q) => { got = Object.fromEntries(q.entries()); };
+      s.run("staticGet = async (path, q) => { __seen(q); return new Promise(() => {}); }");
+      s.el("bt-size").value = "25"; s.el("bt-trailing").value = "3";
+      s.run("backtest()"); await s.settle();
+      // Un valore sbagliato in uno stop: nessuna richiesta, «Opzioni avanzate» si apre, il fuoco va sul campo.
+      p.el("bt-advanced").open = false; p.el("bt-trailing").value = "100";
+      const before = p.sentTo("/api/backtest");
+      p.el("bt-run").click(); await p.settle();
+      return [sent, costs, empty, got, { ...p.bt(), sent: p.sentTo("/api/backtest") - before, invalid: p.invalid(),
+                                         focus: p.look().focus, advanced: p.el("bt-advanced").open }];
+    """)
+    assert sent == {**FIRST_QUERY, "position_size_pct": "50", "stop_loss_pct": "2.5", "take_profit_pct": "10"}
+    assert costs == sent, "i costi si calcolano con la stessa quota e gli stessi stop"
+    assert empty == {**FIRST_QUERY, "position_size_pct": "50"}
+    assert static == {**FIRST_QUERY, "position_size_pct": "25", "trailing_pct": "3"}
+    assert again["sent"] == 0 and again["invalid"] == ["trailing_pct"] and again["focus"] == "bt-trailing" and again["advanced"] is True
+    assert again["bt-params"]["text"] == ("Errore: Trailing stop (%): scrivi un numero maggiore di 0 e minore di 100, "
+                                          "oppure lascia il campo vuoto per spegnere il trailing stop.")
+
+
+def test_stops_and_position_size_are_said_next_to_the_results(page):
+    stops, plain, odd = page("""
+      const p = await loaded();
+      const stops = await p.backtested(%s);
+      p.run("backtest()"); await p.settle();
+      const plain = await p.backtested(BT());
+      p.run("backtest()"); await p.settle();
+      return [stops, plain, await p.backtested(BT({ params: { ...BT().metrics.params, position_size_pct: 99.999, stop_loss_pct: "2" } }))];
+    """ % STOPS)
+    assert stops["bt-params"]["text"] == ("Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 · capitale 10.000 · "
+                                          "commissione 5 bps · slippage 0 bps · quota investita 50%.")
+    assert not stops["bt-stops"]["hidden"]
+    assert stops["bt-stops"]["text"] == ("Stop attivi: stop loss 1% · trailing stop 2,5%. "
+                                         "Gli stop valgono solo nel backtest: il bot non li applica.")
+    # Quota 100 e stop spenti: la riga resta quella di sempre e la nota sugli stop non c'è.
+    assert plain["bt-params"]["text"].endswith("slippage 0 bps.") and plain["bt-stops"]["hidden"]
+    assert "Gli stop" not in plain["bt-stops"]["text"]
+    # Un valore che non è un numero non è uno stop attivo; 99,999 si scrive com'è (non «100%»).
+    assert odd["bt-stops"]["hidden"] and odd["bt-params"]["text"].endswith("quota investita 99,999%.")
+
+
+def test_trade_table_and_more_stats_say_why_each_trade_closed(page):
+    u, plain = page("""
+      const p = await loaded();
+      const u = await p.backtested(%s);
+      p.run("backtest()"); await p.settle();
+      return [u, await p.backtested(BT())];
+    """ % STOPS)
+    rows = trade_rows(u)
+    assert [cells(r)[0:2] + cells(r)[7:] for r in rows] == [["2025-05-30", "2025-06-02", "segnale"],
+                                                          ["2025-05-27", "2025-05-28", "trailing stop"],
+                                                          ["2025-05-23", "2025-05-23", "stop loss"]]
+    box = stat(u, "exit_reasons")
+    assert "Uscite per motivo" in box and text_of(box).split() == text_of(
+        '<small>Uscite per motivo (trade chiusi)</small><b>segnale 1 · stop loss 1 · trailing stop 1</b>').split(), box
+    # Senza stop l'API non dà exit_reasons: la casella non c'è (tutte le uscite sono per segnale, lo dice la tabella).
+    assert 'data-field="exit_reasons"' not in plain["more-stats-body"]["html"]
+    assert all(cells(r)[7] in ("segnale", "—") for r in trade_rows(plain))
+
+
+def test_buy_and_sell_on_the_same_bar_both_show_on_the_chart(page):
+    c = page("""
+      const p = await loaded();
+      await p.backtested(%s);
+      return p.chart();
+    """ % STOPS)
+    # Barra 1: BUY e SELL (uscita nella barra d'ingresso con next_open): un marcatore combinato, non il SELL al posto del BUY.
+    assert c["radius"] == [0, 6, 0, 5, 5, 0, 5, 5]
+    assert c["style"] == ["circle", "rectRot", "circle", "triangle", "triangle", "circle", "triangle", "triangle"]
+    assert c["rotation"] == [0, 0, 0, 0, 180, 0, 0, 180]
+    assert c["fill"][1] == "#22c55e" and c["border"][1] == "#ef4444" and c["fill"][4] == "#ef4444"
+    # Il tooltip elenca i due ordini; l'uscita per stop dice il suo motivo, non «all'apertura».
+    assert c["tips"][1] == ["Posizione: uscita per stop loss", "Trade: BUY", "Trade: SELL (stop loss)"]
+    assert c["tips"][4] == ["Posizione: uscita per trailing stop", "Trade: SELL (trailing stop)"]
+    assert c["tips"][7] == ["Posizione: uscita all'apertura (investito fino all'open)", "Trade: SELL"]
+    assert c["tips"][3] == ["Posizione: LONG", "Trade: BUY"]
+    # La barra dell'uscita nella barra d'ingresso non è liquidità: l'equity si muove, quindi tratto blu.
+    assert c["line"][1] == "blu" and c["dash"][1] is False
+    assert c["line"][2] == "#6b7280"
+    # Un marcatore per barra con ordini, un ordine per riga del tooltip: 6 ordini su 5 barre.
+    assert sum(1 for r in c["radius"] if r) == 5 and sum(sum(t.startswith("Trade: ") for t in tips) for tips in c["tips"]) == 6
+
+
+def test_chart_legend_explains_the_combined_marker():
+    legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
+    assert "BUY e SELL sulla stessa barra" in legend
