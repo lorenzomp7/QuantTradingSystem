@@ -793,3 +793,91 @@ def test_strategy_in_cash_has_a_smaller_drawdown_than_buy_and_hold():
     b = benchmark_metrics(result)
     assert result.metrics["max_drawdown_pct"] == 0.0 > b["max_drawdown_pct"]
     assert result.metrics["annual_volatility_pct"] == 0.0 < b["annual_volatility_pct"]
+
+
+# ------------------------------------------- Motore a eventi in /api/backtest (giro 4)
+EVENT_Q = {"symbol": "SPY", "period": "2y", "short_window": "10", "long_window": "30"}
+
+
+def test_backtest_with_the_event_engine_uses_the_paper_broker_orders():
+    with TestClient(main.app) as client:
+        vec = client.get("/api/backtest", params=EVENT_Q).json()
+        ev = client.get("/api/backtest", params={**EVENT_Q, "engine": "events", "trade_quantity": "0"}).json()
+    assert vec["assumptions"]["engine"] == "vectorized" and ev["assumptions"]["engine"] == "events"
+    assert ev["metrics"]["engine"] == "events" and ev["metrics"]["strict"] is False
+    # Stesse chiavi della risposta vettorizzata, più ordini rifiutati e saltati; niente order_id (uuid casuali).
+    assert set(vec) | {"rejected", "skipped"} == set(ev)
+    assert ev["trades"] and set(ev["trades"][0]) == {"date", "side", "price", "quantity", "fee", "reason"}
+    assert all("order_id" not in r for r in ev["trades"] + ev["rejected"])
+    assert set(ev["round_trips"][0]) == set(vec["round_trips"][0])
+    # Quota della cassa (trade_quantity 0): stessi ordini del vettorizzato, alle stesse date.
+    assert [(t["date"], t["side"]) for t in ev["trades"]] == [(t["date"], t["side"]) for t in vec["trades"]]
+    assert ev["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity": 0.0, "trade_quantity_modeled": True}
+    assert vec["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity_modeled": False}
+    assert len(ev["equity_curve"]) == len(vec["equity_curve"]) and ev["benchmark_metrics"].keys() == vec["benchmark_metrics"].keys()
+
+
+def test_event_engine_with_a_fixed_quantity():
+    with TestClient(main.app) as client:
+        ev = client.get("/api/backtest", params={**EVENT_Q, "engine": "events", "trade_quantity": "3"}).json()
+    assert {t["quantity"] for t in ev["trades"]} == {3.0}
+    assert ev["metrics"]["sizing"] == "fixed" and ev["metrics"]["trade_quantity"] == 3.0
+    assert ev["assumptions"]["sizing"] == {"position_size_pct": None, "trade_quantity": 3.0, "trade_quantity_modeled": True}
+
+
+@pytest.mark.parametrize("q", [
+    {"trade_quantity": "2"},                               # quantità fissa: solo il motore a eventi
+    {"engine": "events", "trade_quantity": "-1"},
+    {"engine": "events", "trade_quantity": "nan"},
+    {"engine": "events", "trade_quantity": "inf"},
+    {"engine": "events", "trade_quantity": "x"},
+    {"engine": "Events"}, {"engine": " events"}, {"engine": ""},
+    {"engine": "events", "stop_loss_pct": "5"},            # stop non modellati dal motore a eventi
+])
+def test_api_and_static_reject_the_same_engine_requests(q):
+    params = {**EVENT_Q, **q}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=params)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError):
+        static_api.backtest(params, None)
+
+
+def test_engine_and_quantity_do_not_change_the_costs_table():
+    # Sensibilità ai costi: sempre col motore vettorizzato, anche se la richiesta porta engine e quantità.
+    with TestClient(main.app) as client:
+        plain = client.get("/api/backtest/costs", params=EVENT_Q).json()
+        with_engine = client.get("/api/backtest/costs", params={**EVENT_Q, "engine": "events", "trade_quantity": "2"}).json()
+    assert plain == with_engine
+
+
+def test_event_engine_default_quantity_is_the_bot_one(monkeypatch):
+    monkeypatch.setattr(main, "settings", replace(main.settings, trade_quantity=2.0))
+    with TestClient(main.app) as client:
+        ev = client.get("/api/backtest", params={**EVENT_Q, "engine": "events"}).json()
+        vec = client.get("/api/backtest", params=EVENT_Q)
+    assert {t["quantity"] for t in ev["trades"]} == {2.0}
+    # Il vettorizzato non modella la quantità del bot: la ignora (422 solo se chiesta esplicitamente).
+    assert vec.status_code == 200 and vec.json()["assumptions"]["sizing"]["trade_quantity_modeled"] is False
+
+
+def test_static_default_quantity_matches_settings(monkeypatch):
+    monkeypatch.delenv("TRADE_QUANTITY", raising=False)
+    assert static_api.DEFAULT_TRADE_QUANTITY == Settings().trade_quantity == 0.0
+
+
+# ------------------------------------------------------ Barre per il grafico dei prezzi
+@pytest.mark.parametrize("engine", ["vectorized", "events"])
+def test_backtest_answer_has_the_bars_for_the_price_chart(engine):
+    with TestClient(main.app) as client:
+        body = client.get("/api/backtest", params={**EVENT_Q, "engine": engine}).json()
+    bars, curve = body["bars"], body["equity_curve"]
+    # Una barra per punto della curva, dalla prima barra valutata, con OHLC e le due medie.
+    assert [b["date"] for b in bars] == [p["date"] for p in curve]
+    assert set(bars[0]) == {"date", "open", "high", "low", "close", "sma_short", "sma_long"}
+    data = generate_mock_ohlcv("SPY", "2y", "1d").iloc[-len(bars):]
+    assert [b["close"] for b in bars] == pytest.approx(data["close"].tolist(), rel=1e-7)
+    assert all(b["low"] <= min(b["open"], b["close"]) and b["high"] >= max(b["open"], b["close"]) for b in bars)
+    assert all(b["sma_short"] is not None and b["sma_long"] is not None for b in bars)
+    sma10 = generate_mock_ohlcv("SPY", "2y", "1d")["close"].rolling(10).mean().iloc[-len(bars):]
+    assert [b["sma_short"] for b in bars] == pytest.approx(sma10.tolist(), rel=1e-7)

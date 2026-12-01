@@ -9,24 +9,34 @@ Ciò che la risposta di `/api/backtest` dice oltre ai numeri della strategia:
   dati usati, per riconoscere due prove fatte sugli stessi dati;
 * `benchmark_metrics` (Piano 51): rendimento, CAGR, volatilità, Sharpe e max
   drawdown del Buy & Hold dello stesso periodo, calcolati con le stesse
-  funzioni delle metriche della strategia.
+  funzioni delle metriche della strategia;
+* `bars` (Piano 19 e 45): candele OHLC e le due medie mobili dalla prima barra
+  valutata, per il grafico dei prezzi della dashboard.
+
+`backtest_response` sceglie il motore (`engine`): `vectorized` (predefinito,
+`BaseStrategy.backtest`) o `events` (`backtest/event_driven.py`: ordini veri del
+`PaperBroker`, anche a quantità fissa con `trade_quantity` > 0).
 
 Modulo puro (solo numpy e pandas): lo usano sia main.py sia web/static_api.py
 nel browser (Pyodide), così API e sito senza server danno la stessa risposta.
-Lavora sul `BacktestResult` e sui dati, non sul JSON già arrotondato.
+Lavora sul risultato del backtest e sui dati, non sul JSON già arrotondato.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
+import numbers
 
 import numpy as np
 import pandas as pd
 
-from strategy.quant_model import BacktestResult, compute_metrics
+from strategy.metrics import time_formatter, trade_confidence
+from strategy.quant_model import BacktestResult, BaseStrategy, compute_metrics
 
 OHLCV = ("open", "high", "low", "close", "volume")
 ENGINE = "vectorized"
+ENGINES = ("vectorized", "events")
 EXECUTION_RULES = {
     "next_open": "Segnale calcolato al close della barra; ordine eseguito all'apertura della barra successiva "
                  "(nessun look-ahead), con commissione e slippage a ogni cambio di posizione.",
@@ -69,12 +79,15 @@ def dataset_sha256(data: pd.DataFrame) -> str:
     return h.hexdigest()
 
 
-def backtest_assumptions(result: BacktestResult, tail: dict, bars_per_year: int | None, data: pd.DataFrame) -> dict:
+def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame,
+                         engine: str = ENGINE) -> dict:
     """
     Le ipotesi del backtest, dalla risposta del calcolo (`result`), dai campi
     comuni della risposta (`tail`: almeno `data_source`), dal fattore di
     annualizzazione chiesto (`bars_per_year`; None = misurato dalle date) e
-    dai dati passati al backtest (`data`, riscaldamento compreso).
+    dai dati passati al backtest (`data`, riscaldamento compreso). `engine` è il
+    motore che ha prodotto `result`: con `events` il dimensionamento dice anche la
+    quantità fissa (`trade_quantity`, 0 = quota della cassa), che quel motore modella.
 
     `data_warning` è vero quando i dati sono la serie simulata (`mock`),
     chiesta o usata come ripiego perché Yahoo non risponde.
@@ -94,17 +107,19 @@ def backtest_assumptions(result: BacktestResult, tail: dict, bars_per_year: int 
         "execution": {"mode": execution, "rule": EXECUTION_RULES.get(execution, execution)},
         "fee_bps": p.get("fee_bps"),
         "slippage_bps": p.get("slippage_bps"),
-        "sizing": {"position_size_pct": p.get("position_size_pct", 100.0), "trade_quantity_modeled": False},
+        "sizing": ({"position_size_pct": m.get("position_size_pct"), "trade_quantity": m.get("trade_quantity", 0.0),
+                    "trade_quantity_modeled": True} if engine == "events"
+                   else {"position_size_pct": p.get("position_size_pct", 100.0), "trade_quantity_modeled": False}),
         "stops": {k: p.get(k) for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")},
         "annualization": {"bars_per_year": m.get("bars_per_year"), "method": "market" if bars_per_year else "measured"},
         "initial_capital": m.get("initial_capital"),
-        "engine": ENGINE,
+        "engine": engine,
         "dataset_sha256": dataset_sha256(data),
         "dataset_rows": int(len(data)),
     }
 
 
-def benchmark_metrics(result: BacktestResult) -> dict:
+def benchmark_metrics(result) -> dict:
     """
     Metriche del Buy & Hold dello stesso periodo, capitale e costi (`benchmark_curve`
     del risultato), calcolate da `compute_metrics` come quelle della strategia e con
@@ -134,7 +149,124 @@ def benchmark_metrics(result: BacktestResult) -> dict:
     return {k: out[k] for k in BENCHMARK_KEYS}
 
 
-def report(result: BacktestResult, tail: dict, bars_per_year: int | None, data: pd.DataFrame) -> dict:
+def _num(value, digits: int = 8):
+    """Numero per il JSON del grafico: `digits` cifre significative (va bene anche per prezzi minuscoli), None se manca."""
+    v = float(value)
+    return float(f"{v:.{digits}g}") + 0.0 if math.isfinite(v) else None
+
+
+def price_bars(result, data: pd.DataFrame, strategy: BaseStrategy | None = None) -> list[dict]:
+    """
+    Candele e medie mobili delle barre valutate (le stesse date di `equity_curve`), per il
+    grafico dei prezzi: `date` (stesso formato della curva), `open`, `high`, `low`, `close`,
+    `sma_short`, `sma_long` (8 cifre significative; None se manca).
+
+    Le medie vengono dai segnali del backtest vettorizzato (`result.signals`); il backtest a
+    eventi non li ha e li calcola `strategy.generate_signals(data)` sugli stessi dati. Una
+    strategia senza medie mobili (RSI/MACD) dà `sma_short` e `sma_long` None.
+    """
+    n = len(result.equity_curve)
+    signals = getattr(result, "signals", None)
+    if signals is None:
+        if strategy is None:
+            raise ValueError("Senza i segnali del backtest serve la strategia per le medie mobili.")
+        signals = strategy.generate_signals(data)
+    rows = data.iloc[len(data) - n:]
+    sig = signals.iloc[len(signals) - n:]
+    fmt = time_formatter(data.index)
+    cols = {c: (rows[c].to_numpy(dtype=float) if c in rows.columns else np.full(n, np.nan))
+            for c in ("open", "high", "low", "close")}
+    cols.update({c: (sig[c].to_numpy(dtype=float) if c in sig.columns else np.full(n, np.nan))
+                 for c in ("sma_short", "sma_long")})
+    keys = ("open", "high", "low", "close", "sma_short", "sma_long")
+    return [{"date": fmt(ts), **{k: _num(cols[k][i]) for k in keys}} for i, ts in enumerate(rows.index)]
+
+
+def event_to_dict(ev, index: pd.Index | None = None) -> dict:
+    """
+    Risultato del backtest a eventi (`EventBacktestResult`) nel formato di
+    `BacktestResult.to_dict`: stesse chiavi (`metrics`, `equity_curve`, `trades`,
+    `round_trips`) e stessi arrotondamenti, più `rejected` e `skipped`. Gli ordini
+    portano quantità, commissione e motivo ma **non** `order_id`: sono uuid casuali,
+    e due backtest uguali (API e sito senza server) devono dare lo stesso JSON.
+    `in_market` è la posizione detenuta quando l'equity della barra si registra. `index`
+    (l'indice dei dati, riscaldamento compreso) sceglie il formato delle date come
+    `to_dict`; senza, quello della curva.
+    """
+    fmt = time_formatter(ev.equity_curve.index if index is None else index)
+    bench = ev.benchmark_curve.to_numpy()
+    held = ev.positions.to_numpy()
+    closed = ev.round_trips.loc[ev.round_trips["status"] == "closed", "net_pct"].tolist()
+    metrics = ev.metrics if "expectancy_ci95_pct" in ev.metrics else {**ev.metrics, **trade_confidence(closed)}
+
+    def orders(frame: pd.DataFrame, fields: tuple[str, ...]) -> list[dict]:
+        out = []
+        for d, row in frame.iterrows():
+            item = {"date": fmt(d)}
+            for k in fields:
+                v = row[k]
+                item[k] = (round(float(v), {"price": 4, "quantity": 6, "fee": 4}[k]) if k in ("price", "quantity", "fee")
+                           else (v if isinstance(v, str) else None))
+            out.append(item)
+        return out
+
+    # Stessa serializzazione della tabella dei trade del vettorizzato (usa solo `round_trips`).
+    trips = BacktestResult._round_trips_json(ev, fmt)
+    return {
+        "metrics": metrics,
+        "equity_curve": [{"date": fmt(d), "equity": round(float(v), 2), "benchmark": round(float(bench[i]), 2),
+                          "in_market": int(held[i])} for i, (d, v) in enumerate(ev.equity_curve.items())],
+        "trades": orders(ev.trades, ("side", "price", "quantity", "fee", "reason")),
+        "round_trips": trips,
+        "rejected": orders(ev.rejected, ("side", "price", "quantity", "reason")),
+        "skipped": orders(ev.skipped, ("side", "price", "quantity", "reason")),
+    }
+
+
+def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
+    """
+    Motore e quantità fissa di una richiesta di backtest, come li accettano l'API e il sito
+    senza server: `engine` tra `ENGINES` (nessuna pulizia del testo), `trade_quantity` un numero
+    finito >= 0 (0 = quota della cassa). Una quantità > 0 vale solo con `engine="events"`: il
+    backtest vettorizzato non la modella. `ValueError` con il motivo.
+    """
+    if engine not in ENGINES:
+        raise ValueError(f"engine deve essere uno di {list(ENGINES)}, ricevuto {engine!r}")
+    ok = isinstance(trade_quantity, numbers.Real) and not isinstance(trade_quantity, bool)
+    if not ok or not math.isfinite(trade_quantity) or trade_quantity < 0:
+        raise ValueError("trade_quantity deve essere un numero finito maggiore o uguale a 0 (0 = quota della cassa)")
+    if engine == "vectorized" and trade_quantity > 0:
+        raise ValueError("trade_quantity > 0 richiede engine=events: il backtest vettorizzato non modella "
+                         "la quantità fissa")
+    return engine, float(trade_quantity)
+
+
+def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
+                      engine: str = ENGINE, trade_quantity: float = 0.0) -> dict:
+    """
+    Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
+    scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
+    (segnali calcolati una volta: uguale a `strict` per le strategie senza look-ahead, che
+    `tests/test_lookahead.py` verifica) e con la quantità fissa `trade_quantity` (0 = quota).
+    """
+    engine, trade_quantity = check_engine(engine, trade_quantity)
+    if engine == "events":
+        from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
+
+        result = run_event_backtest(strategy, data, trade_quantity=trade_quantity, bars_per_year=bars_per_year,
+                                    strict=False)
+        out = event_to_dict(result, data.index)
+    else:
+        result = strategy.backtest(data, bars_per_year=bars_per_year)
+        out = result.to_dict()
+    out.update(tail)
+    out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy))
+    return out
+
+
+def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
+           strategy: BaseStrategy | None = None) -> dict:
     """I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server)."""
-    return {"assumptions": backtest_assumptions(result, tail, bars_per_year, data),
-            "benchmark_metrics": benchmark_metrics(result)}
+    return {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
+            "benchmark_metrics": benchmark_metrics(result),
+            "bars": price_bars(result, data, strategy)}

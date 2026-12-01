@@ -20,10 +20,13 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from config import Settings
 from utils.logger import get_logger
+
+if TYPE_CHECKING:  # solo per il tipo di create_broker: nel sito senza server (Pyodide) config.py non c'è
+    from config import Settings
 
 logger = get_logger(__name__)
 

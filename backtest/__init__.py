@@ -1,1 +1,1 @@
-"""Backtest a eventi (punto 8 del Piano): solo lato server, non nel sito senza server (`PY_FILES`)."""
+"""Backtest a eventi (punto 8 del Piano): sul server e nel sito senza server (`PY_FILES`, `engine=events`)."""

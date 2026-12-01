@@ -316,4 +316,64 @@ def test_static_modules_do_not_import_server_only_packages():
         tree = ast.parse((root / f).read_text(encoding="utf-8"))
         top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
         top |= {n.module.split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom) and n.module}
-        assert not top & {"fastapi", "yfinance", "uvicorn", "requests", "httpx"}, (f, top)
+        assert not top & {"fastapi", "yfinance", "uvicorn", "requests", "httpx", "config"}, (f, top)
+
+
+# ------------------------------------------------- Motore a eventi nel sito senza server (giro 4)
+@pytest.mark.parametrize("extra", [{"trade_quantity": "0"}, {"trade_quantity": "2.5"}, {"execution": "close"},
+                                   {"position_size_pct": "40"}])
+def test_static_event_backtest_matches_the_api(extra):
+    import main
+
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y", "engine": "events", **extra}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+    mine = static_api.backtest(q, None)
+    assert mine["assumptions"]["engine"] == "events" and mine["metrics"]["engine"] == "events"
+    assert mine["trades"] == api["trades"] and mine["skipped"] == api["skipped"] and mine["bars"] == api["bars"]
+    assert mine == api
+
+
+def test_static_default_engine_is_vectorized_and_quantity_zero():
+    q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y"}
+    out = static_api.backtest(q, None)
+    assert out["assumptions"]["engine"] == "vectorized" and "rejected" not in out
+    ev = static_api.backtest({**q, "engine": "events"}, None)
+    assert ev["metrics"]["trade_quantity"] == 0.0 and ev["metrics"]["sizing"] == "percent"
+
+
+def test_browser_modules_run_the_event_backtest_without_config(tmp_path):
+    # In Pyodide non c'è config.py (né pydantic o dotenv): i moduli del sito, broker compreso, non lo importano.
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(build_static_site.ROOT)
+    code = (
+        "import sys; sys.modules['config'] = None\n"
+        "from web import static_api\n"
+        "out = static_api.backtest({'symbol': 'SPY', 'period': '1y', 'short_window': '10', 'long_window': '30',"
+        " 'engine': 'events', 'trade_quantity': '1'}, None)\n"
+        "assert out['trades'] and 'config' not in [m for m in sys.modules if sys.modules[m] is not None]\n"
+        "print('ok')\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
+
+
+def test_build_ships_the_event_backtest_modules(tmp_path):
+    out = tmp_path / "_site"
+    assert build_static_site.main(["--out", str(out)]) == 0
+    files = json.loads((out / "py" / "manifest.json").read_text())["files"]
+    for f in ("backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
+              "execution/__init__.py", "execution/broker.py", "execution/reconcile.py"):
+        assert f in files and (out / "py" / f).is_file(), f
+    # web/studies.py (studi del giro 4) va nel manifesto solo se c'è: la pagina scarica ogni file elencato.
+    root = build_static_site.ROOT
+    assert ("web/studies.py" in files) == (root / "web" / "studies.py").is_file()
+
+
+def test_build_refuses_a_missing_required_module(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_static_site, "PY_FILES", [*build_static_site.PY_FILES, "web/non_esiste.py"])
+    with pytest.raises(FileNotFoundError):
+        build_static_site.main(["--out", str(tmp_path / "_site")])

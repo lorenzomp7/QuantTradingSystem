@@ -12,7 +12,8 @@ Avvia un server FastAPI che espone:
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
-    GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot)
+    GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot;
+                                 engine=events: backtest a eventi con il PaperBroker)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
@@ -58,7 +59,7 @@ from utils.data_fetcher import (
     resolve_backtest_range,
 )
 from utils.logger import get_logger, memory_handler, setup_logging
-from web.report import report
+from web.report import ENGINE, backtest_response
 
 __version__ = "1.0.0"
 
@@ -349,16 +350,28 @@ class BacktestRequest:
 
 
 @app.get("/api/backtest", tags=["strategy"])
-async def run_backtest(req: BacktestRequest = Depends()) -> dict:
-    """Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday."""
+async def run_backtest(
+    req: BacktestRequest = Depends(),
+    engine: str = Query(ENGINE, max_length=20,
+                        description="Motore: vectorized (predefinito) o events (ordini veri del PaperBroker, "
+                                    "come il bot; stop non modellati)"),
+    trade_quantity: float | None = Query(None, description="Quantità fissa per ogni BUY (solo engine=events; "
+                                                           "0 = quota della cassa). Predefinito: TRADE_QUANTITY del bot"),
+) -> dict:
+    """
+    Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
+
+    `engine` e `trade_quantity` valgono solo qui: `/api/backtest/costs` e gli studi restano
+    vettorizzati. Con `engine=events` la quantità predefinita è quella del bot
+    (`TRADE_QUANTITY`, <= 0 = quota); con il vettorizzato una quantità > 0 chiesta è un 422.
+    """
+    if trade_quantity is None:
+        trade_quantity = max(settings.trade_quantity, 0.0) if engine == "events" else 0.0
 
     def _job() -> dict:
         data, bpy, tail = req.load()
-        result = MovingAverageCrossover(req.params).backtest(data, bars_per_year=bpy)
-        out = result.to_dict()
-        out.update(tail)
-        out.update(report(result, tail, bpy, data))   # ipotesi, impronta dei dati e metriche del Buy & Hold
-        return out
+        # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
+        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity)
 
     return await run_job(_job, "Backtest")
 

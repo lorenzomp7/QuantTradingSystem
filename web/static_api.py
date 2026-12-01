@@ -34,7 +34,7 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import report
+from web.report import ENGINE, backtest_response
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -47,6 +47,7 @@ INITIAL_CAPITAL = 10_000.0
 DEFAULT_FEE_BPS = 5.0
 DEFAULT_SLIPPAGE_BPS = 0.0
 DEFAULT_POSITION_SIZE_PCT = 100.0
+DEFAULT_TRADE_QUANTITY = 0.0          # TRADE_QUANTITY di Settings: 0 = quota della cassa
 MIN_INITIAL_CAPITAL = 1.0
 MAX_INITIAL_CAPITAL = 1e12
 PERIODS = set(BACKTEST_PERIODS)
@@ -166,14 +167,30 @@ def _run(params: dict, csv_text: str | None):
     return MovingAverageCrossover(strat), data, bpy, tail
 
 
+def parse_engine(params: dict) -> tuple[str, float]:
+    """
+    `engine` e `trade_quantity` di GET /api/backtest (solo lì: costi e studi restano
+    vettorizzati). Nessuna pulizia del motore, come il Query dell'API; la quantità
+    predefinita è `DEFAULT_TRADE_QUANTITY`, come `Settings` senza variabili d'ambiente.
+    I limiti li controlla `web.report.check_engine`, lo stesso codice dell'API.
+    """
+    engine = str(params.get("engine", ENGINE))
+    raw = params.get("trade_quantity")
+    if raw is None:
+        return engine, DEFAULT_TRADE_QUANTITY
+    try:
+        quantity = float(raw)
+    except ValueError as exc:
+        raise ValueError("trade_quantity deve essere un numero") from exc
+    return engine, quantity
+
+
 def backtest(params: dict, csv_text: str | None) -> dict:
-    """Come GET /api/backtest."""
+    """Come GET /api/backtest (anche con `engine=events`)."""
+    engine, quantity = parse_engine(params)
     strategy, data, bpy, tail = _run(params, csv_text)
-    result = strategy.backtest(data, bars_per_year=bpy)
-    out = result.to_dict()
-    out.update(tail)
-    out.update(report(result, tail, bpy, data))   # come /api/backtest: ipotesi, impronta e Buy & Hold
-    return out
+    # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
+    return backtest_response(strategy, data, bpy, tail, engine, quantity)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:
