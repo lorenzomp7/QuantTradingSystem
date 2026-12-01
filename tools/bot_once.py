@@ -26,6 +26,11 @@ ogni `BLOCKED_REPEAT_EVERY` (24) cicli, salvato lo stato il programma scrive una
 manda l'e-mail; negli altri cicli ancora sospesi scrive solo `::warning::`. Un errore
 (1) ha la precedenza. Un `blocked_cycles` non valido riparte da 0 con un avviso.
 
+Protezioni (voce 23, `RISK_*`): il loro stato (picco, pausa, stop scattato) passa da una run
+all'altra in `status.json` (`risk_state`, solo se accese). Uno `risk_state` illeggibile non
+ferma il bot: le protezioni ripartono da zero (picco dall'equity attuale, nessuna pausa) con un
+`::warning::` nella run e un avviso nei log. Una pausa non conta mai tra i cicli sospesi.
+
 Tutto ciò che il ciclo scrive su stdout (log compresi) sta tra `::stop-commands::`
 e il token che riattiva i comandi di GitHub Actions: un testo nei log non può
 diventare un comando. Le annotazioni del bot si scrivono dopo.
@@ -70,6 +75,43 @@ BLOCKED_CYCLES_LIMIT = 6      # 6 cicli orari di fila con ordini sospesi = 6 ore
 BLOCKED_EXIT_CODE = 3
 BLOCKED_REPEAT_EVERY = 24     # dopo la prima, una run rossa (e un'e-mail) al giorno finché dura
 EQUITY_FIELDS = ["timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked"]
+# Motivo dell'ordine eseguito quando non è il segnale (stop delle protezioni, "risk_stop_loss", I7):
+# colonna in fondo, aggiunta al file solo la prima volta che serve (con le protezioni spente il file
+# resta quello di sempre).
+EQUITY_REASON = "order_reason"
+
+
+def _append_equity(path: Path, row: dict) -> None:
+    """
+    Aggiunge una riga a equity.csv. Le colonne sono quelle del file (o `EQUITY_FIELDS` per un file
+    nuovo); se la riga ha un `order_reason` e il file non ha ancora la colonna, il file si riscrive
+    una volta con la colonna in fondo (vuota nelle righe di prima).
+    """
+    reason = row.get(EQUITY_REASON) or ""
+    fields = list(EQUITY_FIELDS)
+    rows: list[dict] | None = None
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            fields = list(reader.fieldnames or EQUITY_FIELDS)
+            if reason and EQUITY_REASON not in fields:
+                rows = list(reader)
+    if reason and EQUITY_REASON not in fields:
+        fields.append(EQUITY_REASON)
+    if rows is not None:                                   # migrazione: una volta sola
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", newline="", encoding="utf-8") as fh:
+            # extrasaction="ignore": una riga più lunga dell'intestazione (chiave None) non blocca.
+            w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        tmp.replace(path)
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow({**row, EQUITY_REASON: reason})
 
 
 def _read_json(path: Path, default):
@@ -196,6 +238,17 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         return _fail_before_cycle(
             state_dir, handler,
             f"Configurazione non valida, ciclo non eseguito: {type(exc).__name__}: {exc}")
+    warnings: list[str] = []      # annotazioni ::warning:: da scrivere alla fine (comandi riattivati)
+    risk_prev = prev.get("risk_state")
+    if engine.protection is not None and risk_prev is not None:
+        try:
+            engine.protection.load_state(risk_prev)
+        except (ValueError, TypeError) as exc:
+            # Solo un diario delle protezioni: ripartire da zero è prudente (nessuna pausa in corso
+            # va persa in silenzio: lo dicono l'avviso e i log), fermare il bot no.
+            note = f"status.json: risk_state illeggibile ({exc}): le protezioni ripartono da zero."
+            logger.warning("%s", note)
+            warnings.append(note)
     engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")
@@ -283,6 +336,13 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     # prima, altrimenti il prossimo ciclo salterebbe un BUY mai rifiutato dal conto su disco (o lo
     # ripeterebbe, se un BUY eseguito solo in memoria l'aveva azzerata).
     rejection = engine._last_rejection if broker_state is not None else prev_rejection
+    # Lo stato delle protezioni va con il conto, come la memoria del rifiuto: se broker.json non si
+    # riscrive (ordine solo in memoria, per esempio uno stop) resta quello di prima.
+    status.pop("risk_state", None)
+    if engine.protection is not None:
+        risk_state = engine.protection.to_state() if broker_state is not None else risk_prev
+        if risk_state is not None:
+            status["risk_state"] = risk_state
     status.update({
         "running": enabled,
         "mode": "github-actions",
@@ -306,25 +366,33 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     fallback = bool(engine.last_data_info and engine.last_data_info.fallback)
     if enabled and not error and not fallback:
         acct, sig = status["account"], status["last_signal"] or {}
-        equity_csv = state_dir / "equity.csv"
-        new = not equity_csv.exists()
-        with equity_csv.open("a", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=EQUITY_FIELDS)
-            if new:
-                w.writeheader()
-            w.writerow({
+        order = sig.get("order") or {}
+        try:
+            _append_equity(state_dir / "equity.csv", {
                 "timestamp": status["last_run_at"], "price": sig.get("close"), "cash": acct.get("cash"),
                 "equity": acct.get("equity"), "position": acct.get("positions", {}).get(cfg.symbol, 0),
                 "action": sig.get("action"), "data_source": sig.get("data_source"),
                 "orders_blocked": sig.get("orders_blocked") or "",
+                # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore).
+                EQUITY_REASON: order.get("reason") if order.get("status") == "filled" else "",
             })
+        except (OSError, ValueError, csv.Error) as exc:   # UnicodeDecodeError è un ValueError
+            # Conto e stato sono già salvati: la storia dell'equity è solo un diario. Niente riga
+            # (né colonna order_reason) in questa run, un avviso nella run invece di una run rossa.
+            note = (f"equity.csv illeggibile ({type(exc).__name__}: {exc}): riga di questa run non scritta; "
+                    "conto e stato sono salvati. Controlla o rinomina il file.")
+            logger.warning("%s", note)
+            warnings.append(note)
+    notes = [("warning", text) for text in warnings]
     if code == 0 and blocked_alert:
         # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.
-        note = ("error" if red else "warning", blocked_alert)
+        notes.append(("error" if red else "warning", blocked_alert))
+    for note in notes:
         if annotations is None:
             print(f"::{note[0]}::{_annotation(note[1])}", flush=True)
         else:
             annotations.append(note)
+    if code == 0 and blocked_alert:
         return BLOCKED_EXIT_CODE if red else 0
     return code
 

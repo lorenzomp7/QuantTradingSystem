@@ -686,7 +686,8 @@ che finisca. La candela in formazione non si usa mai: se le candele chiuse sono 
 `TradingEngine.bars_needed` — le barre con cui il backtest valuta la prima barra, `warmup_bars() + 1`
 della strategia (per l'incrocio di medie `long_window`; prima erano `long_window + 1`, e con un
 segnale già a 1 il bot comprava una barra dopo il backtest), o di più se `generate_signals` le
-rifiuta (RSI/MACD: 76, misurate la prima volta che succede) — il bot non calcola il segnale e non
+rifiuta (misurate la prima volta che succede, o dichiarate dalla strategia con `InsufficientDataError`;
+per RSI/MACD dopo il giro 4 bastano `warmup_bars() + 1`) — il bot non calcola il segnale e non
 invia ordini (`orders_blocked`: «dati insufficienti: N candele chiuse, ne servono M», che conta
 anche in `blocked_cycles`).
 `/api/data-health` lo dice con la stessa regola, sugli stessi dati che ha appena scaricato
@@ -723,6 +724,58 @@ nella stessa candela. Cosa cambia:
 python -m utils.data_health                 # 0 = Yahoo sano, 1 = fonte bloccata o vecchia
 curl -f https://<servizio>/api/data-health  # 503 quando il bot non invierebbe ordini
 ```
+
+**Una regola sola per ciclo e controllo (giro 4).** Ciclo e `/api/data-health` contano le candele
+chiuse con la stessa funzione, `TradingEngine.data_readiness(data, info)` → (candele chiuse, motivo
+o `null`). Se la strategia rifiuta anche tutti i dati scaricati perché sono troppo pochi
+(`InsufficientDataError`, sottoclasse di `ValueError` in `strategy/quant_model.py`), il ciclo lo
+mostra come «dati insufficienti: M candele chiuse, ne servono N» (ordini sospesi, conta in
+`blocked_cycles`), non come errore del ciclo; ogni altro `ValueError` della strategia resta un errore.
+`/api/data-health` non chiama la strategia: prima del primo ciclo il minimo è `warmup_bars() + 1`. In
+`/api/status`, `params.short_window` e `params.long_window` valgono `null` per una strategia senza
+medie mobili (RSI/MACD) e `strategy_params` riporta tutti i parametri della strategia in uso.
+
+**Protezioni del bot (voce 23), spente per predefinito.** Tre variabili, `0` o vuote = spente; un
+valore non numerico, negativo, ≥ 100 (le percentuali) o non intero o oltre 10 000 (le candele) blocca
+l'avvio:
+
+- `RISK_MAX_DRAWDOWN_PCT`: il bot segue il picco dell'equity, cioè cassa + posizione × **close
+  dell'ultima candela chiusa** (valori esatti del broker; come `close[t]` nel backtest a eventi: un
+  crollo della sola candela in formazione non conta). Quando l'equity scende di questa percentuale o
+  più sotto il picco, **niente nuovi BUY** per `RISK_COOLDOWN_BARS` candele (obbligatorio ≥ 1 con il
+  drawdown acceso). La pausa vale per la candela dell'evento e per le `RISK_COOLDOWN_BARS` candele
+  chiuse dopo. Si conta sulle candele **viste** dal bot, non sui cicli (sulla VM, un ciclo al minuto,
+  una candela da 1h conta una volta) e nemmeno sul tempo trascorso: se GitHub salta delle run, la
+  pausa dura di più, mai di meno. È voluto: le candele di borsa non sono a intervalli regolari
+  (weekend, festivi), e contare per tempo si allontanerebbe dal backtest, che conta per indice.
+  Durante la pausa il picco non si aggiorna; finita la pausa riparte dall'equity di quel momento.
+- `RISK_COOLDOWN_BARS`: anche da sola, una **chiusura in perdita** (posizione da > 0 a 0 con l'equity
+  sotto quella di prima dell'acquisto, commissioni comprese) fa partire la stessa pausa. Se durante
+  una pausa per perdita scatta anche il drawdown, la pausa diventa per drawdown (picco fermo, poi
+  riparte a fine pausa): ogni pausa finisce, al più tardi dopo 2 × `RISK_COOLDOWN_BARS` + 1 candele, e
+  con il conto piatto e l'equity ferma dopo `RISK_COOLDOWN_BARS` + 1.
+- `RISK_STOP_LOSS_PCT`: **stop del bot**. Con una posizione aperta, se il prezzo del ciclo è ≤ prezzo
+  d'ingresso (quello eseguito del BUY, slippage compreso) × (1 − stop/100), il bot vende tutto: è un
+  SELL normale, **al ciclo e al prezzo di mercato** di quel ciclo (il prezzo del ciclo, non il close
+  chiuso), con commissione e slippage. L'ordine porta il motivo `risk_stop_loss` (`reason` in
+  `broker.json`, nella tabella `orders` dell'archivio e nella colonna `order_reason` di `equity.csv`):
+  lo storico distingue lo stop del bot da un SELL del segnale e da `stop_loss`, lo stop della
+  strategia nel backtest. Poi non rientra finché il segnale non torna a 0 (un nuovo incrocio, non lo
+  stesso segnale di prima).
+
+La pausa e lo stop non fermano mai le vendite e **non sospendono gli ordini**: `orders_blocked` resta
+`null` e `blocked_cycles` non sale (nessuna e-mail del punto 64 per una pausa voluta). Il motivo è in
+`risk_note` del segnale (presente solo con le protezioni accese) e nei log (avviso quando la nota cambia,
+informazione quando si ripete a ogni ciclo); lo stato in
+`/api/status` → `risk` (`null` se spente): `max_drawdown_pct`, `cooldown_bars`, `stop_loss_pct`,
+`peak_equity`, `drawdown_pct`, `paused`, `pause_reason` (`"drawdown"`, `"loss"` o `null`),
+`pause_bars_left`, `stopped_out`, `last_note`. Con dati di ripiego o vecchi gli ordini sono già sospesi
+da `DataGuard` e le protezioni non guardano quei prezzi (non aggiornano il picco e non contano la
+candela). Due regole diverse per lo stop, dichiarate: quello del **bot** scatta al ciclo, sul prezzo
+di mercato del ciclo (può uscire sotto il livello se il prezzo è già sceso oltre); quello del
+**backtest a eventi** scatta dentro la candela, al livello. Sulla VM lo stato delle protezioni vive in
+memoria (si azzera a ogni riavvio, come il conto), salvo con `STATE_DB_PATH` (archivio, vedi
+«Variabili d'ambiente»); senza VM passa da una run all'altra in `status.json` (vedi la sezione 2a).
 
 ### Seconda strategia e ottimizzazione genetica
 
@@ -1041,9 +1094,22 @@ Runbook «ordini sospesi da N cicli»:
 1. **Significa** che da N ore il bot non invia ordini: il motivo è in «Ordini sospesi» nella pagina
    (`status.json`, `data.orders_blocked`).
 2. **Controlla** `python -m utils.data_health` (Yahoo raggiungibile e dati recenti?) e, se il motivo è
-   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `LONG_WINDOW + 1` candele chiuse).
+   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `bars_needed` candele chiuse:
+   `LONG_WINDOW` per l'incrocio di medie; il valore è in `/api/data-health`).
 3. **Sblocca**: si sblocca da solo al primo ciclo con dati validi (*Run workflow* per non aspettare
    l'ora); se Yahoo resta bloccato per giorni, `BOT_ENABLED=false` ferma cicli e avvisi.
+
+Protezioni (`RISK_*`, vedi «Dati: provenienza e blocco degli ordini»): il loro stato (picco, pausa,
+stop scattato) passa da una run all'altra in `status.json` → `risk_state`, scritto solo con le
+protezioni accese e solo insieme a `broker.json` (se il conto non si salva resta quello di prima).
+Un `risk_state` illeggibile o alterato **non ferma il bot**: le protezioni ripartono da zero (picco
+dall'equity attuale, nessuna pausa, nessuno stop in corso), con un `::warning::` nella run e un
+avviso nei log. Cambiare `RISK_COOLDOWN_BARS` accorcia una pausa in corso alla nuova durata; spegnere
+una protezione ne cancella lo stato. Una pausa non è un ciclo sospeso: `blocked_cycles` resta 0. Il
+primo stop del bot aggiunge a `equity.csv` la colonna `order_reason` in fondo (`risk_stop_loss` sulla
+riga dello stop, vuota sulle altre, comprese quelle di prima): con le protezioni spente il file resta
+con le colonne di sempre. Un `equity.csv` illeggibile (codifica sbagliata, CSV rovinato) non rende rossa
+la run: conto e stato sono già salvati, la riga di quella run non si scrive e c'è un `::warning::`.
 
 Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
@@ -1092,6 +1158,10 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria), limitata a 0-100. `nan` o `inf` bloccano l'avvio con un errore; un valore non numerico (per esempio `abc`) o vuoto ricade sul predefinito `100` |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza); con 0 o meno si usa `POSITION_SIZE_PCT`. `nan`, `inf` o `-inf` bloccano l'avvio con un errore (prima `inf` fermava il motore e `nan`/`-inf` ricadevano in silenzio sulla percentuale); un valore non numerico o vuoto ricade sul predefinito `0` |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
+| `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
+| `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero da 0 a 10000) |
+| `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
+| `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
@@ -1099,12 +1169,58 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
 
+**Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
+a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta
+solo quando cambia), lo storico dei segnali, l'ultimo segnale, lo stato delle protezioni, la memoria del
+BUY rifiutato e il numero di cicli (tabella `snapshots`, una riga), più gli ordini non ancora archiviati
+(`orders`: tutti quelli del conto, così una scrittura fallita non ne perde nessuno), una riga di equity
+su dati veri (`equity_snapshots`) e il segnale solo quando cambiano chiave, azione, ordini sospesi o
+nota delle protezioni (`signals`); la versione dello schema è in `meta`. All'avvio il conto si ricarica
+con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini valgono `FEE_BPS` e
+`SLIPPAGE_BPS` della configurazione).
+
+- **Crescita**: sulla VM (un ciclo al minuto) `equity_snapshots` cresce di circa 525 000 righe l'anno
+  (qualche decina di MB): le righe più vecchie di un anno si cancellano da sole. `signals` cresce di
+  circa una riga per candela; l'istantanea pesa quanto `broker.json` (cresce con gli ordini).
+- **Giornale WAL** con `synchronous=NORMAL`: chi legge non blocca chi scrive; dopo un'interruzione di
+  corrente si possono perdere gli ultimi cicli, ma il file resta integro. Il WAL **non funziona su
+  filesystem di rete** (NFS, SMB): il file va su un disco locale. Per una copia di sicurezza si usa
+  `sqlite3 bot.db ".backup copia.db"` (o `Connection.backup` di Python), non la copia del file mentre
+  il bot scrive.
+- **Un solo bot per archivio**: un lock esclusivo su `<file>.lock` per tutta la vita del processo. Un
+  secondo processo (o un secondo motore nello stesso processo) sullo stesso file non lo apre e ha gli
+  ordini sospesi («già in uso»). Su un filesystem che non supporta il lock (ENOLCK, ENOTSUP, tipico dei
+  dischi di rete) l'archivio non si apre e il motivo lo dice («il filesystem non supporta il lock»). Il
+  file `<file>.lock` resta dopo ogni avvio: se c'è il lock ma non l'archivio (cancellato o spostato),
+  il bot riparte da un conto nuovo, che è legittimo e non sospende gli ordini, ma scrive un avviso nei
+  log e in `state_db.warning` («archivio mancante ma lock presente: possibile perdita dell'archivio»).
+- Un errore di scrittura (disco pieno, file bloccato) **non ferma il ciclo**: compare nei log come
+  errore e in `/api/status` → `state_db` (`path`, solo il nome del file; `last_error`, `failed_writes`,
+  `writes`, `last_write_at`, `loaded`, `loaded_cycles`, `suspended`; `null` se spento), e il ciclo dopo
+  riprova. Se però il file è stato **cancellato o sostituito** mentre il bot gira, il bot non scrive su
+  un file scollegato: ordini sospesi finché non si controlla l'archivio e si riavvia.
+- Un archivio **non utilizzabile** (file non SQLite, versione diversa, JSON rotto, conto che non torna
+  con i suoi ordini, file vuoto di 0 byte che esisteva già, istantanea mancante con ordini o equity
+  presenti, cartella inesistente, archivio in uso da un altro processo) **non si sostituisce mai con un
+  conto nuovo**: il bot parte con gli ordini sospesi e il motivo in `orders_blocked` («archivio …
+  non utilizzabile, ordini sospesi …», anche in `/api/data-health`, che risponde 503), in `/api/status`
+  il conto compare come «non disponibile» invece di un conto nuovo, e il file non si tocca; va
+  controllato o spostato a mano. È nuovo solo un file che non esiste o un archivio creato dal bot e mai
+  scritto.
+- Solo con il broker paper (con un altro broker l'archivio resta spento e `state_db` dice perché) e
+  solo quando il motore crea da sé il broker: `tools/bot_once.py` (bot senza VM) la ignora, il suo
+  stato resta nei file del branch `bot-state`.
+- **Sulla VM non si attiva da solo**: servono la variabile e un volume per il file in
+  `deploy/compose.yml`, che non si cambia senza una richiesta esplicita dell'utente; finché non c'è, lo
+  stato resta in memoria come descritto sotto.
+
 ### Note operative
 
 - **Sempre attivo**: sulla VM il bot gira 24/7, senza sleep e senza ping esterni.
 - **Stato in memoria**: posizioni del paper broker e log si azzerano a ogni
-  deploy/riavvio del container. Per persistenza aggiungi un database (es. un
-  container PostgreSQL in `deploy/compose.yml`).
+  deploy/riavvio del container. Per conservarli c'è l'archivio facoltativo
+  `STATE_DB_PATH` (vedi sopra), che sulla VM richiede la variabile e un volume in
+  `deploy/compose.yml`, da aggiungere solo su richiesta dell'utente.
 - **Log**: sulla VM `sudo docker logs -f quant-trading-system`, oppure `/api/logs`.
 - **Yahoo Finance** può limitare le richieste da IP cloud: in quel caso il
   sistema passa automaticamente ai dati mock e lo segnala nei log e in

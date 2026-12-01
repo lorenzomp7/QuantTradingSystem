@@ -8,6 +8,11 @@ os.environ.setdefault("DATA_SOURCE", "mock")
 os.environ.setdefault("CONTROL_API_KEY", "test-key")
 os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
+# Protezioni e archivio del bot (giro 4): spenti nei test, qualunque sia l'ambiente di chi li lancia.
+# Vuoti e non tolti: load_dotenv() di config.py non sovrascrive una variabile già impostata, mentre
+# una variabile tolta tornerebbe dal .env dello sviluppatore (vuoto = spento).
+for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH"):
+    os.environ[_name] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
