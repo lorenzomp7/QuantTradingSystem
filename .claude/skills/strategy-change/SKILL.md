@@ -58,6 +58,9 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
 - Esecuzione (`tests/test_execution.py`): su dati costruiti a mano il salto tra il close del
   segnale e l'open successivo non è guadagnato e i trade hanno data e open della barra d'esecuzione.
 - Costi: con `fee_bps > 0` il rendimento è più basso che con `fee_bps = 0`.
+- Parità con il backtest a eventi (`tests/test_event_driven.py`, `backtest/event_driven.py`): stessi
+  trade e prezzi, equity uguale tolto il fattore noto delle commissioni (`expected_event_equity`).
+  Se una modifica al vettorizzato la rompe, trova la regola diversa: non allargare le tolleranze.
 - Parametri non validi e dati insufficienti sollevano `ValueError`.
 - Solo dati mock o costruiti: nessuna chiamata di rete.
 
