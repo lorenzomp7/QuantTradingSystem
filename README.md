@@ -446,6 +446,21 @@ Nel JSON (`to_dict`, API e sito senza server) le date sono `YYYY-MM-DD` con dati
 data e ora in formato ISO con dati intraday, dove la sola data sarebbe uguale per tutte le barre
 di un giorno.
 
+**Lente sulle barre ambigue** (voce 37; solo Python, non in API e sito). Una barra in posizione è
+ambigua quando, senza gap all'apertura, il minimo tocca lo stop (fisso o trailing) e il massimo il
+target: dalla sola candela non si sa cosa è venuto prima e vale la regola prudente (stop).
+`backtest(dati, lens=candele_fini)` (anche `position_path(..., lens=...)`) usa candele più fini
+(colonne `high` e `low`, per esempio a 5 minuti per barre giornaliere) **solo per quelle barre**: le
+sottocandele con data in [inizio della barra, inizio della successiva) — mai quelle della barra dopo,
+e l'ultima barra con la stessa finestra, lunga al più un passo dell'indice — controllate (almeno una,
+nessun valore mancante, massimo e minimo dentro quelli della barra con tolleranza relativa 1e-6) e
+percorse in ordine: la prima che tocca un livello decide, allo stop o al target come sempre; se ne
+tocca due vale lo stop. Sottocandele mancanti, incoerenti o che non toccano nessun livello: regola
+prudente. Livelli e picco del trailing restano quelli d'inizio barra, il gap all'apertura resta
+all'open, le altre barre non cambiano. Con la lente le metriche hanno `lens` = `{"used",
+"ambiguous_bars", "resolved", "unresolved"}` (`used` vero se ci sono stop attivi; `unresolved` sono le
+barre decise dalla regola prudente); senza lente la chiave non c'è e i risultati sono identici al bit.
+
 ### Backtest a eventi (punto 8)
 
 `backtest/event_driven.py` rifà il backtest barra per barra con lo **stesso `PaperBroker` del
