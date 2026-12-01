@@ -57,6 +57,18 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _share_pct(value) -> float:
+    """Quota della cassa per BUY come la applica il bot: limitata a [0, 100], NaN = 0."""
+    pct = float(value)
+    return 0.0 if math.isnan(pct) else min(max(pct, 0.0), 100.0)
+
+
+def _fixed_quantity(value) -> float:
+    """TRADE_QUANTITY se il bot la usa (numero > 0, come `sizer_from_settings`), altrimenti 0."""
+    qty = float(value)
+    return qty if math.isfinite(qty) and qty > 0 else 0.0
+
+
 class TradingEngine:
     def __init__(
         self,
@@ -137,7 +149,13 @@ class TradingEngine:
                 # Il resto della configurazione, con i nomi dei parametri di /api/backtest:
                 # la dashboard può rifare il backtest «con la configurazione del bot».
                 "initial_capital": self.cfg.initial_capital,
-                "position_size_pct": self.cfg.position_size_pct,
+                # Quota che il bot investe davvero: POSITION_SIZE_PCT limitata a [0, 100] come in
+                # PercentOfCashSizer (NaN = 0: il bot non compra). Con il valore grezzo (150)
+                # i params passati a /api/backtest darebbero 422.
+                "position_size_pct": _share_pct(self.cfg.position_size_pct),
+                # Quantità fissa per ogni BUY (TRADE_QUANTITY) se il bot la usa, altrimenti 0:
+                # stessa regola di sizer_from_settings (> 0; NaN e valori ≤ 0 non la attivano).
+                "trade_quantity": _fixed_quantity(self.cfg.trade_quantity),
                 "interval": self.cfg.data_interval,
                 "period": self.data_period,
             },

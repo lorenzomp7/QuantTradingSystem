@@ -475,7 +475,8 @@ def test_status_params_describe_the_bot_config():
                   short_window=8, long_window=21)
     params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
     assert params == {"short_window": 8, "long_window": 21, "fee_bps": 9.0, "slippage_bps": 6.0,
-                      "initial_capital": 2_500.0, "position_size_pct": 40.0, "interval": "1h", "period": "60d"}
+                      "initial_capital": 2_500.0, "position_size_pct": 40.0, "trade_quantity": 0.0,
+                      "interval": "1h", "period": "60d"}
     # Il periodo è quello che il bot usa davvero (ridotto se troppo lungo per l'intervallo).
     clamped = TradingEngine(replace(cfg, data_interval="5m", data_period="2y"),
                             fetcher=MarketDataFetcher(source="mock")).status()
@@ -492,6 +493,42 @@ def test_status_params_work_as_backtest_query():
         assert r.status_code == 200, r.text
         assert r.json()["metrics"] == client.get("/api/backtest").json()["metrics"]
     assert static_api.backtest({k: str(v) for k, v in q.items()}, None)["interval"] == status["params"]["interval"]
+
+
+@pytest.mark.parametrize("pct, shown", [(150.0, 100.0), (100.0, 100.0), (37.5, 37.5), (-5.0, 0.0), (0.0, 0.0),
+                                        (float("inf"), 100.0), (float("nan"), 0.0)])
+def test_status_position_size_is_the_share_the_bot_really_invests(pct, shown):
+    # Il bot limita POSITION_SIZE_PCT a [0, 100] (PercentOfCashSizer): /api/status dice quella quota, non il
+    # valore grezzo, così i params passati a /api/backtest non danno 422 (con 150 prima succedeva).
+    cfg = replace(Settings(), data_source="mock", position_size_pct=pct, trade_quantity=0.0)
+    params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
+    assert params["position_size_pct"] == shown and params["trade_quantity"] == 0.0
+
+
+@pytest.mark.parametrize("qty, shown", [(0.0, 0.0), (2.5, 2.5), (-3.0, 0.0), (float("nan"), 0.0), (float("-inf"), 0.0)])
+def test_status_says_whether_the_bot_buys_a_fixed_quantity(qty, shown):
+    # trade_quantity > 0: il bot compra sempre quella quantità (FixedQuantitySizer); altrimenti 0 = non usata,
+    # come fa sizer_from_settings (NaN e valori ≤ 0 non attivano la quantità fissa).
+    cfg = replace(Settings(), data_source="mock", position_size_pct=60.0, trade_quantity=qty)
+    engine = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"))
+    params = engine.status()["params"]
+    assert params["trade_quantity"] == shown and params["position_size_pct"] == 60.0
+    assert (type(engine.sizer).__name__ == "FixedQuantitySizer") == (shown > 0)
+
+
+def test_status_params_with_an_oversized_share_still_work_as_backtest_query(monkeypatch):
+    monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=150.0))
+    monkeypatch.setattr(main.engine, "cfg", replace(main.engine.cfg, position_size_pct=150.0, trade_quantity=0.0))
+    with TestClient(main.app) as client:
+        status = client.get("/api/status").json()
+        assert status["params"]["position_size_pct"] == 100.0 and status["params"]["trade_quantity"] == 0.0
+        q = {"symbol": status["symbol"], **status["params"]}
+        r = client.get("/api/backtest", params=q)
+        assert r.status_code == 200, r.text
+        assert r.json()["metrics"]["params"]["position_size_pct"] == 100.0
+        assert client.get("/api/backtest/costs", params=q).status_code == 200
+    # Anche il sito senza server accetta i params dello stato così come sono (trade_quantity compresa).
+    assert static_api.backtest({k: str(v) for k, v in q.items()}, None)["metrics"]["params"]["position_size_pct"] == 100.0
 
 
 # ------------------------------------------------- Dimensione della posizione
