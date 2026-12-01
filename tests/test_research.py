@@ -114,7 +114,7 @@ def test_walk_forward_expanding_training(data):
     out = walk_forward(MovingAverageCrossover, data, CANDIDATES[:2], train_bars=300, test_bars=200,
                        holdout_bars=0, max_folds=2, training="expanding",
                        base_params=StrategyParams(), bars_per_year=252)
-    assert out["folds"][1]["training_start"] == str(data.index[0])
+    assert out["folds"][1]["training_start"] == data.index[0].strftime("%Y-%m-%d")
 
 
 # ----------------------------------------------------------------- API
@@ -199,6 +199,9 @@ def test_jesse_score_formula():
     {"round_trips": 40, "sharpe_ratio": -0.1},         # rapporto negativo
     {"round_trips": 40, "sharpe_ratio": None},
     {"round_trips": 40, "sharpe_ratio": float("nan")},
+    {"round_trips": 40, "sharpe_ratio": 0.0},          # lo Sharpe è arrotondato: 0 e −0.0 non sono positivi
+    {"round_trips": 40, "sharpe_ratio": -0.0},
+    {"round_trips": 40, "sharpe_ratio": float("inf")},
 ])
 def test_jesse_score_unusable_is_floor(metrics):
     assert jesse_score(metrics, optimal_trades=30) == 0.0001
@@ -216,8 +219,15 @@ def test_jesse_score_rejects_bad_arguments():
     (2.0, 0.9, True, "below_threshold"),
     (1.0, -0.1, True, "sign_change"),
     (1.0, 0.0, True, "sign_change"),
-    (-1.0, -2.0, True, "worse_than_training"),
-    (-1.0, 0.5, False, None),
+    # Training non positivo: la scelta è già debole, qualunque sia il test (niente regole instabili).
+    (-1.0, -2.0, True, "training_not_positive"),
+    (-1.0, -0.9, True, "training_not_positive"),
+    (-0.001, -0.002, True, "training_not_positive"),
+    (-0.002, -0.001, True, "training_not_positive"),
+    (0.0, 0.5, True, "training_not_positive"),
+    (None, 0.5, True, "training_not_positive"),
+    (1.0, float("nan"), True, "test_not_available"),
+    (1.0, None, True, "test_not_available"),
 ])
 def test_degradation_rule(train, test, degraded, reason):
     assert _degradation(train, test, 0.5) == (degraded, reason)
@@ -229,8 +239,8 @@ def test_holdout_validation_structure(data, objective):
                              base_params=StrategyParams(fee_bps=5), bars_per_year=252)
     split = round(len(data) * 0.7)
     assert out["split"]["train_bars"] == split and out["split"]["test_bars"] == len(data) - split
-    assert out["split"]["train_end"] == str(data.index[split - 1])
-    assert out["split"]["test_start"] == str(data.index[split])
+    assert out["split"]["train_end"] == data.index[split - 1].strftime("%Y-%m-%d")
+    assert out["split"]["test_start"] == data.index[split].strftime("%Y-%m-%d")
     scores = [c["score"] for c in out["candidates"]]
     assert out["chosen_index"] == scores.index(max(scores))
     assert out["chosen"] == CANDIDATES[out["chosen_index"]]
@@ -253,9 +263,34 @@ def test_holdout_test_bars_do_not_change_choice_or_training(data):
 
 def test_holdout_tie_goes_to_first_candidate(data):
     same = [{"short_window": 10, "long_window": 50}, {"short_window": 10, "long_window": 50}]
-    out = holdout_validation(MovingAverageCrossover, data, same, base_params=StrategyParams(), bars_per_year=252)
+    out = holdout_validation(MovingAverageCrossover, data, same, objective="sharpe", base_params=StrategyParams(),
+                             bars_per_year=252)
     assert out["candidates"][0]["score"] == out["candidates"][1]["score"]
     assert out["chosen_index"] == 0
+    assert out["usable"] and out["chosen_reason"] == "tie_first_by_order"
+
+
+def test_holdout_best_score_reason(data):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(fee_bps=5),
+                             bars_per_year=252)
+    assert out["usable"] and out["usable_candidates"] >= 1
+    assert out["chosen_reason"] == "best_score"
+
+
+def test_holdout_without_usable_candidate_says_so():
+    # 2 anni e medie lente: nel training (353 barre) 2 trade o meno, punteggio di Jesse al minimo.
+    data = generate_mock_ohlcv("SPY", period="2y")
+    slow = [{"short_window": 20, "long_window": 100}, {"short_window": 50, "long_window": 200}]
+    out = holdout_validation(MovingAverageCrossover, data, slow, base_params=StrategyParams(), bars_per_year=252)
+    assert {c["score"] for c in out["candidates"]} == {0.0001}
+    assert out["usable"] is False and out["usable_candidates"] == 0
+    assert out["chosen_index"] == 0 and out["chosen_reason"] == "first_by_order"
+
+
+def test_holdout_short_training_error_names_training_and_candidate(data):
+    with pytest.raises(ValueError, match=r"candidato.*long_window.: 300.*training \(200 barre"):
+        holdout_validation(MovingAverageCrossover, data.head(400), [{"short_window": 10, "long_window": 300}],
+                           train_frac=0.5, base_params=StrategyParams())
 
 
 def test_holdout_rejects_bad_arguments(data):

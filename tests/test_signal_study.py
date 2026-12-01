@@ -88,7 +88,7 @@ def test_events_and_baseline_start_after_warmup():
     out = signal_study(strat, data, horizons=(5,))
     sig = strat.generate_signals(data)["signal"]
     entries = sig.index[(sig == 1) & (sig.shift(1, fill_value=0) == 0)]
-    entries = [d for d in entries if data.index.get_loc(d) >= strat.warmup_bars()]
+    entries = [d for d in entries if data.index.get_loc(d) > strat.warmup_bars()]
     assert [e["date"] for e in out["events"]] == [d.strftime("%Y-%m-%d") for d in entries]
     assert out["warmup_bars"] == 29
     assert _row(out, 5)["baseline"]["bars"] == len(data) - 29 - 5
@@ -109,6 +109,56 @@ def test_truncating_data_does_not_change_earlier_events(entry):
         for short, long_ in zip(part["events"], before):
             for h, value in short["returns_pct"].items():
                 assert value is None or value == long_["returns_pct"][h]
+
+
+class WarmupSignal(FixedSignal):
+    """Segnale fisso con 4 barre di riscaldamento: il segnale prima della barra 4 non deve contare."""
+
+    def warmup_bars(self) -> int:
+        return 4
+
+
+def test_only_true_entries_after_warmup_are_events():
+    #       0  1  2  3  4  5  6  7  8  9  10 11
+    sig = [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1]
+    out = signal_study(WarmupSignal(StrategyParams()), _df(sig=sig), horizons=(1,))
+    # Barra 1: prima del riscaldamento. Barra 4: segnale a 1 sulla prima barra valida, dove il
+    # segnale precedente non è ancora definito: nessun passaggio osservato (il backtest comprerebbe
+    # alla barra 5, lo studio non lo conta). Eventi alle barre 6 e 10.
+    assert [e["date"] for e in out["events"]] == ["2024-01-07", "2024-01-11"]
+    assert out["warmup_bars"] == 4
+    assert _row(out, 1)["baseline"]["bars"] == len(CLOSE) - 4 - 1
+
+
+def test_entry_on_first_valid_bar_is_not_an_event():
+    sig = [1] * len(CLOSE)
+    out = signal_study(FixedSignal(StrategyParams()), _df(sig=sig), horizons=(1,))
+    assert out["events"] == [] and _row(out, 1)["events"] == 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 0.0, -1.0, float("inf")])
+def test_invalid_close_is_rejected(bad):
+    close = list(CLOSE)
+    close[5] = bad
+    with pytest.raises(ValueError, match="close"):
+        signal_study(FixedSignal(StrategyParams()), _df(close=close), horizons=(1,))
+
+
+def test_invalid_close_before_warmup_is_ignored():
+    close = list(CLOSE)
+    close[1] = float("nan")
+    sig = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1]
+    out = signal_study(WarmupSignal(StrategyParams()), _df(close=close, sig=sig), horizons=(1,))
+    assert [e["date"] for e in out["events"]] == ["2024-01-07", "2024-01-11"]
+
+
+def test_no_negative_zero_in_output():
+    close = [10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10]
+    sig = [0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0]        # esiti a 1 barra: 0, 0, −10%
+    out = signal_study(FixedSignal(StrategyParams()), _df(close=close, sig=sig), horizons=(1,))
+    row = _row(out, 1)
+    assert row["median_pct"] == 0.0 and str(row["median_pct"]) == "0.0"
+    assert all(str(v) != "-0.0" for e in out["events"] for v in e["returns_pct"].values())
 
 
 def test_fragility_matches_round_trip_stats():
@@ -142,4 +192,4 @@ def test_rejects_invalid_arguments():
 
 def test_result_is_plain_json():
     out = signal_study(FixedSignal(StrategyParams()), _df(), horizons=(1, 3))
-    assert json.loads(json.dumps(out)) == out
+    assert json.loads(json.dumps(out, allow_nan=False)) == out

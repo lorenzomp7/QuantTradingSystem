@@ -9,14 +9,33 @@ Studi per validare una strategia senza ingannarsi:
 * `walk_forward`: sceglie i parametri **solo** sul training, li congela e li
   prova fuori campione; un periodo finale (`holdout_bars`) resta fuori da ogni
   training e da ogni fold (punto 16 del Piano).
+* `holdout_validation` e `jesse_score`: un taglio training/test, scelta sul
+  training con il punteggio di Jesse e avviso se il test peggiora (punto 16).
+* `signal_study`: rendimenti a orizzonte fisso dopo ogni ingresso del segnale,
+  contro la stessa misura su tutte le barre (punto 34).
+* `monte_carlo`: rimescola o ricampiona i trade chiusi, percentili di
+  rendimento finale e drawdown (punto 17).
 
-Ripreso dal Research Lab di Vibe-Trading (HKUDS), `agent/src/research_lab/
-studies.py` (commit 597d902, 23/11/2026): stesse regole (finestre di test che
-partono senza posizione e liquidano alla fine, scelta stabile a parità di
-punteggio, finale riservato), riscritte sul backtest vettorizzato di QTS.
+Fonti, solo logica o riscritte da zero (nessun codice copiato):
 
-    Copyright (c) 2026 Vibe-Trading Contributors — MIT License
-    https://github.com/HKUDS/Vibe-Trading/blob/main/LICENSE
+* `walk_forward` e le finestre: Research Lab di Vibe-Trading (HKUDS),
+  `agent/src/research_lab/studies.py` (commit 597d902, 23/11/2026): stesse regole
+  (finestre di test che partono senza posizione e liquidano alla fine, scelta
+  stabile a parità di punteggio, finale riservato), riscritte sul backtest
+  vettorizzato di QTS.
+
+      Copyright (c) 2026 Vibe-Trading Contributors — MIT License
+      https://github.com/HKUDS/Vibe-Trading/blob/main/LICENSE
+
+* `jesse_score`, `holdout_validation` e `monte_carlo`: Jesse,
+  `jesse/modes/optimize_mode/fitness.py` e `jesse/research/monte_carlo/`
+  (commit 54f9922, 30/11/2026), formule e idea riscritte da zero.
+
+      Copyright (c) 2020 Jesse.Trade — MIT License
+      https://github.com/jesse-ai/jesse/blob/master/LICENSE
+
+* `signal_study`: dal backtest dei segnali dell'app TradeTracer
+  (ai.tradetracer.app 1.1, analisi statica del 24/11/2026): solo la logica.
 """
 
 from __future__ import annotations
@@ -31,6 +50,7 @@ from strategy.metrics import time_formatter
 from strategy.quant_model import (
     BaseStrategy,
     StrategyParams,
+    check_close,
     check_execution,
     check_position_size,
     compute_metrics,
@@ -260,6 +280,7 @@ def walk_forward(
     boundaries = list(range(train_bars, limit - test_bars + 1, test_bars))[:max_folds]
     key = _OBJECTIVES[objective]
     idx = data.index
+    fmt = time_formatter(idx)        # solo la data con barre giornaliere, data e ora in intraday
 
     def fit_and_test(boundary: int, end: int) -> tuple[dict, WindowResult]:
         start = 0 if training == "expanding" else boundary - train_bars
@@ -275,8 +296,8 @@ def walk_forward(
         chosen = max(results, key=lambda r: r["score"])["parameters"]  # il primo vince a parità
         test_m, test_w = _window_metrics(strategy_cls(replace(base, **chosen)), data, boundary, end, bars_per_year)
         return {
-            "training_start": str(idx[start]), "training_end": str(idx[boundary - 1]),
-            "test_start": str(idx[boundary]), "test_end": str(idx[end - 1]),
+            "training_start": fmt(idx[start]), "training_end": fmt(idx[boundary - 1]),
+            "test_start": fmt(idx[boundary]), "test_end": fmt(idx[end - 1]),
             "training": results, "chosen": chosen,
             "test": {k: test_m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio",
                                             "max_drawdown_pct", "num_trades", "buy_and_hold_return_pct")},
@@ -326,7 +347,10 @@ def jesse_score(metrics: dict, optimal_trades: int = 30, ratio: str = "sharpe") 
     Con T = trade chiusi del periodo (`round_trips`):
 
     * T <= 5 → 0.0001 (combinazione non utilizzabile);
-    * rapporto < 0 (o mancante / non finito) → 0.0001;
+    * rapporto <= 0, mancante o non finito (anche +inf) → 0.0001. Jesse scarta solo
+      il rapporto < 0; qui anche lo 0, perché `compute_metrics` arrotonda lo Sharpe a
+      3 decimali e uno Sharpe di −0,0004 arriverebbe come −0.0 (o 0.0) e prenderebbe
+      0,5 / 5,5 × fattore dei trade invece del minimo;
     * altrimenti min(log10(T) / log10(optimal_trades), 1) × (rapporto + 0.5) / (max + 0.5),
       con max = 5 per lo Sharpe, 15 per il Sortino, 30 per il Calmar (come Jesse il
       rapporto normalizzato non è tagliato a 1: oltre max il punteggio supera 1).
@@ -344,26 +368,33 @@ def jesse_score(metrics: dict, optimal_trades: int = 30, ratio: str = "sharpe") 
         return _JESSE_FLOOR
     key, top = _JESSE_RATIOS[ratio]
     value = metrics.get(key)
-    if value is None or not np.isfinite(value) or value < 0:
+    if value is None or not np.isfinite(value) or value <= 0:
         return _JESSE_FLOOR
     trades_factor = min(np.log10(trades) / np.log10(optimal_trades), 1.0)
     return float(trades_factor * (value + 0.5) / (top + 0.5))
 
 
-def _degradation(train_sharpe: float, test_sharpe: float, threshold: float) -> tuple[bool, str | None]:
+def _degradation(train_sharpe: float | None, test_sharpe: float | None,
+                 threshold: float) -> tuple[bool, str | None]:
     """
-    Il test peggiora molto rispetto al training? Con Sharpe di training s > 0:
-    `sign_change` se quello di test è <= 0, `below_threshold` se è < soglia × s.
-    Con s <= 0 la scelta era già debole: `worse_than_training` se il test è ancora più basso.
+    Il risultato fuori campione è da non fidarsi? `(degraded, motivo)`, in quest'ordine:
+
+    * `training_not_positive`: Sharpe di training <= 0 (o mancante). La scelta era già
+      debole: nessun confronto con il test, che con valori vicini a 0 sarebbe instabile
+      (−0,001 → −0,002 peggiora, −0,002 → −0,001 no) e farebbe passare per «superato»
+      un test negativo appena meno peggio del training;
+    * `test_not_available`: Sharpe di test mancante o non finito;
+    * `sign_change`: Sharpe di test <= 0 con training positivo;
+    * `below_threshold`: Sharpe di test < soglia × Sharpe di training.
     """
-    if train_sharpe > 0:
-        if test_sharpe <= 0:
-            return True, "sign_change"
-        if test_sharpe < threshold * train_sharpe:
-            return True, "below_threshold"
-        return False, None
-    if test_sharpe < train_sharpe:
-        return True, "worse_than_training"
+    if train_sharpe is None or not np.isfinite(train_sharpe) or train_sharpe <= 0:
+        return True, "training_not_positive"
+    if test_sharpe is None or not np.isfinite(test_sharpe):
+        return True, "test_not_available"
+    if test_sharpe <= 0:
+        return True, "sign_change"
+    if test_sharpe < threshold * train_sharpe:
+        return True, "below_threshold"
     return False, None
 
 
@@ -392,10 +423,20 @@ def holdout_validation(
     il primo dell'elenco. Il test non partecipa alla scelta: gli indicatori del
     test usano lo storico del training come riscaldamento, mai il contrario.
 
-    `degraded` segnala quando il test peggiora molto (vedi `_degradation`): Sharpe di
-    test sotto `degrade_threshold` × quello di training o cambio di segno da
-    positivo; `degrade_reason` dice quale. Un solo split non basta a fidarsi:
-    per più periodi usa `walk_forward`.
+    `usable` è falso quando nessun candidato è utilizzabile (con "jesse": tutti al
+    minimo 0.0001, cioè 5 trade o meno o rapporto <= 0 sul training); allora vince il
+    primo per ordine e `chosen_reason` è "first_by_order". Altrimenti "best_score",
+    o "tie_first_by_order" se più candidati hanno il punteggio migliore.
+    `usable_candidates` li conta.
+
+    `degraded` dice quando non fidarsi del risultato (vedi `_degradation`): Sharpe di
+    training <= 0, Sharpe di test mancante, Sharpe di test <= 0 o sotto
+    `degrade_threshold` × quello di training; `degrade_reason` dice quale.
+
+    Un solo split non basta a fidarsi, e rilanciarlo con altri candidati dopo
+    aver visto il test equivale a scegliere sul test: per più periodi usa
+    `walk_forward` con `holdout_bars`. Date dello split come nel backtest
+    (`metrics.time_formatter`).
     """
     if objective not in ("jesse", *_OBJECTIVES):
         raise ValueError(f"objective deve essere uno di {sorted(('jesse', *_OBJECTIVES))}")
@@ -429,23 +470,38 @@ def holdout_validation(
 
     rows = []
     for c in candidates:
-        m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, 0, split, bars_per_year)
+        try:
+            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, 0, split, bars_per_year)
+        except ValueError as exc:
+            raise ValueError(f"Il candidato {c} non è valutabile sul training ({split} barre "
+                             f"su {n}, train_frac={train_frac}): {exc}") from exc
         rows.append({"parameters": c, "score": score(m), "training": subset(m)})
     best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
     chosen = candidates[best]
+    usable_count = (sum(r["score"] > _JESSE_FLOOR for r in rows) if objective == "jesse" else len(rows))
+    if not usable_count:
+        chosen_reason = "first_by_order"
+    elif sum(r["score"] == rows[best]["score"] for r in rows) > 1:
+        chosen_reason = "tie_first_by_order"
+    else:
+        chosen_reason = "best_score"
     test_m, _ = _window_metrics(strategy_cls(replace(base, **chosen)), data, split, n, bars_per_year)
     train, test = rows[best]["training"], subset(test_m)
     degraded, reason = _degradation(train["sharpe_ratio"], test["sharpe_ratio"], degrade_threshold)
     idx = data.index
+    fmt = time_formatter(idx)
     return {
         "objective": objective,
         **({"optimal_trades": optimal_trades, "jesse_ratio": jesse_ratio} if objective == "jesse" else {}),
-        "split": {"train_start": str(idx[0]), "train_end": str(idx[split - 1]),
-                  "test_start": str(idx[split]), "test_end": str(idx[-1]),
+        "split": {"train_start": fmt(idx[0]), "train_end": fmt(idx[split - 1]),
+                  "test_start": fmt(idx[split]), "test_end": fmt(idx[-1]),
                   "train_bars": split, "test_bars": n - split},
         "base_params": asdict(base),
         "candidates": rows,
+        "usable": bool(usable_count),
+        "usable_candidates": usable_count,
         "chosen_index": best,
+        "chosen_reason": chosen_reason,
         "chosen": chosen,
         "training": train,
         "test": test,
@@ -473,7 +529,8 @@ def _fragility(values: np.ndarray) -> float | None:
 
 
 def _pct(value) -> float | None:
-    return round(float(value) * 100, 4) if value is not None else None
+    """Frazione → punti percentuali a 4 decimali; + 0.0 trasforma −0.0 in 0.0."""
+    return round(float(value) * 100, 4) + 0.0 if value is not None else None
 
 
 def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[int] = (1, 5, 20),
@@ -486,8 +543,11 @@ def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[
     **Misura la qualità del segnale, non un rendimento ottenibile**: niente
     commissioni, slippage, uscite né sovrapposizione tra eventi.
 
-    Eventi: barre t >= `strategy.warmup_bars()` con segnale 1 in t e 0 in t − 1
-    (0 prima della prima barra). Esito a h barre:
+    Eventi: passaggi veri del segnale da 0 a 1, cioè barre t > `strategy.warmup_bars()`
+    con segnale 1 in t e 0 in t − 1, entrambe barre valide. Un segnale già a 1 sulla
+    prima barra valida (t = warmup) non è un evento: il segnale prima non è definito e
+    non c'è un incrocio osservato (il backtest invece comprerebbe sulla barra dopo).
+    Esito a h barre:
     * `entry="close"` (predefinito): close(t + h) / close(t) − 1;
     * `entry="next_open"`: close(t + h) / open(t + 1) − 1, come l'ordine del
       backtest; se l'open di t + 1 manca (NaN, infinito o <= 0) si usa close(t),
@@ -519,12 +579,14 @@ def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[
     sig = strategy.generate_signals(data)
     n = len(sig)
     warmup = int(strategy.warmup_bars())
+    close = sig["close"].to_numpy(dtype=float)
+    # Close non finiti o <= 0 darebbero NaN (JSON non valido) o esiti falsati: errore come nel backtest.
+    check_close(close[warmup:], sig.index[warmup:])
     signal = sig["signal"].to_numpy(dtype=float)
     prev = np.concatenate(([0.0], signal[:-1]))
     events = np.flatnonzero((signal == 1) & (prev == 0))
-    events = events[events >= warmup]
+    events = events[events > warmup]                   # solo passaggi tra due barre valide
 
-    close = sig["close"].to_numpy(dtype=float)
     if entry == "close":
         base = close
     else:
@@ -578,7 +640,11 @@ def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[
 
 # ======================================================= Monte Carlo
 _MC_PERCENTILES = (5, 25, 50, 75, 95)
-_MC_CHUNK_VALUES = 1_000_000   # valori per blocco di scenari: memoria limitata anche nel browser
+# Valori per blocco di scenari: con 250k valori (2 MB per matrice) il picco resta sui 12 MB,
+# sopportabile anche da Pyodide su un telefono.
+_MC_CHUNK_VALUES = 250_000
+_MC_MAX_SIMULATIONS = 10_000
+_MC_MAX_VALUES = 20_000_000    # n · trade: oltre, troppi secondi di calcolo nel browser
 
 
 def _closed_net_pct(round_trips) -> np.ndarray:
@@ -606,7 +672,7 @@ def _paths(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _pct_summary(values: np.ndarray) -> dict:
     q = np.percentile(values * 100, _MC_PERCENTILES)
-    return {f"p{p}": round(float(v), 4) for p, v in zip(_MC_PERCENTILES, q)}
+    return {f"p{p}": round(float(v), 4) + 0.0 for p, v in zip(_MC_PERCENTILES, q)}   # niente −0.0
 
 
 def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "shuffle",
@@ -643,18 +709,27 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
     risultato: il generatore è `np.random.RandomState`, come in
     `metrics.trade_confidence`, perché la sua sequenza è fissata tra le versioni
     di numpy (server e browser danno gli stessi numeri). Permutazioni e indici
-    vengono da numeri uniformi (`random_sample`) letti a blocchi di scenari,
+    vengono da numeri uniformi (`random_sample`) letti a blocchi di scenari
+    (`_MC_CHUNK_VALUES`, 250 000 valori: picco di circa 12 MB anche su telefono),
     così la memoria resta limitata e il risultato non dipende dai blocchi.
+
+    Limiti: `n` intero tra 1 e 10 000, n · trade <= 20 milioni, `seed` intero in
+    [0, 2**32) (limite di RandomState); booleani rifiutati per `n`, `seed` ed `exposure`.
     """
-    if not isinstance(n, (int, np.integer)) or n < 1:
-        raise ValueError("n deve essere un intero >= 1.")
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or not 1 <= n <= _MC_MAX_SIMULATIONS:
+        raise ValueError(f"n deve essere un intero tra 1 e {_MC_MAX_SIMULATIONS}.")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not 0 <= seed < 2**32:
+        raise ValueError("seed deve essere un intero in [0, 2**32) (limite di np.random.RandomState).")
     if method not in ("shuffle", "bootstrap"):
         raise ValueError("method deve essere 'shuffle' o 'bootstrap'.")
+    if (isinstance(exposure, bool) or not isinstance(exposure, (int, float, np.integer, np.floating))
+            or not 0 < float(exposure) <= 1):
+        raise ValueError("exposure deve essere un numero in (0, 1] (position_size_pct / 100).")
     exposure = float(exposure)
-    if not 0 < exposure <= 1:
-        raise ValueError("exposure deve essere in (0, 1] (position_size_pct / 100).")
     net = _closed_net_pct(round_trips)
     k = len(net)
+    if n * k > _MC_MAX_VALUES:
+        raise ValueError(f"Troppi valori da simulare: n · trade = {n} · {k} > {_MC_MAX_VALUES:,}; riduci n.")
     out = {"method": method, "simulations": int(n), "seed": int(seed), "exposure": exposure,
            "trades": k, "level": "closed_trades", "sample_warning": k < 30}
     if k == 0:
@@ -674,8 +749,7 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
         drawdowns.append(d)
     return {
         **out,
-        "actual": {"final_return_pct": round(float(real_final[0]) * 100, 4),
-                   "max_drawdown_pct": round(float(real_dd[0]) * 100, 4)},
+        "actual": {"final_return_pct": _pct(real_final[0]), "max_drawdown_pct": _pct(real_dd[0])},
         "final_return_pct": _pct_summary(np.concatenate(finals)),
         "max_drawdown_pct": _pct_summary(np.concatenate(drawdowns)),
         "note": "drawdown sull'equity a fine trade: sottostima quello per barra, non confrontarlo "

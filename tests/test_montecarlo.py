@@ -27,6 +27,31 @@ def test_actual_path_by_hand():
     assert out["actual"]["max_drawdown_pct"] == pytest.approx(-20.0)
 
 
+def test_first_trade_losing_uses_initial_capital_as_peak():
+    # Fattori 0.9, 1.2, 0.95: equity 0.9 → 1.08 → 1.026. Il primo massimo è il capitale iniziale (1),
+    # quindi il drawdown peggiore è −10% e non 0 (primo punto) né −5% (1.026 / 1.08 − 1).
+    out = monte_carlo(_trades([-10, 20, -5]), n=10, seed=1)
+    assert out["actual"]["max_drawdown_pct"] == pytest.approx(-10.0)
+    assert out["actual"]["final_return_pct"] == pytest.approx(2.6)
+
+
+@pytest.mark.parametrize(("k", "warning"), [(29, True), (30, False)])
+def test_sample_warning_boundary(k, warning):
+    assert monte_carlo(_trades([1.0, -0.5] * 15)[:k], n=5, seed=1)["sample_warning"] is warning
+
+
+def test_result_does_not_depend_on_chunks(monkeypatch):
+    from strategy import research
+
+    for method in ("shuffle", "bootstrap"):
+        whole = monte_carlo(MIXED, n=257, seed=4, method=method)
+        monkeypatch.setattr(research, "_MC_CHUNK_VALUES", 7 * len(MIXED))     # blocchi da 7 scenari
+        assert monte_carlo(MIXED, n=257, seed=4, method=method) == whole
+        monkeypatch.setattr(research, "_MC_CHUNK_VALUES", 1)                  # uno scenario per blocco
+        assert monte_carlo(MIXED, n=257, seed=4, method=method) == whole
+        monkeypatch.undo()
+
+
 def test_exposure_scales_each_trade():
     # Con il 50% investito i fattori diventano 1 + 0.5 · net: 1.05, 0.9, 1.05.
     out = monte_carlo(_trades([10, -20, 10]), n=50, seed=1, exposure=0.5)
@@ -90,6 +115,15 @@ def test_rejects_invalid_arguments():
             monte_carlo(MIXED, exposure=exposure)
     with pytest.raises(ValueError):
         monte_carlo(pd.DataFrame({"pnl": [1.0]}))
+    for bad in ({"n": True}, {"n": 10_001}, {"n": 2.0}, {"exposure": True}):
+        with pytest.raises(ValueError):
+            monte_carlo(MIXED, **bad)
+    with pytest.raises(ValueError, match="n · trade"):
+        monte_carlo(_trades([1.0] * 5000), n=10_000)
+    for seed in (-1, 2**32, True, 1.5):
+        with pytest.raises(ValueError, match="seed"):
+            monte_carlo(MIXED, seed=seed)
+    assert monte_carlo(MIXED, n=3, seed=2**32 - 1)["seed"] == 2**32 - 1
 
 
 @pytest.mark.parametrize("size", [100.0, 50.0])
@@ -119,6 +153,6 @@ def test_pinned_numbers_same_on_every_version():
 
 def test_result_is_plain_json():
     out = monte_carlo(MIXED, n=100, seed=5, method="bootstrap")
-    assert json.loads(json.dumps(out)) == out
+    assert json.loads(json.dumps(out, allow_nan=False)) == out
     assert isinstance(out["final_return_pct"]["p50"], float)
     assert np.isfinite(out["max_drawdown_pct"]["p5"])
