@@ -391,8 +391,9 @@ def test_last_rejection_follows_the_saved_broker(env, monkeypatch, unsaved):
     if unsaved:
         assert status["last_rejection"] == previous
     else:
-        side, qty, cash = status["last_rejection"]           # dalla memoria del ciclo
+        side, qty, cash, price = status["last_rejection"]    # dalla memoria del ciclo
         assert (side, qty) == ("BUY", 1_000_000.0) and cash == pytest.approx(b.get_account()["cash"])
+        assert price > 0
         assert PaperBroker.from_state(json.loads((env / "broker.json").read_text())).rejected_count == 1
 
 

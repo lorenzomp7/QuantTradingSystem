@@ -433,26 +433,40 @@ un'uscita decisa su prezzi sbagliati non è più sicura di un'entrata. Un ordine
 (liquidità insufficiente) non viene ripetuto finché la cassa non cambia.
 
 **Solo candele chiuse (punto 12).** A ogni ciclo il bot scarta l'ultima candela se è ancora in
-formazione, cioè se il suo inizio più la durata dell'intervallo è nel futuro, per qualunque
-intervallo (prima solo per quelli intraday, e sempre l'ultima anche se già chiusa). Se scartarla
-lascerebbe alla strategia `long_window` candele o meno, la tiene, come prima, con un avviso nei log.
-Una candela chiusa già valutata con la stessa strategia e gli stessi parametri non si ricalcola:
-il segnale si riusa (`signal_reused` nel segnale, chiave in `signal_key`; senza VM la chiave passa
-da un'esecuzione all'altra in `status.json`), mentre prezzo del conto, controllo del rischio e
-confronto con la posizione si rifanno a ogni ciclo, così un ordine sospeso parte appena i dati
-tornano validi, anche nella stessa candela. Cosa cambia:
+formazione, per qualunque intervallo (prima solo per quelli intraday, e sempre l'ultima anche se
+già chiusa). L'ultima candela conta come chiusa solo se inizio + durata + un minuto di margine (al
+massimo un quinto della durata) è passato sia per l'orologio del bot sia per l'ora in cui i dati
+sono stati scaricati (`fetched_at`): dati ripresi dalla cache, scaricati un attimo prima della
+chiusura, non chiudono la candela. Se c'è già una candela più nuova, quella prima è chiusa. Una
+candela `5d` vale 7 giorni di calendario (5 giorni di borsa): regola prudente, per non usarla prima
+che finisca. La candela in formazione non si usa mai: se le candele chiuse sono meno di
+`long_window + 1`, il bot non calcola il segnale e non invia ordini (`orders_blocked`: «dati
+insufficienti: N candele chiuse, ne servono L+1», che conta anche in `blocked_cycles`). Una
+candela chiusa già valutata non si ricalcola: il segnale si riusa (`signal_reused`; senza VM la
+chiave `signal_key` passa da un'esecuzione all'altra in `status.json`). La chiave contiene
+l'ultima candela chiusa e il suo close, un'impronta delle ultime `long_window + 1` close (una
+correzione di Yahoo anche sulle candele precedenti fa ricalcolare), strategia, parametri, un'impronta
+del codice del modulo della strategia (un deploy che lo cambia fa ricalcolare) e la versione delle
+regole del motore (`SIGNAL_KEY_VERSION`). Prezzo del conto, controllo del rischio e confronto con la
+posizione si rifanno a ogni ciclo, così un ordine sospeso parte appena i dati tornano validi, anche
+nella stessa candela. Cosa cambia:
 
 - **BTC 1h** (bot senza VM, un ciclo all'ora al minuto 17): stesse decisioni di prima quando Yahoo
   dà la candela in corso. Se Yahoo è in ritardo e l'ultima candela è già chiusa, ora la si usa
   (prima si valutava quella precedente): il segnale arriva un'ora prima. Sulla VM, con un ciclo al
   minuto, il calcolo del segnale si fa una volta per candela invece di 60.
 - **Azioni giornaliere** (per esempio `SPY`, `1d`): prima il segnale usava la candela di oggi con
-  un close non definitivo durante la seduta. Ora si usa l'ultima seduta chiusa. Yahoo data le
-  candele giornaliere alla mezzanotte di New York (le 05:00 UTC d'inverno, le 04:00 d'estate), quindi
-  la candela di oggi conta come chiusa solo dalla mezzanotte di New York dopo, circa 7-8 ore dopo la
-  chiusura delle 16:00: un ritardo prudente. Gli ordini partono quindi il giorno dopo il crossover, al
-  primo ciclo dopo quell'ora. Per settimanale e mensile vale la stessa regola (un mese conta 31
-  giorni: un febbraio si chiude per il bot tre giorni dopo).
+  un close non definitivo durante la seduta. Ora si usa l'ultima seduta chiusa. Per le candele
+  giornaliere, settimanali e mensili `yfinance` restituisce la data locale della borsa alle 00:00
+  senza fuso, che il bot legge come 00:00 UTC: la seduta di oggi conta come chiusa dalla mezzanotte
+  UTC dopo (più il minuto di margine), cioè 3-4 ore dopo la chiusura delle 16:00 di New York (le 19:00
+  d'inverno, le 20:00 d'estate). Gli ordini partono al primo ciclo dopo quell'ora. Per settimanale e
+  mensile vale la stessa regola (un mese conta 31 giorni: un febbraio si chiude per il bot tre giorni dopo).
+- **Azioni intraday** (`1h` con il fuso di New York): l'ultima candela della seduta (15:30) dura
+  solo mezz'ora, ma il bot la tratta come un'ora: la usa dalle 16:31 di New York.
+- Limite: con una fonte che dà dati in ritardo (per esempio di 15 minuti) l'ora del download non
+  basta a sapere se l'ultima candela è definitiva; se la fonte poi corregge il close, la chiave
+  cambia e il segnale si ricalcola, ma un ordine già partito resta.
 
 ```bash
 python -m utils.data_health                 # 0 = Yahoo sano, 1 = fonte bloccata o vecchia

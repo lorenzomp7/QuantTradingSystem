@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -32,7 +33,7 @@ from core.pipeline import (
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
-from utils.data_fetcher import DataInfo, MarketDataFetcher, generate_mock_ohlcv, utc_now
+from utils.data_fetcher import DataInfo, MarketDataFetcher, generate_mock_ohlcv, normalize_ohlcv, utc_now
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -215,7 +216,7 @@ def test_executor_does_not_repeat_a_rejected_order_with_same_cash():
     big = OrderIntent("X", "BUY", 10.0, 50.0, "signal")
     assert ex.repeated(big) is None
     first = ex.execute(big)
-    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0)
+    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 50.0)
     assert ex.repeated(big) == "BUY non ripetuto: 10.0 X già rifiutato dal broker con la stessa liquidità"
     assert b.rejected_count == 1
     # Un altro importo o un'altra cassa: si riprova.
@@ -224,9 +225,37 @@ def test_executor_does_not_repeat_a_rejected_order_with_same_cash():
     assert ok.status == STATUS_FILLED and ex.last_rejection is None
     assert ex.repeated(big) is None
     # Le vendite non toccano la memoria del rifiuto, come prima.
-    ex.last_rejection = ("BUY", 10.0, 50.0)
+    ex.last_rejection = ("BUY", 10.0, 50.0, 50.0)
     ex.execute(OrderIntent("X", "SELL", 1.0, 50.0, "signal"))
-    assert ex.last_rejection == ("BUY", 10.0, 50.0)
+    assert ex.last_rejection == ("BUY", 10.0, 50.0, 50.0)
+
+
+def test_rejected_buy_is_tried_again_when_the_price_falls():
+    # Con TRADE_QUANTITY e posizione chiusa la cassa non cambia: senza il prezzo nella memoria
+    # il BUY rifiutato non si ripeteva più, nemmeno quando diventava pagabile.
+    b = PaperBroker(initial_cash=100, fee_bps=0)
+    ex = Executor(b)
+    first = ex.execute(OrderIntent("X", "BUY", 10.0, 11.0))
+    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0)
+    assert ex.repeated(OrderIntent("X", "BUY", 10.0, 11.0)) is not None          # stesso prezzo
+    assert ex.repeated(OrderIntent("X", "BUY", 10.0, 12.0)) is not None          # prezzo salito
+    cheaper = OrderIntent("X", "BUY", 10.0, 8.0)
+    assert ex.repeated(cheaper) is None
+    assert ex.execute(cheaper).status == STATUS_FILLED and ex.last_rejection is None
+
+
+def test_rejection_saved_without_price_is_tried_once_more():
+    # last_rejection di uno stato vecchio (lato, quantità, cassa): il prezzo non si conosce, il BUY
+    # si riprova una volta; se il broker lo rifiuta di nuovo la memoria ha il prezzo.
+    b = PaperBroker(initial_cash=100, fee_bps=0)
+    ex = Executor(b)
+    ex.last_rejection = ("BUY", 10.0, 100.0)
+    big = OrderIntent("X", "BUY", 10.0, 11.0)
+    assert ex.repeated(big) is None
+    assert ex.execute(big).status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0)
+    assert ex.repeated(big) is not None
+    ex.last_rejection = ("BUY", 10.0, 100.0, "11")                 # prezzo non numerico: si riprova
+    assert ex.repeated(big) is None
 
 
 def test_pipeline_rejected_status_matches_the_broker():
@@ -293,10 +322,11 @@ def test_engine_rejection_memory_survives_like_before(monkeypatch):
     eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
     _always(eng, monkeypatch)
     eng.run_cycle()
-    assert eng._last_rejection == ("BUY", 1e9, 100.0)
+    side, qty, cash, price = eng._last_rejection
+    assert (side, qty, cash) == ("BUY", 1e9, 100.0) and price > 0
     restored = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
     _always(restored, monkeypatch)
-    restored._last_rejection = tuple(["BUY", 1e9, 100.0])
+    restored._last_rejection = tuple(json.loads(json.dumps(list(eng._last_rejection))))
     sig = restored.run_cycle()
     assert sig["order"] is None and "già rifiutato" in sig["skipped"] and restored.broker.rejected_count == 0
 
@@ -557,7 +587,8 @@ class _FixedFetcher:
     last_source_used = "mock"
 
     def __init__(self, data, interval):
-        self.data, self.interval = data, interval
+        # fetched_at 0 = ora del download sconosciuta: conta solo l'orologio del motore.
+        self.data, self.interval, self.fetched_at = data, interval, 0.0
 
     def pin(self, *a):
         pass
@@ -565,7 +596,7 @@ class _FixedFetcher:
     def get_ohlcv_with_info(self, symbol, period, interval):
         df = self.data.copy()
         return df, DataInfo(symbol=symbol, interval=interval, requested_source="mock", source="mock",
-                            rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=0.0)
+                            rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=self.fetched_at)
 
 
 def _clocked(interval="1h", symbol="BTC-USD", after=pd.Timedelta(minutes=30), data=None, **cfg_changes):
@@ -624,23 +655,53 @@ def test_daily_candle_still_open_is_discarded_and_used_once_closed(symbol):
 
 
 def test_intraday_candle_already_closed_is_used():
-    # Prima si scartava sempre l'ultima candela intraday; ora solo se è ancora in formazione.
-    eng, fetcher, _, _ = _clocked(after=pd.Timedelta(hours=1))
+    # Prima si scartava sempre l'ultima candela intraday; ora solo se è ancora in formazione
+    # (chiusa = inizio + durata + un minuto di margine già passati).
+    eng, fetcher, _, _ = _clocked(after=pd.Timedelta(hours=1, minutes=1))
     assert eng.run_cycle()["timestamp"] == fetcher.data.index[-1].isoformat()
+    eng, fetcher, _, _ = _clocked(after=pd.Timedelta(hours=1, seconds=30))      # dentro il margine
+    assert eng.run_cycle()["timestamp"] == fetcher.data.index[-2].isoformat()
 
 
-def test_open_candle_is_kept_when_dropping_it_would_leave_too_few_bars(caplog):
-    # Stessa garanzia di prima: si scarta solo con più di long_window + 1 barre.
+def test_open_candle_is_dropped_and_too_few_closed_candles_block_the_orders(caplog):
+    # Mai la candela in formazione: se le chiuse non bastano (long_window + 1) niente segnale né ordini.
     cfg = Settings()
     data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(cfg.long_window + 1):]
-    eng, fetcher, _, _ = _clocked(data=data)
-    with caplog.at_level("WARNING"):
+    eng, fetcher, _, calls = _clocked(data=data)
+    eng.broker.place_order(cfg.symbol, "BUY", 0.01, float(data["close"].iloc[-1]))   # posizione aperta
+    sig = eng.run_cycle()
+    need = cfg.long_window + 1
+    reason = f"dati insufficienti: {need - 1} candele chiuse, ne servono {need}: nessun ordine"
+    assert sig["orders_blocked"] == reason and sig["signal"] is None and calls["n"] == 0
+    assert sig["order"] is None and sig["action"] == "HOLD" and sig["signal_key"] is None
+    assert sig["timestamp"] == data.index[-2].isoformat()              # ultima candela chiusa
+    assert eng.broker.get_position(cfg.symbol) == 0.01                 # nessuna vendita alla cieca
+    assert eng.status()["data"]["orders_blocked"] == reason            # anche in /api/status
+    # Con una candela chiusa in più si valuta di nuovo.
+    fetcher.data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(cfg.long_window + 2):]
+    sig = eng.run_cycle()
+    assert sig["orders_blocked"] is None and sig["signal"] in (0, 1) and calls["n"] == 1
+    assert eng.status()["data"]["orders_blocked"] is None
+
+
+def test_correction_of_a_closed_close_forces_a_new_evaluation():
+    # Yahoo corregge il close dell'ultima candela chiusa (bar_close) o di una delle precedenti
+    # che la strategia usa (impronta delle ultime long_window + 1): si ricalcola.
+    eng, fetcher, _, calls = _clocked()
+    eng.run_cycle()
+    window = eng.strategy.params.long_window + 1          # chiuse da -2 (l'ultima è in formazione)
+    for pos in (-2, -5, -(window + 1), -(window + 2)):
+        fetcher.data = fetcher.data.copy()
+        fetcher.data.iloc[pos, fetcher.data.columns.get_loc("close")] *= 1.001
+        before = calls["n"]
         sig = eng.run_cycle()
-    assert sig["timestamp"] == data.index[-1].isoformat()
-    assert any("in formazione" in r.getMessage() for r in caplog.records)
+        changed = pos >= -(window + 1)
+        assert sig["signal_reused"] is (not changed) and calls["n"] == before + changed
+        if pos == -2:
+            assert sig["signal_key"]["bar_close"] == float(fetcher.data["close"].iloc[-2])
 
 
-def test_changed_parameters_or_strategy_code_force_a_new_evaluation(monkeypatch):
+def test_changed_parameters_or_evaluation_function_force_a_new_evaluation(monkeypatch):
     eng, _, _, calls = _clocked()
     eng.run_cycle()
     eng.run_cycle()
@@ -678,6 +739,9 @@ def test_signal_key_survives_a_restart_through_last_signal():
         assert sig[k] == first[k]
     # Chiave diversa (altra candela) o last_signal di una versione precedente: si ricalcola.
     for stale in ({**first, "signal_key": {**first["signal_key"], "bar": "2020-01-01T00:00:00"}},
+                  # codice della strategia o regole del motore cambiati con un deploy
+                  {**first, "signal_key": {**first["signal_key"], "code": "altra versione"}},
+                  {**first, "signal_key": {**first["signal_key"], "version": 0}},
                   {k: v for k, v in first.items() if k != "signal_key"},
                   {**first, "signal": "1"}):
         other, _, _, calls3 = _clocked(data=fetcher.data)
@@ -693,3 +757,128 @@ def test_engine_clock_defaults_to_utc_now_of_the_data_module(monkeypatch):
                               fetcher=MarketDataFetcher(source="mock")).clock
     monkeypatch.setattr(df_mod, "utc_now", lambda: fetcher.data.index[-1] + pd.Timedelta(hours=2))
     assert eng.run_cycle()["timestamp"] == fetcher.data.index[-1].isoformat()
+
+
+def test_signal_key_names_the_strategy_code_and_engine_rules():
+    eng, _, _, _ = _clocked()
+    key = eng.run_cycle()["signal_key"]
+    from core.engine import SIGNAL_KEY_VERSION
+
+    assert key["version"] == SIGNAL_KEY_VERSION
+    assert key["code"].startswith("strategy.quant_model.MovingAverageCrossover:") and len(key["closes"]) == 16
+
+
+def test_data_downloaded_before_the_close_keep_the_candle_open(monkeypatch):
+    # Sulla VM la cache del fetcher può dare alle 11:00:20 i dati scaricati alle 10:59:50: la
+    # candela delle 10 non è chiusa per quei dati (il suo close non è definitivo).
+    import utils.data_fetcher as df_mod
+
+    now = {"t": pd.Timestamp("2026-11-30 10:59:50")}
+    monkeypatch.setattr(df_mod, "utc_now", lambda: now["t"])
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock", cache_ttl_seconds=300),
+                        broker=PaperBroker(initial_cash=10_000))
+    first = eng.run_cycle()
+    assert first["timestamp"] == "2026-11-30T09:00:00"
+    assert eng.last_data_info.fetched_at == (now["t"] - pd.Timestamp(0)).total_seconds()   # stesso orologio
+    now["t"] = pd.Timestamp("2026-11-30 11:00:20")                     # dati ancora in cache
+    second = eng.run_cycle()
+    assert second["timestamp"] == "2026-11-30T09:00:00" and second["signal_reused"] is True
+    # Dati scaricati adesso: c'è già la candela delle 11, quindi quella delle 10 è finita.
+    eng.fetcher.clear_cache()
+    third = eng.run_cycle()
+    assert third["timestamp"] == "2026-11-30T10:00:00" and third["signal_reused"] is False
+
+
+def _yahoo_like(index, start=100.0):
+    n = len(index)
+    close = start * (1 + 0.01 * np.sin(np.arange(n) / 3.0))
+    raw = pd.DataFrame({"Open": close, "High": close * 1.01, "Low": close * 0.99, "Close": close,
+                        "Volume": np.full(n, 1e6)}, index=index)
+    return normalize_ohlcv(raw)
+
+
+def test_yahoo_daily_index_without_timezone_closes_at_midnight_utc():
+    # yf.download con 1d usa ignore_tz=True: data locale della borsa alle 00:00 senza fuso,
+    # letta come 00:00 UTC. La seduta di SPY del 1/12 conta come chiusa dalle 00:00 UTC del 2/12
+    # (più un minuto), cioè 3-4 ore dopo le 16:00 di New York.
+    days = pd.bdate_range(end="2026-12-01", periods=80)
+    data = _yahoo_like(pd.DatetimeIndex(days.date))
+    assert data.index[-1] == pd.Timestamp("2026-12-01 00:00")
+    eng, fetcher, clock, _ = _clocked(interval="1d", symbol="SPY", data=data, short_window=5, long_window=20)
+    clock["now"] = pd.Timestamp("2026-12-01 23:59")                    # 18:59 a New York: dopo la chiusura
+    assert eng.run_cycle()["timestamp"] == "2026-11-30T00:00:00"
+    clock["now"] = pd.Timestamp("2026-12-02 00:01")
+    assert eng.run_cycle()["timestamp"] == "2026-12-01T00:00:00"
+
+
+def test_yahoo_hourly_index_with_new_york_timezone_and_last_half_hour_candle():
+    # 1h con fuso di New York: candele 9:30 … 15:30, l'ultima dura solo fino alle 16:00 ma il bot
+    # la considera di un'ora (prudente: si usa dalle 16:31 di New York, 21:31 UTC d'inverno).
+    days = pd.bdate_range(end="2026-12-01", periods=6)
+    idx = pd.DatetimeIndex([pd.Timestamp(f"{d.date()} {h}:30", tz="America/New_York")
+                            for d in days for h in range(9, 16)])
+    data = _yahoo_like(idx)
+    assert data.index[-1] == pd.Timestamp("2026-12-01 20:30")          # 15:30 di New York in UTC
+    eng, _, clock, _ = _clocked(data=data, short_window=5, long_window=20)
+    clock["now"] = pd.Timestamp("2026-12-01 21:10")                    # 16:10 a New York
+    assert eng.run_cycle()["timestamp"] == "2026-12-01T19:30:00"
+    clock["now"] = pd.Timestamp("2026-12-01 21:31")
+    assert eng.run_cycle()["timestamp"] == "2026-12-01T20:30:00"
+
+
+def test_five_day_candles_last_seven_calendar_days_for_the_bot():
+    # Una candela 5d di Yahoo copre 5 giorni di borsa, cioè fino a 7 di calendario: regola prudente.
+    from core.engine import candle_duration
+
+    assert candle_duration("5d") == pd.Timedelta(days=7) and candle_duration("1h") == pd.Timedelta(hours=1)
+    idx = pd.date_range(end="2026-11-30", periods=60, freq="7D")
+    eng, _, clock, _ = _clocked(interval="5d", data=_yahoo_like(idx), short_window=5, long_window=20)
+    clock["now"] = idx[-1] + pd.Timedelta(days=6)                      # 5 giorni passati: ancora aperta
+    assert eng.run_cycle()["timestamp"] == idx[-2].isoformat()
+    clock["now"] = idx[-1] + pd.Timedelta(days=7, minutes=2)
+    assert eng.run_cycle()["timestamp"] == idx[-1].isoformat()
+
+
+def test_one_clock_for_closed_candles_data_guard_and_status():
+    # Orologio con fuso: si normalizza. DataGuard e /api/status usano lo stesso orologio del motore.
+    eng, fetcher, clock, _ = _clocked()
+    last = fetcher.data.index[-1]
+    utc = (last + pd.Timedelta(minutes=30)).tz_localize("UTC")
+    eng.clock = lambda: utc.tz_convert("Europe/Rome")
+    assert eng.run_cycle()["timestamp"] == fetcher.data.index[-2].isoformat()
+    eng.clock = lambda: (last + pd.Timedelta(days=3)).tz_localize("UTC")       # tre giorni dopo
+    sig = eng.run_cycle()
+    assert sig["orders_blocked"].startswith("dati vecchi")
+    data = eng.status()["data"]
+    assert data["orders_blocked"].startswith("dati vecchi") and data["age_seconds"] == 3 * 86400
+
+
+@pytest.mark.parametrize("damage, message", [
+    (lambda df: df.iloc[::-1], "non crescente"),
+    (lambda df: pd.concat([df, df.iloc[[-1]]]), "duplicat"),
+])
+def test_engine_rejects_a_bad_data_index(damage, message):
+    eng, fetcher, _, _ = _clocked()
+    fetcher.data = damage(fetcher.data)
+    with pytest.raises(ValueError, match=message):
+        eng.run_cycle()
+    assert "Indice dei dati non valido" in eng.last_error
+
+
+def test_engine_normalizes_a_data_index_with_timezone():
+    eng, fetcher, _, _ = _clocked()
+    plain = eng.run_cycle()
+    eng2, fetcher2, _, _ = _clocked(data=fetcher.data)
+    fetcher2.data = fetcher.data.tz_localize("UTC").tz_convert("America/New_York")
+    sig = eng2.run_cycle()
+    assert sig["timestamp"] == plain["timestamp"] and sig["signal"] == plain["signal"]
+
+
+def test_reused_signal_message_is_debug(caplog):
+    eng, _, _, _ = _clocked()
+    with caplog.at_level("DEBUG"):
+        eng.run_cycle()
+        eng.run_cycle()
+    hits = [r for r in caplog.records if "riusato" in r.getMessage()]
+    assert len(hits) == 1 and hits[0].levelname == "DEBUG"
