@@ -16,7 +16,11 @@
 # periodi non ammessi per le candele scelte non selezionabili, backtest intraday BTC-USD 5m/5d
 # con data e ora nelle etichette e avviso «dati simulati» se la fonte è mock, pulsante «Usa la
 # configurazione del bot» che porta nel modulo i valori di /api/status e lancia il backtest,
-# valori sbagliati fermati nel browser con l'errore in italiano, «5,5» letto come 5.5),
+# valori sbagliati fermati nel browser con l'errore in italiano, «5,5» letto come 5.5), un backtest
+# con quota investita 50% e stop (Piano 13 e 37: motivo d'uscita nella tabella, nota «solo nel
+# backtest», BUY e SELL sulla stessa barra con un marcatore combinato, «Opzioni avanzate» aperte a
+# 390 px senza scorrimento laterale; il server locale gira con POSITION_SIZE_PCT=50, così «Usa la
+# configurazione del bot» porta nel modulo una quota diversa da 100 e svuota gli stop),
 # poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
 # (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
@@ -105,7 +109,8 @@ if [[ "$REMOTE" == 0 ]]; then
     ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/" \
       || fail "la porta $port è già in uso: chiudi l'altro server o usa PORT=…"
   done
-  DATA_SOURCE=mock CONTROL_API_KEY="$API_KEY" AUTO_START_BOT=false LOG_LEVEL=WARNING \
+  # POSITION_SIZE_PCT=50: «Usa la configurazione del bot» deve portare nel modulo una quota diversa da 100.
+  DATA_SOURCE=mock CONTROL_API_KEY="$API_KEY" AUTO_START_BOT=false LOG_LEVEL=WARNING POSITION_SIZE_PCT=50 \
     CORS_ORIGINS="$PAGE_ORIGIN" \
     python -m uvicorn main:app --host 127.0.0.1 --port "$PORT" >"$OUT_DIR/uvicorn.log" 2>&1 &
   SERVER_PID=$!
@@ -166,12 +171,16 @@ BT_LOOK="$(cat <<'EOF'
   if (c) {
     const ds = c.config.data.datasets[0], tip = c.config.options.plugins.tooltip.callbacks;
     const labels = c.config.data.labels;
-    chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0,
+    chart = { markers: ds.pointRadius.filter(r => r > 0).length, exit: 0, exitGrey: 0, movingFlat: 0, flat: 0, orders: 0,
+              both: ds.pointStyle.filter(x => x === "rectRot").length, stopExits: 0,
               points: labels.length, distinct: new Set(labels).size, first: labels[0], last: labels[labels.length - 1],
               title: tip.title([{ label: labels[0] }]), axis: c.config.options.scales.x.title.display ? c.config.options.scales.x.title.text : "",
               label: tip.label({ dataset: { label: "x" }, parsed: { y: 9589.57 } }), aria: $("chart").getAttribute("aria-label") };
+    // Un ordine per riga del tooltip («Trade: …»): BUY e SELL sulla stessa barra sono due righe e un marcatore.
+    for (let i = 0; i < ds.data.length; i++) chart.orders += tip.afterBody([{ dataIndex: i }]).filter(l => l.startsWith("Trade: ")).length;
     for (let i = 1; i < ds.data.length; i++) {
       const lines = tip.afterBody([{ dataIndex: i }]).join(" "), grey = ds.segment.borderColor({ p1DataIndex: i }) !== undefined;
+      if (/uscita per (stop loss|take profit|trailing stop)/.test(lines)) chart.stopExits++;
       if (lines.includes("uscita")) { chart.exit++; if (grey) chart.exitGrey++; }
       if (grey) chart.flat++;
       if ((grey || lines.includes("liquidità")) && ds.data[i] !== ds.data[i - 1]) chart.movingFlat++;
@@ -182,6 +191,7 @@ BT_LOOK="$(cat <<'EOF'
     live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
     cardBusy: $("metrics").closest("section").getAttribute("aria-busy"), advancedOpen: $("bt-advanced").open,
     period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
+    stops: shown("bt-stops") ? text("bt-stops") : "",
     pending: shown("bt-pending") ? text("bt-pending") : "", sample: shown("bt-sample") ? text("bt-sample") : "",
     closedAtFirst: !wasOpen, statsShown: $("more-stats-body").offsetParent !== null, stats, tiles,
     rows, heads: [...document.querySelectorAll("#trades thead th")].map(h => h.textContent),
@@ -217,8 +227,18 @@ assert not g["busy"] and g["button"] == "Esegui backtest", (g["busy"], g["button
 p = m["params"]
 assert g["params"].startswith("Risultati per %s · candele %s · periodo %s · SMA %d/%d · capitale " % (
     body["symbol"], body["interval"], body["period"], p["short_window"], p["long_window"])), g["params"]
-costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps\.$", g["params"])
-assert costs and [it(x.rstrip(".")) if i == 2 else it(x) for i, x in enumerate(costs.groups())] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
+costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps(?: · quota investita ([\d.,]+)%)?\.$", g["params"])
+assert costs and [it(x) for x in costs.groups()[:3]] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
+# Quota investita (Piano 13): scritta solo se non è 100.
+size = p.get("position_size_pct", 100.0)
+assert (costs.group(4) is None) == (size == 100) and (costs.group(4) is None or it(costs.group(4)) == size), (g["params"], size)
+# Stop attivi (Piano 37): la nota c'è se e solo se l'API ne ha usato almeno uno, con i loro valori.
+active = [(k, label) for k, label in (("stop_loss_pct", "stop loss"), ("take_profit_pct", "take profit"), ("trailing_pct", "trailing stop")) if p.get(k) is not None]
+assert bool(g["stops"]) == bool(active), (g["stops"], active)
+if active:
+    assert "Gli stop valgono solo nel backtest: il bot non li applica." in g["stops"], g["stops"]
+    for k, label in active:
+        assert re.search(r"%s ([\d.,]+)%%" % label, g["stops"]) and it(re.search(r"%s ([\d.,]+)%%" % label, g["stops"]).group(1)) == p[k], (k, g["stops"])
 # Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
 assert g["live"] == ["polite", None] and g["cardBusy"] == "false", (g["live"], g["cardBusy"])
 # Dati simulati: l'avviso c'è se e solo se la fonte è la serie mock.
@@ -258,7 +278,12 @@ assert g["statsShown"], "aperta «Altre statistiche», le caselle devono vedersi
 fields = {"expectancy_pct": 2, "profit_factor": 2, "accuracy_magnitude_pct": 2, "accuracy_frequency_pct": 2,
           "fragility_ratio": 2, "best_trade_pct": 2, "worst_trade_pct": 2, "max_consecutive_wins": 0, "max_consecutive_losses": 0,
           "exposure_pct": 2, "calmar_ratio": 3, "max_drawdown_duration_bars": 0, "num_trades": 0}
-assert set(g["stats"]) == set(fields), sorted(g["stats"])
+# Motivi d'uscita (Piano 37): la casella c'è se l'API dà exit_reasons (con gli stop attivi).
+reasons_it = {"signal": "segnale", "stop_loss": "stop loss", "take_profit": "take profit", "trailing_stop": "trailing stop"}
+assert set(g["stats"]) == set(fields) | ({"exit_reasons"} if "exit_reasons" in m else set()), sorted(g["stats"])
+if "exit_reasons" in m:
+    want = " · ".join("%s %d" % (reasons_it[r], n) for r, n in m["exit_reasons"].items() if n > 0) or "nessuna"
+    assert g["stats"]["exit_reasons"]["value"] == want, (g["stats"]["exit_reasons"], m["exit_reasons"])
 for field, digits in fields.items():
     value = m[field]
     assert g["stats"][field]["value"] == "—" if value is None else near(g["stats"][field]["value"], value, digits), (field, g["stats"][field], value)
@@ -272,7 +297,7 @@ if m["profit_factor"] is not None:
     assert ("pos" in s["cls"].split()) == good == ("≥ 1,5" in s["text"]) and ("sotto 1" in s["text"]) == (it(s["value"]) < 1), s
 # Tabella dei trade (punto 6): prima il più recente, al massimo 10 righe, il trade aperto si riconosce.
 zone = " (UTC)" if intraday and trips else ""
-assert g["heads"] == ["Ingresso" + zone, "Uscita" + zone, "Barre", "Netto %", "P&L", "Commissioni", "Stato"], g["heads"]
+assert g["heads"] == ["Ingresso" + zone, "Uscita" + zone, "Barre", "Netto %", "P&L", "Commissioni", "Stato", "Motivo"], g["heads"]
 assert len(g["rows"]) == min(len(trips), 10), (len(g["rows"]), len(trips))
 assert bool(g["more"]) == (len(trips) > 10), g["more"]
 for row, trip in zip(g["rows"], reversed(trips)):
@@ -282,14 +307,20 @@ for row, trip in zip(g["rows"], reversed(trips)):
     assert (re.search(r" \d\d:\d\d$", c[0]) is not None) == intraday, "l'ora nella tabella dei trade solo in intraday: %r" % c[0]
     assert near(c[3], trip["net_pct"], 2) and near(c[4], trip["pnl"], 2) and near(c[5], trip["fees"], 2), (row, trip)
     assert row["open"] == is_open and c[6] == ("aperto" if is_open else "chiuso"), (row, trip)
+    assert c[7] == ("—" if is_open else reasons_it[trip["exit_reason"]]), (row, trip)
     for i in (3, 4):
         assert row["tones"][i] == tone(c[i]) and c[i].startswith("+") == (it(c[i]) > 0), (i, row)
-# Grafico (punto 2): un marker per esecuzione; la barra d'uscita non è «liquidità» né grigia,
+# Grafico (punto 2): un marker per barra con esecuzioni e una riga del tooltip per esecuzione (BUY e
+# SELL sulla stessa barra: un rombo, due righe); la barra d'uscita non è «liquidità» né grigia,
 # e dove il grafico dice liquidità l'equity è davvero ferma. Tooltip con i numeri all'italiana.
 c = g["chart"]
 if c:
     closed = sum(t["status"] == "closed" for t in trips)
-    assert c["markers"] == m["num_trades"], (c, m["num_trades"])
+    dates = [t["date"] for t in body["trades"]]
+    assert len(body["trades"]) == m["num_trades"], (len(body["trades"]), m["num_trades"])
+    assert c["markers"] == len(set(dates)) and c["orders"] == m["num_trades"], (c, m["num_trades"])
+    assert c["both"] == sum(dates.count(d) > 1 for d in set(dates)), (c["both"], dates)
+    assert c["stopExits"] == sum(t["status"] == "closed" and t["exit_reason"] != "signal" for t in trips), c
     assert c["exit"] == closed and c["exitGrey"] == 0 and c["movingFlat"] == 0, (c, closed)
     assert c["label"] == "x: 9.589,57" and body["symbol"] in c["aria"], c
     # Asse e tooltip: una etichetta per barra, tutte diverse (in intraday con l'ora).
@@ -354,7 +385,7 @@ for vp in "1280 800" "390 844"; do
   # dashboard con dati vivi una barra nuova arrivata tra le due dà un errore a torto (riprova).
   query="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
   # All'apertura il backtest è SPY, candele giornaliere, 2 anni, con intervallo e periodo espliciti.
-  [[ "$query" == "symbol=SPY&interval=1d&period=2y&short_window=20&long_window=50&initial_capital=10000&fee_bps=5&slippage_bps=0&execution=next_open" ]] \
+  [[ "$query" == "symbol=SPY&interval=1d&period=2y&short_window=20&long_window=50&initial_capital=10000&fee_bps=5&slippage_bps=0&execution=next_open&position_size_pct=100" ]] \
     || fail "[$W×$H] richiesta del backtest all'apertura: $query"
   curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest.json" || fail "[$W×$H] $API_URL/api/backtest?$query non risponde"
   card="$(js "$BT_LOOK")"
@@ -436,9 +467,11 @@ wait_backtest() {
 FORM='(() => { const v = (id) => document.getElementById(id).value;
   return { symbol: v("bt-symbol"), interval: v("bt-interval"), period: v("bt-period"), short_window: v("bt-short"), long_window: v("bt-long"),
            initial_capital: v("bt-capital"), fee_bps: v("bt-fee"), slippage_bps: v("bt-slippage"), execution: v("bt-exec"),
+           position_size_pct: v("bt-size"), stop_loss_pct: v("bt-stop"), take_profit_pct: v("bt-target"), trailing_pct: v("bt-trailing"),
            off: [...document.getElementById("bt-period").options].filter(o => o.disabled).map(o => o.value) }; })()'
-set_advanced() {  # set_advanced <capitale> <commissione> <slippage> <esecuzione>: i campi di «Opzioni avanzate»
-  js "(() => { for (const [id, v] of [['bt-capital', '$1'], ['bt-fee', '$2'], ['bt-slippage', '$3'], ['bt-exec', '$4']]) document.getElementById(id).value = v; return true; })()" >/dev/null
+set_advanced() {  # set_advanced <capitale> <commissione> <slippage> <esecuzione> [quota stop target trailing]: «Opzioni avanzate»
+  js "(() => { for (const [id, v] of [['bt-capital', '$1'], ['bt-fee', '$2'], ['bt-slippage', '$3'], ['bt-exec', '$4'],
+    ['bt-size', '${5:-100}'], ['bt-stop', '${6:-}'], ['bt-target', '${7:-}'], ['bt-trailing', '${8:-}']]) document.getElementById(id).value = v; return true; })()" >/dev/null
 }
 
 # 1) Scelte le candele da 5 minuti, i periodi che l'API rifiuterebbe non si possono scegliere
@@ -531,12 +564,66 @@ EOF
 ok "modulo controllato nel browser: «5,5» parte come fee_bps=5.5; valori sbagliati non partono ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["error"][:70])' "$checked")…)"
 js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
 
-# 4) «Usa la configurazione del bot»: il modulo (portato prima su valori diversi) prende
+# 4) Quota investita e stop (Piano 13 e 37): SPY giornaliero su 2 anni con quota 50%, stop loss 1% e
+#    take profit 5%, scritti in «Opzioni avanzate» (aperte, a 390×844). La scheda si confronta con
+#    l'API agli stessi parametri: motivo d'uscita nella tabella, nota «solo nel backtest», uscite
+#    nella barra d'ingresso con BUY e SELL sulla stessa barra (un rombo, due righe nel tooltip).
+ab fill '#bt-symbol' 'SPY' >/dev/null; ab fill '#bt-short' '20' >/dev/null; ab fill '#bt-long' '50' >/dev/null
+ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 2y >/dev/null
+js '(() => { document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
+set_advanced 10000 5 0 next_open 50 1 5
+ab click '#bt-run' >/dev/null
+wait_backtest "quota investita 50%"
+query="$(js 'formQuery().toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+[[ "$query" == "symbol=SPY&interval=1d&period=2y&short_window=20&long_window=50&initial_capital=10000&fee_bps=5&slippage_bps=0&execution=next_open&position_size_pct=50&stop_loss_pct=1&take_profit_pct=5" ]] \
+  || fail "richiesta con quota e stop: $query"
+STOPS_JSON="$OUT_DIR/backtest-stops.json"
+curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$STOPS_JSON" || fail "$API_URL/api/backtest?$query non risponde"
+js 'document.getElementById("more-stats").open = false' >/dev/null   # BT_LOOK la riapre: il controllo la vuole chiusa all'inizio
+card="$(js "$BT_LOOK")"
+check_backtest_card "[quota e stop]" "$card" "$STOPS_JSON"
+stops="$(python3 - "$card" "$STOPS_JSON" <<'PYEOF'
+import json, sys
+g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+m = body["metrics"]
+assert m["params"]["position_size_pct"] == 50 and m["params"]["stop_loss_pct"] == 1 and m["params"]["take_profit_pct"] == 5, m["params"]
+assert g["advancedOpen"] and g["pageOverflow"] <= 0, "con «Opzioni avanzate» aperte la pagina scorre di lato di %s px" % g["pageOverflow"]
+assert g["stops"] == "Stop attivi: stop loss 1% · take profit 5%. Gli stop valgono solo nel backtest: il bot non li applica.", g["stops"]
+reasons = [r["cells"][7] for r in g["rows"]]
+assert "stop loss" in reasons, reasons
+dates = [t["date"] for t in body["trades"]]
+same = sorted(d for d in set(dates) if dates.count(d) > 1)
+c = g["chart"]
+if c:
+    assert c["both"] == len(same), (c["both"], same)
+print("%s; motivi nella tabella: %s; exit_reasons %s; BUY e SELL sulla stessa barra: %s (marcatori combinati: %s)" % (
+    g["stops"], ", ".join(sorted(set(reasons))), m["exit_reasons"], ", ".join(same) or "nessuna", c["both"] if c else "grafico non verificato"))
+PYEOF
+)" || fail "backtest con quota e stop: $card"
+ab screenshot "$OUT_DIR/dashboard-stop-390.png" >/dev/null
+ab screenshot --full "$OUT_DIR/dashboard-stop-390-full.png" >/dev/null   # 390×844, «Opzioni avanzate» aperte
+ok "quota 50% e stop: $stops"
+if [[ "$(js '!!(window.Chart && Chart.getChart("chart"))')" == true ]]; then
+  # Tooltip della prima barra con BUY e SELL insieme: due righe «Trade:» e l'uscita con il suo motivo.
+  tip="$(js '(() => { const c = Chart.getChart("chart"), ds = c.config.data.datasets[0], cb = c.config.options.plugins.tooltip.callbacks;
+    const i = ds.pointStyle.indexOf("rectRot"); return i < 0 ? null : { date: c.config.data.labels[i], lines: cb.afterBody([{ dataIndex: i }]) }; })()')"
+  python3 - "$tip" <<'PYEOF' || fail "tooltip della barra con BUY e SELL: $tip"
+import json, sys
+t = json.loads(sys.argv[1])
+assert t, "nessun marcatore combinato nel grafico"
+assert t["lines"][0].startswith("Posizione: uscita per ") and "all'apertura" not in t["lines"][0], t
+assert t["lines"][1] == "Trade: BUY" and t["lines"][2].startswith("Trade: SELL ("), t
+PYEOF
+  ok "barra $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["date"])' "$tip"): tooltip $(python3 -c 'import json,sys; print(" / ".join(json.loads(sys.argv[1])["lines"]))' "$tip")"
+fi
+js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
+
+# 5) «Usa la configurazione del bot»: il modulo (portato prima su valori diversi) prende
 #    simbolo e parametri di /api/status e il backtest parte con quelli, verso backtest e costi.
 curl -fs --max-time 30 "$API_URL/api/status" -o "$OUT_DIR/status.json" || fail "$API_URL/api/status non risponde"
 ab fill '#bt-symbol' 'SPY' >/dev/null; ab fill '#bt-short' '7' >/dev/null; ab fill '#bt-long' '13' >/dev/null
 ab select '#bt-interval' --by value 1d >/dev/null; ab select '#bt-period' --by value 1y >/dev/null
-set_advanced 123 9 9 close
+set_advanced 123 9 9 close 75 2 4 3
 js '(() => { window.__btSent = []; window.__btFetch = window.fetch;
   window.fetch = (u, o) => { if (String(u).includes("/api/backtest")) window.__btSent.push(String(u)); return window.__btFetch(u, o); };
   return true; })()' >/dev/null
@@ -552,15 +639,23 @@ import json, sys, urllib.parse as up
 u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 p, f = s["params"], u["form"]
 assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
-for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps"):
+for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "position_size_pct"):
     assert float(f[name]) == p[name], (name, f[name], p[name])
 assert f["execution"] == "next_open", f
-# Le due richieste partite dal clic (backtest e costi) portano i valori del modulo, e mai position_size_pct.
+# Gli stop non sono del bot: il clic li svuota (erano 2, 4 e 3), e non partono.
+assert [f["stop_loss_pct"], f["take_profit_pct"], f["trailing_pct"]] == ["", "", ""], f
+# Le due richieste partite dal clic (backtest e costi) portano i valori del modulo, quota del bot compresa.
 assert len(u["sent"]) == 2 and "/api/backtest/costs?" in u["sent"][1], u["sent"]
-want = {k: f[k] for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "execution")}
+want = {k: f[k] for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps",
+                          "execution", "position_size_pct")}
 for url in u["sent"]:
     assert dict(up.parse_qsl(up.urlsplit(url).query, keep_blank_values=True)) == want, (url, want)
-assert "Configurazione del bot caricata: %s, candele %s, periodo %s" % (s["symbol"], p["interval"], p["period"]) in u["note"], u["note"]
+size = ", quota investita %s%%" % ("%g" % p["position_size_pct"]).replace(".", ",") if p["position_size_pct"] != 100 else ""
+assert "Configurazione del bot caricata: %s, candele %s, periodo %s%s." % (s["symbol"], p["interval"], p["period"], size) in u["note"], u["note"]
+assert "Stop svuotati: il bot non li usa." in u["note"] and "il backtest il 100%" not in u["note"], u["note"]
+assert ("Il bot compra una quantità fissa" in u["note"]) == (p.get("trade_quantity", 0) > 0), u["note"]
+if p["position_size_pct"] != 100:
+    assert u["row"].endswith(" · quota investita %s%%." % ("%g" % p["position_size_pct"]).replace(".", ",")), u["row"]
 assert ("candele %s · periodo %s" % (p["interval"], p["period"])) in u["row"], u["row"]
 EOF
 ok "«Usa la configurazione del bot»: $(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print(u["note"], "→", u["row"])' "$bot")"
