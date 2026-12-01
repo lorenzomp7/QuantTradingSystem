@@ -52,6 +52,32 @@ def _env_bps(name: str, default: float) -> float:
         raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
 
 
+def _env_risk_float(name: str) -> float:
+    """
+    Soglia di una protezione (in %): vuota o assente = 0 (spenta). Un testo non numerico è un
+    errore all'avvio: una protezione che si spegne in silenzio per un refuso non protegge.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero (0 o vuoto = spento), ricevuto {raw!r}") from exc
+
+
+def _env_risk_int(name: str) -> int:
+    """Numero di candele di una protezione: vuoto o assente = 0; non intero = errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return 0
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero intero di candele (0 o vuoto = spento), "
+                         f"ricevuto {raw!r}") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -97,6 +123,18 @@ class Settings:
     loop_interval_seconds: int = field(default_factory=lambda: _env_int("LOOP_INTERVAL_SECONDS", 60))
     # Avvia automaticamente il bot all'avvio del server (e dopo ogni riavvio).
     auto_start_bot: bool = field(default_factory=lambda: _env_bool("AUTO_START_BOT", True))
+
+    # --- Protezioni del bot (voce 23): tutte spente per predefinito -------------
+    # Pausa per i nuovi BUY quando l'equity scende di RISK_MAX_DRAWDOWN_PCT % sotto il picco
+    # (serve RISK_COOLDOWN_BARS ≥ 1); la stessa pausa dopo una chiusura in perdita; stop del bot
+    # a RISK_STOP_LOSS_PCT % sotto il prezzo d'ingresso. 0 o vuoto = spento.
+    risk_max_drawdown_pct: float = field(default_factory=lambda: _env_risk_float("RISK_MAX_DRAWDOWN_PCT"))
+    risk_cooldown_bars: int = field(default_factory=lambda: _env_risk_int("RISK_COOLDOWN_BARS"))
+    risk_stop_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_STOP_LOSS_PCT"))
+
+    # --- Archivio facoltativo (voce 14) -------------------------------------
+    # File SQLite con conto, ordini, equity e segnali del bot. Vuoto = spento (stato solo in memoria).
+    state_db_path: str = field(default_factory=lambda: os.getenv("STATE_DB_PATH", "").strip())
 
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
@@ -149,5 +187,18 @@ class Settings:
         ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
         if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
             raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
+        # Protezioni: soglie in [0, 100), candele intere ≥ 0; il drawdown senza pausa non farebbe nulla.
+        for name, value in (("RISK_MAX_DRAWDOWN_PCT", self.risk_max_drawdown_pct),
+                            ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 <= value < 100):
+                raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e 100 (escluso), "
+                                 f"ricevuto {value!r}")
+        bars = self.risk_cooldown_bars
+        if isinstance(bars, bool) or not isinstance(bars, int) or bars < 0:
+            raise ValueError(f"RISK_COOLDOWN_BARS deve essere un intero ≥ 0, ricevuto {bars!r}")
+        if self.risk_max_drawdown_pct > 0 and bars < 1:
+            raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
+                             "(candele di pausa dopo il drawdown)")
 
 settings = Settings()

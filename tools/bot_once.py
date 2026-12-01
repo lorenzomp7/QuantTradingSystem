@@ -26,6 +26,11 @@ ogni `BLOCKED_REPEAT_EVERY` (24) cicli, salvato lo stato il programma scrive una
 manda l'e-mail; negli altri cicli ancora sospesi scrive solo `::warning::`. Un errore
 (1) ha la precedenza. Un `blocked_cycles` non valido riparte da 0 con un avviso.
 
+Protezioni (voce 23, `RISK_*`): il loro stato (picco, pausa, stop scattato) passa da una run
+all'altra in `status.json` (`risk_state`, solo se accese). Uno `risk_state` illeggibile non
+ferma il bot: le protezioni ripartono da zero (picco dall'equity attuale, nessuna pausa) con un
+`::warning::` nella run e un avviso nei log. Una pausa non conta mai tra i cicli sospesi.
+
 Tutto ciò che il ciclo scrive su stdout (log compresi) sta tra `::stop-commands::`
 e il token che riattiva i comandi di GitHub Actions: un testo nei log non può
 diventare un comando. Le annotazioni del bot si scrivono dopo.
@@ -196,6 +201,17 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         return _fail_before_cycle(
             state_dir, handler,
             f"Configurazione non valida, ciclo non eseguito: {type(exc).__name__}: {exc}")
+    warnings: list[str] = []      # annotazioni ::warning:: da scrivere alla fine (comandi riattivati)
+    risk_prev = prev.get("risk_state")
+    if engine.protection is not None and risk_prev is not None:
+        try:
+            engine.protection.load_state(risk_prev)
+        except (ValueError, TypeError) as exc:
+            # Solo un diario delle protezioni: ripartire da zero è prudente (nessuna pausa in corso
+            # va persa in silenzio: lo dicono l'avviso e i log), fermare il bot no.
+            note = f"status.json: risk_state illeggibile ({exc}): le protezioni ripartono da zero."
+            logger.warning("%s", note)
+            warnings.append(note)
     engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")
@@ -283,6 +299,13 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     # prima, altrimenti il prossimo ciclo salterebbe un BUY mai rifiutato dal conto su disco (o lo
     # ripeterebbe, se un BUY eseguito solo in memoria l'aveva azzerata).
     rejection = engine._last_rejection if broker_state is not None else prev_rejection
+    # Lo stato delle protezioni va con il conto, come la memoria del rifiuto: se broker.json non si
+    # riscrive (ordine solo in memoria, per esempio uno stop) resta quello di prima.
+    status.pop("risk_state", None)
+    if engine.protection is not None:
+        risk_state = engine.protection.to_state() if broker_state is not None else risk_prev
+        if risk_state is not None:
+            status["risk_state"] = risk_state
     status.update({
         "running": enabled,
         "mode": "github-actions",
@@ -318,13 +341,16 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
                 "action": sig.get("action"), "data_source": sig.get("data_source"),
                 "orders_blocked": sig.get("orders_blocked") or "",
             })
+    notes = [("warning", text) for text in warnings]
     if code == 0 and blocked_alert:
         # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.
-        note = ("error" if red else "warning", blocked_alert)
+        notes.append(("error" if red else "warning", blocked_alert))
+    for note in notes:
         if annotations is None:
             print(f"::{note[0]}::{_annotation(note[1])}", flush=True)
         else:
             annotations.append(note)
+    if code == 0 and blocked_alert:
         return BLOCKED_EXIT_CODE if red else 0
     return code
 

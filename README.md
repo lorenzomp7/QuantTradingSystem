@@ -596,6 +596,45 @@ python -m utils.data_health                 # 0 = Yahoo sano, 1 = fonte bloccata
 curl -f https://<servizio>/api/data-health  # 503 quando il bot non invierebbe ordini
 ```
 
+**Una regola sola per ciclo e controllo (giro 4).** Ciclo e `/api/data-health` contano le candele
+chiuse con la stessa funzione, `TradingEngine.data_readiness(data, info)` → (candele chiuse, motivo
+o `null`). Se la strategia rifiuta anche tutti i dati scaricati perché sono troppo pochi
+(`InsufficientDataError`, sottoclasse di `ValueError` in `strategy/quant_model.py`), il ciclo lo
+mostra come «dati insufficienti: M candele chiuse, ne servono N» (ordini sospesi, conta in
+`blocked_cycles`), non come errore del ciclo; ogni altro `ValueError` della strategia resta un errore.
+`/api/data-health` non chiama la strategia: prima del primo ciclo il minimo è `warmup_bars() + 1`. In
+`/api/status`, `params.short_window` e `params.long_window` valgono `null` per una strategia senza
+medie mobili (RSI/MACD) e `strategy_params` riporta tutti i parametri della strategia in uso.
+
+**Protezioni del bot (voce 23), spente per predefinito.** Tre variabili, `0` o vuote = spente; un
+valore non numerico, negativo, ≥ 100 (le percentuali) o non intero (le candele) blocca l'avvio:
+
+- `RISK_MAX_DRAWDOWN_PCT`: il bot segue il picco dell'equity (cassa + posizione × prezzo, valori
+  esatti del broker). Quando l'equity scende di questa percentuale o più sotto il picco, **niente
+  nuovi BUY** per `RISK_COOLDOWN_BARS` candele (obbligatorio ≥ 1 con il drawdown acceso). La pausa
+  vale per la candela dell'evento e per le `RISK_COOLDOWN_BARS` candele chiuse dopo; si conta in
+  candele distinte, non in cicli (sulla VM, un ciclo al minuto, una candela da 1h conta una volta).
+  Durante la pausa il picco non si aggiorna; finita la pausa riparte dall'equity di quel momento.
+- `RISK_COOLDOWN_BARS`: anche da sola, una **chiusura in perdita** (posizione da > 0 a 0 con l'equity
+  sotto quella di prima dell'acquisto, commissioni comprese) fa partire la stessa pausa.
+- `RISK_STOP_LOSS_PCT`: **stop del bot**. Con una posizione aperta, se il prezzo del ciclo è ≤ prezzo
+  d'ingresso (quello eseguito del BUY, slippage compreso) × (1 − stop/100), il bot vende tutto: è un
+  SELL normale, **al ciclo e al prezzo di mercato** di quel ciclo, con commissione e slippage. Poi non
+  rientra finché il segnale non torna a 0 (un nuovo incrocio, non lo stesso segnale di prima).
+
+La pausa e lo stop non fermano mai le vendite e **non sospendono gli ordini**: `orders_blocked` resta
+`null` e `blocked_cycles` non sale (nessuna e-mail del punto 64 per una pausa voluta). Il motivo è in
+`risk_note` del segnale (presente solo con le protezioni accese) e nei log come avviso; lo stato in
+`/api/status` → `risk` (`null` se spente): `max_drawdown_pct`, `cooldown_bars`, `stop_loss_pct`,
+`peak_equity`, `drawdown_pct`, `paused`, `pause_reason` (`"drawdown"`, `"loss"` o `null`),
+`pause_bars_left`, `stopped_out`, `last_note`. Con dati di ripiego o vecchi gli ordini sono già sospesi
+da `DataGuard` e le protezioni non guardano quei prezzi (non aggiornano il picco e non contano la
+candela). Due regole diverse per lo stop, dichiarate: quello del **bot** scatta al ciclo, sul prezzo
+di mercato del ciclo (può uscire sotto il livello se il prezzo è già sceso oltre); quello del
+**backtest a eventi** scatta dentro la candela, al livello. Sulla VM lo stato delle protezioni vive in
+memoria (si azzera a ogni riavvio, come il conto); senza VM passa da una run all'altra in `status.json`
+(vedi la sezione 2a).
+
 ### Seconda strategia e ottimizzazione genetica
 
 Sugli stessi dati mock (2 anni: 504 sedute per SPY, 730 giorni 24/7 per BTC; 10.000; 5 bps):
@@ -840,9 +879,18 @@ Runbook «ordini sospesi da N cicli»:
 1. **Significa** che da N ore il bot non invia ordini: il motivo è in «Ordini sospesi» nella pagina
    (`status.json`, `data.orders_blocked`).
 2. **Controlla** `python -m utils.data_health` (Yahoo raggiungibile e dati recenti?) e, se il motivo è
-   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `LONG_WINDOW + 1` candele chiuse).
+   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `bars_needed` candele chiuse:
+   `LONG_WINDOW` per l'incrocio di medie; il valore è in `/api/data-health`).
 3. **Sblocca**: si sblocca da solo al primo ciclo con dati validi (*Run workflow* per non aspettare
    l'ora); se Yahoo resta bloccato per giorni, `BOT_ENABLED=false` ferma cicli e avvisi.
+
+Protezioni (`RISK_*`, vedi «Dati: provenienza e blocco degli ordini»): il loro stato (picco, pausa,
+stop scattato) passa da una run all'altra in `status.json` → `risk_state`, scritto solo con le
+protezioni accese e solo insieme a `broker.json` (se il conto non si salva resta quello di prima).
+Un `risk_state` illeggibile o alterato **non ferma il bot**: le protezioni ripartono da zero (picco
+dall'equity attuale, nessuna pausa, nessuno stop in corso), con un `::warning::` nella run e un
+avviso nei log. Cambiare `RISK_COOLDOWN_BARS` accorcia una pausa in corso alla nuova durata; spegnere
+una protezione ne cancella lo stato. Una pausa non è un ciclo sospeso: `blocked_cycles` resta 0.
 
 Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
@@ -891,6 +939,9 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria), limitata a 0-100. `nan` o `inf` bloccano l'avvio con un errore; un valore non numerico (per esempio `abc`) o vuoto ricade sul predefinito `100` |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza); con 0 o meno si usa `POSITION_SIZE_PCT`. `nan`, `inf` o `-inf` bloccano l'avvio con un errore (prima `inf` fermava il motore e `nan`/`-inf` ricadevano in silenzio sulla percentuale); un valore non numerico o vuoto ricade sul predefinito `0` |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
+| `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
+| `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero ≥ 0) |
+| `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |

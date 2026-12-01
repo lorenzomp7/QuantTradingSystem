@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import math
+import re
 import sys
 import threading
 from collections import deque
@@ -33,20 +34,24 @@ import pandas as pd
 from config import Settings
 from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
     _MAX_FIT_STEPS,
+    AccountView,
+    ChainedRisk,
     DataGuard,
     Executor,
+    ProtectionRisk,
     RiskContext,
     RiskManager,
     Sizer,
     Target,
     account_view,
     exit_intent,
+    find_protection,
     fit_quantity,
     sizer_from_settings,
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
-from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
+from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
 from utils import data_fetcher as _data_fetcher
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
@@ -178,6 +183,35 @@ def _strategy_output_from(last_signal) -> dict | None:
     return raw
 
 
+_INSUFFICIENT = re.compile(r"servono almeno (\d+) barre, ricevute (\d+)")
+
+
+def _real(value) -> float | None:
+    """`value` come float se è un numero reale finito (non booleano), altrimenti None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _entry_price(broker, symbol: str, position: float | None) -> float | None:
+    """
+    Prezzo eseguito del BUY che ha aperto la posizione aperta su `symbol` (None se piatto o se il
+    broker non tiene un registro degli ordini). Il bot è long-only e compra solo da piatto: è
+    l'ultimo BUY eseguito del simbolo.
+    """
+    if not position or position <= 0:
+        return None
+    orders = getattr(broker, "orders", None)
+    if not isinstance(orders, list):
+        return None
+    for order in reversed(orders):
+        if getattr(order, "symbol", None) == symbol and getattr(order, "side", None) == "BUY" \
+                and getattr(order, "status", None) == STATUS_FILLED:
+            return _real(getattr(order, "price", None))
+    return None
+
+
 def _share_pct(value) -> float:
     """Quota della cassa per BUY come la applica il bot, limitata a [0, 100].
 
@@ -228,8 +262,17 @@ class TradingEngine:
         self.broker = broker or create_broker(cfg)
         # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
         self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
-        # Stesso orologio del motore anche per l'età dei dati.
-        self.risk: RiskManager = risk or DataGuard(self._block_reason)
+        # Stesso orologio del motore anche per l'età dei dati. Con le protezioni della configurazione
+        # (voce 23) DataGuard viene prima e, se sospende gli ordini, le protezioni non guardano.
+        if risk is None:
+            protection = ProtectionRisk.from_settings(cfg)
+            guard = DataGuard(self._block_reason)
+            risk = ChainedRisk(guard, protection) if protection is not None else guard
+        self.risk: RiskManager = risk
+        # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
+        self.protection: ProtectionRisk | None = find_protection(risk)
+        # Archivio facoltativo (voce 14, core/state_store.py): lo collega `attach_state_store`.
+        self.state_store = None
         self.executor = Executor(self.broker)
         # Ora attuale in UTC senza fuso (come l'indice dei dati): decide se l'ultima candela è chiusa.
         self.clock: Callable[[], pd.Timestamp] = clock or _utc_now
@@ -275,13 +318,16 @@ class TradingEngine:
             account = self.broker.get_account()
         except NotImplementedError:
             account = {"broker": self.broker.name, "detail": "account non disponibile (placeholder)"}
+        params = self.strategy.params
+        strategy_params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
         return {
             "running": self.is_running,
             "symbol": self.symbol,
             "strategy": self.strategy.name,
             "params": {
-                "short_window": self.strategy.params.short_window,
-                "long_window": self.strategy.params.long_window,
+                # Finestre dell'incrocio di medie; None per una strategia che non le ha (RSI/MACD).
+                "short_window": getattr(params, "short_window", None),
+                "long_window": getattr(params, "long_window", None),
                 # Costi che il broker applica davvero (di norma quelli della configurazione).
                 "fee_bps": getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
                 "slippage_bps": getattr(self.broker, "slippage_bps", self.cfg.slippage_bps),
@@ -311,6 +357,11 @@ class TradingEngine:
             "last_signal": self.last_signal,
             "last_error": self.last_error,
             "account": account,
+            # Tutti i parametri della strategia, qualunque sia (RSI/MACD compresa).
+            "strategy_params": json.loads(json.dumps(strategy_params, default=str)),
+            # Protezioni (voce 23) e archivio (voce 14): None se spenti.
+            "risk": self.protection.status() if self.protection is not None else None,
+            "state_db": self.state_store.status() if self.state_store is not None else None,
         }
 
     # ------------------------------------------------------- Un ciclo
@@ -345,7 +396,7 @@ class TradingEngine:
             # Il segnale si calcola solo sulle candele chiuse (punto 12): la candela in
             # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
             # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
-            closed, short = self._closed_bars(data, info)
+            closed, short = self.data_readiness(data, info)
             if not short:
                 signal_key = self._signal_key(closed, info)
                 try:
@@ -374,10 +425,13 @@ class TradingEngine:
             position = self.broker.get_position(self.symbol)
             target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
-            # segnale ma non si inviano ordini (punto 1 del Piano).
-            decision = self.risk.review(target, RiskContext(data_info=info, price=price))
+            # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
+            # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
+            decision = self.risk.review(target, self._risk_context(info, price, position, closed))
             blocked = "; ".join(r for r in (short, decision.blocked) if r) or None
             target = None if short else decision.target
+            if decision.note:
+                logger.warning("Protezioni su %s: %s", self.symbol, decision.note)
             # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
             self.last_data_info = info
             self._short_data = short
@@ -411,6 +465,10 @@ class TradingEngine:
             signal["evaluated_at"] = _now()
             signal["signal_key"] = signal_key
             signal["signal_reused"] = reused
+            if self.protection is not None or decision.note is not None:
+                # Solo con le protezioni accese (o un controllo che scrive note): senza, il segnale
+                # resta quello di sempre.
+                signal["risk_note"] = decision.note
 
             self.last_signal = signal
             self.signal_history.append(signal)
@@ -430,7 +488,37 @@ class TradingEngine:
         finally:
             self._cycle_lock.release()
 
+    def _risk_context(self, info, price: float, position, closed) -> RiskContext:
+        """
+        Contesto del controllo del rischio: candela chiusa su cui si decide, equity con i valori
+        esatti del broker (cassa + posizione × prezzo) e prezzo d'ingresso della posizione aperta.
+        Nessuna richiesta in più al broker: si leggono solo attributi (None se mancano).
+        """
+        cash = _real(getattr(self.broker, "cash", None))
+        pos = _real(position)
+        equity = cash + pos * price if cash is not None and pos is not None else None
+        account = AccountView(cash=cash, position=pos,
+                              fee_bps=getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
+                              slippage_bps=getattr(self.broker, "slippage_bps", self.cfg.slippage_bps))
+        bar = pd.Timestamp(closed.index[-1]).isoformat() if len(closed) else None
+        return RiskContext(data_info=info, price=price, account=account, bar=bar, equity=equity,
+                           entry_price=_entry_price(self.broker, self.symbol, pos))
+
     # ------------------------------------------- Candele chiuse (punto 12)
+    def data_readiness(self, data, info) -> tuple:
+        """
+        (candele chiuse, motivo «dati insufficienti» o None) per i dati scaricati: la stessa regola
+        per il ciclo e per `/api/data-health`. Normalizza indice (UTC senza fuso; `ValueError` se
+        non è un indice di date crescente e senza duplicati) e `info`, poi conta le candele chiuse
+        contro `bars_needed`. Non chiama la strategia: se `generate_signals` rifiuta dati che
+        bastano per il suo riscaldamento, il ciclo lo scopre valutando (`_short_after_rejection`).
+        """
+        data = _check_index(data)
+        info = _naive_info(info)
+        if not len(data):
+            return data, f"dati insufficienti: 0 candele chiuse, ne servono {self.bars_needed}: nessun ordine"
+        return self._closed_bars(data, info)
+
     def _now(self) -> pd.Timestamp:
         """Ora del motore (`clock`) in UTC senza fuso."""
         return _naive_utc(self.clock())
@@ -469,9 +557,15 @@ class TradingEngine:
         base = self.bars_needed
         try:
             self.strategy.generate_signals(data.copy())
+        except InsufficientDataError as exc:
+            # Troppe poche barre anche con tutti i dati scaricati (la strategia lo dice): «dati
+            # insufficienti» con il minimo della strategia, non un errore del ciclo (contratto I1).
+            found = _INSUFFICIENT.search(str(exc))
+            need = max(base, int(found.group(1))) if found else max(base, len(data) + 1)
+            return f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
         except ValueError:
-            # Rifiuta anche tutti i dati scaricati: non si sa se sia il numero di barre o altro
-            # (colonne, valori), quindi resta l'errore della strategia.
+            # Rifiuta anche tutti i dati scaricati per un altro motivo (colonne, valori): resta
+            # l'errore della strategia.
             return None
         from backtest.event_driven import signal_min_bars   # locale: il backtest importa core.pipeline
         need = max(base, int(signal_min_bars(self.strategy, data, guess=base)))

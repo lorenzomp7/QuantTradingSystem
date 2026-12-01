@@ -399,7 +399,8 @@ async def data_health() -> JSONResponse:
         closed, short = data.iloc[0:0], None
         if len(data):                     # senza dati il motivo lo dà già order_block_reason
             try:
-                closed, short = engine._closed_bars(_check_index(data), _naive_info(info))
+                # Stessa regola del ciclo (TradingEngine.data_readiness): indice, candele chiuse, minimo.
+                closed, short = engine.data_readiness(data, info)
             except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
                 short = str(exc)
         blocked = "; ".join(r for r in (order_block_reason(info), short) if r) or None

@@ -290,9 +290,11 @@ def _always(eng, monkeypatch, signal=1):
 SIGNAL_KEYS = {"action", "close", "crossover", "data_source", "evaluated_at", "order", "orders_blocked",
                "signal", "signal_bar_close", "signal_key", "signal_reused", "skipped", "sma_long", "sma_short",
                "timestamp"}
+# Giro 4: `risk` (protezioni, voce 23) e `state_db` (archivio, voce 14), None se spenti, e
+# `strategy_params` (tutti i parametri della strategia).
 STATUS_KEYS = {"account", "cycles", "data", "data_interval", "data_period", "data_source", "last_data_source_used",
                "last_error", "last_run_at", "last_signal", "loop_interval_seconds", "params", "running",
-               "started_at", "strategy", "symbol"}
+               "started_at", "strategy", "symbol", "risk", "state_db", "strategy_params"}
 
 
 def test_run_cycle_signal_dict_keys_unchanged():
@@ -985,3 +987,55 @@ def test_unknown_download_time_keeps_the_last_candle_open():
     eng.fetcher.data = full                                       # la cache si aggiorna
     second = eng.run_cycle()
     assert second["timestamp"] == full.index[-2].isoformat() and calls["n"] == 2
+
+
+# ------------------------------------------------- Giro 4: residui del motore
+def test_data_readiness_is_the_rule_of_the_cycle():
+    eng, fetcher, _, _ = _clocked()
+    data, info = fetcher.get_ohlcv_with_info("BTC-USD", "60d", "1h")
+    closed, short = eng.data_readiness(data, info)
+    assert short is None and closed.index[-1] == data.index[-2]          # candela in formazione esclusa
+    sig = eng.run_cycle()
+    assert sig["timestamp"] == closed.index[-1].isoformat()
+    few = data.iloc[-eng.bars_needed:]
+    closed, short = eng.data_readiness(few, info)
+    assert len(closed) == eng.bars_needed - 1
+    assert short == f"dati insufficienti: {len(closed)} candele chiuse, ne servono {eng.bars_needed}: nessun ordine"
+    closed, short = eng.data_readiness(data.iloc[0:0], info)
+    assert len(closed) == 0 and short.startswith("dati insufficienti: 0 candele chiuse")
+    with pytest.raises(ValueError, match="duplicate"):
+        eng.data_readiness(pd.concat([data, data.iloc[-1:]]), info)
+
+
+def test_insufficient_data_error_on_all_data_is_not_a_cycle_error():
+    # La strategia dice «troppe poche barre» anche con tutti i dati scaricati (InsufficientDataError):
+    # è «dati insufficienti» con il suo minimo, nessun ordine e nessun errore del ciclo (contratto I1).
+    from strategy.quant_model import InsufficientDataError
+
+    eng, fetcher, _, _ = _clocked()
+    eng.broker.place_order("BTC-USD", "BUY", 0.01, float(fetcher.data["close"].iloc[-1]))
+
+    def needs_more(data):
+        raise InsufficientDataError(f"Dati insufficienti: servono almeno 5000 barre, ricevute {len(data)}.")
+
+    eng.strategy.generate_signals = needs_more
+    sig = eng.run_cycle()
+    closed = len(fetcher.data) - 1
+    assert sig["orders_blocked"] == f"dati insufficienti: {closed} candele chiuse, ne servono 5000: nessun ordine"
+    assert sig["signal"] is None and sig["order"] is None and eng.last_error is None
+    assert eng.broker.get_position("BTC-USD") == 0.01                     # nessuna vendita alla cieca
+    assert eng.status()["data"]["orders_blocked"] == sig["orders_blocked"]
+
+
+def test_status_works_for_a_strategy_without_moving_average_windows():
+    from strategy.rsi_macd import RsiMacdFuzzy
+
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    eng = TradingEngine(cfg, strategy=RsiMacdFuzzy(), fetcher=MarketDataFetcher(source="mock"))
+    eng.run_cycle()
+    status = eng.status()
+    assert status["params"]["short_window"] is None and status["params"]["long_window"] is None
+    assert status["strategy_params"]["fee_bps"] == eng.strategy.params.fee_bps
+    json.dumps(status)
+    ma = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()
+    assert ma["params"]["short_window"] == cfg.short_window and ma["strategy_params"]["long_window"] == cfg.long_window
