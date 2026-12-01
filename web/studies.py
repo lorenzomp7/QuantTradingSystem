@@ -10,10 +10,17 @@ Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo e
 `web/static_api.py`: per questo il modulo è puro (solo numpy, pandas e
 `strategy/`), senza import di rete, FastAPI o `config` a livello di modulo.
 
+* `check_query`: controlla i nomi e le ripetizioni dei parametri (un parametro
+  ripetuto con valori diversi è un errore; uno sconosciuto che somiglia a un
+  parametro del backtest o a un'opzione di uno studio è un errore con il
+  suggerimento; gli altri sconosciuti si ignorano, come in /api/backtest) e
+  restituisce un valore per chiave.
 * `parse_holdout_options`, `parse_mc_options`, `parse_signal_options`: leggono
-  le opzioni dello studio da un dizionario di stringhe (la query della
-  richiesta o i parametri del browser) e sollevano `ValueError` con lo stesso
-  messaggio nei due casi (l'API lo restituisce come 422).
+  le opzioni dello studio da quel dizionario (la query della richiesta o i
+  parametri del browser) e sollevano `ValueError` con lo stesso messaggio nei
+  due casi (l'API lo restituisce come 422). Nei messaggi il valore ricevuto è
+  troncato a 40 caratteri; un valore oltre 300 caratteri è rifiutato prima di
+  convertirlo.
 * `run_holdout`, `run_monte_carlo`, `run_signal_study`: lo studio su dati già
   caricati; restituiscono un dizionario JSON di soli tipi Python (niente
   np.int64 o np.float64, valori non finiti come None).
@@ -23,12 +30,16 @@ Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo e
 
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
 al massimo 40 candidati, n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
-2 000 000, vedi `research.monte_carlo`), al massimo 5 orizzonti ≤ 250 barre.
+2 000 000, vedi `research.monte_carlo`), al massimo 5 orizzonti ≤ 250 barre e,
+nella risposta dello studio del segnale, gli ultimi 500 eventi (`events_total`
+li conta tutti, `events_truncated` dice se sono stati tagliati; le statistiche
+usano sempre tutti gli eventi).
 Tutti gli studi usano il motore vettorizzato (`MovingAverageCrossover`).
 """
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 
@@ -59,6 +70,17 @@ HORIZONS_DEFAULT = (1, 5, 20)
 MAX_HORIZONS = 5
 MAX_HORIZON = 250
 ENTRIES = ("close", "next_open")
+MAX_EVENTS = 500                      # eventi del segnale nella risposta: gli ultimi
+
+# Parametri di BacktestRequest (main.py; un test controlla che coincidano) e opzioni degli studi.
+BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval", "initial_capital", "fee_bps",
+                   "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
+                   "position_size_pct")
+STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
+                 "n", "seed", "method", "bands", "horizons", "entry")
+_KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS
+MAX_TEXT = 300                        # caratteri di un valore: oltre, errore prima di int() e float()
+_ECHO = 40                            # caratteri del valore ricevuto ripetuti nei messaggi
 
 _INT = re.compile(r"[+-]?[0-9]+")
 _TRUE = {"true", "1", "yes", "on"}
@@ -66,14 +88,57 @@ _FALSE = {"false", "0", "no", "off"}
 
 
 # ------------------------------------------------------------------ Lettura opzioni
+def _echo(text: str) -> str:
+    """Valore ricevuto per i messaggi: tra apici, troncato a 40 caratteri con «…»."""
+    return repr(text if len(text) <= _ECHO else text[:_ECHO] + "…")
+
+
+def check_query(raw: dict) -> dict:
+    """
+    Nomi e ripetizioni dei parametri, uguale per API e sito statico; restituisce un valore per chiave.
+
+    `raw` ha un valore per chiave o, per un parametro ripetuto, la lista dei valori (l'API la
+    costruisce con `query_items`). Ripetuto con valori diversi → errore; con valori uguali vale
+    quel valore. Un nome sconosciuto che somiglia a un parametro del backtest o a un'opzione di
+    uno studio (maiuscole, trattini, singolare/plurale, una lettera in più o in meno) → errore con
+    il suggerimento. Gli altri nomi sconosciuti si ignorano, come in /api/backtest (anti-cache
+    della dashboard), e così le opzioni di un altro studio.
+    """
+    flat = {}
+    for key, value in raw.items():
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        texts = [None if v is None else str(v) for v in values]
+        if len(set(texts)) > 1:
+            shown = ", ".join("None" if t is None else _echo(t) for t in dict.fromkeys(texts))
+            raise ValueError(f"Parametro {_echo(str(key))} ripetuto con valori diversi ({shown}): indicane uno solo.")
+        flat[key] = values[-1] if values else None
+    for key in flat:
+        if key in _KNOWN:
+            continue
+        name = str(key).strip().lower().replace("-", "_")
+        hint = name if name in _KNOWN else next(iter(difflib.get_close_matches(name, _KNOWN, n=1, cutoff=0.8)), None)
+        if hint is not None:
+            raise ValueError(f"Parametro sconosciuto {_echo(str(key))}: forse {hint!r}?")
+    return flat
+
+
+def query_items(items) -> dict:
+    """Coppie (nome, valore) della query (`request.query_params.multi_items()`) → dizionario per `check_query`."""
+    out: dict = {}
+    for key, value in items:
+        out.setdefault(key, []).append(value)
+    return {k: v[0] if len(v) == 1 else v for k, v in out.items()}
+
+
 def _text(raw: dict, name: str) -> str | None:
-    """Valore dell'opzione come testo senza spazi ai bordi; None se manca. Liste → valori separati da virgole."""
+    """Valore dell'opzione come testo senza spazi ai bordi; None se manca. Oltre 300 caratteri: errore."""
     value = raw.get(name)
     if value is None:
         return None
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(v).strip() for v in value)
-    return str(value).strip()
+    text = str(value).strip()
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"{name}: valore troppo lungo ({len(text)} caratteri, al massimo {MAX_TEXT})")
+    return text
 
 
 def _float(raw: dict, name: str, default: float, lo: float, hi: float) -> float:
@@ -85,7 +150,7 @@ def _float(raw: dict, name: str, default: float, lo: float, hi: float) -> float:
     except ValueError:
         value = math.nan
     if not (math.isfinite(value) and lo <= value <= hi):
-        raise ValueError(f"{name} deve essere un numero tra {lo:g} e {hi:g}, ricevuto {text!r}")
+        raise ValueError(f"{name} deve essere un numero tra {lo:g} e {hi:g}, ricevuto {_echo(text)}")
     return value
 
 
@@ -94,7 +159,7 @@ def _int(raw: dict, name: str, default: int, lo: int, hi: int) -> int:
     if text is None:
         return default
     if not _INT.fullmatch(text) or not lo <= int(text) <= hi:
-        raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {text!r}")
+        raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {_echo(text)}")
     return int(text)
 
 
@@ -103,7 +168,7 @@ def _choice(raw: dict, name: str, default: str | None, choices: tuple[str, ...])
     if text is None:
         return default
     if text not in choices:
-        raise ValueError(f"{name} deve essere uno di {', '.join(choices)}, ricevuto {text!r}")
+        raise ValueError(f"{name} deve essere uno di {', '.join(choices)}, ricevuto {_echo(text)}")
     return text
 
 
@@ -117,7 +182,7 @@ def _bool(raw: dict, name: str, default: bool) -> bool:
         return True
     if text.lower() in _FALSE:
         return False
-    raise ValueError(f"{name} deve essere true o false, ricevuto {text!r}")
+    raise ValueError(f"{name} deve essere true o false, ricevuto {_echo(text)}")
 
 
 def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int, max_len: int) -> tuple[int, ...]:
@@ -127,14 +192,14 @@ def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int, 
         return default
     parts = [p.strip() for p in text.split(",")]
     if not text or any(not _INT.fullmatch(p) for p in parts):
-        raise ValueError(f"{name}: interi separati da virgole, ricevuto {text!r}")
+        raise ValueError(f"{name}: interi separati da virgole, ricevuto {_echo(text)}")
     values = tuple(int(p) for p in parts)
     if len(values) > max_len:
         raise ValueError(f"{name}: al massimo {max_len} valori, ricevuti {len(values)}")
     if any(not lo <= v <= hi for v in values):
-        raise ValueError(f"{name}: ogni valore deve essere tra {lo} e {hi}, ricevuto {text!r}")
+        raise ValueError(f"{name}: ogni valore deve essere tra {lo} e {hi}, ricevuto {_echo(text)}")
     if len(set(values)) != len(values):
-        raise ValueError(f"{name} non deve avere ripetizioni, ricevuto {text!r}")
+        raise ValueError(f"{name} non deve avere ripetizioni, ricevuto {_echo(text)}")
     return values
 
 
@@ -238,9 +303,17 @@ def run_monte_carlo(params: StrategyParams, data: pd.DataFrame, bars_per_year: i
 
 
 def run_signal_study(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | None, options: dict) -> dict:
-    """`research.signal_study`; senza `entry` l'ingresso segue `params.execution` (close o next_open)."""
+    """
+    `research.signal_study`; senza `entry` l'ingresso segue `params.execution` (close o next_open).
+    La lista `events` si limita agli ultimi `MAX_EVENTS` (500): `events_total` li conta tutti,
+    `events_truncated` dice se è tagliata. Le statistiche per orizzonte usano sempre tutti gli eventi.
+    """
     entry = options["entry"] or params.execution
     out = research.signal_study(MovingAverageCrossover(params), data, horizons=options["horizons"], entry=entry)
+    total = len(out["events"])
+    out["events"] = out["events"][max(total - MAX_EVENTS, 0):]   # gli ultimi MAX_EVENTS, in ordine di data
+    out["events_total"] = total
+    out["events_truncated"] = total > MAX_EVENTS
     return plain(out)
 
 
@@ -250,8 +323,10 @@ def _static(params: dict, csv_text: str | None, parse, study) -> dict:
     from utils.data_fetcher import backtest_bars_per_year, check_bar_count
     from web.static_api import load_data, parse_params
 
-    symbol, period, interval, strat = parse_params(params)
-    options = parse(params)
+    # Come FastAPI per i parametri del backtest: di un parametro ripetuto vale l'ultimo valore.
+    last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
+    symbol, period, interval, strat = parse_params(last)
+    options = parse(check_query(params))
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)
     bpy = backtest_bars_per_year(symbol, interval, source)

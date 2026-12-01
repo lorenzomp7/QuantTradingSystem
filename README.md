@@ -678,12 +678,23 @@ seconda barra della finestra con la stessa esecuzione, commissione e slippage, e
 In ogni fold del walk-forward (e nel periodo finale) tutti i candidati si valutano sullo stesso
 tratto del training, da `training_evaluated_from` = max(inizio del training, barra in cui è pronto
 il candidato con il riscaldamento più lungo), come in `holdout_validation`: le medie lunghe non
-pagano più le barre piatte del riscaldamento (conta nel primo fold e, con `training="expanding"`, in
-tutti). `training_start` resta l'inizio dei dati del training; con meno di 2 barre da valutare è un
-errore. Sui mock di 5 anni (griglia corte 5–50 × lunghe 50–200, 400/150 barre, finale di 150,
-5 bps) cambiano le scelte dei primi fold e lo Sharpe fuori campione: SPY «rolling» 1,04 → 0,90,
-BTC-USD 0,52 → 0,09, RESEARCH 0,17 → 0,57; il periodo finale, che parte dopo il riscaldamento, non
-cambia.
+pagano più le barre piatte del riscaldamento. Cambia qualcosa in ogni fold il cui training parte
+prima che sia pronto il candidato più lento e, con `training="expanding"` (training sempre dalla
+barra 0), in tutti i fold; un fold «rolling» che parte dopo resta com'era. `training_start` resta
+l'inizio dei dati del training; con meno di 2 barre da valutare è un errore. Sui mock di 5 anni
+(griglia corte 5–50 × lunghe 50–200, 400/150 barre, finale di 150, 5 bps; riscaldamento più lungo
+199 barre, SMA 200) lo Sharpe fuori campione passa:
+
+| Simbolo | `training="rolling"` (predefinito) | `training="expanding"` |
+|---|---|---|
+| SPY | 1,04 → 0,90 | 0,84 → 0,90 |
+| BTC-USD | 0,52 → 0,09 | 0,65 → 0,15 |
+| RESEARCH | 0,17 → 0,57 | 0,15 → 0,57 |
+
+In rolling cambiano solo i fold con il training che parte prima della barra 199 (i primi due), in
+expanding possono cambiare tutti. Il periodo finale non cambia in nessuno dei sei casi: in rolling il
+suo training parte dopo il riscaldamento, in expanding è valutato dalla barra 199 ma la scelta resta
+la stessa.
 
 ```python
 from strategy.research import walk_forward
@@ -721,7 +732,10 @@ Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
   in % dal capitale, con lo step j = equity dopo il j-esimo trade chiuso (0 = capitale iniziale) e
   `actual` il percorso reale; al massimo 200 step (primo e ultimo compresi), solo se
   n · (K + 1) ≤ 2 000 000, altrimenti `bands` è `null` e `bands_note` dice perché. Le bande non
-  cambiano gli altri numeri (stesso seme, stessi percentili).
+  cambiano gli altri numeri (stesso seme, stessi percentili). Sull'asse dei tempi: con
+  `execution="next_open"` lo step j cade sulla `exit_time` del j-esimo trade chiuso (lì
+  `actual[j]` è l'equity del backtest); con `execution="close"` l'equity del backtest paga l'uscita
+  sulla barra **dopo** `exit_time`, quindi lo step j va messo su quella barra.
 - `signal_study` (punto 34): rendimento a 1, 5 e 20 barre dopo ogni ingresso (segnale da 0 a 1
   tra due barre dopo il riscaldamento: un segnale già a 1 sulla prima barra valida non conta),
   dal close del segnale o dall'open successivo, confrontato con la stessa misura su tutte le barre
@@ -755,8 +769,15 @@ curl "http://localhost:10000/api/backtest/signal-study?symbol=SPY&period=5y&hori
 
 La risposta è il risultato della funzione di `research.py` (solo tipi JSON: valori non finiti come
 `null`) più `symbol`, `interval`, `period` e `data_source`; l'holdout ha anche `candidates_count` e la
-nota «rilanciarlo dopo aver visto il test equivale a scegliere sul test». Un'opzione non valida dà
-422 con lo stesso messaggio del sito senza server. Sono endpoint pubblici e pesanti per la VM da 1 GB:
+nota «rilanciarlo dopo aver visto il test equivale a scegliere sul test». Nello studio del segnale la
+lista `events` ha al massimo gli ultimi 500 eventi (`events_total` li conta tutti, `events_truncated`
+dice se è tagliata; le statistiche per orizzonte usano sempre tutti): così la risposta resta sotto i
+65 KB anche con 5 orizzonti. Un'opzione non valida dà 422 con lo stesso messaggio del sito senza
+server (valore ricevuto ripetuto al massimo per 40 caratteri; oltre 300 caratteri il valore è
+rifiutato prima di convertirlo). Danno 422 anche un parametro ripetuto con valori diversi
+(`horizons=1&horizons=7`) e uno sconosciuto che somiglia a un parametro noto, con il suggerimento
+(`horizon` → «forse 'horizons'?»); gli altri parametri sconosciuti si ignorano, come in
+`/api/backtest`, e così le opzioni degli altri studi. Sono endpoint pubblici e pesanti per la VM da 1 GB:
 oltre ai limiti gira **uno studio alla volta**; mentre uno è in corso gli altri ricevono **503
 «Studio occupato»** con `Retry-After: 5` (il backtest normale non aspetta). Nel sito su GitHub Pages
 gli stessi studi girano nel browser con `web/studies.py` (`holdout`, `monte_carlo`, `signal_study`,

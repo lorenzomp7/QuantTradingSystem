@@ -14,9 +14,9 @@ Avvia un server FastAPI che espone:
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
-    GET  /api/backtest/holdout       -> parametri scelti sul training, verifica sul test (503 se occupato)
-    GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, percentili e bande
-    GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso del segnale
+    GET  /api/backtest/holdout       -> parametri scelti sul training, verifica sul test   (503 se occupato)
+    GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, bande     (503 se occupato)
+    GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
@@ -382,8 +382,9 @@ async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
 
 # ------------------------------------------- Studi fuori campione (punti 16, 17 e 34 del Piano)
 # Stessi parametri del backtest (BacktestRequest) più le opzioni dello studio, lette dalla query
-# con le funzioni di web/studies.py, le stesse del sito senza server: un'opzione non valida dà 422
-# con lo stesso testo. Endpoint pubblici e pesanti su una VM da 1 GB: oltre ai limiti di
+# con le funzioni di web/studies.py, le stesse del sito senza server: un'opzione non valida, un
+# parametro ripetuto con valori diversi o uno sconosciuto che somiglia a un parametro noto danno
+# 422 con lo stesso testo (`studies.check_query`). Endpoint pubblici e pesanti su una VM da 1 GB: oltre ai limiti di
 # web/studies.py (40 candidati, n ≤ 2000, bande solo se n·(trade+1) ≤ 2 000 000, 5 orizzonti ≤ 250)
 # gira uno studio alla volta nel processo; mentre uno è in corso gli altri ricevono 503 «occupato»
 # con Retry-After. Il blocco si prende e si rilascia nel thread del calcolo: una richiesta annullata
@@ -400,7 +401,7 @@ STUDY_BUSY_DETAIL = "Studio occupato: ne è già in corso un altro, riprova tra 
 
 async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
     try:
-        options = parse(dict(request.query_params))
+        options = parse(studies.check_query(studies.query_items(request.query_params.multi_items())))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

@@ -265,8 +265,10 @@ def walk_forward(
     stesso tratto del training, da `training_evaluated_from`: max(inizio del
     training, barra in cui è pronto il candidato con il riscaldamento più lungo,
     `warmup_bars()`). Gli indicatori usano lo storico precedente, che non entra
-    nelle metriche: le finestre lunghe non pagano barre piatte di riscaldamento
-    (conta nel primo fold e, con `training="expanding"`, in tutti). Se in un
+    nelle metriche: le finestre lunghe non pagano barre piatte di riscaldamento.
+    Cambia qualcosa in ogni fold il cui training parte prima che sia pronto il
+    candidato più lento e, con `training="expanding"` (training sempre dalla barra
+    0), in tutti i fold; un fold «rolling» che parte dopo resta com'era. Se in un
     training restano meno di 2 barre valutabili è un errore. `training_start` resta
     l'inizio dei dati del training; il test non cambia.
 
@@ -784,6 +786,14 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
     n · (K + 1) > 2 000 000 le bande non si calcolano: `bands` è None e `bands_note` dice perché
     (None quando ci sono). Le bande non toccano i numeri casuali: gli altri campi restano
     identici a `bands=False`, che non aggiunge né `bands` né `bands_note`.
+
+    Per mettere gli step su un asse dei tempi: `actual[j]` coincide con l'equity del backtest
+    (`equity_curve`, in % dal capitale) dopo l'uscita del j-esimo trade chiuso, ma la barra
+    dipende dall'esecuzione. Con `execution="next_open"` (predefinito) l'uscita si paga sulla
+    barra di `exit_time`: step j ↔ `exit_time` del trade j. Con `execution="close"` l'ordine si
+    esegue al close della barra del segnale (`exit_time`), ma l'equity del backtest lo registra
+    sulla barra **successiva** (il rendimento close → close di quella barra): step j ↔ la barra
+    dopo `exit_time` (test_band_actual_matches_backtest_equity_after_each_exit).
 
     Limiti: `n` intero tra 1 e 10 000, n · trade <= 20 milioni, `seed` intero in
     [0, 2**32) (limite di RandomState); booleani rifiutati per `n`, `seed` ed `exposure`,

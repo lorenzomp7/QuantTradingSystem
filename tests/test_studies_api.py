@@ -220,13 +220,116 @@ def test_plain_converts_numpy_and_non_finite():
         studies.plain({"x": object()})
 
 
-def test_parsers_accept_numbers_and_lists_from_the_browser():
+def test_parsers_accept_numbers_from_the_browser():
     assert studies.parse_mc_options({"n": 10, "seed": 0, "bands": False}) == \
         {"n": 10, "seed": 0, "method": "shuffle", "bands": False}
-    assert studies.parse_signal_options({"horizons": [1, 5]}) == {"horizons": (1, 5), "entry": None}
-    opts = studies.parse_holdout_options({"train_frac": 0.8, "short_windows": [5], "long_windows": "20, 30"})
+    assert studies.parse_signal_options({"horizons": "1, 5"}) == {"horizons": (1, 5), "entry": None}
+    opts = studies.parse_holdout_options({"train_frac": 0.8, "short_windows": 5, "long_windows": "20, 30"})
     assert opts["train_frac"] == 0.8
     assert opts["candidates"] == [{"short_window": 5, "long_window": 20}, {"short_window": 5, "long_window": 30}]
+
+
+# ------------------------------------------- Parametri ripetuti, sconosciuti, troppo lunghi
+def _both_reject(study: str, api_params, static_params) -> str:
+    r = _api(ENDPOINTS[study], api_params)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        getattr(studies, study)(static_params, None)
+    assert r.json()["detail"] == str(exc.value)
+    return str(exc.value)
+
+
+@pytest.mark.parametrize(("study", "name", "values"), [
+    ("signal_study", "horizons", ["1", "7"]),
+    ("monte_carlo", "n", ["10", "20"]),
+    ("holdout", "short_windows", ["5,10", "5"]),
+    ("signal_study", "symbol", ["SPY", "QQQ"]),          # anche i parametri del backtest
+])
+def test_repeated_parameter_with_different_values_is_rejected(study, name, values):
+    base = {k: v for k, v in BASE.items() if k != name}
+    api = list(base.items()) + [(name, v) for v in values]
+    detail = _both_reject(study, api, {**base, name: values})
+    assert name in detail and "ripetuto" in detail
+
+
+def test_repeated_parameter_with_the_same_value_is_accepted():
+    api = list(BASE.items()) + [("horizons", "1,5"), ("horizons", "1,5")]
+    r = _api(ENDPOINTS["signal_study"], api)
+    assert r.status_code == 200, r.text
+    mine = studies.signal_study({**BASE, "horizons": ["1,5", "1,5"]}, None)
+    assert _dump(r.json()) == _dump(mine) and [h["horizon"] for h in mine["horizons"]] == [1, 5]
+
+
+@pytest.mark.parametrize(("study", "name", "suggestion"), [
+    ("signal_study", "horizon", "horizons"),
+    ("holdout", "short_window_s", "short_windows"),
+    ("holdout", "longwindows", "long_windows"),
+    ("monte_carlo", "seeds", "seed"),
+    ("monte_carlo", "Method", "method"),
+    ("signal_study", "position_size", "position_size_pct"),
+])
+def test_unknown_parameter_close_to_an_option_is_rejected_with_a_hint(study, name, suggestion):
+    q = {**BASE, name: "5"}
+    detail = _both_reject(study, q, q)
+    assert repr(name) in detail and repr(suggestion) in detail
+
+
+def test_unrelated_parameters_and_options_of_other_studies_are_ignored():
+    # Come /api/backtest: un parametro che non somiglia a nessuna opzione (es. anti-cache) è ignorato,
+    # e le opzioni di un altro studio non danno errore (la dashboard può mandarle tutte).
+    q = {**BASE, "_": "1733059200", "horizons": "1,5", "n": "10", "train_frac": "0.6"}
+    r = _api(ENDPOINTS["holdout"], q)
+    assert r.status_code == 200, r.text
+    assert _dump(r.json()) == _dump(studies.holdout(q, None))
+    assert r.json()["split"]["train_bars"] == round(len_mock() * 0.6)
+
+
+def test_backtest_parameter_names_match_the_api():
+    import inspect
+
+    import main
+
+    assert set(studies.BACKTEST_PARAMS) == set(inspect.signature(main.BacktestRequest.__init__).parameters) - {"self"}
+
+
+def test_long_values_are_rejected_before_int_and_echo_is_truncated():
+    detail = _both_reject("monte_carlo", {**BASE, "n": "1" * 5000}, {**BASE, "n": "1" * 5000})
+    assert "troppo lungo" in detail and "4300" not in detail and len(detail) < 200
+    detail = _both_reject("holdout", {**BASE, "train_frac": "x" * 100}, {**BASE, "train_frac": "x" * 100})
+    assert "'" + "x" * 40 + "…'" in detail and "x" * 41 not in detail
+    detail = _both_reject("signal_study", {**BASE, "entry": "y" * 60}, {**BASE, "entry": "y" * 60})
+    assert "y" * 41 not in detail and "…" in detail
+
+
+# -------------------------------------------------------------- Eventi del segnale limitati
+def test_signal_events_are_limited_to_the_last_ones(monkeypatch):
+    from strategy.quant_model import MovingAverageCrossover
+    from strategy.research import signal_study as research_signal_study
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    full = studies.signal_study(BASE, None)
+    assert full["events_truncated"] is False and full["events_total"] == len(full["events"]) > 8
+    monkeypatch.setattr(studies, "MAX_EVENTS", 8)
+    r = _api(ENDPOINTS["signal_study"], BASE)
+    mine = studies.signal_study(BASE, None)
+    assert _dump(r.json()) == _dump(mine)
+    assert mine["events_truncated"] is True and mine["events_total"] == full["events_total"]
+    assert mine["events"] == full["events"][-8:]                      # gli ultimi, nell'ordine
+    assert mine["horizons"] == full["horizons"]                      # le statistiche usano tutti gli eventi
+    # research.signal_study resta invariata: restituisce sempre tutti gli eventi.
+    data = generate_mock_ohlcv("SPY", "5y", "1d")
+    from strategy.quant_model import StrategyParams
+    raw = research_signal_study(MovingAverageCrossover(StrategyParams(short_window=10, long_window=30)), data,
+                                entry="next_open")
+    assert len(raw["events"]) == full["events_total"] and "events_total" not in raw
+
+
+def test_signal_events_default_limit_keeps_the_response_small():
+    q = {"symbol": "BTC-USD", "interval": "1h", "period": "2y", "short_window": "1", "long_window": "2",
+         "horizons": "1,5,20,100,250"}
+    out = studies.signal_study(q, None)
+    assert out["events_truncated"] is True and out["events_total"] > studies.MAX_EVENTS == len(out["events"])
+    assert len(json.dumps(out)) < 80_000
 
 
 def test_studies_module_is_pure_for_pyodide():
@@ -234,4 +337,4 @@ def test_studies_module_is_pure_for_pyodide():
     tree = ast.parse((Path(studies.__file__)).read_text(encoding="utf-8"))
     top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
     top |= {n.module.split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom) and n.module}
-    assert top <= {"__future__", "math", "re", "numpy", "pandas", "strategy"}, top
+    assert top <= {"__future__", "difflib", "math", "re", "numpy", "pandas", "strategy"}, top

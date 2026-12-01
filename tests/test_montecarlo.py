@@ -258,3 +258,24 @@ def test_bands_are_plain_json():
     assert json.loads(json.dumps(out, allow_nan=False)) == out
     assert all(type(v) is int for v in out["bands"]["step"])
     assert all(type(v) is float for k in (*BAND_KEYS, "actual") for v in out["bands"][k])
+
+
+@pytest.mark.parametrize(("execution", "offset"), [("next_open", 0), ("close", 1)])
+def test_band_actual_matches_backtest_equity_after_each_exit(execution, offset):
+    # Quota investita 40% (exposure 0,4) e slippage: actual[k] è l'equity del backtest dopo il k-esimo
+    # trade chiuso. Con next_open l'uscita si paga sulla barra di exit_time; con close l'equity del
+    # backtest la paga sulla barra dopo exit_time (rendimento close → close della barra successiva).
+    data = generate_mock_ohlcv("MC", period="5y")
+    res = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30, fee_bps=10, slippage_bps=5,
+                                                position_size_pct=40, execution=execution)).backtest(data,
+                                                                                                     bars_per_year=252)
+    closed = res.round_trips[res.round_trips["status"] == "closed"]
+    assert len(closed) > 10
+    b = monte_carlo(res.round_trips, n=5, seed=1, exposure=0.4, bands=True)["bands"]
+    eq, cap = res.equity_curve, res.metrics["initial_capital"]
+    expected = [(eq.iloc[eq.index.get_loc(t) + offset] / cap - 1) * 100 for t in closed["exit_time"]]
+    assert b["step"] == list(range(len(closed) + 1))
+    assert b["actual"][1:] == pytest.approx(expected, abs=1e-4)
+    # Con l'esposizione sbagliata (1 invece di 0,4) il percorso non coincide.
+    wrong = monte_carlo(res.round_trips, n=5, seed=1, exposure=1.0, bands=True)["bands"]["actual"][1:]
+    assert wrong != pytest.approx(expected, abs=1e-2)
