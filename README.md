@@ -516,12 +516,43 @@ Nel JSON (`to_dict`, API e sito senza server) le date sono `YYYY-MM-DD` con dati
 data e ora in formato ISO con dati intraday, dove la sola data sarebbe uguale per tutte le barre
 di un giorno.
 
+**Lente sulle barre ambigue** (voce 37; solo Python, non in API e sito). Una barra in posizione è
+ambigua quando, senza gap all'apertura, il minimo tocca lo stop (fisso o trailing) e il massimo il
+target: dalla sola candela non si sa cosa è venuto prima e vale la regola prudente (stop).
+`backtest(dati, lens=candele_fini, lens_interval="1d")` (anche `position_path(..., lens=...,
+lens_interval=...)` e il backtest a eventi) usa candele più fini (colonne `high` e `low`, per esempio
+a 5 minuti per barre giornaliere) **solo per quelle barre**.
+
+- Finestra della barra t: [inizio di t, min(inizio di t+1, inizio di t + durata)), con la durata da
+  `lens_interval` (`"5m"`, `"1h"`, `"1d"`, `"1wk"`, `"1mo"`… o un `pd.Timedelta`; da un giorno in su è
+  di calendario, quindi il giorno da 23 ore dell'ora legale resta un giorno). Mai le sottocandele della
+  barra dopo; con la durata l'esito di una barra non dipende né dalle barre successive né
+  dall'inizio della valutazione. Senza `lens_interval` l'ultima barra non usa la lente (`unresolved`).
+- Controllo: almeno una sottocandela, nessun valore mancante, massimo >= minimo, e la lente deve
+  **riprodurre gli estremi della barra** (massimo e minimo uguali entro la tolleranza relativa 1e-6):
+  se fuori sono incoerenti, se non li raggiungono sono incomplete, perché i dati mancanti farebbero
+  vincere il livello che si vede. In entrambi i casi regola prudente.
+- Si percorrono in ordine: decide la prima sottocandela che tocca **un solo** livello, allo stop o al
+  target come sempre. Non decidono (regola prudente): una sottocandela che tocca entrambi i livelli e,
+  con il trailing, una sottocandela che prima della decisione supera il picco d'inizio barra. La
+  regola del trailing resta per barra (picco dai massimi delle barre precedenti): aggiornarlo dentro la
+  barra solo sulle barre ambigue renderebbe le regole diverse tra barre ambigue e no.
+- Livelli d'inizio barra, gap all'apertura all'open, le altre barre non cambiano.
+- Limiti: con sessioni a cavallo della mezzanotte (futures, alcuni cambi: la barra giornaliera ha la
+  data del giorno ma la sessione comincia la sera prima) o con dati prima dell'apertura e dopo la
+  chiusura nella lente, le sottocandele nella finestra non sono la sessione della barra: escono dagli
+  estremi o non li riproducono e vale la regola prudente.
+
+Con la lente le metriche hanno `lens` = `{"used", "ambiguous_bars", "resolved", "unresolved"}` (`used`
+vero se ci sono stop attivi; `unresolved` sono le barre ambigue decise dalla regola prudente); senza
+lente la chiave non c'è e i risultati sono identici al bit.
+
 ### Backtest a eventi (punto 8)
 
 `backtest/event_driven.py` rifà il backtest barra per barra con lo **stesso `PaperBroker` del
 bot** e gli stessi passi di `TradingEngine.run_cycle` (segnale -> `Target` -> `RiskManager` ->
 `Sizer` -> `Executor`), come Zipline Reloaded e Backtrader: serve a verificare il vettorizzato.
-Solo lato server (il broker importa `config`), non è nel sito senza server.
+Dal giro 4 anche nel sito senza server, con `engine=events`: il broker non importa più `config` all'avvio.
 
 ```python
 from backtest.event_driven import parity_report, run_event_backtest
@@ -536,13 +567,27 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   risultato per le strategie senza look-ahead (`tests/test_lookahead.py`); strict serve a provarlo.
   In entrambe un segnale NaN è un errore, come per il bot.
 - Inizio: la barra più tarda tra il riscaldamento (`warmup_bars()`), `start` e l'ultima della serie
-  più corta che la strategia accetta (`metrics["signal_min_bars"]`). RSI/MACD ha riscaldamento 74 ma
-  chiede 76 barre: parte dalla barra 75, perché prima il segnale con i soli dati passati non si può
-  calcolare (né lo potrebbe il bot); `parity_report` fa partire il vettorizzato dalla stessa barra.
+  più corta che la strategia accetta (`metrics["signal_min_bars"]`): prima la strategia rifiuta i
+  dati (`InsufficientDataError`), come con il bot. Per ogni strategia di `strategy/`
+  `signal_min_bars` = `warmup_bars()` + 1 (`tests/test_strategy_contract.py`), quindi l'inizio è
+  quello del vettorizzato (RSI/MACD: riscaldamento 74, 75 barre, partenza dalla barra 74);
+  `parity_report` fa comunque partire il vettorizzato dalla stessa barra.
 - `next_open`: la decisione del close di t−1 si esegue sulla barra t al prezzo di riferimento
   (open, o close precedente se manca), con la data di t; la quantità si calcola lì, al prezzo
   d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
-  Un segnale che cambia sull'ultima barra è `pending_order`. Stop non ancora modellati: `ValueError`.
+  Un segnale che cambia sull'ultima barra è `pending_order`.
+- Stop loss, take profit e trailing stop (voce 37) con la stessa regola per barra del vettorizzato
+  (`_bar_exit`): con `next_open` si esegue all'open la decisione di t−1, poi, in posizione, si
+  controlla la barra (sulla barra d'ingresso niente gap e stop a min(livello, open)), poi l'equity al
+  close, poi la decisione di t; con `close` il controllo parte dalla barra dopo l'ordine, gap compreso.
+  L'uscita è un SELL al livello X inviato al broker (eseguito a X·(1 − s), con commissione e motivo
+  `stop_loss`, `take_profit` o `trailing_stop`), che non passa dal controllo del rischio; nessun
+  rientro finché il segnale non torna a 0 (e niente BUY in attesa). Metriche `exit_reasons` e, con
+  `lens=`, `lens`, come il vettorizzato. Servono `high` e `low`. Il bot non applica gli stop della
+  strategia (`stop_loss_pct` dei parametri); lo stop delle protezioni del bot (`RISK_STOP_LOSS_PCT`) è
+  al ciclo, al prezzo di mercato: qui è un `RiskManager` che chiede la vendita, e il SELL porta il
+  motivo del target, `risk_stop_loss` (in `trades`, `round_trips` ed `exit_reasons`, che nel backtest
+  a eventi ha anche questa chiave). Le note del rischio, per barra, sono in `risk_notes`.
 - Quale bot rappresenta: con `close`, dati giornalieri e `strict` coincide ordine per ordine con
   `run_cycle` chiamato una volta per barra, per qualunque coppia di finestre: bot e backtest
   valutano dalla stessa barra (`TradingEngine.bars_needed` = `warmup_bars() + 1`, o di più se la
@@ -556,7 +601,11 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   La quota segue il vettorizzato e `/api/backtest`: 0 < quota <= 100, altrimenti `ValueError` (il bot
   limiterebbe 150 a 100; la sua quota effettiva è `resolve_position_size(None, POSITION_SIZE_PCT)`).
   Un BUY rifiutato (cassa insufficiente) va in `rejected`; come nel bot (stesso `Executor`) si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa.
-- `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`); `DataGuard`, che
+- `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`) e, in `RiskContext`,
+  `bar` (data ISO della barra su cui si decide), `equity` (cassa + posizione × close, valori esatti
+  del broker: la stessa della curva) ed `entry_price` (prezzo eseguito dell'ultimo BUY se la posizione
+  è aperta, altrimenti None). Una decisione con `target` None e `note` (protezione voluta, non un
+  blocco) quando era dovuto un BUY dà una voce in `skipped` con la nota come motivo. `DataGuard`, che
   controlla provenienza ed età dei dati, qui non ha senso ed è un `ValueError`.
 - Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità, commissione
   e la data della barra d'esecuzione, la stessa del registro del broker), Buy & Hold e metriche come il
@@ -586,6 +635,15 @@ su 144 combinazioni, a qualunque prezzo (tolleranza dei test 1e-9, `tests/test_e
 `strict=True` il backtest a eventi coincide, barra per barra e ordine per ordine, con
 `TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa;
 SMA 10/30, 5/20 e 8/21, anche con il segnale già a 1 sulla prima barra valutata).
+
+Con gli stop (`tests/test_event_stops.py`): stop loss, take profit, trailing e tutti e tre insieme ×
+`next_open`/`close` × commissione 0–500 × slippage 0–20 × quota 100/50/30 su SPY (griglia ridotta su
+BTC a 5 minuti), più RSI/MACD e dati con barre ambigue e lente: stessi trade, stessi motivi, prezzi
+uguali al bit, stesso ordine in attesa; equity con le stesse due correzioni entro 1e-9 (sulle 256
+combinazioni dei test al massimo 3,5e-13; nella verifica indipendente del QA il massimo è 2,6e-10, con
+slippage di 150 bps). Un'uscita nella barra d'ingresso (2892 trade nella griglia) è un
+ingresso e un'uscita nella stessa barra: `in_market` resta 0 e `expected_event_equity(...,
+same_bar=...)` la conta con la stessa formula.
 
 ### Endpoint di controllo protetti
 

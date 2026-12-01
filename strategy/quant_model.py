@@ -48,6 +48,14 @@ from strategy.metrics import (
 # di barre l'anno del mercato e dell'intervallo (vedi strategy/metrics.py).
 TRADING_DAYS_PER_YEAR = DEFAULT_BARS_PER_YEAR
 
+class InsufficientDataError(ValueError):
+    """
+    Dati troppo pochi perché la strategia calcoli il segnale («Dati insufficienti: servono almeno
+    N barre, ricevute M.»). Sottoclasse di `ValueError`: chi intercetta `ValueError` non cambia; il
+    bot la distingue da un errore vero e la mostra come «dati insufficienti».
+    """
+
+
 # Regole d'esecuzione degli ordini: all'open della barra dopo il segnale
 # (predefinita) oppure al close della barra del segnale (solo per confronto).
 EXECUTIONS = ("next_open", "close")
@@ -94,6 +102,11 @@ def check_position_size(value: float) -> float:
 # Limiti dei livelli d'uscita, in % del prezzo d'ingresso eseguito: (massimo, massimo compreso).
 EXIT_LIMITS = {"stop_loss_pct": (100.0, False), "take_profit_pct": (1000.0, True), "trailing_pct": (100.0, False)}
 EXIT_REASONS = ("signal", "stop_loss", "take_profit", "trailing_stop")
+# Stop delle protezioni del bot (`ProtectionRisk`, al ciclo e al prezzo di mercato), distinto da `stop_loss`
+# (stop della strategia, dentro la candela e al livello): lo produce solo il backtest a eventi, che conta i
+# motivi su `EVENT_EXIT_REASONS`. Il vettorizzato resta su `EXIT_REASONS`.
+RISK_STOP_REASON = "risk_stop_loss"
+EVENT_EXIT_REASONS = EXIT_REASONS + (RISK_STOP_REASON,)
 
 
 def check_exit_level(name: str, value: float | None) -> float | None:
@@ -336,6 +349,8 @@ class BaseStrategy(ABC):
         bars_per_year: int | None = None,
         start: str | pd.Timestamp | None = None,
         confidence: bool = False,
+        lens: pd.DataFrame | None = None,
+        lens_interval=None,
     ) -> BacktestResult:
         """
         Backtest vettorizzato. `bars_per_year` è il fattore di annualizzazione
@@ -377,6 +392,14 @@ class BaseStrategy(ABC):
         hanno anche `exit_reasons` (conteggio dei trade chiusi per motivo);
         senza, la chiave non c'è.
 
+        `lens` (facoltativa): candele più fini (colonne `high` e `low`) che decidono
+        solo le barre ambigue, dove una candela tocca stop e target (vedi
+        `position_path`); senza, vale la regola prudente. `lens_interval` è la
+        durata nominale delle barre (`"1d"`, `"1h"`…, vedi `lens_duration`), che
+        serve per la finestra dell'ultima barra. Con la lente le metriche
+        hanno `lens` = `{"used", "ambiguous_bars", "resolved", "unresolved"}`;
+        senza, la chiave non c'è e i risultati sono quelli di prima.
+
         Con `confidence=True` le metriche hanno anche `expectancy_ci95_pct` e
         `win_rate_ci95_pct` (bootstrap, vedi `metrics.trade_confidence`);
         altrimenti li aggiunge solo `BacktestResult.to_dict()`.
@@ -414,7 +437,7 @@ class BaseStrategy(ABC):
         # Rendimenti, cambi di posizione e prezzo eseguito: commissione sulla barra d'esecuzione.
         # Con stop attivi la posizione effettiva può chiudersi prima del segnale.
         path = position_path(close, open_, held_all.iloc[t0:], p.fee_bps, execution, slippage,
-                             high=high, low=low, **levels)
+                             high=high, low=low, lens=lens, lens_interval=lens_interval, **levels)
         strat_ret, held = path.returns, path.held
         held_all.iloc[t0:] = held.to_numpy()
         sig["in_market"] = held_all.astype(int)
@@ -458,6 +481,8 @@ class BaseStrategy(ABC):
         if levels:
             closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
             metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EXIT_REASONS}
+        if path.lens is not None:
+            metrics["lens"] = dict(path.lens)
         metrics["warmup_bars"] = warmup
         metrics["data_start"] = time_formatter(sig.index)(sig.index[0])
         metrics["pending_order"] = pending
@@ -484,7 +509,7 @@ class MovingAverageCrossover(BaseStrategy):
         if "close" not in data.columns:
             raise ValueError("Il DataFrame deve contenere la colonna 'close'.")
         if len(data) < self.params.long_window:
-            raise ValueError(
+            raise InsufficientDataError(
                 f"Dati insufficienti: servono almeno {self.params.long_window} barre, "
                 f"ricevute {len(data)}."
             )
@@ -572,6 +597,8 @@ class PositionPath:
     aperti e chiusi nella stessa barra di rendimento (turnover 2: BUY e poi
     SELL, `price` è quello della vendita); `blocked_at_end` è vero se
     l'ultima barra è fuori per uno stop mentre il segnale era ancora a 1.
+    `lens` = conteggi della lente (`{"used", "ambiguous_bars", "resolved",
+    "unresolved"}`, vedi `position_path`) se è stata passata, altrimenti None.
     """
 
     returns: pd.Series
@@ -581,6 +608,7 @@ class PositionPath:
     exit_reason: dict = field(default_factory=dict)
     same_bar: dict = field(default_factory=dict)
     blocked_at_end: bool = False
+    lens: dict | None = None
 
     @property
     def entries(self) -> np.ndarray:
@@ -591,22 +619,222 @@ class PositionPath:
         return mask
 
 
-def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
+# Tolleranza relativa del controllo delle sottocandele della lente (massimo <= massimo della barra, minimo >=
+# minimo della barra): copre gli arrotondamenti tra serie a intervalli diversi, non dati diversi.
+LENS_TOLERANCE = 1e-6
+
+
+def _bar_exit(o, h, l, stop_fixed, trail, target, *, gap: bool, cap: bool, lens_bar=None, peak=None):
     """
-    Uscite protettive: {barra: (prezzo di riferimento X, motivo)}. Ciclo solo sui
-    tratti in posizione, fermandosi al primo tocco di ogni tratto.
+    Uscita protettiva su **una** barra, funzione pura usata dal vettorizzato
+    (`_protective_exits`) e dal backtest a eventi (`backtest/event_driven.py`).
+
+    `o`, `h`, `l`: open (già ripiegato sul close precedente se manca), massimo e
+    minimo della barra. `stop_fixed`, `trail`, `target`: livelli d'inizio barra
+    (None = spento); lo stop attivo è il più alto tra fisso e trailing. `gap`:
+    controllare il gap all'apertura (non sulla barra d'ingresso con `next_open`).
+    `cap`: barra d'ingresso con `next_open`, stop a min(livello, open).
+    `lens_bar`: None (nessuna lente) o funzione senza argomenti che restituisce
+    le sottocandele della barra `(massimi, minimi)` già controllate, o None se
+    mancano, sono incoerenti o incomplete; si chiama solo se la barra è ambigua.
+    `peak`: picco d'inizio barra del trailing (None se il trailing è spento).
+
+    Restituisce `(uscita, lente)`: uscita = `(prezzo di riferimento X, motivo)`
+    o None; lente = None se la barra non è ambigua, altrimenti `"resolved"`
+    (decisa dalle sottocandele) o `"unresolved"` (regola prudente: stop).
+    Ordine: gap all'apertura (open oltre lo stop o il target: all'open); poi,
+    se il minimo tocca lo stop e il massimo il target (barra ambigua), la lente
+    o lo stop; poi stop; poi target.
+
+    Con la lente decide la prima sottocandela che tocca **un solo** livello. Non
+    decidono, e vale la regola prudente contata come `"unresolved"`: una
+    sottocandela che tocca entrambi i livelli (l'ordine dentro non si sa); con il
+    trailing, una sottocandela precedente a quella che decide con il massimo
+    sopra il picco d'inizio barra (il picco salirebbe e con esso il trailing: la
+    regola resta per barra, picco dai massimi delle barre precedenti, e non si
+    cambia solo sulle barre ambigue).
+    """
+    if trail is not None and (stop_fixed is None or trail > stop_fixed):
+        level, why = trail, "trailing_stop"
+    else:
+        level, why = stop_fixed, "stop_loss"
+    if gap:
+        if level is not None and o <= level:
+            return (o, why), None
+        if target is not None and o >= target:
+            return (o, "take_profit"), None
+    stop_hit = level is not None and l <= level
+    if stop_hit:
+        # Barra d'ingresso con `next_open`: se lo slippage supera sl/(1 − sl) (cioè sl < s/(1 + s)) il livello
+        # P_in(1 − sl) = O(1 + s)(1 − sl) supera l'open (e magari il massimo), un prezzo mai scambiato: si esce
+        # all'open, come fa `close`, dove il gap all'apertura lo controlla già.
+        stop = (min(level, o) if cap else level, why)
+        if target is not None and h >= target:          # barra ambigua: stop e target nella stessa candela
+            sub = lens_bar() if lens_bar is not None else None
+            if sub is not None:
+                for sub_high, sub_low in zip(*sub):
+                    touch_stop, touch_target = sub_low <= level, sub_high >= target
+                    if touch_stop and touch_target:     # tocca entrambi: la lente non decide
+                        break
+                    if touch_stop:
+                        return stop, "resolved"
+                    if touch_target:
+                        return (target, "take_profit"), "resolved"
+                    if peak is not None and sub_high > peak:
+                        break                           # nuovo picco prima della decisione: la lente non decide
+            return stop, "unresolved"
+        return stop, None
+    if target is not None and h >= target:
+        return (target, "take_profit"), None
+    return None, None
+
+
+def check_lens(lens) -> pd.DataFrame:
+    """
+    Valida la lente: DataFrame con colonne `high` e `low` e indice in ordine
+    crescente (`ValueError` altrimenti). Le righe con valori mancanti restano:
+    rendono incoerente la barra in cui cadono.
+    """
+    if not isinstance(lens, pd.DataFrame):
+        raise ValueError(f"lens deve essere un DataFrame con colonne 'high' e 'low', ricevuto {type(lens).__name__}.")
+    missing = [c for c in ("high", "low") if c not in lens.columns]
+    if missing:
+        raise ValueError(f"lens deve avere le colonne 'high' e 'low' (mancano {missing}).")
+    if not lens.index.is_monotonic_increasing:
+        raise ValueError("lens deve avere l'indice in ordine crescente (sottocandele in ordine di tempo).")
+    return lens
+
+
+# Durate di calendario delle candele da un giorno in su (rispettano l'ora legale con indici con fuso orario).
+_CALENDAR_INTERVALS = {"1d": pd.DateOffset(days=1), "5d": pd.DateOffset(days=5), "1wk": pd.DateOffset(weeks=1),
+                       "1mo": pd.DateOffset(months=1), "3mo": pd.DateOffset(months=3)}
+
+
+def lens_duration(interval):
+    """
+    Durata nominale di una barra per la finestra della lente: None, un intervallo
+    di Yahoo (`"5m"`, `"1h"`, `"1d"`, `"1wk"`, `"1mo"`…), un `pd.Timedelta`
+    positivo o un `pd.DateOffset`. Da un giorno in su è di calendario
+    (`DateOffset`: il 31 marzo con l'ora legale dura 23 ore, un mese 28–31
+    giorni); intraday è `utils.data_fetcher.interval_timedelta`. `ValueError`
+    per altri valori.
+    """
+    if interval is None or isinstance(interval, pd.DateOffset):
+        return interval
+    if isinstance(interval, pd.Timedelta):
+        if interval <= pd.Timedelta(0):
+            raise ValueError(f"lens_interval deve essere una durata positiva, ricevuto {interval!r}.")
+        return interval
+    if isinstance(interval, str):
+        if interval in _CALENDAR_INTERVALS:
+            return _CALENDAR_INTERVALS[interval]
+        # Import locale: nessun ciclo d'import a livello di modulo.
+        from utils.data_fetcher import _INTERVAL_MINUTES, interval_timedelta
+        if interval in _INTERVAL_MINUTES:
+            return interval_timedelta(interval)
+    raise ValueError(
+        f"lens_interval deve essere None, un intervallo (5m, 1h, 1d, 1wk, 1mo…), un pd.Timedelta positivo o un "
+        f"pd.DateOffset, ricevuto {interval!r}."
+    )
+
+
+def _lens_reader(index: pd.Index, lens: pd.DataFrame, hi: np.ndarray, lo: np.ndarray, duration=None):
+    """
+    `bar(t)` -> funzione senza argomenti per `_bar_exit`: sottocandele della barra t
+    `(massimi, minimi)` o None se mancano, sono incoerenti o incomplete.
+
+    Finestra della barra t: [inizio di t, fine di t), con fine = inizio di t+1, o
+    inizio di t + `duration` se è più vicina (`lens_duration`, la durata nominale
+    dichiarata). Senza durata l'ultima barra non ha finestra (lente non usata, la
+    barra resta `unresolved`); con la durata la finestra di una barra non dipende
+    né dalle barre dopo né dall'inizio della valutazione. Mai quelle della barra
+    t+1. Limiti: con sessioni a cavallo della mezzanotte (futures, alcuni cambi)
+    o dati fuori orario nella lente, le sottocandele nella finestra non sono la
+    sessione della barra: escono dagli estremi (incoerenti) o non li riproducono
+    (incomplete), e vale la regola prudente.
+
+    Controllo: almeno una sottocandela, nessun valore mancante, massimo >= minimo
+    in ogni sottocandela; massimo <= massimo della barra e minimo >= minimo della
+    barra (coerenti) e massimo >= massimo della barra e minimo <= minimo della
+    barra (complete: la lente deve mostrare entrambi i tocchi, altrimenti i dati
+    mancanti farebbero vincere il livello che si vede), tutto con tolleranza
+    relativa `LENS_TOLERANCE`.
+    """
+    check_lens(lens)
+    idx = pd.Index(index)
+    sub_index = lens.index
+    sub_high = lens["high"].to_numpy(dtype=float)
+    sub_low = lens["low"].to_numpy(dtype=float)
+    try:
+        sub_index.searchsorted(idx[:1])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"lens non confrontabile con le date delle barre (fuso orario della lente {getattr(sub_index, 'tz', None)},"
+            f" delle barre {getattr(idx, 'tz', None)}): usa lo stesso fuso."
+        ) from exc
+    tol = LENS_TOLERANCE
+
+    def bar(t: int):
+        def read():
+            start = idx[t]
+            end = start + duration if duration is not None else None
+            if t + 1 < len(idx) and (end is None or idx[t + 1] < end):
+                end = idx[t + 1]
+            if end is None:                              # ultima barra senza durata dichiarata
+                return None
+            a = int(sub_index.searchsorted(start, side="left"))
+            b = int(sub_index.searchsorted(end, side="left"))
+            if b <= a:
+                return None
+            hs, ls = sub_high[a:b], sub_low[a:b]
+            if not (np.isfinite(hs).all() and np.isfinite(ls).all()) or (hs < ls).any():
+                return None
+            top, bottom = hs.max(), ls.min()
+            if top > hi[t] * (1 + tol) or bottom < lo[t] * (1 - tol):          # incoerenti
+                return None
+            if top < hi[t] * (1 - tol) or bottom > lo[t] * (1 + tol):          # incomplete
+                return None
+            return hs, ls
+        return read
+
+    return bar
+
+
+def exit_bars(c: np.ndarray, o: np.ndarray | None, high: np.ndarray, low: np.ndarray):
+    """
+    Open, massimo e minimo usati dalle uscite protettive (anche dal backtest a eventi):
+    open mancante (NaN, infinito o <= 0) o assente = close precedente (sulla prima barra il
+    close stesso), massimo e minimo mancanti (NaN) = max(O, C) e min(O, C).
+    """
+    prev_close = np.concatenate((c[:1], c[:-1]))
+    if o is None:
+        opens = prev_close
+    else:
+        with np.errstate(invalid="ignore"):
+            opens = np.where(np.isfinite(o) & (o > 0), o, prev_close)
+    hi = np.where(np.isnan(high), np.maximum(opens, c), high)
+    lo = np.where(np.isnan(low), np.minimum(opens, c), low)
+    return opens, hi, lo
+
+
+def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr, lens_bar=None):
+    """
+    Uscite protettive: ({barra: (prezzo di riferimento X, motivo)}, conteggi della
+    lente). Ciclo solo sui tratti in posizione, fermandosi al primo tocco di ogni
+    tratto; la regola di una barra è `_bar_exit`.
 
     Ingresso P_in = R_a·(1 + s) sulla barra a. SL = P_in(1 − sl), TP = P_in(1 + tp),
     picco_t = max(P_in, H_a … H_{t−1}) (il massimo della barra t entra da t+1),
     TR_t = picco_t(1 − tr), L_t = max degli stop attivi. Per ogni barra, in ordine:
     gap all'apertura (O ≤ L o O ≥ TP: uscita all'open; non sulla barra d'ingresso
     con `next_open`, che apre con l'ordine), minimo ≤ L (allo stop, anche se il
-    massimo tocca il target: regola prudente; sulla barra d'ingresso con
-    `next_open` a min(L, O), perché se s > sl/(1 − sl) L supera l'open),
-    massimo ≥ TP (al target).
+    massimo tocca il target: regola prudente, salvo la lente `lens_bar`; sulla
+    barra d'ingresso con `next_open` a min(L, O), perché se s > sl/(1 − sl) L
+    supera l'open), massimo ≥ TP (al target).
     """
     n = len(c)
     out = {}
+    stats = {"ambiguous_bars": 0, "resolved": 0, "unresolved": 0}
     prev = np.concatenate(([0.0], held[:-1]))
     starts = np.flatnonzero((held > 0) & (prev == 0))
     for a in starts:
@@ -617,29 +845,19 @@ def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
         t = a
         while t < n and held[t] > 0:
             trail = peak * (1 - tr) if tr is not None else None
-            if trail is not None and (stop_fixed is None or trail > stop_fixed):
-                level, why = trail, "trailing_stop"
-            else:
-                level, why = stop_fixed, "stop_loss"
-            hit = None
-            if t > a or execution == "close":                 # gap all'apertura
-                if level is not None and o[t] <= level:
-                    hit = (o[t], why)
-                elif target is not None and o[t] >= target:
-                    hit = (o[t], "take_profit")
-            if hit is None and level is not None and l[t] <= level:
-                # Barra d'ingresso con `next_open`: se lo slippage supera sl/(1 − sl) (cioè sl < s/(1 + s))
-                # il livello P_in(1 − sl) = O(1 + s)(1 − sl) supera l'open (e magari il massimo), un prezzo mai
-                # scambiato: si esce all'open, come fa `close`, dove il gap all'apertura lo controlla già.
-                hit = (min(level, o[t]) if t == a and execution == "next_open" else level, why)
-            if hit is None and target is not None and h[t] >= target:
-                hit = (target, "take_profit")
+            entry_next_open = t == a and execution == "next_open"
+            hit, lens_state = _bar_exit(o[t], h[t], l[t], stop_fixed, trail, target, gap=not entry_next_open,
+                                        cap=entry_next_open, lens_bar=lens_bar(t) if lens_bar is not None else None,
+                                        peak=peak if tr is not None else None)
+            if lens_state is not None:
+                stats["ambiguous_bars"] += 1
+                stats[lens_state] += 1
             if hit is not None:
                 out[t] = hit
                 break
             peak = max(peak, h[t])
             t += 1
-    return out
+    return out, stats
 
 
 def position_path(
@@ -655,6 +873,8 @@ def position_path(
     stop_loss_pct: float | None = None,
     take_profit_pct: float | None = None,
     trailing_pct: float | None = None,
+    lens: pd.DataFrame | None = None,
+    lens_interval=None,
 ) -> PositionPath:
     """
     Unica fonte di rendimenti, costi, prezzi e posizione effettiva del backtest.
@@ -684,6 +904,21 @@ def position_path(
       (X(1 − s)/P_in)·(1 − c)² − 1 e il turnover 2.
     Massimo o minimo mancanti (NaN) valgono max(O, C) e min(O, C); un open mancante vale
     il close precedente, come nel prezzo di riferimento.
+
+    `lens` (facoltativa, solo con stop attivi): candele più fini (colonne `high` e
+    `low`, indice in ordine crescente con le stesse date delle barre) per le sole
+    **barre ambigue**, quelle che senza gap all'apertura toccano stop (fisso o
+    trailing) e target nella stessa candela. Si percorrono in ordine le sottocandele
+    della barra (finestra [inizio t, min(inizio t+1, inizio t + durata)), con la
+    durata da `lens_interval`, vedi `lens_duration` e `_lens_reader`; senza
+    `lens_interval` l'ultima barra non usa la lente) controllate e complete: la prima
+    che tocca un solo livello decide l'uscita, allo stop o al target come sempre.
+    Sottocandele mancanti, incoerenti o incomplete, una che tocca entrambi i livelli,
+    nessuna che ne tocchi uno o (con il trailing) un nuovo picco prima della decisione
+    -> regola prudente. Livelli e picco del trailing restano quelli d'inizio barra; le
+    altre barre non cambiano. `PositionPath.lens` conta `ambiguous_bars`, `resolved`
+    (decise dalla lente) e `unresolved` (regola prudente); `used` è vero se gli stop
+    sono attivi (senza stop la lente non serve).
     """
     check_execution(execution)
     check_bps("fee_bps", fee_bps)
@@ -701,24 +936,21 @@ def position_path(
 
     if sl is None and tp is None and tr is None:
         returns, turnover, price = _returns_core(c, ref, h_req, fee, slip)
+        lens_stats = None
+        if lens is not None:
+            check_lens(lens)
+            lens_duration(lens_interval)
+            lens_stats = {"used": False, "ambiguous_bars": 0, "resolved": 0, "unresolved": 0}
         return PositionPath(pd.Series(returns, index=idx), pd.Series(turnover, index=idx),
-                            pd.Series(price, index=idx), held)
+                            pd.Series(price, index=idx), held, lens=lens_stats)
 
     if high is None or low is None:
         raise ValueError("Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low'.")
-    prev_close = np.concatenate((c[:1], c[:-1]))
-    if o is None:
-        opens = prev_close
-    else:
-        with np.errstate(invalid="ignore"):
-            opens = np.where(np.isfinite(o) & (o > 0), o, prev_close)
-    hi = high.to_numpy(dtype=float)
-    lo = low.to_numpy(dtype=float)
-    hi = np.where(np.isnan(hi), np.maximum(opens, c), hi)
-    lo = np.where(np.isnan(lo), np.minimum(opens, c), lo)
+    opens, hi, lo = exit_bars(c, o, high.to_numpy(dtype=float), low.to_numpy(dtype=float))
     h_bin = (h_req > 0).astype(float)
     frac = [None if v is None else v / 100 for v in (sl, tp, tr)]      # da percentuali a frazioni
-    exits = _protective_exits(c, opens, hi, lo, ref, h_bin, execution, slip, *frac)
+    lens_bar = _lens_reader(idx, lens, hi, lo, lens_duration(lens_interval)) if lens is not None else None
+    exits, lens_stats = _protective_exits(c, opens, hi, lo, ref, h_bin, execution, slip, *frac, lens_bar=lens_bar)
 
     h_eff = h_req.copy()
     ref_eff = ref.copy()
@@ -740,7 +972,8 @@ def position_path(
         price[t] = fill
     blocked = bool(len(h_eff) and h_bin[-1] > 0 and h_eff[-1] == 0)
     return PositionPath(pd.Series(returns, index=idx), pd.Series(turnover, index=idx), pd.Series(price, index=idx),
-                        pd.Series(h_eff, index=idx), {t: r for t, (_, r) in exits.items()}, same_bar, blocked)
+                        pd.Series(h_eff, index=idx), {t: r for t, (_, r) in exits.items()}, same_bar, blocked,
+                        {"used": True, **lens_stats} if lens is not None else None)
 
 
 def position_returns(

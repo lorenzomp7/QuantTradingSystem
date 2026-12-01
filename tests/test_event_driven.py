@@ -181,9 +181,10 @@ def test_fixed_quantity_by_hand():
 
 @pytest.mark.parametrize("opens", [[10, 10, 10, 11, 11, 11, 11, 11], [10, 10, 10, 11, 12, 13, 14, 15]])
 def test_insufficient_cash_is_rejected_and_not_repeated(opens):
-    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Come nel bot (Executor di core/pipeline),
-    # lo stesso BUY si ripete solo se prezzo o costi scendono, o cambiano lato, quantità o cassa: a
-    # prezzo costante o crescente non si ripete (il prezzo in discesa è il test qui sotto).
+    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Come nel bot (`Executor.repeated` di
+    # core/pipeline) lo stesso BUY si ripete solo se scende il prezzo, la commissione o lo slippage, o se
+    # cambiano lato, quantità o cassa: qui a prezzo costante o crescente, con cassa e costi fermi, non si
+    # ripete (il prezzo in discesa è in test_rejected_buy_is_retried_when_the_price_falls_like_the_bot).
     data = _hand(open_=opens, close=opens, signal=[0, 0, 1, 1, 1, 1, 1, 1])
     ev = run_event_backtest(_fixed(initial_capital=100.0), data, trade_quantity=20, bars_per_year=252,
                             strict=False)
@@ -300,9 +301,10 @@ def test_pending_order_on_last_bar():
         assert ev.metrics["pending_order"] == expected == strat.backtest(data, 252).metrics["pending_order"]
 
 
-def test_active_stops_raise():
-    with pytest.raises(ValueError, match="stop non ancora modellati nel backtest a eventi"):
-        run_event_backtest(_ma(stop_loss_pct=5.0), _data("spy_2y_1d"))
+def test_active_stops_are_modelled():
+    # Gli stop ora sono nel backtest a eventi (tests/test_event_stops.py): nessun ValueError.
+    ev = run_event_backtest(_ma(stop_loss_pct=2.0), _data("spy_2y_1d"), strict=False)
+    assert ev.metrics["exit_reasons"]["stop_loss"] >= 1
 
 
 def test_next_open_requires_open_column():
@@ -537,18 +539,18 @@ def test_every_strategy_prefix_runs(name):
 
 
 def test_rsi_macd_starts_where_the_signal_can_be_computed():
-    # RsiMacdFuzzy ha warmup_bars() = 74 ma generate_signals vuole almeno 76 barre: con i soli dati
-    # fino a t il primo segnale calcolabile è sulla barra 75 (come per il bot, che con 75 barre
-    # andrebbe in errore). Il vettorizzato parte da 74, con un segnale che vede tutta la serie.
+    # RsiMacdFuzzy ha warmup_bars() = 74 e generate_signals accetta 75 barre (warmup_bars() + 1, il
+    # contratto di tests/test_strategy_contract.py): con i soli dati fino a t il primo segnale è sulla
+    # barra 74, la stessa da cui parte il vettorizzato. Prima la strategia rifiuta i dati.
     data = _data("spy_2y_1d")
     strat = RsiMacdFuzzy(RsiMacdParams(fee_bps=5))
-    ev = run_event_backtest(strat, data.iloc[:150], strict=True)      # il caso dell'errore: strict predefinito
+    ev = run_event_backtest(strat, data.iloc[:150], strict=True)      # strict predefinito
     assert strat.warmup_bars() == 74 and ev.metrics["warmup_bars"] == 74
-    assert ev.metrics["signal_min_bars"] == 76
-    assert ev.equity_curve.index[0] == data.index[75]
+    assert ev.metrics["signal_min_bars"] == 75
+    assert ev.equity_curve.index[0] == data.index[74]
     assert strat.backtest(data).equity_curve.index[0] == data.index[74]
     rep = parity_report(strat, data, strict=False)
-    assert rep["start"] == data.index[75].isoformat()
+    assert rep["start"] == data.index[74].isoformat()
     assert rep["same_trades"] and rep["max_equity_rel_diff"] <= 1e-9
     # Con un inizio esplicito più tardo vale quello.
     late = run_event_backtest(strat, data, start=data.index[100], strict=False)
@@ -636,3 +638,64 @@ def test_blocked_sells_are_counted():
     assert ev.skipped["side"].tolist() == ["SELL", "SELL"]
     assert (ev.skipped["reason"] == "vendite sospese").all()
     assert ev.metrics["skipped_sells"] == 2 and ev.metrics["skipped_buys"] == 0
+
+
+# -------------------------------------- RiskContext completo e note (interfaccia I2)
+class _Recorder(NoRisk):
+    """Registra i RiskContext ricevuti; con `pause` toglie i BUY e lascia una nota (non un blocco)."""
+
+    def __init__(self, pause: bool = False) -> None:
+        self.contexts = []
+        self.pause = pause
+
+    def review(self, target, context):
+        self.contexts.append(context)
+        if self.pause and target is not None and target.weight > 0:
+            return RiskDecision(target=None, note="pausa dopo la perdita")
+        return RiskDecision(target=target)
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+def test_risk_context_has_bar_equity_and_entry_price(execution):
+    data = _data("spy_2y_1d")
+    risk = _Recorder()
+    ev = run_event_backtest(_ma(fee_bps=5, slippage_bps=5, execution=execution), data, risk=risk, strict=False)
+    eval_index = ev.equity_curve.index
+    assert [c.bar for c in risk.contexts] == [ts.isoformat() for ts in eval_index]
+    # equity = cassa + posizione × close con i valori esatti del broker: la stessa della curva.
+    np.testing.assert_array_equal([c.equity for c in risk.contexts], ev.equity_curve.to_numpy())
+    # entry_price: prezzo eseguito dell'ultimo BUY se la posizione è aperta quando si decide, altrimenti None.
+    buys = ev.trades[ev.trades["side"] == "BUY"]
+    open_entry = None
+    trades = list(zip(ev.trades.index, ev.trades["side"], ev.trades["price"]))
+    k = 0
+    for ts, ctx in zip(eval_index, risk.contexts):
+        while k < len(trades) and trades[k][0] <= ts and (execution == "next_open" or trades[k][0] < ts):
+            open_entry = trades[k][2] if trades[k][1] == "BUY" else None
+            k += 1
+        assert ctx.entry_price == open_entry, ts
+    assert len(buys) >= 2 and any(c.entry_price is not None for c in risk.contexts)
+
+
+def test_risk_note_skips_the_due_buy_without_blocking():
+    data = _hand()
+    risk = _Recorder(pause=True)
+    ev = run_event_backtest(_fixed(), data, risk=risk, bars_per_year=252, strict=False)
+    assert ev.trades.empty and ev.rejected.empty
+    # Un BUY dovuto per ogni barra con segnale 1 e nessuna posizione: una voce con la nota, lato BUY.
+    due = [t for t in range(len(data)) if SIGNAL[t] == 1]
+    assert list(ev.skipped.index) == [data.index[t] for t in due]
+    assert set(ev.skipped["reason"]) == {"pausa dopo la perdita"} and set(ev.skipped["side"]) == {"BUY"}
+    assert ev.metrics["skipped_buys"] == len(due) and ev.metrics["skipped_sells"] == 0
+    assert ev.metrics["pending_order"] is None
+
+
+def test_risk_note_with_a_target_is_not_a_skip():
+    class NoteOnly(NoRisk):
+        def review(self, target, context):
+            return RiskDecision(target=target, note="solo informazione")
+
+    ev = run_event_backtest(_fixed(), _hand(), risk=NoteOnly(), bars_per_year=252, strict=False)
+    plain = run_event_backtest(_fixed(), _hand(), bars_per_year=252, strict=False)
+    pd.testing.assert_frame_equal(_without_ids(ev.trades), _without_ids(plain.trades))
+    assert ev.skipped.empty

@@ -221,19 +221,37 @@ def sizer_from_settings(cfg: Any, fit: Callable[[float, float, float, float], fl
 # ------------------------------------------------------------------ Rischio
 @dataclass(frozen=True)
 class RiskContext:
-    """Ciò che il controllo del rischio può guardare: provenienza dei dati, prezzo, conto."""
+    """
+    Ciò che il controllo del rischio può guardare: provenienza dei dati, prezzo, conto.
+
+    Campi facoltativi (None se chi chiama non li conosce):
+    * `bar`: data ISO della candela chiusa su cui si decide;
+    * `equity`: cassa + posizione × prezzo, con i valori esatti del broker;
+    * `entry_price`: prezzo eseguito del BUY che ha aperto la posizione (None se piatto).
+    """
 
     data_info: "DataInfo | None" = None
     price: float | None = None
     account: AccountView | None = None
+    bar: str | None = None
+    equity: float | None = None
+    entry_price: float | None = None
 
 
 @dataclass(frozen=True)
 class RiskDecision:
-    """Target (eventualmente corretto) e, se gli ordini vanno fermati, il motivo."""
+    """
+    Target (eventualmente corretto) e, se gli ordini vanno fermati, il motivo.
+
+    `blocked` sospende gli ordini (come `DataGuard`: conta nei cicli bloccati).
+    `note` è solo un'informazione e NON sospende nulla: una protezione voluta
+    (pausa, stop) che impedisce un BUY restituisce `target` None (o peso 0 per
+    lo stop) più `note`, mai `blocked`.
+    """
 
     target: Target | None
     blocked: str | None = None
+    note: str | None = None
 
 
 class RiskManager(Protocol):

@@ -309,7 +309,7 @@ def test_first_checked_bar_is_the_first_the_strategy_accepts(data):
     # I t partono dalla prima barra per cui la strategia non solleva ValueError.
     ma = MovingAverageCrossover(StrategyParams(short_window=20, long_window=50))
     assert min_bars(ma, data) == 50
-    assert min_bars(RsiMacdFuzzy(), data) == RsiMacdFuzzy().warmup_bars() + 2
+    assert min_bars(RsiMacdFuzzy(), data) == RsiMacdFuzzy().warmup_bars() + 1
     with pytest.raises(ValueError):
         check_lookahead(ma, data.head(50))                           # nessuna barra da confrontare
     with pytest.raises(ValueError):
