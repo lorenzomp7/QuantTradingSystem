@@ -412,7 +412,7 @@ class BaseStrategy(ABC):
         # Con stop attivi la posizione effettiva può chiudersi prima del segnale.
         path = position_path(close, open_, held_all.iloc[t0:], p.fee_bps, execution, slippage,
                              high=high, low=low, **levels)
-        strat_ret, turnover, price, held = path.returns, path.turnover, path.price, path.held
+        strat_ret, held = path.returns, path.held
         held_all.iloc[t0:] = held.to_numpy()
         sig["in_market"] = held_all.astype(int)
         # Quota della cassa investita a ogni BUY: al 100% (predefinito) non si tocca nulla.
@@ -599,7 +599,7 @@ def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
     gap all'apertura (O ≤ L o O ≥ TP: uscita all'open; non sulla barra d'ingresso
     con `next_open`, che apre con l'ordine), minimo ≤ L (allo stop, anche se il
     massimo tocca il target: regola prudente; sulla barra d'ingresso con
-    `next_open` a min(L, O), perché con slippage >= stop L supera l'open),
+    `next_open` a min(L, O), perché se s > sl/(1 − sl) L supera l'open),
     massimo ≥ TP (al target).
     """
     n = len(c)
@@ -625,9 +625,9 @@ def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
                 elif target is not None and o[t] >= target:
                     hit = (o[t], "take_profit")
             if hit is None and level is not None and l[t] <= level:
-                # Barra d'ingresso con `next_open`: con uno slippage pari o maggiore dello stop il livello
-                # P_in(1 − sl) può superare l'open (e il massimo), un prezzo mai scambiato: si esce all'open,
-                # come fa `close`, dove il gap all'apertura lo controlla già.
+                # Barra d'ingresso con `next_open`: se lo slippage supera sl/(1 − sl) (cioè sl < s/(1 + s))
+                # il livello P_in(1 − sl) = O(1 + s)(1 − sl) supera l'open (e magari il massimo), un prezzo mai
+                # scambiato: si esce all'open, come fa `close`, dove il gap all'apertura lo controlla già.
                 hit = (min(level, o[t]) if t == a and execution == "next_open" else level, why)
             if hit is None and target is not None and h[t] >= target:
                 hit = (target, "take_profit")
@@ -668,9 +668,11 @@ def position_path(
       uscita allo stop, anche se il massimo tocca il target (regola prudente); massimo al
       target -> uscita al target;
     * con `next_open` la barra d'ingresso controlla solo minimo e massimo; con `close`
-      anche il gap, perché tutta la barra è in posizione. Se lo slippage è pari o
-      maggiore dello stop (sl o tr < s/(1 + s)) il livello supera l'open: con `next_open`
-      l'uscita sulla barra d'ingresso è a min(livello, open), mai sopra l'open, come con `close`;
+      anche il gap, perché tutta la barra è in posizione. Il livello P_in(1 − sl) supera
+      l'open quando lo slippage è maggiore di sl/(1 − sl), cioè sl (o tr) < s/(1 + s): con
+      s = sl = 1% resta sotto (0,9999·O). Con `next_open` l'uscita da stop o trailing sulla
+      barra d'ingresso è quindi a min(livello, open), mai sopra l'open, come con `close`; il
+      target non ha questo limite (sta sempre sopra P_in);
     * la barra dell'uscita da segnale non si controlla (si vende all'open, prima del resto);
     * dopo l'uscita si resta fuori finché il segnale non torna a 0: un tratto con segnale 1
       dà al massimo un trade;
@@ -790,11 +792,13 @@ def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
     slippage, già dentro `returns`, pesano così solo sulla quota investita:
     all'ingresso w·E·c.
 
-    Tutto in numpy, senza cicli, su una serie (una dimensione). G si calcola
-    per tratto, in logaritmi (somma di log(1 + r) dall'ingresso), e il
-    rendimento della barra come V_t / V_{t−1} (V = 1 prima dell'ingresso): un
-    prodotto su tutta la serie, con costi estremi, scenderebbe sotto 1e-308 e
-    perderebbe precisione.
+    Tutto in numpy, senza cicli, su una serie (una dimensione). G non è un
+    prodotto su tutta la serie (con costi estremi scenderebbe sotto 1e-308 e
+    perderebbe precisione): log G_t è la differenza tra la somma cumulata di
+    log(1 + r) alla barra t e quella alla barra prima dell'ingresso del trade.
+    Le somme non vanno in underflow e l'errore resta dell'ordine di 1e-13
+    anche dopo migliaia di trade. Il rendimento della barra è V_t / V_{t−1},
+    con V_{t−1} = 1 all'ingresso.
     """
     if not (np.isfinite(w) and 0 < w <= 1):
         raise ValueError(f"w deve essere un numero finito tra 0 (escluso) e 1 (compreso), ricevuto {w!r}.")

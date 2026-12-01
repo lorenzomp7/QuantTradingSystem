@@ -60,9 +60,12 @@ def cost_sensitivity(
     `total_slippage_bps` quello davvero applicato (base + scenario) e
     `effective_cost_bps` = commissione + `total_slippage_bps`, per cambio di
     posizione. Senza stop le posizioni non cambiano con i costi, quindi il
-    numero di trade resta lo stesso in tutti gli scenari; con stop loss, take
-    profit o trailing stop no: lo slippage sposta il prezzo d'ingresso eseguito
-    e con lui i livelli d'uscita, quindi uscite e trade possono cambiare.
+    numero di trade resta lo stesso in tutti gli scenari. Con stop loss, take
+    profit o trailing stop lo slippage sposta il prezzo d'ingresso eseguito e
+    con lui i livelli d'uscita: cambiano soprattutto le uscite per motivo,
+    mentre `num_trades` cambia al massimo di 1 (ogni tratto con segnale a 1 dà
+    un BUY e, se chiuso, un SELL; solo l'ultimo trade può essere chiuso da uno
+    stop in uno scenario e restare aperto in un altro).
     """
     base = strategy.params
     rows = []

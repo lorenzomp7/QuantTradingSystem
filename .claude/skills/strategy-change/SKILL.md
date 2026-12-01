@@ -38,7 +38,7 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
   di norma) stanno solo in `position_path`: livelli dal prezzo d'ingresso eseguito; gap all'apertura
   -> uscita all'open; candela che tocca stop e target -> stop (regola prudente); trailing dal massimo
   delle barre **precedenti**; barra d'ingresso con `next_open` solo minimo/massimo, uscita a
-  min(livello, open) (con slippage >= stop il livello supera l'open); nessun controllo
+  min(livello, open) per stop e trailing (il livello supera l'open se s > sl/(1 − sl)); nessun controllo
   sulla barra dell'uscita da segnale; nessun rientro finché il segnale non torna a 0. Il bot non li
   applica: dichiaralo quando presenti un backtest con stop. Ogni modifica va con il test di prefisso
   (`test_stops_are_prefix_invariant`: `backtest(dati[:t+1])` = inizio di `backtest(dati)`).

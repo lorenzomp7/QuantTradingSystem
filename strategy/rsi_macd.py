@@ -30,7 +30,14 @@ import numpy as np
 import pandas as pd
 
 from strategy.indicators import macd_histogram, rsi, stochastic_k
-from strategy.quant_model import EXIT_LIMITS, BaseStrategy, check_bps, check_execution, check_exit_level, check_position_size
+from strategy.quant_model import (
+    EXIT_LIMITS,
+    BaseStrategy,
+    check_bps,
+    check_execution,
+    check_exit_level,
+    check_position_size,
+)
 
 # Ampiezza di base delle gaussiane, moltiplicata per `sigma`.
 _RSI_WIDTH = 10.0

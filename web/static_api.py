@@ -20,7 +20,12 @@ import re
 
 import pandas as pd
 
-from strategy.quant_model import EXECUTIONS, MovingAverageCrossover, StrategyParams, resolve_position_size
+from strategy.quant_model import (
+    EXECUTIONS,
+    MovingAverageCrossover,
+    StrategyParams,
+    resolve_position_size,
+)
 from utils.data_fetcher import (
     BACKTEST_PERIODS,
     backtest_bars_per_year,
