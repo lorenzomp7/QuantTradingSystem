@@ -276,8 +276,10 @@ class Executor:
     """
     Invia gli `OrderIntent` al broker con `place_order` (un rifiuto è un ordine
     `rejected`, non un'eccezione) e ricorda l'ultimo BUY rifiutato come
-    (lato, quantità, cassa del conto): lo stesso ordine con la stessa cassa non
-    si ripete a ogni ciclo. Le vendite non toccano questa memoria.
+    (lato, quantità, cassa del conto, prezzo di mercato): lo stesso ordine con la
+    stessa cassa non si ripete a ogni ciclo, a meno che il prezzo sia sceso (allora
+    potrebbe diventare pagabile). Una memoria senza prezzo (stato salvato prima)
+    fa riprovare il BUY una volta. Le vendite non toccano questa memoria.
     """
 
     def __init__(self, broker: "BaseBroker") -> None:
@@ -292,13 +294,24 @@ class Executor:
             return None
 
     def rejection_key(self, intent: OrderIntent) -> tuple:
-        """(lato, quantità, cassa del conto): una lettura del conto, da riusare in `repeated` ed `execute`."""
-        return (intent.side, intent.quantity, self.cash())
+        """
+        (lato, quantità, cassa del conto, prezzo di mercato): una lettura del conto, da
+        riusare in `repeated` ed `execute`.
+        """
+        return (intent.side, intent.quantity, self.cash(), intent.reference_price)
 
     def repeated(self, intent: OrderIntent, key: tuple | None = None) -> str | None:
-        """Motivo per non inviare `intent` (stesso BUY già rifiutato con la stessa cassa), o None."""
+        """
+        Motivo per non inviare `intent` (stesso BUY già rifiutato con la stessa cassa e a un
+        prezzo non più alto di adesso), o None.
+        """
         if intent.side == "BUY" and intent.quantity > 0:
-            if (key if key is not None else self.rejection_key(intent)) == self.last_rejection:
+            key = tuple(key if key is not None else self.rejection_key(intent))
+            last = tuple(self.last_rejection or ())
+            # Senza prezzo (memoria di uno stato vecchio) non si sa se ora è pagabile: si riprova.
+            priced = len(key) >= 4 and len(last) >= 4 and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in (key[3], last[3]))
+            if priced and key[:3] == last[:3] and key[3] >= last[3]:
                 return (f"BUY non ripetuto: {intent.quantity} {intent.symbol} già rifiutato dal broker "
                         "con la stessa liquidità")
         return None

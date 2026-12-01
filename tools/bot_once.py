@@ -17,6 +17,18 @@ ciclo di `TradingEngine` (dati -> segnale -> ordine), poi riscrive:
 La dashboard su GitHub Pages pubblica questi file. Con `BOT_ENABLED=false` il
 ciclo si salta ma lo stato si riscrive (badge STOPPED). Esce con 1 se il ciclo
 fallisce, dopo aver salvato lo stato con l'errore.
+
+Ordini sospesi a lungo (punto 64): `blocked_cycles` in status.json conta i cicli
+di fila con ordini sospesi (dati mock di ripiego o vecchi, dati insufficienti) e
+torna a 0 al primo ciclo valido. Quando arriva a `BLOCKED_CYCLES_LIMIT` (6), e poi
+ogni `BLOCKED_REPEAT_EVERY` (24) cicli, salvato lo stato il programma scrive una riga
+`::error::` ed esce con `BLOCKED_EXIT_CODE` (3), così la run diventa rossa e GitHub
+manda l'e-mail; negli altri cicli ancora sospesi scrive solo `::warning::`. Un errore
+(1) ha la precedenza. Un `blocked_cycles` non valido riparte da 0 con un avviso.
+
+Tutto ciò che il ciclo scrive su stdout (log compresi) sta tra `::stop-commands::`
+e il token che riattiva i comandi di GitHub Actions: un testo nei log non può
+diventare un comando. Le annotazioni del bot si scrivono dopo.
 """
 
 from __future__ import annotations
@@ -26,6 +38,7 @@ import csv
 import json
 import logging
 import os
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +66,9 @@ if _CONFIG_ERROR is None:
 
 logger = get_logger("bot_once")
 MAX_LOGS = 300
+BLOCKED_CYCLES_LIMIT = 6      # 6 cicli orari di fila con ordini sospesi = 6 ore senza operare
+BLOCKED_EXIT_CODE = 3
+BLOCKED_REPEAT_EVERY = 24     # dopo la prima, una run rossa (e un'e-mail) al giorno finché dura
 EQUITY_FIELDS = ["timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked"]
 
 
@@ -75,6 +91,19 @@ def _read_logs(state_dir: Path) -> tuple[list, str | None]:
         return logs, None
     except ValueError as exc:      # JSONDecodeError e UnicodeDecodeError sono ValueError
         return [], f"{type(exc).__name__}: {exc}"
+
+
+def _count(prev: dict, name: str) -> int:
+    """Contatore non negativo di status.json (0 se manca: stato di una versione precedente)."""
+    value = prev.get(name, 0)
+    if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+        raise ValueError(f"status.json: {name} deve essere un intero non negativo, trovato {value!r}")
+    return value
+
+
+def _annotation(text: str) -> str:
+    """Testo sicuro per un comando di GitHub Actions (`::error::`): niente a capo né `%` grezzi."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def _write_json(path: Path, data) -> None:
@@ -103,7 +132,11 @@ def _fail_before_cycle(state_dir: Path, handler: InMemoryLogHandler, error: str)
     return 1
 
 
-def run(state_dir: Path, enabled: bool) -> int:
+def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
+    """
+    Un ciclo con stato su disco; restituisce il codice d'uscita. Le annotazioni per GitHub
+    Actions (livello, testo) vanno in `annotations` se c'è (le scrive `main`), altrimenti su stdout.
+    """
     state_dir.mkdir(parents=True, exist_ok=True)
     handler = InMemoryLogHandler(capacity=MAX_LOGS)
     try:
@@ -130,9 +163,12 @@ def run(state_dir: Path, enabled: bool) -> int:
         # è uno stato non valido come gli altri, da scrivere sulla pagina, non un errore più avanti.
         if not isinstance(prev, dict):
             raise ValueError(f"status.json deve contenere un oggetto, trovato {type(prev).__name__}")
-        prev_cycles = prev.get("cycles", 0)
-        if not (isinstance(prev_cycles, int) and not isinstance(prev_cycles, bool) and prev_cycles >= 0):
-            raise ValueError(f"status.json: cycles deve essere un intero non negativo, trovato {prev_cycles!r}")
+        prev_cycles = _count(prev, "cycles")
+        try:
+            prev_blocked = _count(prev, "blocked_cycles")
+        except ValueError as exc:    # il contatore è solo un avviso: non deve fermare il bot
+            logger.warning("%s: blocked_cycles riparte da 0.", exc)
+            prev_blocked = 0
         prev_rejection = prev.get("last_rejection") or None
         if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
             raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
@@ -181,6 +217,18 @@ def run(state_dir: Path, enabled: bool) -> int:
     except Exception as exc:
         code, error = 1, f"{type(exc).__name__}: {exc}"
         logger.error("Ciclo non riuscito: %s", error)
+    # Cicli di fila con ordini sospesi: cambia solo se il ciclo è davvero girato (non con il bot
+    # disattivato né con un ciclo fallito, che non dicono nulla sui dati).
+    blocked_cycles, blocked_alert, red = prev_blocked, None, False
+    if enabled and engine.cycles > prev_cycles:
+        reason = (engine.last_signal or {}).get("orders_blocked")
+        blocked_cycles = prev_blocked + 1 if reason else 0
+        if reason and blocked_cycles >= BLOCKED_CYCLES_LIMIT:
+            # Run rossa (e-mail di GitHub) al sesto ciclo e poi ogni 24; negli altri solo un avviso.
+            red = (blocked_cycles - BLOCKED_CYCLES_LIMIT) % BLOCKED_REPEAT_EVERY == 0
+            blocked_alert = (f"Ordini sospesi da {blocked_cycles} cicli di fila: il bot non opera "
+                             f"({reason}). Vedi «Stato del bot» nella pagina.")
+            (logger.error if red else logger.warning)("%s", blocked_alert)
     # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
     # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
     broker_state = None
@@ -231,12 +279,17 @@ def run(state_dir: Path, enabled: bool) -> int:
     finally:
         logging.getLogger().removeHandler(handler)
 
+    # La memoria del BUY rifiutato va con il conto: se broker.json non si riscrive resta quella di
+    # prima, altrimenti il prossimo ciclo salterebbe un BUY mai rifiutato dal conto su disco (o lo
+    # ripeterebbe, se un BUY eseguito solo in memoria l'aveva azzerata).
+    rejection = engine._last_rejection if broker_state is not None else prev_rejection
     status.update({
         "running": enabled,
         "mode": "github-actions",
         "schedule": os.getenv("BOT_SCHEDULE", "ogni ora"),
         "last_error": error or status.get("last_error"),
-        "last_rejection": list(engine._last_rejection) if engine._last_rejection else None,
+        "last_rejection": list(rejection) if rejection else None,
+        "blocked_cycles": blocked_cycles,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
     if status.get("data") is None and prev.get("data"):
@@ -265,6 +318,14 @@ def run(state_dir: Path, enabled: bool) -> int:
                 "action": sig.get("action"), "data_source": sig.get("data_source"),
                 "orders_blocked": sig.get("orders_blocked") or "",
             })
+    if code == 0 and blocked_alert:
+        # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.
+        note = ("error" if red else "warning", blocked_alert)
+        if annotations is None:
+            print(f"::{note[0]}::{_annotation(note[1])}", flush=True)
+        else:
+            annotations.append(note)
+        return BLOCKED_EXIT_CODE if red else 0
     return code
 
 
@@ -273,7 +334,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", type=Path, default=Path("state"))
     args = ap.parse_args(argv)
     enabled = os.getenv("BOT_ENABLED", "true").strip().lower() not in {"false", "0", "no", "off"}
-    return run(args.state_dir, enabled)
+    # Comandi di GitHub Actions spenti mentre il ciclo scrive i log: un motivo con «\n::error::»
+    # resta testo. Il token è casuale, quindi nessun log può riattivarli prima del tempo.
+    token = secrets.token_hex(16)
+    annotations: list = []
+    print(f"::stop-commands::{token}", flush=True)
+    try:
+        code = run(args.state_dir, enabled, annotations)
+    finally:
+        sys.stderr.flush()
+        print(f"::{token}::", flush=True)
+    for level, text in annotations:
+        print(f"::{level}::{_annotation(text)}", flush=True)
+    return code
 
 
 if __name__ == "__main__":

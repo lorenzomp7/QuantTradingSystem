@@ -471,6 +471,42 @@ con dati vecchi una posizione aperta resta aperta finché i dati tornano validi,
 un'uscita decisa su prezzi sbagliati non è più sicura di un'entrata. Un ordine rifiutato
 (liquidità insufficiente) non viene ripetuto finché la cassa non cambia.
 
+**Solo candele chiuse (punto 12).** A ogni ciclo il bot scarta l'ultima candela se è ancora in
+formazione, per qualunque intervallo (prima solo per quelli intraday, e sempre l'ultima anche se
+già chiusa). L'ultima candela conta come chiusa solo se inizio + durata + un minuto di margine (al
+massimo un quinto della durata) è passato sia per l'orologio del bot sia per l'ora in cui i dati
+sono stati scaricati (`fetched_at`): dati ripresi dalla cache, scaricati un attimo prima della
+chiusura, non chiudono la candela. Se c'è già una candela più nuova, quella prima è chiusa. Una
+candela `5d` vale 7 giorni di calendario (5 giorni di borsa): regola prudente, per non usarla prima
+che finisca. La candela in formazione non si usa mai: se le candele chiuse sono meno di
+`long_window + 1`, il bot non calcola il segnale e non invia ordini (`orders_blocked`: «dati
+insufficienti: N candele chiuse, ne servono L+1», che conta anche in `blocked_cycles`). Una
+candela chiusa già valutata non si ricalcola: il segnale si riusa (`signal_reused`; senza VM la
+chiave `signal_key` passa da un'esecuzione all'altra in `status.json`). La chiave contiene
+l'ultima candela chiusa e il suo close, un'impronta delle ultime `long_window + 1` close (una
+correzione di Yahoo anche sulle candele precedenti fa ricalcolare), strategia, parametri, un'impronta
+del codice del modulo della strategia (un deploy che lo cambia fa ricalcolare) e la versione delle
+regole del motore (`SIGNAL_KEY_VERSION`). Prezzo del conto, controllo del rischio e confronto con la
+posizione si rifanno a ogni ciclo, così un ordine sospeso parte appena i dati tornano validi, anche
+nella stessa candela. Cosa cambia:
+
+- **BTC 1h** (bot senza VM, un ciclo all'ora al minuto 17): stesse decisioni di prima quando Yahoo
+  dà la candela in corso. Se Yahoo è in ritardo e l'ultima candela è già chiusa, ora la si usa
+  (prima si valutava quella precedente): il segnale arriva un'ora prima. Sulla VM, con un ciclo al
+  minuto, il calcolo del segnale si fa una volta per candela invece di 60.
+- **Azioni giornaliere** (per esempio `SPY`, `1d`): prima il segnale usava la candela di oggi con
+  un close non definitivo durante la seduta. Ora si usa l'ultima seduta chiusa. Per le candele
+  giornaliere, settimanali e mensili `yfinance` restituisce la data locale della borsa alle 00:00
+  senza fuso, che il bot legge come 00:00 UTC: la seduta di oggi conta come chiusa dalla mezzanotte
+  UTC dopo (più il minuto di margine), cioè 3-4 ore dopo la chiusura delle 16:00 di New York (le 19:00
+  d'inverno, le 20:00 d'estate). Gli ordini partono al primo ciclo dopo quell'ora. Per settimanale e
+  mensile vale la stessa regola (un mese conta 31 giorni: un febbraio si chiude per il bot tre giorni dopo).
+- **Azioni intraday** (`1h` con il fuso di New York): l'ultima candela della seduta (15:30) dura
+  solo mezz'ora, ma il bot la tratta come un'ora: la usa dalle 16:31 di New York.
+- Limite: con una fonte che dà dati in ritardo (per esempio di 15 minuti) l'ora del download non
+  basta a sapere se l'ultima candela è definitiva; se la fonte poi corregge il close, la chiave
+  cambia e il segnale si ricalcola, ma un ordine già partito resta.
+
 ```bash
 python -m utils.data_health                 # 0 = Yahoo sano, 1 = fonte bloccata o vecchia
 curl -f https://<servizio>/api/data-health  # 503 quando il bot non invierebbe ordini
@@ -631,7 +667,15 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
   broker paper, `BTC-USD` a candele 1h su 60 giorni). Conto, log e storia dell'equity
   restano nel branch `bot-state` (un solo commit, riscritto a ogni esecuzione): `broker.json`
   (stato completo del paper broker), `status.json` (come `/api/status`, più `mode`, `cycles`,
-  `last_rejection` e `broker_saved`), `logs.json` ed `equity.csv`. `broker_saved` è `false`
+  `last_rejection`, `broker_saved` e `blocked_cycles`), `logs.json` ed `equity.csv`. In
+  `last_signal.signal_key` c'è la candela già valutata: l'esecuzione dopo, se la candela chiusa è la
+  stessa, riusa il segnale (punto 12). Nel conto (`account`, anche in `/api/status`) il `pnl` si
+  divide in `realized_pnl` (trade chiusi, al netto delle commissioni) e `unrealized_pnl` (posizione
+  aperta al prezzo corrente meno il suo costo, commissione d'acquisto compresa), con la regola del
+  costo medio di `execution/reconcile.py`: la somma è uguale al `pnl` entro un centesimo, perché
+  ognuno dei tre è arrotondato a sé (punto 60, per ora senza grafico né totali per mese).
+  `last_rejection` è (lato, quantità, cassa, prezzo) dell'ultimo BUY rifiutato: lo stesso BUY si
+  riprova solo se cassa o quantità cambiano o se il prezzo scende. `broker_saved` è `false`
   quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
   prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
   solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.
@@ -659,7 +703,26 @@ pianificate (si riattivano da Actions). Niente pulsanti Avvia/Ferma: si usa `BOT
 *Run workflow*. Per ripartire con un conto nuovo cancella il branch `bot-state`.
 Avvisi: un ciclo fallito rende rossa l'esecuzione (GitHub manda la notifica), gli ordini sospesi
 per dati mock o vecchi compaiono come avviso nella run, e la pagina mostra «IN RITARDO» se lo
-stato ha più di 3 ore. Uno stato salvato illeggibile o alterato non viene mai sostituito da un
+stato ha più di 3 ore. Ordini sospesi a lungo (punto 64): `blocked_cycles` conta i cicli di fila
+con ordini sospesi, per dati mock, vecchi o insufficienti (resta com'è con `BOT_ENABLED=false` o con
+un ciclo fallito, torna a 0 al primo ciclo valido; un valore rovinato riparte da 0 con un avviso).
+Al sesto ciclo di fila (6 ore) `tools/bot_once.py` salva lo stato, scrive un errore `::error::` ed
+esce con il codice 3: l'esecuzione diventa rossa e GitHub manda l'e-mail. Poi la run torna rossa
+una volta ogni 24 cicli (una al giorno), mentre negli altri cicli ancora sospesi c'è solo un avviso
+`::warning::`. I log del ciclo sono scritti con i comandi di GitHub Actions spenti
+(`::stop-commands::`), così nessun testo nei log diventa un'annotazione. Il passo finale «Esito del
+bot» parla però di «ciclo fallito» anche con il codice 3: il motivo vero è nell'errore del passo
+«Ciclo del bot» e in «Stato del bot» nella pagina.
+
+Runbook «ordini sospesi da N cicli»:
+1. **Significa** che da N ore il bot non invia ordini: il motivo è in «Ordini sospesi» nella pagina
+   (`status.json`, `data.orders_blocked`).
+2. **Controlla** `python -m utils.data_health` (Yahoo raggiungibile e dati recenti?) e, se il motivo è
+   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `LONG_WINDOW + 1` candele chiuse).
+3. **Sblocca**: si sblocca da solo al primo ciclo con dati validi (*Run workflow* per non aspettare
+   l'ora); se Yahoo resta bloccato per giorni, `BOT_ENABLED=false` ferma cicli e avvisi.
+
+Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
 workflow* da un altro branch ricostruisce la pagina senza toccare `bot-state`.
 Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazione dello script).

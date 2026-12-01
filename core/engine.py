@@ -15,10 +15,20 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
+import hashlib
+import inspect
+import json
 import math
+import sys
 import threading
 from collections import deque
 from datetime import datetime, timezone
+from typing import Callable
+
+import numpy as np
+import pandas as pd
 
 from config import Settings
 from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
@@ -37,7 +47,8 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_block_reason
+from utils import data_fetcher as _data_fetcher
+from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -49,12 +60,122 @@ def _fit(qty: float, fill: float, fee_bps: float, budget: float) -> float:
     return fit_quantity(qty, fill, fee_bps, budget)
 
 
-def _block_reason(info) -> str | None:
-    return order_block_reason(info)
+def _block_reason(info, now: pd.Timestamp | None = None) -> str | None:
+    return order_block_reason(info, now)
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_now() -> pd.Timestamp:
+    # Letto dal modulo a ogni chiamata: chi sostituisce `utils.data_fetcher.utc_now` (i test lo
+    # fanno, e la serie mock finisce a quell'ora) sposta anche l'orologio del motore.
+    return _data_fetcher.utc_now()
+
+
+def _naive_utc(value) -> pd.Timestamp:
+    """Istante in UTC senza fuso, come l'indice dei dati (un orologio con fuso si converte)."""
+    ts = pd.Timestamp(value)
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+
+
+# Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
+# invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
+SIGNAL_KEY_VERSION = 2
+
+# Una candela 5d di Yahoo copre 5 giorni di borsa, cioè fino a 7 di calendario: per non
+# considerarla chiusa prima del tempo (look-ahead) il bot le dà 7 giorni.
+_BOT_CANDLE_DURATION = {"5d": pd.Timedelta(days=7)}
+
+# Margine dopo la fine della candela: il close appena chiuso può ancora essere ritoccato dalla fonte.
+_CLOSE_GRACE = pd.Timedelta(minutes=1)
+
+
+@functools.lru_cache(maxsize=64)
+def candle_duration(interval: str) -> pd.Timedelta:
+    """Durata di una candela per decidere se è chiusa (prudente per 5d: 7 giorni)."""
+    return _BOT_CANDLE_DURATION.get(interval) or interval_timedelta(interval)
+
+
+@functools.lru_cache(maxsize=64)
+def _close_margin(interval: str) -> pd.Timedelta:
+    """Margine dopo la fine della candela: un minuto, al massimo un quinto della durata."""
+    return min(_CLOSE_GRACE, candle_duration(interval) / 5)
+
+
+def _fetched_time(info) -> pd.Timestamp | None:
+    """Ora del download dei dati (UTC senza fuso), o None se la fonte non la dice (0 o mancante)."""
+    value = getattr(info, "fetched_at", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return pd.Timestamp(float(value), unit="s")
+
+
+@functools.lru_cache(maxsize=None)
+def _code_fingerprint(cls: type) -> str:
+    """
+    Nome qualificato della strategia più un'impronta del sorgente del suo modulo: un deploy che
+    cambia il codice (anche funzioni del modulo usate da `generate_signals`) invalida le chiavi
+    salvate senza che qualcuno debba ricordarsi di cambiare una costante. Una modifica d'altro
+    nello stesso modulo costa solo un ricalcolo in più.
+    """
+    try:
+        source = inspect.getsource(sys.modules[cls.__module__]).encode()
+    except (KeyError, OSError, TypeError):      # sorgente non disponibile: il bytecode del metodo
+        code = getattr(cls.generate_signals, "__code__", None)
+        source = repr((code.co_code, code.co_consts)).encode() if code else repr(cls).encode()
+    return f"{cls.__module__}.{cls.__qualname__}:{hashlib.sha256(source).hexdigest()[:12]}"
+
+
+# Campi che `run_cycle` aggiunge o riscrive sopra l'uscita di `strategy.latest_signal`: tolti
+# questi (e rimessi `close` e `action` della strategia) da `last_signal` torna il segnale valutato.
+_ENGINE_SIGNAL_FIELDS = frozenset({
+    "signal_bar_close", "close", "crossover", "action", "order", "skipped", "data_source",
+    "orders_blocked", "evaluated_at", "signal_key", "signal_reused", "order_saved",
+})
+
+
+def _naive_info(info):
+    """`DataInfo` con l'ultima candela in UTC senza fuso, come l'indice (fetcher su misura con fuso)."""
+    last = getattr(info, "last_bar", None)
+    if last is None or not dataclasses.is_dataclass(info):
+        return info
+    try:
+        ts = pd.Timestamp(last)
+    except (ValueError, TypeError):
+        return info                               # illeggibile: lo dirà DataGuard
+    return dataclasses.replace(info, last_bar=_naive_utc(ts).isoformat()) if ts.tzinfo is not None else info
+
+
+def _check_index(data):
+    """
+    Indice dei dati in UTC senza fuso (con fuso si converte), crescente e senza duplicati:
+    altrimenti «ultima candela» e candele chiuse non avrebbero senso (`ValueError`).
+    """
+    index = data.index
+    if not isinstance(index, pd.DatetimeIndex):
+        raise ValueError(f"Indice dei dati non valido: atteso un indice di date, trovato {type(index).__name__}")
+    if index.tz is not None:
+        data = data.copy()
+        data.index = index = index.tz_convert("UTC").tz_localize(None)
+    if index.has_duplicates:
+        raise ValueError(f"Indice dei dati non valido: date duplicate ({index[index.duplicated()][0]})")
+    if not index.is_monotonic_increasing:
+        raise ValueError("Indice dei dati non valido: date non crescente")
+    return data
+
+
+def _strategy_output_from(last_signal) -> dict | None:
+    """Uscita della strategia ricostruita da un `last_signal` salvato, o None se non si può."""
+    if not isinstance(last_signal, dict) or not {"signal_bar_close", "crossover", "signal"} <= set(last_signal):
+        return None
+    raw = {k: v for k, v in last_signal.items() if k not in _ENGINE_SIGNAL_FIELDS}
+    # Solo 0 o 1 interi: un last_signal alterato non deve trasformarsi in un ordine.
+    if isinstance(raw["signal"], bool) or raw["signal"] not in (0, 1) or not isinstance(raw["signal"], int):
+        return None
+    raw["close"], raw["action"] = last_signal["signal_bar_close"], last_signal["crossover"]
+    return raw
 
 
 def _share_pct(value) -> float:
@@ -82,6 +203,7 @@ class TradingEngine:
         broker: BaseBroker | None = None,
         sizer: Sizer | None = None,
         risk: RiskManager | None = None,
+        clock: Callable[[], pd.Timestamp] | None = None,
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
@@ -102,8 +224,14 @@ class TradingEngine:
         self.broker = broker or create_broker(cfg)
         # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
         self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
-        self.risk: RiskManager = risk or DataGuard(_block_reason)
+        # Stesso orologio del motore anche per l'età dei dati.
+        self.risk: RiskManager = risk or DataGuard(self._block_reason)
         self.executor = Executor(self.broker)
+        # Ora attuale in UTC senza fuso (come l'indice dei dati): decide se l'ultima candela è chiusa.
+        self.clock: Callable[[], pd.Timestamp] = clock or _utc_now
+        # Ultima valutazione: {"key", "raw", "evaluator"}. Stessa chiave -> stesso segnale (punto 12).
+        self._signal_cache: dict | None = None
+        self._short_data: str | None = None      # «dati insufficienti» dell'ultimo ciclo, per /api/status
 
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -198,6 +326,8 @@ class TradingEngine:
             data, info = self.fetcher.get_ohlcv_with_info(
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
             )
+            data = _check_index(data)
+            info = _naive_info(info)
             price = float(data["close"].iloc[-1])  # ultimo prezzo disponibile
             if not (math.isfinite(price) and price > 0):
                 # Errore del ciclo, prima di valorizzare il conto o inviare ordini: un prezzo 0 o
@@ -205,12 +335,20 @@ class TradingEngine:
                 raise ValueError(f"Prezzo dell'ultima barra non valido per {self.symbol}: {price!r} "
                                  "(atteso un numero finito maggiore di 0)")
 
-            # Con candele intraday l'ultima barra è ancora "in formazione": il
-            # segnale si calcola solo sulle candele chiuse, per non far
-            # oscillare BUY/SELL nel giro di pochi secondi.
-            intraday = self.cfg.data_interval not in {"1d", "5d", "1wk", "1mo", "3mo"}
-            closed = data.iloc[:-1] if intraday and len(data) > self.strategy.params.long_window + 1 else data
-            signal = self.strategy.latest_signal(closed)
+            # Il segnale si calcola solo sulle candele chiuse (punto 12): la candela in
+            # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
+            # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
+            closed, short = self._closed_bars(data, info)
+            if short:
+                # Senza abbastanza candele chiuse niente segnale né ordini: il motivo va in
+                # `orders_blocked` (e quindi in blocked_cycles e in /api/status).
+                signal_key, reused = None, False
+                signal = {"timestamp": closed.index[-1].isoformat() if len(closed) else None,
+                          "close": round(float(closed["close"].iloc[-1]), 4) if len(closed) else None,
+                          "signal": None, "action": "HOLD"}
+            else:
+                signal_key = self._signal_key(closed, info)
+                signal, reused = self._evaluate(closed, signal_key)
             signal["signal_bar_close"] = signal["close"]
             signal["close"] = round(price, 4)
 
@@ -224,9 +362,11 @@ class TradingEngine:
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
             # segnale ma non si inviano ordini (punto 1 del Piano).
             decision = self.risk.review(target, RiskContext(data_info=info, price=price))
-            blocked, target = decision.blocked, decision.target
+            blocked = "; ".join(r for r in (short, decision.blocked) if r) or None
+            target = None if short else decision.target
             # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
             self.last_data_info = info
+            self._short_data = short
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
@@ -234,7 +374,8 @@ class TradingEngine:
             elif target is not None and target.weight > 0 and position <= 0:
                 sizing = self._size_buy(price, target, position)
                 if sizing.intent is not None:
-                    # Stesso ordine già rifiutato con la stessa cassa: non ripeterlo a ogni ciclo.
+                    # Stesso BUY già rifiutato con la stessa cassa e un prezzo non più basso: non
+                    # ripeterlo a ogni ciclo.
                     key = self.executor.rejection_key(sizing.intent)
                     skipped = self.executor.repeated(sizing.intent, key)
                     if skipped is None:
@@ -254,6 +395,8 @@ class TradingEngine:
             signal["data_source"] = info.source
             signal["orders_blocked"] = blocked
             signal["evaluated_at"] = _now()
+            signal["signal_key"] = signal_key
+            signal["signal_reused"] = reused
 
             self.last_signal = signal
             self.signal_history.append(signal)
@@ -261,7 +404,7 @@ class TradingEngine:
             self.last_error = None
             self.cycles += 1
             logger.info(
-                "Ciclo #%d %s: close=%.2f signal=%d action=%s order=%s",
+                "Ciclo #%d %s: close=%.2f signal=%s action=%s order=%s",
                 self.cycles, self.symbol, price, signal["signal"], signal["action"],
                 order.side if order else "-",
             )
@@ -272,6 +415,74 @@ class TradingEngine:
             raise
         finally:
             self._cycle_lock.release()
+
+    # ------------------------------------------- Candele chiuse (punto 12)
+    def _now(self) -> pd.Timestamp:
+        """Ora del motore (`clock`) in UTC senza fuso."""
+        return _naive_utc(self.clock())
+
+    def _block_reason(self, info) -> str | None:
+        return _block_reason(info, self._now())
+
+    def _closed_bars(self, data, info) -> tuple:
+        """
+        (candele chiuse di `data`, motivo per non valutare o None). L'ultima candela è chiusa
+        solo se inizio + durata + un margine (un minuto, al massimo un quinto della durata) è
+        passato sia per `clock()` sia per l'ora del download (`info.fetched_at`): dati presi
+        dalla cache o da un feed in ritardo non chiudono una candela che, quando sono stati
+        scaricati, era ancora in formazione. Vale per ogni intervallo: con SPY giornaliero la
+        candela di oggi si usa dalla mezzanotte UTC dopo. La candela in formazione non si usa
+        mai: se le chiuse sono meno di `long_window + 1`, niente segnale e niente ordini.
+        """
+        duration = candle_duration(self.cfg.data_interval)
+        seen = self._now()
+        fetched = _fetched_time(info)
+        if fetched is not None:
+            seen = min(seen, fetched)
+        end = pd.Timestamp(data.index[-1]) + duration + _close_margin(self.cfg.data_interval)
+        closed = data if end <= seen else data.iloc[:-1]
+        need = self.strategy.params.long_window + 1
+        if len(closed) < need:
+            return closed, f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
+        return closed, None
+
+    def _signal_key(self, closed, info) -> dict:
+        """
+        Cosa identifica una valutazione: ultima candela chiusa (inizio e close), fonte,
+        simbolo, intervallo, strategia e parametri. Passa da JSON, così quella salvata in
+        status.json (bot senza VM) si confronta con quella nuova.
+        """
+        params = self.strategy.params
+        window = params.long_window
+        params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        # Impronta delle ultime long_window + 1 close: coglie le correzioni della fonte anche
+        # sulle candele prima dell'ultima, che la strategia usa.
+        tail = closed["close"].iloc[-(window + 1):].to_numpy(dtype="<f8")
+        closes = hashlib.sha256(np.ascontiguousarray(tail).tobytes()).hexdigest()[:16]
+        key = {"version": SIGNAL_KEY_VERSION, "symbol": self.symbol, "interval": self.cfg.data_interval,
+               "source": info.source, "bar": pd.Timestamp(closed.index[-1]).isoformat(),
+               "bar_close": float(closed["close"].iloc[-1]), "closes": closes, "strategy": self.strategy.name,
+               "code": _code_fingerprint(type(self.strategy)), "params": params}
+        return json.loads(json.dumps(key, default=str))
+
+    def _evaluate(self, closed, key: dict) -> tuple[dict, bool]:
+        """
+        (segnale della strategia, riusato?). Con la stessa chiave dell'ultima valutazione e la
+        stessa funzione di valutazione si riusa il segnale senza ricalcolarlo; la prima volta
+        la chiave può venire da `last_signal` (ricaricato da status.json dal bot senza VM).
+        """
+        method = self.strategy.latest_signal
+        evaluator = getattr(method, "__func__", method)
+        cache = self._signal_cache
+        if cache is None and isinstance(self.last_signal, dict) and self.last_signal.get("signal_key") == key:
+            raw = _strategy_output_from(self.last_signal)
+            cache = {"key": key, "raw": raw, "evaluator": None} if raw is not None else None
+        if cache is not None and cache["key"] == key and cache["evaluator"] in (None, evaluator):
+            logger.debug("Segnale di %s riusato: candela %s già valutata.", self.symbol, key["bar"])
+            return dict(cache["raw"]), True
+        raw = self.strategy.latest_signal(closed)
+        self._signal_cache = {"key": key, "raw": dict(raw), "evaluator": evaluator}
+        return raw, False
 
     def _data_status(self) -> dict | None:
         """
@@ -284,7 +495,7 @@ class TradingEngine:
         if info is None:
             return None
         out = info.to_dict()
-        age = bar_age(info.last_bar)
+        age = bar_age(info.last_bar, self._now())
         out["age_seconds"] = round(age.total_seconds()) if age is not None else None
         # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso),
         # senza target né prezzo. Un RiskManager che non ci riesce non deve far fallire /api/status.
@@ -292,6 +503,8 @@ class TradingEngine:
             out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
         except Exception as exc:
             out["orders_blocked"] = f"controllo non disponibile: {type(exc).__name__}: {exc}"
+        if self._short_data:                       # candele chiuse insufficienti nell'ultimo ciclo
+            out["orders_blocked"] = "; ".join(r for r in (self._short_data, out["orders_blocked"]) if r)
         return out
 
     def _cash(self) -> float | None:

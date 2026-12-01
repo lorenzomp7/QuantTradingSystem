@@ -16,6 +16,7 @@ Tutte le funzioni restituiscono un DataFrame con indice `DatetimeIndex`
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 import zlib
@@ -188,7 +189,8 @@ class MarketDataFetcher:
             source=used,
             rows=len(df),
             last_bar=df.index[-1].isoformat() if len(df) else None,
-            fetched_at=time.time(),
+            # Stesso orologio di utc_now (secondi dal 1970 in UTC): il motore lo confronta con il suo.
+            fetched_at=(utc_now() - pd.Timestamp(0)).total_seconds(),
             warnings=warnings,
         )
         with self._lock:
@@ -296,6 +298,7 @@ def generate_mock_ohlcv(
 
 
 # ------------------------------------------------------------- Freschezza
+@functools.lru_cache(maxsize=64)
 def interval_timedelta(interval: str) -> pd.Timedelta:
     """Durata di una candela (1d per giornaliero, 7d per settimanale, …)."""
     minutes = _INTERVAL_MINUTES.get(interval)
@@ -305,6 +308,7 @@ def interval_timedelta(interval: str) -> pd.Timedelta:
             "1mo": pd.Timedelta(days=31), "3mo": pd.Timedelta(days=92)}.get(interval, pd.Timedelta(days=1))
 
 
+@functools.lru_cache(maxsize=64)
 def max_bar_age(interval: str) -> pd.Timedelta:
     """
     Età massima dell'ultima candela prima di considerare i dati vecchi.

@@ -88,6 +88,37 @@ def test_state_carries_over_between_runs(env):
     assert reconcile_broker(broker).ok
 
 
+def test_same_candle_is_not_evaluated_again_in_the_next_run(env, monkeypatch):
+    # Punto 12 senza VM: la chiave della valutazione passa da status.json (last_signal.signal_key).
+    import pandas as pd
+
+    import core.engine as engine_mod
+
+    now = {"t": pd.Timestamp("2026-11-30 10:17:00")}
+    monkeypatch.setattr(df_mod, "utc_now", lambda: now["t"])
+    calls = {"n": 0}
+    original = engine_mod.MovingAverageCrossover.generate_signals
+
+    def counted(self, data):
+        calls["n"] += 1
+        return original(self, data)
+
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "generate_signals", counted)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    first = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 1 and first["signal_reused"] is False
+    assert first["timestamp"] == "2026-11-30T09:00:00"           # la candela delle 10 è in formazione
+    now["t"] += pd.Timedelta(minutes=30)                          # stessa candela
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    second = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 1 and second["signal_reused"] is True
+    assert second["signal_key"] == first["signal_key"] and second["signal"] == first["signal"]
+    now["t"] += pd.Timedelta(hours=1)                             # candela nuova
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    third = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 2 and third["timestamp"] == "2026-11-30T10:00:00"
+
+
 def test_logs_are_bounded(env, monkeypatch):
     monkeypatch.setattr(bot_once, "MAX_LOGS", 5)
     for _ in range(4):
@@ -325,6 +356,43 @@ def test_unsaved_order_is_not_reported_as_done(env, monkeypatch, signal, side, o
     assert not (env / "equity.csv").exists()
 
 
+@pytest.mark.parametrize("unsaved", [True, False])
+def test_last_rejection_follows_the_saved_broker(env, monkeypatch, unsaved):
+    # La memoria del BUY rifiutato va con il conto: se broker.json non si riscrive, in status.json
+    # resta quella di prima (il rifiuto di questo ciclo esiste solo in memoria).
+    _open_position(env, qty=0.01)
+    b = PaperBroker.from_state(json.loads((env / "broker.json").read_text()))
+    b.place_order("BTC-USD", "SELL", 0.01, 60_000.0)          # niente posizione: il BUY si tenta
+    (env / "broker.json").write_text(json.dumps(b.to_state()))
+    previous = ["BUY", 777.0, 1.0]                            # chiave diversa: il BUY parte davvero
+    (env / "status.json").write_text(json.dumps({"cycles": 4, "last_rejection": previous}))
+    import core.engine as engine_mod
+    from core.engine import TradingEngine
+
+    monkeypatch.setenv("TRADE_QUANTITY", "1000000")
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 1, "action": "BUY"})
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        sig = original(self)
+        if unsaved:
+            self.broker.last_prices["BTC-USD"] = 0.0
+        return sig
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == (1 if unsaved else 0)
+    status = json.loads((env / "status.json").read_text())
+    assert status["broker_saved"] is (not unsaved)
+    if unsaved:
+        assert status["last_rejection"] == previous
+    else:
+        side, qty, cash, price = status["last_rejection"]    # dalla memoria del ciclo
+        assert (side, qty) == ("BUY", 1_000_000.0) and cash == pytest.approx(b.get_account()["cash"])
+        assert price > 0
+        assert PaperBroker.from_state(json.loads((env / "broker.json").read_text())).rejected_count == 1
+
+
 def test_status_failure_still_writes_status_and_logs(env, monkeypatch):
     assert bot_once.main(["--state-dir", str(env)]) == 0
     from core.engine import TradingEngine
@@ -342,3 +410,143 @@ def test_status_failure_still_writes_status_and_logs(env, monkeypatch):
     logs = json.loads((env / "logs.json").read_text())
     assert any("stato guasto" in l["message"] and l["level"] == "ERROR" for l in logs)
     assert (env / "equity.csv").read_text().count("\n") == 2      # nessuna riga per la run fallita
+
+
+# ------------------------------------- Punto 64: ordini sospesi a lungo -> run rossa
+def _yahoo_down(monkeypatch):
+    monkeypatch.setenv("DATA_SOURCE", "yahoo")
+    monkeypatch.setattr(df_mod, "fetch_yahoo", lambda *a, **k: (_ for _ in ()).throw(df_mod.DataFetchError("no")))
+
+
+def _blocked_cycles(env):
+    return json.loads((env / "status.json").read_text())["blocked_cycles"]
+
+
+def test_six_blocked_cycles_in_a_row_exit_with_the_dedicated_code(env, monkeypatch, capsys):
+    _yahoo_down(monkeypatch)
+    for n in range(1, bot_once.BLOCKED_CYCLES_LIMIT):
+        assert bot_once.main(["--state-dir", str(env)]) == 0
+        assert _blocked_cycles(env) == n
+    assert "::error::" not in capsys.readouterr().out
+    assert bot_once.main(["--state-dir", str(env)]) == bot_once.BLOCKED_EXIT_CODE == 3
+    status = json.loads((env / "status.json").read_text())
+    assert status["blocked_cycles"] == 6 and status["cycles"] == 6 and status["last_error"] is None
+    assert (env / "broker.json").exists()                                 # lo stato si salva comunque
+    out = capsys.readouterr().out.splitlines()
+    errors = [line for line in out if line.startswith("::error::")]
+    assert len(errors) == 1 and "6 cicli" in errors[0] and "mock" in errors[0]
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("6 cicli" in l["message"] and l["level"] == "ERROR" for l in logs)
+    # Poi solo un avviso (niente e-mail ogni ora); il primo ciclo valido azzera il contatore.
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 7
+    out = capsys.readouterr().out.splitlines()
+    assert not [line for line in out if line.startswith("::error::")]
+    assert [line for line in out if line.startswith("::warning::") and "7 cicli" in line]
+    monkeypatch.setenv("DATA_SOURCE", "mock")                             # dati della fonte richiesta
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 0
+
+
+@pytest.mark.parametrize("before, code", [(28, 0), (29, 3), (52, 0), (53, 3)])
+def test_red_run_again_every_24_blocked_cycles(env, monkeypatch, before, code):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": before}))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == code and _blocked_cycles(env) == before + 1
+
+
+def test_blocked_for_six_cycles_with_unsaved_broker_exits_with_1(env, monkeypatch):
+    # L'errore ha la precedenza sull'avviso degli ordini sospesi.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": 5}))
+    _yahoo_down(monkeypatch)
+    from core.engine import TradingEngine
+
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        sig = original(self)
+        self.broker.last_prices["BTC-USD"] = 0.0
+        return sig
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert status["blocked_cycles"] == 6 and status["broker_saved"] is False
+
+
+@pytest.mark.parametrize("bad", ["3", -1, 2.5, False, None, [6]])
+def test_invalid_blocked_counter_restarts_from_zero_with_a_warning(env, monkeypatch, bad):
+    # Il contatore è solo un avviso: un valore rovinato non deve fermare il bot.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": bad}))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert status["cycles"] == 2 and status["last_error"] is None
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("blocked_cycles" in l["message"] and l["level"] == "WARNING" for l in logs)
+
+
+def test_blocked_counter_is_unchanged_when_the_bot_is_disabled_or_the_cycle_fails(env, monkeypatch):
+    _yahoo_down(monkeypatch)
+    for _ in range(6):
+        bot_once.main(["--state-dir", str(env)])
+    monkeypatch.setenv("BOT_ENABLED", "false")
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 6
+    monkeypatch.setenv("BOT_ENABLED", "true")
+    from core.engine import TradingEngine
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", lambda self: (_ for _ in ()).throw(RuntimeError("guasto")))
+    assert bot_once.main(["--state-dir", str(env)]) == 1 and _blocked_cycles(env) == 6
+
+
+def test_valid_cycle_starts_the_counter_at_zero_and_old_states_count_from_zero(env, monkeypatch):
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 0
+    status = json.loads((env / "status.json").read_text())
+    del status["blocked_cycles"]                                          # stato di una versione precedente
+    (env / "status.json").write_text(json.dumps(status))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 1
+
+
+def test_annotation_escapes_newlines_and_percent():
+    assert bot_once._annotation("a\n::warning::b\r%c") == "a%0A::warning::b%0D%25c"
+
+
+def test_log_lines_cannot_become_workflow_commands(monkeypatch, capsys):
+    # Tutto ciò che il ciclo scrive (log compresi) sta tra ::stop-commands:: e il token che riattiva
+    # i comandi: una riga «::error::» dentro un motivo non diventa un comando. Le annotazioni del
+    # bot vengono dopo, con a capo e % protetti.
+    def fake_run(state_dir, enabled, annotations=None):
+        print("Ordini sospesi: x\n::error::iniettato")
+        annotations.append(("error", "riga 1\n::warning::riga 2"))
+        return 3
+
+    monkeypatch.setattr(bot_once, "run", fake_run)
+    assert bot_once.main(["--state-dir", "ignorata"]) == 3
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("::stop-commands::")
+    token = out[0].split("::")[2]
+    assert len(token) >= 32
+    resume = out.index(f"::{token}::")
+    assert out.index("::error::iniettato") < resume
+    assert out[resume + 1:] == ["::error::riga 1%0A::warning::riga 2"]
+
+
+def test_commands_resume_even_when_the_run_raises(monkeypatch, capsys):
+    monkeypatch.setattr(bot_once, "run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto")))
+    with pytest.raises(RuntimeError):
+        bot_once.main(["--state-dir", "ignorata"])
+    out = capsys.readouterr().out.splitlines()
+    token = out[0].split("::")[2]
+    assert out[-1] == f"::{token}::"
+
+
+def test_status_account_has_realized_and_unrealized_pnl(env):
+    _open_position(env)                                       # stato scritto senza i campi nuovi
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    acct = json.loads((env / "status.json").read_text())["account"]
+    assert acct["realized_pnl"] + acct["unrealized_pnl"] == pytest.approx(acct["pnl"], abs=0.01)
