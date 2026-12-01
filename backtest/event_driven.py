@@ -36,8 +36,10 @@ cioè ogni 12 barre a 5 minuti): quel ritmo qui non è modellato.
 
 Il backtest parte dalla barra t0 = la più tarda tra il riscaldamento
 (`warmup_bars()`), `start` e l'ultima barra della serie più corta che la
-strategia accetta (`signal_min_bars` − 1): prima di lì il segnale non si può
-calcolare con i soli dati passati (né lo potrebbe il bot). Un segnale che
+strategia accetta (`signal_min_bars` − 1): prima di lì la strategia rifiuta i
+dati (`InsufficientDataError`), come farebbe con il bot. Per le strategie di
+`strategy/` `signal_min_bars` = `warmup_bars()` + 1 (contratto verificato da
+`tests/test_strategy_contract.py`), quindi t0 è quello del vettorizzato. Un segnale che
 cambia sull'ultima barra non si esegue: è `pending_order`. Stop loss, take
 profit e trailing stop non sono ancora modellati qui.
 """
@@ -175,26 +177,35 @@ def _accepts(strategy: BaseStrategy, data: pd.DataFrame, n: int) -> bool:
 def signal_min_bars(strategy: BaseStrategy, data: pd.DataFrame, guess: int | None = None) -> int:
     """
     Barre minime che `generate_signals` accetta (le più corte serie iniziali di
-    `data`): con meno il segnale non si può calcolare. Come
-    `strategy.lookahead.min_bars`, presuppone che se n barre bastano bastino
-    anche n + 1; parte da `guess` (di norma `warmup_bars() + 1`) per provare
-    solo serie corte. La serie intera deve essere accettata (chi chiama l'ha già
-    provato).
+    `data`), cercando **solo verso l'alto** da `guess` (di norma
+    `warmup_bars() + 1`, che il contratto delle strategie garantisce:
+    `tests/test_strategy_contract.py`). Se `guess` è accettato si restituisce
+    `guess` con una sola prova; altrimenti salti esponenziali (guess + 1, + 2,
+    + 4…) fino a una serie accettata e ricerca binaria tra l'ultima rifiutata
+    e quella. Presuppone la monotonia, come `strategy.lookahead.min_bars`: se
+    n barre bastano bastano anche n + 1 (verificato per ogni strategia di
+    `strategy/` dal test di contratto); una strategia che accettasse serie più
+    corte di `guess` non lo farebbe vedere. La serie intera deve essere
+    accettata (chi chiama l'ha già provato).
     """
     n = len(data)
-    hi = min(max(int(guess or 1), 1), n)
-    lo = 1
+    lo = min(max(int(guess or 1), 1), n)
+    if _accepts(strategy, data, lo):
+        return lo
     step = 1
-    while not _accepts(strategy, data, hi):     # di solito bastano una o due prove
-        lo = hi + 1
-        hi = min(hi + step, n)
+    hi = min(lo + step, n)
+    while not _accepts(strategy, data, hi):     # lo rifiutata; hi = lo + 1, + 2, + 4…
+        if hi >= n:
+            raise ValueError(f"La strategia rifiuta anche la serie intera ({n} barre).")
+        lo = hi
         step *= 2
-    while lo < hi:
+        hi = min(lo + step, n)
+    while hi - lo > 1:                          # lo rifiutata, hi accettata
         mid = (lo + hi) // 2
         if _accepts(strategy, data, mid):
             hi = mid
         else:
-            lo = mid + 1
+            lo = mid
     return hi
 
 
@@ -553,9 +564,10 @@ def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
     dati, costi, regola d'esecuzione, inizio e quota (`kw` come
     `run_event_backtest`; `position_size_pct` vale anche per il vettorizzato).
     Il vettorizzato parte dalla stessa barra del backtest a eventi (`start`):
-    se la strategia chiede più barre del riscaldamento, il vettorizzato
-    altrimenti userebbe sulla barra `warmup_bars()` un segnale che con i soli
-    dati passati non si può calcolare.
+    se una strategia chiedesse più barre del riscaldamento, il vettorizzato
+    altrimenti userebbe sulla barra `warmup_bars()` un segnale che lì la
+    strategia rifiuta i dati (per le strategie di `strategy/` le due barre
+    coincidono).
 
     Restituisce: `same_trades` (date e lati uguali), `max_price_diff` (scarto
     assoluto massimo dei prezzi eseguiti), `max_equity_rel_diff_raw` (scarto

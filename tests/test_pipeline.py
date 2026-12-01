@@ -713,16 +713,17 @@ def test_bars_needed_follows_the_strategy_warmup():
     assert eng.bars_needed == eng.strategy.warmup_bars() + 1 == eng.strategy.params.long_window
 
 
-@pytest.mark.parametrize("closed_bars", [75, 76])
+@pytest.mark.parametrize("closed_bars", [74, 75])
 def test_strategy_that_needs_more_than_its_warmup_waits_like_the_event_backtest(closed_bars):
-    # RSI/MACD: riscaldamento 74, ma generate_signals vuole 76 barre (signal_min_bars del backtest a
-    # eventi). Il bot chiede lo stesso minimo: con 75 candele chiuse «dati insufficienti», non un errore.
+    # RSI/MACD: riscaldamento 74 e generate_signals accetta 75 barre (signal_min_bars del backtest a
+    # eventi = warmup_bars() + 1, il contratto delle strategie). Il bot chiede lo stesso minimo: con 74
+    # candele chiuse «dati insufficienti», non un errore; con 75 si valuta.
     from backtest.event_driven import signal_min_bars
     from strategy.rsi_macd import RsiMacdFuzzy
 
     strat = RsiMacdFuzzy()
     full = generate_mock_ohlcv("BTC-USD", "60d", "1h")
-    assert strat.warmup_bars() == 74 and signal_min_bars(strat, full, guess=75) == 76
+    assert strat.warmup_bars() == 74 and signal_min_bars(strat, full, guess=75) == 75
     data = full.iloc[-(closed_bars + 1):]                     # l'ultima è in formazione
     cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
     clock = {"now": data.index[-1] + pd.Timedelta(minutes=30)}
@@ -730,10 +731,9 @@ def test_strategy_that_needs_more_than_its_warmup_waits_like_the_event_backtest(
                         broker=PaperBroker(initial_cash=10_000, fee_bps=0), clock=lambda: clock["now"])
     assert eng.bars_needed == 75                              # prima di vedere dati: warmup_bars() + 1
     sig = eng.run_cycle()
-    if closed_bars == 75:
-        # La strategia rifiuta le 75 chiuse: il motore misura il minimo (76) e lo ricorda.
-        assert sig["orders_blocked"] == "dati insufficienti: 75 candele chiuse, ne servono 76: nessun ordine"
-        assert sig["signal"] is None and eng.bars_needed == 76
+    if closed_bars == 74:
+        assert sig["orders_blocked"] == "dati insufficienti: 74 candele chiuse, ne servono 75: nessun ordine"
+        assert sig["signal"] is None and eng.bars_needed == 75
     else:
         # Bastano: si valuta senza misurare nulla (nessun costo in più con dati abbondanti).
         assert sig["orders_blocked"] is None and sig["signal"] in (0, 1) and eng.bars_needed == 75

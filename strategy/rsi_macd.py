@@ -127,8 +127,8 @@ class RsiMacdFuzzy(BaseStrategy):
         if missing:
             raise ValueError(f"Il DataFrame deve contenere le colonne {missing}.")
         warm = self.warmup_bars()
-        if len(data) < warm + 2:
-            raise InsufficientDataError(f"Dati insufficienti: servono almeno {warm + 2} barre, ricevute {len(data)}.")
+        if len(data) < warm + 1:      # la barra `warm` è la prima con tutti gli indicatori definiti
+            raise InsufficientDataError(f"Dati insufficienti: servono almeno {warm + 1} barre, ricevute {len(data)}.")
         p = self.params
         df = data.copy()
 

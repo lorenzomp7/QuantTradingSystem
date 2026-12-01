@@ -181,9 +181,10 @@ def test_fixed_quantity_by_hand():
 
 @pytest.mark.parametrize("opens", [[10, 10, 10, 11, 11, 11, 11, 11], [10, 10, 10, 11, 12, 13, 14, 15]])
 def test_insufficient_cash_is_rejected_and_not_repeated(opens):
-    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Come nel bot (Executor di core/pipeline),
-    # lo stesso BUY si ripete solo se prezzo o costi scendono, o cambiano lato, quantità o cassa: a
-    # prezzo costante o crescente non si ripete (il prezzo in discesa è il test qui sotto).
+    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Come nel bot (`Executor.repeated` di
+    # core/pipeline) lo stesso BUY si ripete solo se scende il prezzo, la commissione o lo slippage, o se
+    # cambiano lato, quantità o cassa: qui a prezzo costante o crescente, con cassa e costi fermi, non si
+    # ripete (il prezzo in discesa è in test_rejected_buy_is_retried_when_the_price_falls_like_the_bot).
     data = _hand(open_=opens, close=opens, signal=[0, 0, 1, 1, 1, 1, 1, 1])
     ev = run_event_backtest(_fixed(initial_capital=100.0), data, trade_quantity=20, bars_per_year=252,
                             strict=False)
@@ -537,18 +538,18 @@ def test_every_strategy_prefix_runs(name):
 
 
 def test_rsi_macd_starts_where_the_signal_can_be_computed():
-    # RsiMacdFuzzy ha warmup_bars() = 74 ma generate_signals vuole almeno 76 barre: con i soli dati
-    # fino a t il primo segnale calcolabile è sulla barra 75 (come per il bot, che con 75 barre
-    # andrebbe in errore). Il vettorizzato parte da 74, con un segnale che vede tutta la serie.
+    # RsiMacdFuzzy ha warmup_bars() = 74 e generate_signals accetta 75 barre (warmup_bars() + 1, il
+    # contratto di tests/test_strategy_contract.py): con i soli dati fino a t il primo segnale è sulla
+    # barra 74, la stessa da cui parte il vettorizzato. Prima la strategia rifiuta i dati.
     data = _data("spy_2y_1d")
     strat = RsiMacdFuzzy(RsiMacdParams(fee_bps=5))
-    ev = run_event_backtest(strat, data.iloc[:150], strict=True)      # il caso dell'errore: strict predefinito
+    ev = run_event_backtest(strat, data.iloc[:150], strict=True)      # strict predefinito
     assert strat.warmup_bars() == 74 and ev.metrics["warmup_bars"] == 74
-    assert ev.metrics["signal_min_bars"] == 76
-    assert ev.equity_curve.index[0] == data.index[75]
+    assert ev.metrics["signal_min_bars"] == 75
+    assert ev.equity_curve.index[0] == data.index[74]
     assert strat.backtest(data).equity_curve.index[0] == data.index[74]
     rep = parity_report(strat, data, strict=False)
-    assert rep["start"] == data.index[75].isoformat()
+    assert rep["start"] == data.index[74].isoformat()
     assert rep["same_trades"] and rep["max_equity_rel_diff"] <= 1e-9
     # Con un inizio esplicito più tardo vale quello.
     late = run_event_backtest(strat, data, start=data.index[100], strict=False)

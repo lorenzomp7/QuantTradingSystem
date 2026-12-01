@@ -466,9 +466,11 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   risultato per le strategie senza look-ahead (`tests/test_lookahead.py`); strict serve a provarlo.
   In entrambe un segnale NaN è un errore, come per il bot.
 - Inizio: la barra più tarda tra il riscaldamento (`warmup_bars()`), `start` e l'ultima della serie
-  più corta che la strategia accetta (`metrics["signal_min_bars"]`). RSI/MACD ha riscaldamento 74 ma
-  chiede 76 barre: parte dalla barra 75, perché prima il segnale con i soli dati passati non si può
-  calcolare (né lo potrebbe il bot); `parity_report` fa partire il vettorizzato dalla stessa barra.
+  più corta che la strategia accetta (`metrics["signal_min_bars"]`): prima la strategia rifiuta i
+  dati (`InsufficientDataError`), come con il bot. Per ogni strategia di `strategy/`
+  `signal_min_bars` = `warmup_bars()` + 1 (`tests/test_strategy_contract.py`), quindi l'inizio è
+  quello del vettorizzato (RSI/MACD: riscaldamento 74, 75 barre, partenza dalla barra 74);
+  `parity_report` fa comunque partire il vettorizzato dalla stessa barra.
 - `next_open`: la decisione del close di t−1 si esegue sulla barra t al prezzo di riferimento
   (open, o close precedente se manca), con la data di t; la quantità si calcola lì, al prezzo
   d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
