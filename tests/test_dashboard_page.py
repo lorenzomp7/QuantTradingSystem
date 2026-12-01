@@ -3272,7 +3272,7 @@ def test_price_chart_draws_candles_averages_markers_and_drawdown(page):
     assert len(g["markers"]) == len(trades), "un segno per ordine eseguito"
     assert [m["text"] for m in g["markers"]] == ["BUY", "SELL", "BUY", "SELL", "BUY"]
     (dd,) = g["area"]
-    assert dd["pane"] == 1 and dd["title"] == "Drawdown %" and dd["tick"] == "-12,35%" and len(dd["data"]) == len(curve)
+    assert dd["pane"] == 1 and dd.get("title") is None and dd["tick"] == "-12,35%" and len(dd["data"]) == len(curve)
     assert dd["data"][0]["value"] == 0 and min(x["value"] for x in dd["data"]) < 0 and g["factors"] == [3, 1]
     assert "3 ordini" not in g["aria"] and "5 ordini eseguiti" in g["aria"] and "SPY" in g["aria"]
     # Clic sulle righe: il tratto del trade con margine; l'aperto arriva all'ultima candela.
@@ -3293,7 +3293,7 @@ def test_price_chart_says_why_it_is_missing(page):
       out.old = { ...(await p.backtested(BT())), lwc: p.lwc() };
       return out;
     """)
-    for key, why in (("nolib", "la libreria Lightweight Charts non si è caricata"),
+    for key, why in (("nolib", "la libreria Lightweight Charts non si è caricata (CDN non raggiungibile o file rifiutato dal controllo d'integrità)"),
                      ("old", "la risposta dell'API non ha le candele (versione precedente)")):
         v = u[key]
         assert v["price-note"]["text"] == f"Grafico dei prezzi non disponibile: {why}." and not v["price-note"]["hidden"], v["price-note"]
@@ -3456,10 +3456,11 @@ def test_superseded_study_answers_are_dropped(page):
       await p.backtested(BT());
       const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
       open("study-mc"); await p.settle();
-      p.change("mc-method", "bootstrap"); await p.settle();          // secondo calcolo dello stesso studio
-      const methods = [0, 1].map(i => p.query("/api/backtest/monte-carlo", i).method);
-      await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, simulations: 111 }}, {{ nth: 0 }});
+      p.change("mc-method", "bootstrap"); await p.settle();          // secondo calcolo dello stesso studio: in fila
+      const queued = p.open("/api/backtest/monte-carlo").length;
+      await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, simulations: 111 }});
       const afterOld = p.el("study-mc-body").textContent;
+      const methods = [0, 1].map(i => p.query("/api/backtest/monte-carlo", i).method);
       await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, method: "bootstrap", simulations: 222 }});
       const afterNew = p.el("study-mc-body").textContent;
       // Nuovo backtest mentre lo studio calcola: la risposta vecchia non si mostra, e lo studio riparte (è aperto).
@@ -3470,9 +3471,9 @@ def test_superseded_study_answers_are_dropped(page):
       await p.backtested(BT());
       await p.settle();
       const restarted = p.open("/api/backtest/monte-carlo").length;
-      return {{ methods, afterOld, afterNew, during, restarted }};
+      return {{ methods, queued, afterOld, afterNew, during, restarted }};
     """)
-    assert u["methods"] == ["shuffle", "bootstrap"]
+    assert u["methods"] == ["shuffle", "bootstrap"] and u["queued"] == 1, "uno studio alla volta"
     assert u["afterOld"] == "Calcolo in corso…" and "222 scenari" in u["afterNew"] and "ricampionati" in u["afterNew"]
     assert "333" not in u["during"] and u["restarted"] == 1
 
@@ -3484,7 +3485,8 @@ def test_monte_carlo_band_on_the_equity_chart_at_the_exit_instants(page):
              {"entry_time": curve[10]["date"], "exit_time": curve[11]["date"], "status": "open", "bars": 1}]
     u = page(f"""
       const p = await loaded();
-      await p.backtested(BT({{}}, {{ equity_curve: {json.dumps(curve)}, round_trips: {json.dumps(trips)}, trades: [] }}));
+      await p.backtested(BT({{}}, {{ equity_curve: {json.dumps(curve)}, round_trips: {json.dumps(trips)}, trades: [],
+                                     assumptions: {{ engine: "vectorized" }} }}));
       p.el("study-mc").open = true; p.el("study-mc").listeners.toggle.forEach(f => f({{}})); await p.settle();
       await p.respond("/api/backtest/monte-carlo", 200, {json.dumps(MC)});
       const ds = p.run("chart.config.data.datasets.map(d => [d.label, d.data])");
@@ -3503,16 +3505,124 @@ def test_monte_carlo_band_on_the_equity_chart_at_the_exit_instants(page):
     assert u["after"] == ["Strategia SPY", "Buy & Hold"], "un nuovo backtest ridisegna il grafico senza la banda vecchia"
 
 
-def test_study_errors_are_said_in_the_panel(page):
+def test_study_errors_are_said_in_the_panel_with_a_retry_and_on_the_right_field(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      // Orizzonti sbagliati: fermati nel browser, sul campo giusto, nessuna richiesta.
+      p.el("sig-horizons").value = "1,2,3,4,5,6"; open("study-signal"); await p.settle();
+      const local = {{ text: p.el("study-signal-body").textContent, invalid: p.el("sig-horizons").getAttribute("aria-invalid"),
+                      sent: p.sentTo("/api/backtest/signal-study") }};
+      // Un 422 del server sugli orizzonti segna lo stesso campo; il riquadro ha «Riprova» e lo studio non è «fatto».
+      p.el("sig-horizons").value = "1, 5"; p.change("sig-horizons", "1, 5"); await p.settle();
+      const fixed = p.el("sig-horizons").getAttribute("aria-invalid");
+      await p.respond("/api/backtest/signal-study", 422, {{ detail: "horizons: ogni valore deve essere tra 1 e 250" }});
+      const body = p.el("study-signal-body");
+      const server = {{ text: body.textContent, invalid: p.el("sig-horizons").getAttribute("aria-invalid"),
+                       button: body.querySelector("button") && body.querySelector("button").attrs["aria-label"] }};
+      body.querySelector("button").click(); await p.settle();
+      const retried = p.open("/api/backtest/signal-study").length;
+      await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
+      // Chiuso e riaperto dopo un errore: si ricalcola (non era «fatto»).
+      open("study-holdout"); await p.settle();
+      await p.respond("/api/backtest/holdout", 500, {{ detail: "guasto" }});
+      p.el("study-holdout").open = false; open("study-holdout"); await p.settle();
+      return {{ local, fixed, server, retried, again: p.open("/api/backtest/holdout").length,
+               ok: p.el("study-signal-body").textContent.includes("passaggi") }};
+    """)
+    assert u["local"] == {"text": "Errore: Orizzonti: al massimo 5 valori (ora 6).", "invalid": "true", "sent": 0}
+    assert u["fixed"] is None, "corretto il campo, il segno se ne va"
+    assert u["server"] == {"text": "Errore: horizons: ogni valore deve essere tra 1 e 250 Riprova", "invalid": "true",
+                           "button": "Riprova: Studio del segnale"}
+    assert u["retried"] == 1 and u["ok"] and u["again"] == 1
+
+
+@needs_node
+def test_horizons_are_checked_like_the_api():
+    assert run_js('["1,5,20", " 1 , 5 ", "1,2,3,4,5,6", "0", "251", "1,1", "a", "", "1,,2"].map(checkHorizons)') == [
+        {"value": "1,5,20"}, {"value": "1,5"}, {"error": "Orizzonti: al massimo 5 valori (ora 6)."},
+        {"error": "Orizzonti: ogni valore tra 1 e 250 barre."}, {"error": "Orizzonti: ogni valore tra 1 e 250 barre."},
+        {"error": "Orizzonti: senza ripetizioni."}] + [{"error": "Orizzonti: scrivi numeri interi separati da virgole, per esempio 1,5,20."}] * 3
+
+
+def test_open_studies_run_one_at_a_time(page):
+    u = page(f"""
+      const p = await loaded();
+      for (const id of ["study-holdout", "study-mc", "study-signal"]) p.el(id).open = true;
+      await p.backtested(BT());
+      const open = () => ["holdout", "monte-carlo", "signal-study"].map(x => p.open("/api/backtest/" + x).length);
+      const steps = [open()];
+      const waiting = p.el("study-mc-body").textContent;
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)}); steps.push(open());
+      await p.respond("/api/backtest/monte-carlo", 200, {json.dumps(MC)}); steps.push(open());
+      await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)}); steps.push(open());
+      return {{ steps, waiting }};
+    """)
+    assert u["steps"] == [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]]
+    assert u["waiting"] == "In attesa degli altri studi…"
+
+
+def test_busy_server_503_is_retried_once_by_itself(page):
     u = page("""
       const p = await loaded();
       await p.backtested(BT());
-      p.el("sig-horizons").value = "1,2,3,4,5,6";
-      p.el("study-signal").open = true; p.el("study-signal").listeners.toggle.forEach(f => f({})); await p.settle();
-      await p.respond("/api/backtest/signal-study", 422, { detail: "horizons: al massimo 5 valori, ricevuti 6" });
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({}));  await p.settle();
+      await p.respond("/api/backtest/holdout", 503, { detail: "Un altro studio è in corso: riprova tra poco." });
+      const first = { text: p.el("study-holdout-body").textContent, timers: p.timers() };
+      await p.fireTimers();
+      const again = p.open("/api/backtest/holdout").length;
+      await p.respond("/api/backtest/holdout", 503, { detail: "Un altro studio è in corso: riprova tra poco." });
+      return { first, again, second: p.el("study-holdout-body").textContent, timers: p.timers() };
+    """)
+    assert u["first"]["text"] == "Server occupato con un altro calcolo: nuovo tentativo tra 5 secondi…" and 5000 in u["first"]["timers"]
+    assert u["again"] == 1
+    assert u["second"] == "Errore: Un altro studio è in corso: riprova tra poco. Riprova", "la seconda volta: errore con «Riprova»"
+    assert 5000 not in u["timers"], "un solo tentativo automatico"
+
+
+def test_monte_carlo_band_is_not_drawn_on_the_event_engine_and_follows_the_execution_rule(page):
+    curve = _curve(12)
+    trips = [{"entry_time": curve[2]["date"], "exit_time": curve[4]["date"], "status": "closed", "bars": 2},
+             {"entry_time": curve[6]["date"], "exit_time": curve[9]["date"], "status": "closed", "bars": 3}]
+    u = page(f"""
+      const out = {{}};
+      for (const [name, engine, execution] of [["events", "events", "next_open"], ["close", "vectorized", "close"]]) {{
+        const p = await loaded();
+        if (engine === "events") {{ p.change("bt-engine", "events"); p.el("bt-run").click(); await p.settle(); }}
+        await p.backtested(BT({{ params: {{ ...BT().metrics.params, execution }} }}, {{ equity_curve: {json.dumps(curve)},
+          round_trips: {json.dumps(trips)}, trades: [], assumptions: {{ engine }} }}));
+        p.el("study-mc").open = true; p.el("study-mc").listeners.toggle.forEach(f => f({{}})); await p.settle();
+        await p.respond("/api/backtest/monte-carlo", 200, {json.dumps(MC)});
+        out[name] = {{ ds: p.run("chart.config.data.datasets.map(d => [d.label, d.data])"), text: p.el("study-mc-body").textContent }};
+      }}
+      return out;
+    """)
+    assert [d[0] for d in u["events"]["ds"]] == ["Strategia SPY", "Buy & Hold"]
+    assert "Banda non disegnata: il backtest sopra usa il motore a eventi." in u["events"]["text"]
+    hi = u["close"]["ds"][2][1]
+    assert [i for i, v in enumerate(hi) if v is not None] == [0, 5, 10], "con close: la barra dopo l'uscita"
+
+
+def test_signal_study_says_when_the_event_list_is_cut(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-signal").open = true; p.el("study-signal").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/signal-study", 200, {{ ...{json.dumps(SIGNAL)}, events_total: 550, events_truncated: true }});
       return p.el("study-signal-body").textContent;
     """)
-    assert u == "Errore: horizons: al massimo 5 valori, ricevuti 6"
+    assert "550 passaggi del segnale da 0 a 1, mostrati gli ultimi 5 · senza costi." in u
+
+
+def test_study_notes_are_sentences():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    out = run_js("""(() => { %s; return [sentence("qualità del segnale: niente costi"), sentence("Già una frase."), sentence(null),
+      holdoutHtml({ note: "un solo taglio training/test: rilanciarlo equivale a scegliere sul test", usable: false, degraded: false, candidates: [] })]; })()""" % esc)
+    assert out[:3] == ["Qualità del segnale: niente costi.", "Già una frase.", "—"]
+    h = out[3]
+    assert "<strong>Non riscegliere dopo aver visto il test.</strong> Un solo taglio training/test: rilanciarlo" in h
+    assert "non utilizzabile" in h and "tenuto" not in h, "mai «non utilizzabile» e «tenuto» insieme"
 
 
 def test_static_site_runs_the_studies_in_python_or_says_they_are_missing(page):
@@ -3528,4 +3638,123 @@ def test_static_site_runs_the_studies_in_python_or_says_they_are_missing(page):
       return out;
     """)
     assert u["true"] == {"ok": True, "status": 200, "body": {"got": {"symbol": "SPY", "train_frac": "0.7"}, "csv": None}}
-    assert u["false"] == {"ok": False, "status": 404, "body": {"detail": "studio non disponibile in questa versione del sito senza server"}}
+    assert u["false"] == {"ok": False, "status": 404, "body": {"detail": "studio non disponibile senza server: modulo mancante"}}
+
+
+def test_static_studies_module_that_fails_to_import_leaves_the_backtest_working():
+    body = function_body("loadPython")
+    assert "try { studies = py.pyimport(\"web.studies\"); }" in body and "studiesWhy" in body
+    assert "studiesWhy" in function_body("staticGet")
+
+
+# ------------------------------------------------- Giro 4, dopo QA: modulo, grafici, CDN, tastiera
+@needs_node
+def test_stops_with_the_event_engine_are_stopped_in_the_browser():
+    errors = check_form(stop_loss_pct="2", engine="events")["errors"]
+    assert errors == [{"field": "stop_loss_pct", "text": "Stop: il motore a eventi non li modella ancora. Svuota stop loss, "
+                       "take profit e trailing stop, oppure scegli il motore vettorizzato."}]
+    assert check_form(trailing_pct="3", engine="events")["errors"][0]["field"] == "trailing_pct"
+    assert check_form(stop_loss_pct="2")["errors"] == [] and check_form(engine="events")["errors"] == []
+    assert "const EVENTS_MODEL_STOPS = false;" in SCRIPT, "una riga sola da cambiare quando gli stop a eventi arrivano"
+
+
+def test_fixed_quantity_answer_does_not_talk_about_the_share(page):
+    u = page("""
+      const p = await loaded();
+      p.change("bt-engine", "events"); p.el("bt-qty").value = "3"; p.el("bt-size").value = "50";
+      p.el("bt-run").click(); await p.settle();
+      return (await p.backtested(BT({ engine: "events", trade_quantity: 3, sizing: "fixed",
+        params: { ...BT().metrics.params, position_size_pct: 50 } }, { rejected: [], skipped: [{}], skipped_total: 120, rejected_total: 7 })));
+    """)
+    assert "quota investita" not in u["bt-params"]["text"], u["bt-params"]["text"]
+    assert "ordini rifiutati 7, saltati 120" in u["bt-engine-used"]["text"], "i conteggi vengono dai totali"
+
+
+def test_price_chart_error_does_not_stop_costs_and_studies(page):
+    u = page("""
+      const p = await loaded();
+      p.ctx.LightweightCharts.LineSeries = "Rotta";
+      const orig = p.ctx.LightweightCharts.createChart;
+      p.ctx.LightweightCharts.createChart = (el, o) => { const c = orig(el, o), add = c.addSeries;
+        c.addSeries = (t, ...a) => { if (t === "Rotta") throw new Error("guasto"); return add(t, ...a); }; return c; };
+      p.el("study-mc").open = true;
+      await p.respond("/api/backtest", 200, BT({}, { bars: BARS(BT().equity_curve) }));
+      return { ...p.bt(), costs: p.open("/api/backtest/costs").length, mc: p.open("/api/backtest/monte-carlo").length, lwc: p.lwc() };
+    """)
+    assert u["price-note"]["text"] == "Grafico dei prezzi non disponibile: errore nel disegno del grafico." and not u["price-note"]["hidden"]
+    assert u["costs"] == 1 and u["mc"] == 1 and u["lwc"]["live"] == 0 and u["price-wrap"]["hidden"]
+
+
+def test_drawdown_skips_repeated_dates(page):
+    u = page("""
+      const p = await loaded();
+      const curve = [...BT().equity_curve, { ...BT().equity_curve[3] }];
+      await p.backtested(BT({}, { equity_curve: curve, bars: BARS(BT().equity_curve) }));
+      return { lwc: p.lwc(), note: p.el("price-note").textContent };
+    """)
+    assert u["lwc"]["live"] == 1 and len(u["lwc"]["area"][0]["data"]) == 4
+
+
+def test_price_chart_options_after_review(page):
+    u = page("""
+      const out = {};
+      for (const wide of [true, false]) {
+        const p = await loaded({ wide });
+        const curve = BT().equity_curve;
+        await p.backtested(BT({}, { equity_curve: curve, bars: BARS(curve) }));
+        out[wide ? "wide" : "phone"] = p.lwc();
+      }
+      return out;
+    """)
+    g = u["wide"]
+    assert g["opts"]["timeScale"]["minBarSpacing"] <= 0.01, "fitContent deve mostrare tutto il periodo dell'aria-label"
+    sizes = [m.get("size") for m in u["phone"]["markers"]]
+    assert sizes and set(sizes) == {2}, "sul telefono frecce più grandi"
+    assert all("size" not in m for m in g["markers"])
+    assert "lastValueVisible: false, invertFilledArea" in function_body("drawPriceChart")
+    assert "Math.min(r.priceRange.minValue, -1)" in function_body("drawPriceChart")
+
+
+def test_equity_chart_says_why_it_is_missing(page):
+    note = page("""const p = await loaded({ chartLib: false }); await p.backtested(BT());
+      return { text: p.el("chart-note").textContent, hidden: p.el("chart-note").hidden };""")
+    assert note == {"text": "Grafico dell'equity non disponibile: la libreria Chart.js non si è caricata (CDN non raggiungibile "
+                            "o file rifiutato dal controllo d'integrità).", "hidden": False}
+    ok = page("""const p = await loaded(); await p.backtested(BT()); return p.el("chart-note").hidden;""")
+    assert ok is True
+
+
+def test_cdn_scripts_are_deferred_and_the_page_waits_for_them():
+    for tag in re.findall(r'<script\b[^>]*src="https://[^"]*"[^>]*>', HTML):
+        assert re.match(r"<script defer ", tag), tag
+    body = function_body("backtest")
+    assert body.index("await libsReady") < body.index("drawChart(body)")
+    assert 'addEventListener("DOMContentLoaded"' in SCRIPT
+
+
+def test_trade_rows_answer_to_enter_and_space(page):
+    curve = _curve(30)
+    trips = [{"entry_time": curve[5]["date"], "exit_time": curve[9]["date"], "status": "closed", "bars": 4},
+             {"entry_time": curve[20]["date"], "exit_time": curve[25]["date"], "status": "closed", "bars": 5}]
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ equity_curve: {json.dumps(curve)}, trades: [], round_trips: {json.dumps(trips)}, bars: BARS({json.dumps(curve)}) }}));
+      const press = (key, trip) => {{ let prevented = false;
+        const target = {{ closest: (sel) => sel === "tr[data-trip]" ? {{ dataset: {{ trip: String(trip) }} }} : null }};
+        p.el("trades").listeners.keydown.forEach(f => f({{ key, target, preventDefault: () => {{ prevented = true; }} }}));
+        return {{ range: p.lwc().range, prevented }}; }};
+      const enter = press("Enter", 0), space = press(" ", 1), other = press("a", 0);
+      const click = (() => {{ p.el("trades").listeners.click.forEach(f => f({{ target: {{ closest: () => ({{ dataset: {{ trip: "0" }} }}) }} }}));
+        return p.lwc().range; }})();
+      return {{ enter, space, other, click, times: p.lwc().candles.map(c => c.time) }};
+    """)
+    t = u["times"]
+    assert u["enter"] == {"range": {"from": t[2], "to": t[12]}, "prevented": True}
+    assert u["space"]["prevented"] is True and u["space"]["range"] == {"from": t[17], "to": t[28]}
+    assert u["other"] == {"range": u["space"]["range"], "prevented": False}, "altri tasti: niente"
+    assert u["click"] == {"from": t[2], "to": t[12]}
+
+
+def test_chart_legend_explains_the_monte_carlo_band():
+    legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
+    assert "banda p5–p95 del Monte Carlo" in legend and "motore vettorizzato" in legend and "istanti d'uscita" in legend

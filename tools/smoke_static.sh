@@ -162,9 +162,10 @@ assert g["params"].startswith("Risultati per %s · candele %s · periodo %s · S
     body["symbol"], body["interval"], body["period"], p["short_window"], p["long_window"])), g["params"]
 costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps(?: · quota investita ([\d.,]+)%)?\.$", g["params"])
 assert costs and [it(x) for x in costs.groups()[:3]] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
-# Quota investita (Piano 13): scritta solo se non è 100.
+# Quota investita (Piano 13): scritta solo se non è 100 e se il backtest non compra una quantità fissa (motore a eventi).
 size = p.get("position_size_pct", 100.0)
-assert (costs.group(4) is None) == (size == 100) and (costs.group(4) is None or it(costs.group(4)) == size), (g["params"], size)
+fixed = m.get("sizing") == "fixed"
+assert (costs.group(4) is None) == (size == 100 or fixed) and (costs.group(4) is None or it(costs.group(4)) == size), (g["params"], size)
 # Stop attivi (Piano 37): la nota c'è se e solo se l'API ne ha usato almeno uno, con i loro valori.
 active = [(k, label) for k, label in (("stop_loss_pct", "stop loss"), ("take_profit_pct", "take profit"), ("trailing_pct", "trailing stop")) if p.get(k) is not None]
 assert bool(g["stops"]) == bool(active), (g["stops"], active)

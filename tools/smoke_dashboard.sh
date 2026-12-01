@@ -266,9 +266,10 @@ assert g["params"].startswith("Risultati per %s · candele %s · periodo %s · S
     body["symbol"], body["interval"], body["period"], p["short_window"], p["long_window"])), g["params"]
 costs = re.search(r"capitale ([\d.,]+) · commissione ([\d.,]+) bps · slippage ([\d.,]+) bps(?: · quota investita ([\d.,]+)%)?\.$", g["params"])
 assert costs and [it(x) for x in costs.groups()[:3]] == [p["initial_capital"], p["fee_bps"], p["slippage_bps"]], g["params"]
-# Quota investita (Piano 13): scritta solo se non è 100.
+# Quota investita (Piano 13): scritta solo se non è 100 e se il backtest non compra una quantità fissa (motore a eventi).
 size = p.get("position_size_pct", 100.0)
-assert (costs.group(4) is None) == (size == 100) and (costs.group(4) is None or it(costs.group(4)) == size), (g["params"], size)
+fixed = m.get("sizing") == "fixed"
+assert (costs.group(4) is None) == (size == 100 or fixed) and (costs.group(4) is None or it(costs.group(4)) == size), (g["params"], size)
 # Stop attivi (Piano 37): la nota c'è se e solo se l'API ne ha usato almeno uno, con i loro valori.
 active = [(k, label) for k, label in (("stop_loss_pct", "stop loss"), ("take_profit_pct", "take profit"), ("trailing_pct", "trailing stop")) if p.get(k) is not None]
 assert bool(g["stops"]) == bool(active), (g["stops"], active)
@@ -453,6 +454,7 @@ if [[ -n "${CHARTJS_FILE:-}${LWC_FILE:-}" ]]; then
   if [[ -n "${CHARTJS_FILE:-}" ]]; then
     [[ -f "$CHARTJS_FILE" ]] || fail "CHARTJS_FILE non trovato: $CHARTJS_FILE"
     cp "$CHARTJS_FILE" "$LIBS/chart.umd.js"
+    { cat "$CHARTJS_FILE"; echo "/* copia alterata */"; } > "$LIBS/chart-alterato.js"
     CHARTJS_URL="$LIB_BASE/chart.umd.js"
   fi
   if [[ -n "${LWC_FILE:-}" ]]; then
@@ -595,6 +597,22 @@ if [[ -n "$LWC_URL" ]]; then
   [[ "$rejected" == '"rifiutata"' ]] || fail "SRI: la copia alterata di Lightweight Charts è stata $rejected"
   ab console --clear >/dev/null 2>&1 || true   # il rifiuto lascia un errore in console: voluto
   ok "SRI attivo: la copia alterata di Lightweight Charts (un commento in più) è rifiutata dal browser, quella del pacchetto npm no"
+fi
+# Chart.js alterato: rifiutato, e la pagina dice che il grafico dell'equity non c'è; poi la copia buona lo ridisegna.
+if [[ -n "$CHARTJS_URL" ]]; then
+  refused="$(js "(async () => { const real = window.Chart; window.Chart = undefined;
+    const tag = document.querySelector('script[src*=\"/npm/chart.js@\"]');
+    const loaded = await new Promise(res => { const s = document.createElement('script'); s.integrity = tag.integrity;
+      s.crossOrigin = 'anonymous'; s.src = '${CHARTJS_URL%/chart.umd.js}/chart-alterato.js';
+      s.onload = () => res('eseguita'); s.onerror = () => res('rifiutata'); document.head.appendChild(s); });
+    await backtest();
+    const note = document.getElementById('chart-note'), seen = { loaded, note: note.hidden ? '' : note.textContent };
+    window.Chart = real; await backtest();
+    return { ...seen, after: document.getElementById('chart-note').hidden, chart: !!Chart.getChart('chart') }; })()")"
+  python3 -c 'import json,sys; u=json.loads(sys.argv[1]); assert u["loaded"] == "rifiutata" and u["note"].startswith("Grafico dell\u0027equity non disponibile: la libreria Chart.js non si è caricata") and u["after"] and u["chart"], u' "$refused" \
+    || fail "SRI di Chart.js: $refused"
+  ab console --clear >/dev/null 2>&1 || true
+  ok "SRI attivo anche per Chart.js: copia alterata rifiutata, la pagina dice «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["note"])' "$refused")»"
 fi
 
 # ------------------------------------------- Motore a eventi (giro 4)
