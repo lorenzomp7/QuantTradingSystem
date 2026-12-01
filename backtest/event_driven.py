@@ -21,20 +21,32 @@ Regola d'esecuzione, come il vettorizzato:
   esegue sulla barra t al prezzo di riferimento (open di t, o close di t−1 se
   l'open manca), con la data di t. La quantità si calcola in quel momento, al
   prezzo d'esecuzione: è un ordine a controvalore («investi il p% della
-  cassa»), come un ordine al meglio in apertura di un broker vero; il segnale
-  usa comunque solo dati fino a t−1. Poi il conto si valorizza al close di t.
+  cassa»); il segnale usa comunque solo dati fino a t−1. Poi il conto si
+  valorizza al close di t.
 * `close` (solo per confronto): l'equity di t si registra prima di eseguire,
   poi l'ordine si esegue al close di t con la data di t (il vettorizzato data
   il trade sulla barra del segnale e mette il rendimento sulla barra dopo).
 
-Un segnale che cambia sull'ultima barra non si esegue: è `pending_order`.
-Stop loss, take profit e trailing stop non sono ancora modellati qui.
+Quale bot rappresenta: con `execution="close"`, dati giornalieri e `strict`
+il backtest coincide ordine per ordine con `run_cycle` chiamato una volta per
+barra (lo verifica `tests/test_event_driven.py`). Il bot intraday invece
+calcola il segnale sulle sole candele chiuse ed esegue all'ultimo prezzo, con
+una decisione per ciclo e non per barra (su GitHub Actions un ciclo ogni ora,
+cioè ogni 12 barre a 5 minuti): quel ritmo qui non è modellato.
+
+Il backtest parte dalla barra t0 = la più tarda tra il riscaldamento
+(`warmup_bars()`), `start` e l'ultima barra della serie più corta che la
+strategia accetta (`signal_min_bars` − 1): prima di lì il segnale non si può
+calcolare con i soli dati passati (né lo potrebbe il bot). Un segnale che
+cambia sull'ultima barra non si esegue: è `pending_order`. Stop loss, take
+profit e trailing stop non sono ancora modellati qui.
 """
 
 from __future__ import annotations
 
 import copy
 import math
+import numbers
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -42,6 +54,7 @@ import numpy as np
 import pandas as pd
 
 from core.pipeline import (
+    DataGuard,
     Executor,
     FixedQuantitySizer,
     NoRisk,
@@ -81,12 +94,21 @@ class EventBacktestResult:
     `equity_curve` = cassa + posizione × close di ogni barra da t0 (dai campi
     esatti del broker, non da `get_account()`, che arrotonda a 2 decimali).
     `trades`: ordini eseguiti (lato, prezzo eseguito, quantità, commissione,
-    motivo, id). `rejected`: ordini rifiutati dal broker; `skipped`: BUY non
-    inviati (stesso ordine già rifiutato con la stessa cassa, quantità nulla,
-    ordini fermati dal controllo del rischio). `positions`: 1 se in posizione
-    quando l'equity della barra si registra. `round_trips`: trade completi
-    dagli ordini veri (la somma dei `pnl` è equity finale − capitale).
-    `broker_state`: `PaperBroker.to_state()` alla fine.
+    motivo, id), datati con la barra d'esecuzione come nel broker.
+    `rejected`: ordini rifiutati dal broker. `skipped`: ordini dovuti ma non
+    inviati, **una voce per barra** in cui l'ordine era dovuto (BUY già
+    rifiutato con la stessa cassa, quantità nulla, ordine fermato dal controllo
+    del rischio, anche SELL): un BUY non ripetuto per 4 barre sono 4 voci
+    (`metrics["skipped_buys"]`, `metrics["skipped_sells"]`). `positions`: 1 se
+    in posizione quando l'equity della barra si registra. `broker_state`:
+    `PaperBroker.to_state()` alla fine.
+
+    `round_trips`: trade completi dagli ordini veri; la somma dei `pnl` è
+    equity finale − capitale. `net_pct` = pnl / (controvalore d'ingresso +
+    commissione), cioè (P_out/P_in)·(1 − c)/(1 + c) − 1: il vettorizzato usa
+    (P_out/P_in)·(1 − c)² − 1, quindi (1 + net_pct) qui è quello del
+    vettorizzato diviso (1 − c²). Le statistiche in `metrics` (win rate,
+    expectancy…) usano la convenzione del vettorizzato, per confrontarle.
     """
 
     metrics: dict
@@ -101,16 +123,32 @@ class EventBacktestResult:
 
 
 def _check_quantity(value: Any) -> float:
-    """`trade_quantity`: numero finito >= 0 (0 = dimensionamento in percentuale)."""
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    """
+    `trade_quantity` come la legge il bot (`sizer_from_settings`): > 0 è la
+    quantità fissa, <= 0 vuol dire «usa la quota della cassa» (restituisce 0).
+    Accetta numeri NumPy; `ValueError` per booleani, testo, NaN e infinito
+    (`Settings` li rifiuta all'avvio).
+    """
+    ok = isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
     if ok:
         try:
-            ok = math.isfinite(value) and value >= 0
+            ok = math.isfinite(value)
         except OverflowError:
             ok = False
     if not ok:
-        raise ValueError(f"trade_quantity deve essere un numero finito >= 0 (0 = quota della cassa), ricevuto {value!r}.")
-    return float(value)
+        raise ValueError(f"trade_quantity deve essere un numero finito (<= 0 = quota della cassa), ricevuto {value!r}.")
+    return float(value) if value > 0 else 0.0
+
+
+def _check_pct(value: Any) -> float:
+    """
+    Quota della cassa come nel vettorizzato e in `/api/backtest`: 0 < quota <= 100.
+    Il bot limiterebbe 150 a 100 e con 0 non comprerebbe: qui sono errori chiari
+    (la quota che il bot usa davvero si ottiene con `resolve_position_size`).
+    """
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"position_size_pct deve essere un numero, ricevuto {value!r}.")
+    return check_position_size(float(value))
 
 
 def _frame(rows: list[tuple], columns: list[str], index: pd.Index, bars: list[int]) -> pd.DataFrame:
@@ -124,6 +162,40 @@ def _frame(rows: list[tuple], columns: list[str], index: pd.Index, bars: list[in
         if col in frame.columns:
             frame[col] = frame[col].astype(str)
     return frame
+
+
+def _accepts(strategy: BaseStrategy, data: pd.DataFrame, n: int) -> bool:
+    try:
+        strategy.generate_signals(data.iloc[:n].copy())
+    except ValueError:
+        return False
+    return True
+
+
+def signal_min_bars(strategy: BaseStrategy, data: pd.DataFrame, guess: int | None = None) -> int:
+    """
+    Barre minime che `generate_signals` accetta (le più corte serie iniziali di
+    `data`): con meno il segnale non si può calcolare. Come
+    `strategy.lookahead.min_bars`, presuppone che se n barre bastano bastino
+    anche n + 1; parte da `guess` (di norma `warmup_bars() + 1`) per provare
+    solo serie corte. La serie intera deve essere accettata (chi chiama l'ha già
+    provato).
+    """
+    n = len(data)
+    hi = min(max(int(guess or 1), 1), n)
+    lo = 1
+    step = 1
+    while not _accepts(strategy, data, hi):     # di solito bastano una o due prove
+        lo = hi + 1
+        hi = min(hi + step, n)
+        step *= 2
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _accepts(strategy, data, mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return hi
 
 
 def run_event_backtest(
@@ -143,21 +215,24 @@ def run_event_backtest(
     (capitale, commissione e slippage dei parametri della strategia).
 
     Dimensionamento come `sizer_from_settings`: quantità fissa se
-    `trade_quantity` > 0, altrimenti `position_size_pct` (None = quello della
-    strategia) della cassa a ogni BUY. `risk` (predefinito `NoRisk`) riceve il
-    target con il prezzo e la vista del conto; `DataGuard` non ha senso qui
-    (non ci sono `DataInfo`).
+    `trade_quantity` > 0 (<= 0 = quota), altrimenti `position_size_pct`
+    (None = quello della strategia; 0 < quota <= 100, come il vettorizzato)
+    della cassa a ogni BUY. `risk` (predefinito `NoRisk`) riceve il target con
+    il prezzo del close e la vista del conto, senza `data_info`: `DataGuard`,
+    che controlla provenienza ed età dei dati, qui è un `ValueError`.
 
     `strict=True`: a ogni barra la strategia riceve solo `data.iloc[:t+1]`
-    (`latest_signal`), quindi nessun dato futuro, a costo di O(n²).
-    `strict=False`: `generate_signals` una volta sola su tutta la serie e il
-    segnale di t letto da lì: veloce, e uguale a `strict` per le strategie
-    senza look-ahead (`strategy/lookahead.py` lo verifica).
+    (`latest_signal`), quindi nessun dato futuro, a costo di O(n²) (circa
+    1,5 s per 1440 barre e 10 s per 6000 con la SMA). `strict=False`:
+    `generate_signals` una volta sola e il segnale di t letto da lì: veloce, e
+    uguale a `strict` per le strategie senza look-ahead
+    (`strategy/lookahead.py` lo verifica). In entrambe un segnale che non è un
+    numero intero (NaN) è un `ValueError`, come per il bot; un segnale diverso
+    da 0 e 1 non dà ordini, come in `run_cycle`.
 
-    La valutazione parte da t0 = max(`warmup_bars()`, prima barra >= `start`),
-    come nel vettorizzato. `ValueError` con stop attivi, `next_open` senza la
-    colonna `open`, parametri di dimensionamento non validi o nessuna barra da
-    valutare.
+    La valutazione parte da t0 (vedi il docstring del modulo); `ValueError`
+    con stop attivi, `next_open` senza la colonna `open`, parametri di
+    dimensionamento non validi o nessuna barra da valutare.
 
     Regola delle decisioni, la stessa di `run_cycle`: BUY se il peso del
     target è > 0 e non c'è posizione; SELL di tutta la posizione se il peso è
@@ -172,12 +247,18 @@ def run_event_backtest(
         raise ValueError("Il DataFrame deve contenere la colonna 'close'.")
     if execution == "next_open" and "open" not in data.columns:
         raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
+    if isinstance(risk, DataGuard):
+        raise ValueError("DataGuard controlla provenienza ed età dei dati (DataInfo), che nel backtest non ci sono: "
+                         "usa NoRisk o un RiskManager che non legga context.data_info.")
     fixed = _check_quantity(trade_quantity)
-    pct = check_position_size(p.position_size_pct if position_size_pct is None else position_size_pct)
+    pct = _check_pct(p.position_size_pct if position_size_pct is None else position_size_pct)
 
     n = len(data)
     warmup = int(strategy.warmup_bars())
-    t0 = max(warmup, start_position(data.index, start))
+    # La serie intera prima di tutto: un errore della strategia (colonne mancanti…) esce così com'è.
+    full_signals = strategy.generate_signals(data)["signal"].to_numpy()
+    min_bars = signal_min_bars(strategy, data, guess=warmup + 1)
+    t0 = max(warmup, start_position(data.index, start), min_bars - 1)
     if t0 >= n:
         raise ValueError(f"Nessuna barra da valutare: {n} barre, riscaldamento {warmup}, inizio richiesto {start!r}.")
 
@@ -189,14 +270,14 @@ def run_event_backtest(
     ref, missing = (_reference_price(close[t0:], open_all[t0:], execution) if execution == "next_open"
                     else (None, np.zeros(n - t0, dtype=bool)))
 
-    if strict:
-        def signal_at(t: int):
-            return strategy.latest_signal(data.iloc[: t + 1])["signal"]
-    else:
-        signals = strategy.generate_signals(data)["signal"].to_numpy()
-
-        def signal_at(t: int):
-            return signals[t]
+    def signal_at(t: int) -> int:
+        # Come `latest_signal` (che fa int(...)): NaN o valori non numerici sono un errore in entrambe le modalità.
+        try:
+            if strict:
+                return strategy.latest_signal(data.iloc[: t + 1])["signal"]
+            return int(full_signals[t])
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Segnale non valido alla barra {index[t]}: {exc}") from exc
 
     fee_bps, slippage_bps = float(p.fee_bps), float(getattr(p, "slippage_bps", 0.0))
     broker = PaperBroker(initial_cash=p.initial_capital, fee_bps=fee_bps, slippage_bps=slippage_bps)
@@ -234,7 +315,8 @@ def run_event_backtest(
         if decision.blocked:
             side = would_trade(decision.target if decision.target is not None else target)
             if side is not None:
-                skip(t, side, close[t], 0.0, decision.blocked)
+                quantity = broker.get_position(symbol) if side == "SELL" else 0.0
+                skip(t, side, close[t], quantity, decision.blocked)
             return None
         return decision.target
 
@@ -334,7 +416,9 @@ def run_event_backtest(
         "trade_quantity": fixed,
         "rejected_orders": len(rejected),
         "skipped_buys": int((skipped_df["side"] == "BUY").sum()),
+        "skipped_sells": int((skipped_df["side"] == "SELL").sum()),
         "warmup_bars": warmup,
+        "signal_min_bars": int(min_bars),
         "data_start": time_formatter(index)(index[0]),
         "pending_order": pending,
         "open_missing_bars": int(missing.sum()),
@@ -353,8 +437,9 @@ def _round_trips(trades: pd.DataFrame, index: pd.Index, fee_bps: float, close: p
     """
     Tabella dei trade dagli ordini veri. Date, barre, `gross_pct` e MAE/MFE
     come `round_trip_table`; `quantity`, `fees` e `pnl` dagli ordini del
-    broker; `net_pct` = pnl / (controvalore d'ingresso + commissione).
-    Il trade aperto si valorizza all'ultimo close, con la sola commissione d'ingresso.
+    broker; `net_pct` = pnl / (controvalore d'ingresso + commissione) (vedi
+    `EventBacktestResult`). Il trade aperto si valorizza all'ultimo close, con
+    la sola commissione d'ingresso.
     """
     table = round_trip_table(trades[["side", "price", "reason"]], index, fee_bps, high=high, low=low,
                              close=close, execution=execution)
@@ -385,55 +470,81 @@ def _round_trips(trades: pd.DataFrame, index: pd.Index, fee_bps: float, close: p
     return table
 
 
+def _expected(equity: pd.Series, held, position_size_pct: float, fee_bps: float, initial_capital: float,
+              entry_prices=None, quantities=None) -> tuple[pd.Series, list[float]]:
+    """Equity attesa e quantità ideali q* = w·E/(P·(1 + c)) per ingresso (vedi `expected_event_equity`)."""
+    eq = equity.to_numpy(dtype=float)
+    h = np.asarray(held, dtype=float)
+    if h.shape != eq.shape:
+        raise ValueError("held deve avere la stessa lunghezza della curva di equity.")
+    w = _check_pct(position_size_pct) / 100
+    c = fee_bps / 10_000
+    k = 1 - c * c
+    exact = entry_prices is not None and quantities is not None
+    if exact:
+        entry_prices, quantities = list(entry_prices), list(quantities)
+    out = np.empty_like(eq)
+    q_star: list[float] = []
+    trade = -1
+    base_vec = base_exp = rho = None
+    prev = 0.0
+    for i, value in enumerate(eq):
+        if h[i] > 0 and prev == 0:                     # ingresso: si riparte dalla cassa
+            trade += 1
+            base_vec = eq[i - 1] if i > 0 else float(initial_capital)
+            base_exp = out[i - 1] if i > 0 else float(initial_capital)
+            rho = 1.0
+            if exact:
+                if trade >= len(entry_prices) or trade >= len(quantities):
+                    raise ValueError("entry_prices e quantities devono avere un valore per ogni ingresso.")
+                ideal = w * base_exp / (entry_prices[trade] * (1 + c))
+                q_star.append(ideal)
+                rho = quantities[trade] / ideal
+        if h[i] > 0 or prev > 0:                       # in posizione, o barra d'uscita
+            g = (value / base_vec - (1 - w)) / w       # crescita della quota investita (vettorizzato)
+            out[i] = base_exp * (1 - w * rho + w * rho * g / k)
+        else:                                          # fuori mercato: l'equity non cambia
+            out[i] = out[i - 1] if i > 0 else value
+        prev = h[i]
+    return pd.Series(out, index=equity.index, name="expected_equity"), q_star
+
+
 def expected_event_equity(equity: pd.Series, held, *, position_size_pct: float, fee_bps: float,
-                          initial_capital: float) -> pd.Series:
+                          initial_capital: float, entry_prices=None, quantities=None) -> pd.Series:
     """
     Equity che il backtest a eventi deve avere, ricavata da quella del vettorizzato.
 
     Le due commissioni d'ingresso differiscono. Con cassa E, quota w e
     c = fee_bps / 10000, il vettorizzato toglie w·E·c (`position_path` più
-    `scale_exposure`); il broker compra q = w·E / (P·(1 + c)) e paga la
+    `scale_exposure`); il broker compra q* = w·E / (P·(1 + c)) e paga la
     commissione sul controvalore, w·E·c / (1 + c). Con G = crescita della quota
     investita dall'ingresso (commissioni del vettorizzato comprese), nel trade:
 
         vettorizzato  V   = (1 − w) + w·G
-        broker        V_b = (1 − w) + w·q·C / (w·E) = (1 − w) + w·G / (1 − c²)
+        broker        V_b = (1 − w) + w·q*·C / (w·E) = (1 − w) + w·G / (1 − c²)
 
-    perché q·C / (w·E) = C / (P·(1 + c)) e G = (C / P)·(1 − c) sulla barra
-    d'ingresso. All'uscita il broker incassa q·X·(1 − c), il vettorizzato
+    perché q*·C / (w·E) = C / (P·(1 + c)) e G = (C / P)·(1 − c) sulla barra
+    d'ingresso. All'uscita il broker incassa q*·X·(1 − c), il vettorizzato
     moltiplica per (X / C)·(1 − c): il rapporto resta 1 / (1 − c²) sulla quota
-    investita. Quindi dentro ogni trade V_b = (1 − w) + (V − (1 − w)) / (1 − c²) e,
-    fuori, l'equity resta al valore d'uscita. Con w = 1 il fattore è esattamente
-    (1 − c²)^−ingressi; con w < 1 sta tra 1 e quello (circa w·c² per ingresso).
-    Resta solo l'arrotondamento della quantità a 6 decimali (~1e-10 relativo).
+    investita. Fuori dai trade l'equity resta al valore d'uscita. Con w = 1 il
+    fattore è esattamente (1 − c²)^−ingressi; con w < 1 sta tra 1 e quello
+    (circa w·c² per ingresso).
+
+    Il broker però compra la quantità arrotondata per difetto al milionesimo,
+    q = ρ·q*: la cassa non investita è E·(1 − w·ρ) e quindi
+
+        V_b = 1 − w·ρ + w·ρ·G / (1 − c²).
+
+    Con `entry_prices` (prezzi eseguiti d'ingresso, uno per trade) e
+    `quantities` (quantità vere del broker) si usa ρ = q / q*, con q* calcolato
+    sull'equity attesa prima dell'ingresso: il risultato non dipende più dal
+    prezzo (con prezzi alti l'arrotondamento pesa: con BTC ×1e5 e w = 30% lo
+    scarto sarebbe ~1e-3). Senza, ρ = 1.
 
     `held` = posizione per barra del vettorizzato (`signals["in_market"]`
     allineata alla curva).
     """
-    eq = equity.to_numpy(dtype=float)
-    h = np.asarray(held, dtype=float)
-    if h.shape != eq.shape:
-        raise ValueError("held deve avere la stessa lunghezza della curva di equity.")
-    w = check_position_size(position_size_pct) / 100
-    c = fee_bps / 10_000
-    k = 1 - c * c
-    out = np.empty_like(eq)
-    mult = 1.0          # rapporto atteso / vettorizzato accumulato dai trade chiusi
-    base = None
-    prev = 0.0
-    for i, value in enumerate(eq):
-        if h[i] > 0 and prev == 0:
-            base = eq[i - 1] if i > 0 else float(initial_capital)
-        if h[i] > 0 or prev > 0:                       # in posizione, o barra d'uscita
-            v = value / base
-            vb = (1 - w) + (v - (1 - w)) / k
-            out[i] = value * mult * vb / v
-            if h[i] == 0:
-                mult *= vb / v
-        else:
-            out[i] = value * mult
-        prev = h[i]
-    return pd.Series(out, index=equity.index, name="expected_equity")
+    return _expected(equity, held, position_size_pct, fee_bps, initial_capital, entry_prices, quantities)[0]
 
 
 def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
@@ -441,50 +552,67 @@ def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
     Confronto tra il backtest a eventi e `BaseStrategy.backtest` sugli stessi
     dati, costi, regola d'esecuzione, inizio e quota (`kw` come
     `run_event_backtest`; `position_size_pct` vale anche per il vettorizzato).
+    Il vettorizzato parte dalla stessa barra del backtest a eventi (`start`):
+    se la strategia chiede più barre del riscaldamento, il vettorizzato
+    altrimenti userebbe sulla barra `warmup_bars()` un segnale che con i soli
+    dati passati non si può calcolare.
 
     Restituisce: `same_trades` (date e lati uguali), `max_price_diff` (scarto
     assoluto massimo dei prezzi eseguiti), `max_equity_rel_diff_raw` (scarto
     relativo massimo dell'equity per barra) e `max_equity_rel_diff` (lo stesso
-    dopo aver tolto il fattore noto delle commissioni, vedi
-    `expected_event_equity`), `fee_factor_final` (atteso / vettorizzato
-    sull'ultima barra), `entries`, `pending_order` dei due e `same_pending`,
-    le equity finali. La quantità fissa non ha un equivalente nel vettorizzato:
-    `ValueError`.
+    rispetto all'equity attesa di `expected_event_equity`, con le quantità vere
+    del broker), `max_quantity_gap` (massimo di q* − q, in unità: 0–2e-6 se il
+    broker arrotonda per difetto al milionesimo come deve), `fee_factor_final`
+    (atteso con ρ = 1 / vettorizzato sull'ultima barra), `entries`,
+    `pending_order` dei due e `same_pending`, le equity finali. La quantità
+    fissa non ha un equivalente nel vettorizzato: `ValueError`.
     """
     if _check_quantity(kw.get("trade_quantity", 0.0)) > 0:
         raise ValueError("trade_quantity > 0: il vettorizzato non modella la quantità fissa, nessun confronto.")
+    ev = run_event_backtest(strategy, data, **kw)
     twin = strategy
     pct = kw.get("position_size_pct")
     if pct is not None:
         twin = copy.copy(strategy)
-        twin.params = replace(strategy.params, position_size_pct=check_position_size(pct))
-    vec = twin.backtest(data, bars_per_year=kw.get("bars_per_year"), start=kw.get("start"))
-    ev = run_event_backtest(strategy, data, **kw)
+        twin.params = replace(strategy.params, position_size_pct=_check_pct(pct))
+    start = ev.equity_curve.index[0]
+    vec = twin.backtest(data, bars_per_year=kw.get("bars_per_year"), start=start)
 
     vt, et = vec.trades, ev.trades
-    same_len = len(vt) == len(et)
-    same_trades = bool(same_len and list(vt.index) == list(et.index) and list(vt["side"]) == list(et["side"]))
+    same_trades = bool(len(vt) == len(et) and list(vt.index) == list(et.index)
+                       and list(vt["side"]) == list(et["side"]))
     m = min(len(vt), len(et))
     price_diff = (float(np.abs(vt["price"].to_numpy()[:m] - et["price"].to_numpy()[:m]).max()) if m else 0.0)
 
     p = strategy.params
     held = vec.signals["in_market"].to_numpy()[-len(vec.equity_curve):]
-    expected = expected_event_equity(vec.equity_curve, held, position_size_pct=ev.metrics["position_size_pct"],
-                                     fee_bps=p.fee_bps, initial_capital=p.initial_capital)
+    w_pct, c_bps, capital = ev.metrics["position_size_pct"], float(p.fee_bps), float(p.initial_capital)
+    plain = expected_event_equity(vec.equity_curve, held, position_size_pct=w_pct, fee_bps=c_bps,
+                                  initial_capital=capital)
     v_eq, e_eq = vec.equity_curve.to_numpy(), ev.equity_curve.to_numpy()
+    if same_trades:
+        buys_v, buys_e = vt[vt["side"] == "BUY"], et[et["side"] == "BUY"]
+        expected, ideal = _expected(vec.equity_curve, held, w_pct, c_bps, capital,
+                                    buys_v["price"].tolist(), buys_e["quantity"].tolist())
+        rel_diff = float(np.abs(e_eq / expected.to_numpy() - 1).max())
+        gap = float(max(np.asarray(ideal) - buys_e["quantity"].to_numpy(), default=0.0))
+    else:                                              # trade diversi: il confronto per barra non ha senso
+        expected, rel_diff, gap = plain, float("nan"), float("nan")
     prev = np.concatenate(([0.0], held[:-1]))
     return {
         "engine": ENGINE,
         "execution": p.execution,
-        "fee_bps": float(p.fee_bps),
+        "fee_bps": c_bps,
         "slippage_bps": float(getattr(p, "slippage_bps", 0.0)),
-        "position_size_pct": ev.metrics["position_size_pct"],
+        "position_size_pct": w_pct,
+        "start": start.isoformat(),
         "trades": {"vectorized": len(vt), "events": len(et)},
         "same_trades": same_trades,
         "max_price_diff": price_diff,
         "max_equity_rel_diff_raw": float(np.abs(e_eq / v_eq - 1).max()),
-        "max_equity_rel_diff": float(np.abs(e_eq / expected.to_numpy() - 1).max()),
-        "fee_factor_final": float(expected.iloc[-1] / v_eq[-1]),
+        "max_equity_rel_diff": rel_diff,
+        "max_quantity_gap": gap,
+        "fee_factor_final": float(plain.iloc[-1] / v_eq[-1]),
         "entries": int(((held > 0) & (prev == 0)).sum()),
         "pending_order": {"vectorized": vec.metrics["pending_order"], "events": ev.metrics["pending_order"]},
         "same_pending": vec.metrics["pending_order"] == ev.metrics["pending_order"],
@@ -492,4 +620,5 @@ def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
                          "expected_events": float(expected.iloc[-1])},
         "rejected_orders": ev.metrics["rejected_orders"],
         "skipped_buys": ev.metrics["skipped_buys"],
+        "skipped_sells": ev.metrics["skipped_sells"],
     }

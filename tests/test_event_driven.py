@@ -20,9 +20,10 @@ import pytest
 from backtest.event_driven import EventBacktestResult, expected_event_equity, parity_report, run_event_backtest
 from config import Settings
 from core.engine import TradingEngine
-from core.pipeline import NoRisk
+from core.pipeline import DataGuard, NoRisk, RiskDecision
 from execution.broker import PaperBroker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
+from strategy.rsi_macd import RsiMacdFuzzy, RsiMacdParams
 from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
 from utils.data_fetcher import DataInfo, generate_mock_ohlcv
 
@@ -97,7 +98,7 @@ def test_parity_with_vectorized(name, execution, fee, slip):
     rep = parity_report(strat, data, strict=False)
     assert rep["same_trades"] and rep["same_pending"]
     assert rep["max_price_diff"] <= 1e-9
-    assert rep["max_equity_rel_diff"] <= 1e-7
+    assert rep["max_equity_rel_diff"] <= 1e-9
     assert rep["entries"] == int(_entries_so_far(vec)[-1])
     assert rep["fee_factor_final"] == pytest.approx((1 - c * c) ** -rep["entries"], rel=1e-12)
 
@@ -126,7 +127,7 @@ def test_parity_with_half_position_size(name, execution):
                         position_size_pct=50, strict=False)
     assert rep["position_size_pct"] == 50
     assert rep["same_trades"] and rep["same_pending"] and rep["max_price_diff"] <= 1e-9
-    assert rep["max_equity_rel_diff"] <= 1e-7
+    assert rep["max_equity_rel_diff"] <= 1e-9
     assert ev.metrics["sizing"] == "percent" and ev.metrics["position_size_pct"] == 50
 
 
@@ -139,6 +140,14 @@ def test_expected_equity_by_hand():
     k = 1 - 0.01 ** 2
     v = eq.to_numpy() / 1000.0                       # V = (1 − w) + w·G  ->  G = (V − 0,5) / 0,5
     vb = 0.5 + (v - 0.5) / k
+    np.testing.assert_allclose(out.to_numpy(), [1000.0, *(1000.0 * vb[1:4]), 1000.0 * vb[3]], rtol=1e-15)
+    # Con la quantità vera q = ρ·q* (q* = w·E/(P·(1 + c)), qui P = 20): V_b = 1 − wρ + wρ·G/(1 − c²).
+    q_star = 0.5 * 1000.0 / (20.0 * 1.01)
+    rho = 24.75 / q_star
+    out = expected_event_equity(eq, held, position_size_pct=50, fee_bps=100, initial_capital=1000.0,
+                                entry_prices=[20.0], quantities=[24.75])
+    g = (v - 0.5) / 0.5
+    vb = 1 - 0.5 * rho + 0.5 * rho * g / k
     np.testing.assert_allclose(out.to_numpy(), [1000.0, *(1000.0 * vb[1:4]), 1000.0 * vb[3]], rtol=1e-15)
 
 
@@ -170,10 +179,11 @@ def test_fixed_quantity_by_hand():
     assert rt["pnl"].sum() == pytest.approx(ev.equity_curve.iloc[-1] - 1000.0, abs=1e-9)
 
 
-def test_insufficient_cash_is_rejected_and_not_repeated():
-    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Sulla barra dopo lo stesso BUY con la
-    # stessa cassa non si ripete; nemmeno sulla barra 7 (20 a 9,5 = 190, stessa cassa).
-    data = _hand()
+@pytest.mark.parametrize("opens", [[10, 10, 10, 11, 11, 11, 11, 11], [10, 10, 10, 11, 12, 13, 14, 15]])
+def test_insufficient_cash_is_rejected_and_not_repeated(opens):
+    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Sulle barre dopo, a prezzo costante o
+    # crescente, lo stesso BUY con la stessa cassa non si ripete (un prezzo in discesa è un altro caso).
+    data = _hand(open_=opens, close=opens, signal=[0, 0, 1, 1, 1, 1, 1, 1])
     ev = run_event_backtest(_fixed(initial_capital=100.0), data, trade_quantity=20, bars_per_year=252,
                             strict=False)
     idx = data.index
@@ -181,10 +191,12 @@ def test_insufficient_cash_is_rejected_and_not_repeated():
     assert list(ev.rejected.index) == [idx[3]]
     assert ev.rejected["side"].tolist() == ["BUY"] and ev.rejected["quantity"].tolist() == [20.0]
     assert "Liquidità insufficiente" in ev.rejected["reason"].iloc[0]
-    assert list(ev.skipped.index) == [idx[4], idx[7]]
+    assert list(ev.skipped.index) == list(idx[4:8])
     assert all("non ripetuto" in r for r in ev.skipped["reason"])
-    assert ev.metrics["rejected_orders"] == 1 and ev.metrics["skipped_buys"] == 2
+    assert ev.metrics["rejected_orders"] == 1 and ev.metrics["skipped_buys"] == 4
+    assert ev.metrics["skipped_sells"] == 0
     assert ev.broker_state["rejected_count"] == 1
+    assert ev.broker_state["rejected_orders"][0]["timestamp"] == idx[3].isoformat()
     np.testing.assert_allclose(ev.equity_curve.to_numpy(), 100.0)
     assert ev.metrics["pending_order"] == "BUY"         # segnale 1, nessuna posizione
 
@@ -276,7 +288,7 @@ def test_missing_open_uses_previous_close():
     assert ev.trades["price"].tolist() == [11.0, 12.5, 9.5]
     assert ev.metrics["open_missing_bars"] == 1
     rep = parity_report(strat, data, bars_per_year=252, strict=False)
-    assert rep["same_trades"] and rep["max_price_diff"] <= 1e-9 and rep["max_equity_rel_diff"] <= 1e-7
+    assert rep["same_trades"] and rep["max_price_diff"] <= 1e-9 and rep["max_equity_rel_diff"] <= 1e-9
 
 
 def test_pending_order_on_last_bar():
@@ -299,14 +311,35 @@ def test_next_open_requires_open_column():
     assert run_event_backtest(_fixed(execution="close"), data, strict=False).metrics["num_trades"] == 3
 
 
-@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True, "2"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "2", None])
 def test_invalid_trade_quantity_raises(bad):
     with pytest.raises(ValueError, match="trade_quantity"):
         run_event_backtest(_fixed(), _hand(), trade_quantity=bad)
 
 
-@pytest.mark.parametrize("bad", [0, -5, 150, float("nan")])
+@pytest.mark.parametrize("off", [0, 0.0, -1.0, -5])
+def test_non_positive_trade_quantity_means_percent(off):
+    # Come sizer_from_settings: TRADE_QUANTITY <= 0 vuol dire «usa la quota della cassa».
+    ev = run_event_backtest(_fixed(), _hand(), trade_quantity=off, strict=False)
+    assert ev.metrics["sizing"] == "percent" and ev.metrics["trade_quantity"] == 0.0
+    assert ev.metrics["position_size_pct"] == 100.0
+
+
+def test_numpy_numbers_are_accepted():
+    ev = run_event_backtest(_fixed(), _hand(), trade_quantity=np.int64(2), strict=False)
+    assert ev.metrics["sizing"] == "fixed" and ev.metrics["trade_quantity"] == 2.0
+    assert isinstance(ev.metrics["trade_quantity"], float)
+    assert ev.trades["quantity"].tolist() == [2.0, 2.0, 2.0]
+    ev = run_event_backtest(_fixed(), _hand(), position_size_pct=np.float64(50), strict=False)
+    assert ev.metrics["position_size_pct"] == 50.0 and isinstance(ev.metrics["position_size_pct"], float)
+    ev = run_event_backtest(_fixed(), _hand(), position_size_pct=np.int64(40), strict=False)
+    assert ev.metrics["position_size_pct"] == 40.0
+
+
+@pytest.mark.parametrize("bad", [0, -5, 150, 100.5, float("nan"), True])
 def test_invalid_position_size_raises(bad):
+    # Come il vettorizzato e /api/backtest: 0 < quota <= 100. Sopra 100 il bot limiterebbe a 100;
+    # qui è un errore chiaro (per la quota del bot: resolve_position_size).
     with pytest.raises(ValueError, match="position_size_pct"):
         run_event_backtest(_fixed(), _hand(), position_size_pct=bad)
 
@@ -397,3 +430,153 @@ def test_matches_trading_engine_run_cycle(sizing):
     assert [o.price for o in bot] == ev.trades["price"].tolist()
     assert [o.quantity for o in bot] == ev.trades["quantity"].tolist()
     assert all(ts < last for ts in ev.trades.index.map(lambda d: d.isoformat()))
+
+
+# ------------------------------------------------- Tutte le strategie di strategy/
+def _strategies() -> dict:
+    """Ogni strategia di `strategy/` (scoperta come in test_lookahead), più RSI/MACD tarata."""
+    from tests.test_lookahead import _concrete_strategies
+
+    found = {cls.__name__: cls for cls in _concrete_strategies()}
+    assert {"MovingAverageCrossover", "RsiMacdFuzzy"} <= set(found)
+    out = {name: (lambda cls=cls, **kw: cls(replace(cls().params, **kw))) for name, cls in found.items()}
+    tuned = RsiMacdParams(rsi_window=7, macd_fast=5, macd_slow=13, macd_signal=5, sto_k=9, sto_smooth=2,
+                          norm_window=20, sigma=1.3, threshold=0.05)
+    out["RsiMacdFuzzy_tarata"] = lambda **kw: RsiMacdFuzzy(replace(tuned, **kw))
+    return out
+
+
+STRATEGIES = _strategies()
+
+
+@pytest.mark.parametrize("name", list(STRATEGIES))
+def test_every_strategy_strict_matches_fast_and_vectorized(name):
+    # Una sola esecuzione strict per strategia (O(n²)); il resto in modalità fast.
+    data = _data("spy_2y_1d")
+    strat = STRATEGIES[name](fee_bps=5, slippage_bps=5)
+    strict = run_event_backtest(strat, data, strict=True)
+    fast = run_event_backtest(strat, data, strict=False)
+    pd.testing.assert_series_equal(strict.equity_curve, fast.equity_curve, check_exact=True)
+    pd.testing.assert_frame_equal(_without_ids(strict.trades), _without_ids(fast.trades), check_exact=True)
+    assert strict.metrics["num_trades"] >= 2
+    for execution in ("next_open", "close"):
+        for dataset in DATASETS:
+            rep = parity_report(STRATEGIES[name](fee_bps=5, slippage_bps=5, execution=execution), _data(dataset),
+                                strict=False)
+            assert rep["same_trades"] and rep["same_pending"], (execution, dataset)
+            assert rep["max_price_diff"] <= 1e-9 and rep["max_equity_rel_diff"] <= 1e-9, (execution, dataset)
+
+
+@pytest.mark.parametrize("name", list(STRATEGIES))
+def test_every_strategy_prefix_runs(name):
+    data = _data("spy_2y_1d")
+    strat = STRATEGIES[name](fee_bps=5)
+    full = run_event_backtest(strat, data, strict=False)
+    t0 = data.index.get_loc(full.equity_curve.index[0])
+    for k in (t0 + 1, t0 + 2, t0 + 40, 300, len(data) - 1):
+        part = run_event_backtest(strat, data.iloc[:k], strict=False)
+        pd.testing.assert_series_equal(part.equity_curve, full.equity_curve.iloc[: k - t0], check_exact=True)
+        cut = full.trades[full.trades.index <= data.index[k - 1]]
+        pd.testing.assert_frame_equal(_without_ids(part.trades), _without_ids(cut), check_exact=True)
+
+
+def test_rsi_macd_starts_where_the_signal_can_be_computed():
+    # RsiMacdFuzzy ha warmup_bars() = 74 ma generate_signals vuole almeno 76 barre: con i soli dati
+    # fino a t il primo segnale calcolabile è sulla barra 75 (come per il bot, che con 75 barre
+    # andrebbe in errore). Il vettorizzato parte da 74, con un segnale che vede tutta la serie.
+    data = _data("spy_2y_1d")
+    strat = RsiMacdFuzzy(RsiMacdParams(fee_bps=5))
+    ev = run_event_backtest(strat, data.iloc[:150], strict=True)      # il caso dell'errore: strict predefinito
+    assert strat.warmup_bars() == 74 and ev.metrics["warmup_bars"] == 74
+    assert ev.metrics["signal_min_bars"] == 76
+    assert ev.equity_curve.index[0] == data.index[75]
+    assert strat.backtest(data).equity_curve.index[0] == data.index[74]
+    rep = parity_report(strat, data, strict=False)
+    assert rep["start"] == data.index[75].isoformat()
+    assert rep["same_trades"] and rep["max_equity_rel_diff"] <= 1e-9
+    # Con un inizio esplicito più tardo vale quello.
+    late = run_event_backtest(strat, data, start=data.index[100], strict=False)
+    assert late.equity_curve.index[0] == data.index[100]
+
+
+# ------------------------------------- Parità a qualunque prezzo e con costi alti
+@pytest.mark.parametrize("scale", [1.0, 1e3, 1e5])
+@pytest.mark.parametrize("fee, slip", [(5.0, 5.0), (100.0, 20.0), (500.0, 20.0)])
+@pytest.mark.parametrize("pct", [100, 50, 30])
+def test_parity_at_any_price_and_high_costs(scale, fee, slip, pct):
+    # L'equity attesa usa le quantità vere (arrotondate a 6 decimali): la parità resta stretta anche
+    # con prezzi alti, dove l'arrotondamento pesa (con ×1e5 e w = 30 senza correzione sarebbe ~1e-3).
+    data = _data("btc_5d_5m")
+    data[["open", "high", "low", "close"]] *= scale
+    execution = "close" if (scale == 1e5 and pct == 30) else "next_open"
+    strat = _ma(fee_bps=fee, slippage_bps=slip, execution=execution)
+    rep = parity_report(strat, data, position_size_pct=pct, strict=False)
+    assert rep["trades"]["vectorized"] >= 20
+    assert rep["same_trades"] and rep["same_pending"]
+    assert rep["max_price_diff"] <= 1e-12 * scale
+    assert rep["max_equity_rel_diff"] <= 1e-9
+    # Le quantità sono quelle ideali w·E/(P·(1 + c)) arrotondate per difetto al milionesimo.
+    assert 0.0 <= rep["max_quantity_gap"] <= 2e-6
+    if fee >= 100:
+        # Qui il fattore delle commissioni è grande (4 ordini sopra la tolleranza): la formula per
+        # w < 1 non passa per caso.
+        assert rep["max_equity_rel_diff_raw"] > 1e-5
+
+
+# ---------------------------------------------------- Date degli ordini nel broker
+@pytest.mark.parametrize("execution, bars", [("next_open", [3, 5, 7]), ("close", [2, 4, 6])])
+def test_order_timestamps_are_bar_dates(execution, bars):
+    data = _hand()
+    ev = run_event_backtest(_fixed(fee_bps=10, execution=execution), data, bars_per_year=252, strict=False)
+    stamps = [o["timestamp"] for o in ev.broker_state["orders"]]
+    assert stamps == [data.index[b].isoformat() for b in bars]
+    assert list(ev.trades.index) == [data.index[b] for b in bars]
+    assert [o["id"] for o in ev.broker_state["orders"]] == ev.trades["order_id"].tolist()
+
+
+# ------------------------------------------------------------- Segnali e rischio
+class _NanAt(BaseStrategy):
+    """Segnale NaN sulla barra 5 (poi 1): il bot andrebbe in errore."""
+
+    name = "test_nan_signal"
+
+    def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
+        df = data.copy()
+        sig = pd.Series(1.0, index=df.index)
+        sig.iloc[:3] = 0.0
+        if len(sig) > 5:
+            sig.iloc[5] = np.nan
+        df["signal"] = sig
+        df["position"] = sig.diff().fillna(0)
+        return df
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_nan_signal_raises_in_both_modes(strict):
+    with pytest.raises(ValueError, match="Segnale non valido alla barra"):
+        run_event_backtest(_NanAt(StrategyParams(fee_bps=0)), _hand(), strict=strict)
+
+
+def test_data_guard_is_refused_clearly():
+    with pytest.raises(ValueError, match="DataGuard"):
+        run_event_backtest(_fixed(), _hand(), risk=DataGuard(lambda info: None))
+
+
+class _NoSellWhileLong:
+    """Rischio di prova: ferma gli ordini quando c'è una posizione aperta (quindi i SELL)."""
+
+    def review(self, target, context):
+        held = context.account is not None and (context.account.position or 0) > 0
+        return RiskDecision(target, "vendite sospese" if held else None)
+
+
+def test_blocked_sells_are_counted():
+    # BUY all'open della barra 3; i SELL dovuti dalle decisioni delle barre 4 e 5 sono fermati
+    # (una voce per barra), poi il segnale torna a 1 e la posizione resta aperta.
+    data = _hand()
+    ev = run_event_backtest(_fixed(), data, risk=_NoSellWhileLong(), bars_per_year=252, strict=False)
+    assert ev.trades["side"].tolist() == ["BUY"]
+    assert list(ev.skipped.index) == [data.index[4], data.index[5]]
+    assert ev.skipped["side"].tolist() == ["SELL", "SELL"]
+    assert (ev.skipped["reason"] == "vendite sospese").all()
+    assert ev.metrics["skipped_sells"] == 2 and ev.metrics["skipped_buys"] == 0

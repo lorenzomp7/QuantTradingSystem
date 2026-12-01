@@ -421,30 +421,56 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
 ```
 
 - `strict=True` (predefinito): a ogni barra la strategia riceve solo `dati[:t+1]`; è O(n²).
-  `strict=False` calcola i segnali una volta: stesso risultato per le strategie senza look-ahead.
+  Tempi misurati (mock BTC-USD a 5 minuti): SMA 1,5 s per 1440 barre e 6,9 s per 6048; RSI/MACD 6,3 s
+  e 38 s. Per serie lunghe usa `strict=False`, che calcola i segnali una volta (0,1 s) e dà lo stesso
+  risultato per le strategie senza look-ahead (`tests/test_lookahead.py`); strict serve a provarlo.
+  In entrambe un segnale NaN è un errore, come per il bot.
+- Inizio: la barra più tarda tra il riscaldamento (`warmup_bars()`), `start` e l'ultima della serie
+  più corta che la strategia accetta (`metrics["signal_min_bars"]`). RSI/MACD ha riscaldamento 74 ma
+  chiede 76 barre: parte dalla barra 75, perché prima il segnale con i soli dati passati non si può
+  calcolare (né lo potrebbe il bot); `parity_report` fa partire il vettorizzato dalla stessa barra.
 - `next_open`: la decisione del close di t−1 si esegue sulla barra t al prezzo di riferimento
   (open, o close precedente se manca), con la data di t; la quantità si calcola lì, al prezzo
   d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
   Un segnale che cambia sull'ultima barra è `pending_order`. Stop non ancora modellati: `ValueError`.
-- Dimensionamento come il bot: quantità fissa se `trade_quantity` > 0, altrimenti
-  `position_size_pct` della cassa (predefinito quello della strategia). Un BUY rifiutato
-  (cassa insufficiente) va in `rejected` e non si ripete con la stessa cassa (`skipped`).
-- Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità e
-  commissione), `round_trips` dagli ordini (somma dei `pnl` = equity finale − capitale), Buy & Hold
-  e metriche come il vettorizzato, con `engine = "events"`, `sizing`, `rejected_orders`, `skipped_buys`.
+- Quale bot rappresenta: con `close`, dati giornalieri e `strict` coincide ordine per ordine con
+  `run_cycle` chiamato una volta per barra. Il bot intraday invece calcola il segnale sulle candele
+  chiuse ed esegue all'ultimo prezzo, con una decisione per ciclo e non per barra (su GitHub Actions
+  una ogni 12 barre a 5 minuti): quel ritmo qui non è modellato.
+- Dimensionamento come il bot: quantità fissa se `trade_quantity` > 0 (<= 0 vuol dire quota, come
+  `TRADE_QUANTITY`), altrimenti `position_size_pct` della cassa (predefinito quello della strategia).
+  La quota segue il vettorizzato e `/api/backtest`: 0 < quota <= 100, altrimenti `ValueError` (il bot
+  limiterebbe 150 a 100; la sua quota effettiva è `resolve_position_size(None, POSITION_SIZE_PCT)`).
+  Un BUY rifiutato (cassa insufficiente) va in `rejected` e non si ripete con la stessa cassa.
+- `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`); `DataGuard`, che
+  controlla provenienza ed età dei dati, qui non ha senso ed è un `ValueError`.
+- Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità, commissione
+  e la data della barra d'esecuzione, la stessa del registro del broker), Buy & Hold e metriche come il
+  vettorizzato, con `engine = "events"`, `sizing`, `rejected_orders`, `skipped_buys` e
+  `skipped_sells` (ordini dovuti e non inviati: una voce per barra). `round_trips` dagli ordini:
+  somma dei `pnl` = equity finale − capitale; `net_pct` = pnl / (controvalore + commissione
+  d'ingresso), quindi (1 + `net_pct`) è quello del vettorizzato diviso (1 − c²).
 
-**Parità.** Sui mock SPY 2y giornaliero e BTC-USD 5d a 5 minuti, con `next_open` e `close`,
-commissione 0/5 bps, slippage 0/5 bps e quota 100% o 50%: stessi trade (date e lati), prezzi uguali
-al bit, stesso ordine in attesa. L'equity differisce solo per una regola nota, dimostrata in
-`expected_event_equity`: il vettorizzato toglie all'ingresso w·E·c, il broker paga la commissione sul
-controvalore, w·E·c/(1 + c). Dentro ogni trade il broker vale quindi (1 − w) + w·G/(1 − c²) invece di
-(1 − w) + w·G (G = crescita della quota investita): con w = 1 il fattore è esattamente
-(1 − c²)^−ingressi, con w < 1 sta tra 1 e quello (circa w·c² per ingresso). Senza correzione lo scarto
-arriva a 3,75e-6 (BTC, 15 ingressi a 5 bps); tolto il fattore resta al massimo 7e-10, l'arrotondamento
-della quantità a 6 decimali (tolleranza dei test 1e-7, `tests/test_event_driven.py`). Con
-`execution="close"` e `strict=True` il backtest a eventi coincide, barra per barra e ordine per
-ordine, con `TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%,
-quantità fissa).
+**Parità.** Su SPY 2y giornaliero e BTC-USD 5d a 5 minuti, con `next_open` e `close`, per ogni
+strategia di `strategy/` (anche RSI/MACD con finestre corte), commissione 0–500 bps, slippage 0–20 bps,
+quota 100%, 50% e 30% e prezzi moltiplicati fino a 1e5: stessi trade (date e lati), prezzi uguali al
+bit, stesso ordine in attesa. L'equity differisce solo per due regole note, dimostrate in
+`expected_event_equity`:
+
+- il vettorizzato toglie all'ingresso w·E·c, il broker paga la commissione sul controvalore,
+  w·E·c/(1 + c). Dentro ogni trade il broker vale quindi (1 − w) + w·G/(1 − c²) invece di
+  (1 − w) + w·G (G = crescita della quota investita): con w = 1 il fattore è esattamente
+  (1 − c²)^−ingressi, con w < 1 sta tra 1 e quello (circa w·c² per ingresso);
+- il broker compra la quantità ideale q* = w·E/(P·(1 + c)) arrotondata per difetto al milionesimo,
+  q = ρ·q*: allora V_b = 1 − w·ρ + w·ρ·G/(1 − c²). L'effetto cresce con prezzo / capitale e con gli
+  ingressi: con BTC ×1e5 e w = 30% senza questa correzione lo scarto sarebbe ~1e-3.
+
+`parity_report` calcola l'equity attesa con le quantità vere del broker e controlla che siano quelle
+ideali arrotondate (`max_quantity_gap` tra 0 e 2e-6). Senza correzioni lo scarto arriva a 3,75e-6
+(BTC, 15 ingressi a 5 bps) e a 7e-4 e oltre con 100–500 bps; con le correzioni è al massimo 1,7e-14
+su 144 combinazioni, a qualunque prezzo (tolleranza dei test 1e-9, `tests/test_event_driven.py`). Con `execution="close"` e
+`strict=True` il backtest a eventi coincide, barra per barra e ordine per ordine, con
+`TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa).
 
 ### Endpoint di controllo protetti
 
