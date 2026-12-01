@@ -63,6 +63,20 @@ def _read_json(path: Path, default):
         return default
 
 
+def _read_logs(state_dir: Path) -> tuple[list, str | None]:
+    """
+    Log salvati e, se `logs.json` non è leggibile o non è un elenco, il motivo:
+    in quel caso si riparte da un registro vuoto (i log sono solo un diario).
+    """
+    try:
+        logs = _read_json(state_dir / "logs.json", [])
+        if not isinstance(logs, list):
+            raise ValueError(f"atteso un elenco, trovato {type(logs).__name__}")
+        return logs, None
+    except ValueError as exc:      # JSONDecodeError e UnicodeDecodeError sono ValueError
+        return [], f"{type(exc).__name__}: {exc}"
+
+
 def _write_json(path: Path, data) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=1, default=str, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -84,11 +98,7 @@ def _fail_before_cycle(state_dir: Path, handler: InMemoryLogHandler, error: str)
     prev.update({"mode": "github-actions", "running": False, "last_error": error,
                  "written_at": datetime.now(timezone.utc).isoformat()})
     _write_json(state_dir / "status.json", prev)
-    try:
-        logs = _read_json(state_dir / "logs.json", [])
-        assert isinstance(logs, list)
-    except Exception:
-        logs = []
+    logs, _ = _read_logs(state_dir)
     _write_json(state_dir / "logs.json", (logs + handler.get_logs(limit=MAX_LOGS))[-MAX_LOGS:])
     return 1
 
@@ -116,10 +126,24 @@ def run(state_dir: Path, enabled: bool) -> int:
 
     try:
         prev = _read_json(state_dir / "status.json", {})
-        broker_state = _read_json(state_dir / "broker.json", None)
-        broker = (PaperBroker.from_state(broker_state) if broker_state
-                  else PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
-                                   slippage_bps=cfg.slippage_bps))
+        # JSON valido ma di forma sbagliata ([1, 2], "cycles": "abc", "last_rejection": 5):
+        # è uno stato non valido come gli altri, da scrivere sulla pagina, non un errore più avanti.
+        if not isinstance(prev, dict):
+            raise ValueError(f"status.json deve contenere un oggetto, trovato {type(prev).__name__}")
+        prev_cycles = prev.get("cycles", 0)
+        if not (isinstance(prev_cycles, int) and not isinstance(prev_cycles, bool) and prev_cycles >= 0):
+            raise ValueError(f"status.json: cycles deve essere un intero non negativo, trovato {prev_cycles!r}")
+        prev_rejection = prev.get("last_rejection") or None
+        if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
+            raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
+        # Conto nuovo solo se broker.json non c'è: un file che esiste si carica sempre, e uno
+        # «vuoto» ({}, null, "") è uno stato non valido, non una ripartenza dal capitale iniziale.
+        broker_path = state_dir / "broker.json"
+        if broker_path.exists():
+            broker = PaperBroker.from_state(json.loads(broker_path.read_text(encoding="utf-8")))
+        else:
+            broker = PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
+                                 slippage_bps=cfg.slippage_bps)
         # Per i prossimi ordini valgono commissione e slippage della configurazione, anche se
         # lo stato è nato con altri valori: gli ordini salvati non cambiano (vedi set_costs).
         for name, (old, new) in broker.set_costs(fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps).items():
@@ -135,12 +159,17 @@ def run(state_dir: Path, enabled: bool) -> int:
         return _fail_before_cycle(
             state_dir, handler,
             f"Configurazione non valida, ciclo non eseguito: {type(exc).__name__}: {exc}")
-    engine.cycles = int(prev.get("cycles", 0))
+    engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")
     engine.last_signal = prev.get("last_signal")
-    if prev.get("last_rejection"):
-        engine._last_rejection = tuple(prev["last_rejection"])
+    if prev_rejection:
+        engine._last_rejection = tuple(prev_rejection)
+    # Letti prima del ciclo, con il raccoglitore dei log ancora attivo: se logs.json è rovinato
+    # l'avviso finisce nel nuovo registro e la run non fallisce dopo aver già operato.
+    old_logs, logs_problem = _read_logs(state_dir)
+    if logs_problem:
+        logger.warning("logs.json non leggibile (%s): il registro dei log riparte da vuoto.", logs_problem)
 
     code, error = 0, None
     try:
@@ -151,6 +180,17 @@ def run(state_dir: Path, enabled: bool) -> int:
     except Exception as exc:
         code, error = 1, f"{type(exc).__name__}: {exc}"
         logger.error("Ciclo non riuscito: %s", error)
+    # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
+    # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
+    broker_state = broker.to_state()
+    try:
+        PaperBroker.from_state(json.loads(json.dumps(broker_state)))
+    except Exception as exc:
+        broker_state = None
+        code = 1
+        problem = f"Stato del broker non salvato (non si ricaricherebbe): {type(exc).__name__}: {exc}"
+        logger.error("%s", problem)
+        error = f"{error}; {problem}" if error else problem
     finally:
         logging.getLogger().removeHandler(handler)
 
@@ -165,9 +205,10 @@ def run(state_dir: Path, enabled: bool) -> int:
     })
     if status["data"] is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
-    _write_json(state_dir / "broker.json", broker.to_state())
+    if broker_state is not None:
+        _write_json(state_dir / "broker.json", broker_state)
     _write_json(state_dir / "status.json", status)
-    logs = _read_json(state_dir / "logs.json", []) + handler.get_logs(limit=MAX_LOGS)
+    logs = old_logs + handler.get_logs(limit=MAX_LOGS)
     _write_json(state_dir / "logs.json", logs[-MAX_LOGS:])
 
     # Una riga per ciclo riuscito su dati veri: con la serie mock di ripiego il prezzo è finto.

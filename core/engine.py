@@ -3,6 +3,9 @@ core/engine.py
 ==============
 Motore del bot: collega dati -> strategia -> broker in un ciclo periodico.
 
+Un ciclo (`run_cycle`) mette in fila i passi di `core/pipeline.py`: dati ->
+segnale -> `Target` -> `RiskManager` -> `Sizer` -> `Executor` -> registrazione.
+
 Il loop gira come task asyncio nello stesso processo del web server, così un
 singolo container (VM Oracle) ospita sia l'API sia il bot. Le
 operazioni bloccanti (download dati, calcoli Pandas) sono delegate a un
@@ -18,7 +21,21 @@ from collections import deque
 from datetime import datetime, timezone
 
 from config import Settings
-from execution.broker import STATUS_FILLED, BaseBroker, OrderRejected, PaperBroker, create_broker
+from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
+    _MAX_FIT_STEPS,
+    DataGuard,
+    Executor,
+    RiskContext,
+    RiskManager,
+    Sizer,
+    Target,
+    account_view,
+    exit_intent,
+    fit_quantity,
+    sizer_from_settings,
+    target_from_signal,
+)
+from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_block_reason
 from utils.logger import get_logger
@@ -26,30 +43,14 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-# Passi al massimo per far entrare un BUY nella cassa: ne bastano uno o due (arrotondamenti).
-_MAX_FIT_STEPS = 100
+def _fit(qty: float, fill: float, fee_bps: float, budget: float) -> float:
+    # Passa da questo modulo a ogni chiamata: chi sostituisce `core.engine.fit_quantity`
+    # (i test lo fanno) cambia anche il dimensionatore del motore.
+    return fit_quantity(qty, fill, fee_bps, budget)
 
 
-def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> float:
-    """
-    Riduce `qty` finché l'ordine entra in `budget` con lo stesso conto del
-    PaperBroker (controvalore al prezzo eseguito `fill` più commissione).
-
-    Ogni passo toglie un milionesimo; se la quantità è così grande che il
-    risultato, arrotondato a 6 decimali, non scende (prezzi minuscoli: da 2^32
-    in su lo scarto del float è vicino o sopra 1e-6), si passa al float
-    precedente. Dopo `_MAX_FIT_STEPS` passi si rinuncia e si restituisce 0.0,
-    mai un ciclo senza fine: chi chiama registra il motivo.
-    """
-    for _ in range(_MAX_FIT_STEPS):
-        if qty <= 0:
-            return 0.0
-        notional = qty * fill
-        if notional + notional * fee_bps / 10_000 <= budget:
-            return qty
-        nxt = round(qty - 1e-6, 6)
-        qty = nxt if nxt < qty else math.nextafter(qty, 0.0)
-    return 0.0
+def _block_reason(info) -> str | None:
+    return order_block_reason(info)
 
 
 def _now() -> str:
@@ -63,6 +64,8 @@ class TradingEngine:
         strategy: BaseStrategy | None = None,
         fetcher: MarketDataFetcher | None = None,
         broker: BaseBroker | None = None,
+        sizer: Sizer | None = None,
+        risk: RiskManager | None = None,
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
@@ -81,6 +84,10 @@ class TradingEngine:
             source=cfg.data_source, cache_ttl_seconds=min(cfg.loop_interval_seconds, 300)
         )
         self.broker = broker or create_broker(cfg)
+        # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
+        self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
+        self.risk: RiskManager = risk or DataGuard(_block_reason)
+        self.executor = Executor(self.broker)
 
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -92,7 +99,6 @@ class TradingEngine:
         self.cycles = 0
         self.last_signal: dict | None = None
         self.last_data_info = None   # DataInfo dell'ultimo ciclo (non dei backtest)
-        self._last_rejection: tuple | None = None   # (lato, quantità, cassa) dell'ultimo rifiuto
         self._buy_skip_reason: str | None = None    # perché l'ultimo `_buy_quantity` ha dato 0
         # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
         if hasattr(self.fetcher, "pin"):
@@ -100,6 +106,15 @@ class TradingEngine:
         self.signal_history: deque[dict] = deque(maxlen=200)
 
     # ------------------------------------------------------------ Stato
+    @property
+    def _last_rejection(self) -> tuple | None:
+        """(lato, quantità, cassa) dell'ultimo BUY rifiutato: la memoria è dell'`Executor`."""
+        return self.executor.last_rejection
+
+    @_last_rejection.setter
+    def _last_rejection(self, value: tuple | None) -> None:
+        self.executor.last_rejection = value
+
     @property
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -145,8 +160,10 @@ class TradingEngine:
         """
         Esegue un singolo ciclo (sincrono):
             1. scarica i dati più recenti
-            2. calcola il segnale
-            3. allinea la posizione al segnale (signal=1 -> long, 0 -> flat)
+            2. calcola il segnale e ne fa un `Target` (1 -> long, 0 -> flat)
+            3. il `RiskManager` può fermare gli ordini (dati di ripiego o vecchi)
+            4. il `Sizer` dimensiona l'acquisto, l'`Executor` invia l'ordine
+            5. registra l'esito nel dizionario del segnale
 
         Si confronta lo *stato* del segnale con la posizione reale (invece di
         reagire solo all'evento di crossover): è più robusto a riavvii del
@@ -159,10 +176,11 @@ class TradingEngine:
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
             )
             price = float(data["close"].iloc[-1])  # ultimo prezzo disponibile
-            # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
-            # segnale ma non si inviano ordini (punto 1 del Piano).
-            blocked = order_block_reason(info)
-            self.last_data_info = info
+            if not (math.isfinite(price) and price > 0):
+                # Errore del ciclo, prima di valorizzare il conto o inviare ordini: un prezzo 0 o
+                # NaN in `last_prices` renderebbe lo stato salvato non più caricabile.
+                raise ValueError(f"Prezzo dell'ultima barra non valido per {self.symbol}: {price!r} "
+                                 "(atteso un numero finito maggiore di 0)")
 
             # Con candele intraday l'ultima barra è ancora "in formazione": il
             # segnale si calcola solo sulle candele chiuse, per non far
@@ -179,29 +197,31 @@ class TradingEngine:
                 self.broker.mark_price(self.symbol, price)
 
             position = self.broker.get_position(self.symbol)
+            target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
+            # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
+            # segnale ma non si inviano ordini (punto 1 del Piano).
+            decision = self.risk.review(target, RiskContext(data_info=info, price=price))
+            blocked, target = decision.blocked, decision.target
+            # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
+            self.last_data_info = info
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
-            elif signal["signal"] == 1 and position <= 0:
-                qty = self._buy_quantity(price)
-                key = ("BUY", qty, self._cash())
-                if qty > 0 and key == self._last_rejection:
+            elif target is not None and target.weight > 0 and position <= 0:
+                sizing = self._size_buy(price, target, position)
+                if sizing.intent is not None:
                     # Stesso ordine già rifiutato con la stessa cassa: non ripeterlo a ogni ciclo.
-                    skipped = (f"BUY non ripetuto: {qty} {self.symbol} già rifiutato dal broker "
-                               "con la stessa liquidità")
-                elif qty > 0:
-                    try:
-                        order = self.broker.submit_order(self.symbol, "BUY", qty, price)
-                        self._last_rejection = None
-                    except OrderRejected as exc:
-                        order = exc.order  # tenuto dal broker tra i rifiutati
-                        self._last_rejection = key
+                    key = self.executor.rejection_key(sizing.intent)
+                    skipped = self.executor.repeated(sizing.intent, key)
+                    if skipped is None:
+                        # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
+                        order = self.executor.execute(sizing.intent, key=key)
                 else:
-                    skipped = self._buy_skip_reason or f"BUY saltato: quantità nulla per {self.symbol}"
+                    skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
-            elif signal["signal"] == 0 and position > 0:
-                order = self.broker.submit_order(self.symbol, "SELL", position, price)
+            elif target is not None and target.weight == 0 and position > 0:
+                order = self.executor.execute(exit_intent(target, position, price))
 
             # `crossover` = evento sull'ultima barra; `action` = ciò che il bot ha fatto davvero.
             signal["crossover"] = signal["action"]
@@ -243,51 +263,33 @@ class TradingEngine:
         out = info.to_dict()
         age = bar_age(info.last_bar)
         out["age_seconds"] = round(age.total_seconds()) if age is not None else None
-        out["orders_blocked"] = order_block_reason(info)
+        # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso).
+        out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
         return out
 
     def _cash(self) -> float | None:
-        try:
-            return float(self.broker.get_account()["cash"])
-        except (NotImplementedError, KeyError):
-            return None
+        return self.executor.cash()
+
+    def _size_buy(self, price: float, target: Target, position: float | None = None):
+        """Dimensiona l'acquisto per `target` con il `Sizer` del motore; annota il motivo se salta."""
+        # Si legge solo ciò che serve: con un broker vero ogni lettura è una richiesta di rete.
+        account = account_view(self.broker, self.symbol, position=position, read_position=False,
+                               read_cash=getattr(self.sizer, "needs_cash", True),
+                               fee_bps=self.strategy.params.fee_bps, slippage_bps=self.cfg.slippage_bps)
+        sizing = self.sizer.size(target, price, account)
+        self._buy_skip_reason = None if sizing.intent is not None else sizing.skipped
+        return sizing
 
     def _buy_quantity(self, price: float) -> float:
         """
-        Quantità da comprare: fissa (TRADE_QUANTITY > 0) oppure una
-        percentuale della liquidità disponibile (POSITION_SIZE_PCT), al netto
-        delle commissioni e arrotondata per difetto a 6 decimali.
+        Quantità da comprare per entrare del tutto (peso 1) al prezzo `price`:
+        fissa (TRADE_QUANTITY > 0) oppure una percentuale della liquidità
+        disponibile (POSITION_SIZE_PCT), al netto dei costi e arrotondata per
+        difetto a 6 decimali. 0.0 se l'acquisto salta: il motivo è in
+        `_buy_skip_reason`. Delega al `Sizer` (core/pipeline.py).
         """
-        self._buy_skip_reason = None
-        if self.cfg.trade_quantity > 0:
-            return self.cfg.trade_quantity
-        # Cassa esatta se il broker la espone: quella del conto è arrotondata a 2 decimali e,
-        # se arrotondata per eccesso, un BUY al 100% chiederebbe più del disponibile.
-        cash = getattr(self.broker, "cash", None)
-        if cash is None:
-            try:
-                cash = float(self.broker.get_account()["cash"])
-            except (NotImplementedError, KeyError):
-                self._buy_skip_reason = "BUY saltato: il broker non espone la liquidità disponibile"
-                return 0.0
-        pct = min(max(self.cfg.position_size_pct, 0.0), 100.0) / 100
-        # Costi che applicherà il broker: il prezzo eseguito è price·(1 + slippage) e la
-        # commissione si paga su quello, quindi un'unità costa price·(1 + s)·(1 + fee).
-        fee_bps = getattr(self.broker, "fee_bps", self.strategy.params.fee_bps)
-        slip = getattr(self.broker, "slippage_bps", self.cfg.slippage_bps) / 10_000
-        fill = price * (1 + slip)
-        budget = cash * pct
-        qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
-        if qty <= 0:
-            self._buy_skip_reason = (f"Liquidità insufficiente per comprare {self.symbol} @ {price!r}: "
-                                     f"disponibili {budget:.2f}")
-            return 0.0
-        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, si scende di poco.
-        fitted = fit_quantity(qty, fill, fee_bps, budget)
-        if fitted <= 0:
-            self._buy_skip_reason = (f"BUY non dimensionabile: la quantità {qty!r} di {self.symbol} @ {fill!r} "
-                                     f"(fee {fee_bps} bps) non entra in {budget!r} dopo {_MAX_FIT_STEPS} riduzioni")
-        return fitted
+        sizing = self._size_buy(price, Target(self.symbol, 1.0))
+        return sizing.intent.quantity if sizing.intent is not None else 0.0
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:

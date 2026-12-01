@@ -337,6 +337,7 @@ def test_from_state_ignores_unknown_order_fields():
     state = json.loads(json.dumps(b.to_state()))
     state["orders"][0]["venue"] = "campo di una versione futura"
     state["rejected_orders"].append({**state["orders"][0], "status": "rejected", "liquidity": "x"})
+    state["rejected_count"] = 1            # il conto dei rifiuti non può essere minore dell'elenco
     c = PaperBroker.from_state(state)
     assert c.orders[0].price == b.orders[0].price and not hasattr(c.orders[0], "venue")
     assert c.get_account()["cash"] == b.get_account()["cash"]
@@ -678,6 +679,33 @@ def test_from_state_rejects_bad_numbers_with_a_clear_error(path, bad):
         PaperBroker.from_state(state)
     assert type(exc.value) is ValueError
     assert str(path[-1] if isinstance(path[-1], str) else path[-2]) in str(exc.value)
+
+
+_HUGE = 10**400      # intero valido in JSON ma troppo grande per un float: math.isfinite dà OverflowError
+
+
+@pytest.mark.parametrize("path,bad", [
+    (("cash",), _HUGE), (("initial_cash",), _HUGE), (("fee_bps",), _HUGE), (("slippage_bps",), _HUGE),
+    (("positions", "BTC-USD"), _HUGE), (("last_prices", "BTC-USD"), _HUGE),
+    (("orders", 0, "quantity"), _HUGE), (("orders", 0, "price"), _HUGE),
+    (("orders", 0, "reference_price"), _HUGE), (("orders", 0, "fee_bps"), _HUGE),
+    (("rejected_orders", 0, "price"), _HUGE),
+    (("orders", 0, "side"), ["BUY"]), (("orders", 0, "side"), 5), (("orders", 0, "side"), None),
+    (("orders", 0, "symbol"), {"a": 1}), (("orders", 0, "symbol"), ["BTC-USD"]), (("orders", 0, "symbol"), 7),
+    (("rejected_orders", 0, "side"), {"BUY": 1}), (("rejected_orders", 0, "symbol"), [1]),
+], ids=lambda v: ".".join(map(str, v)) if isinstance(v, tuple) else ("enorme" if v == _HUGE else type(v).__name__))
+def test_from_state_rejects_huge_integers_and_non_text_fields(path, bad):
+    # Sempre ValueError con il nome del campo: mai OverflowError (intero enorme) né TypeError
+    # (side o symbol che non sono testo).
+    state = _good_state()
+    target = state
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = bad
+    with pytest.raises(ValueError) as exc:
+        PaperBroker.from_state(state)
+    assert type(exc.value) is ValueError
+    assert path[-1] in str(exc.value)
 
 
 @pytest.mark.parametrize("missing", ["initial_cash", "cash", "fee_bps"])
