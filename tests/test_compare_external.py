@@ -89,6 +89,7 @@ def test_qts_summary_benchmark_uses_the_other_engine_rule():
 # ===================================================================================
 # Backtesting.py e Backtrader (punto 11 del Piano): parti che non richiedono le librerie
 # ===================================================================================
+import contextlib  # noqa: E402
 import importlib.util  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -515,16 +516,48 @@ def test_run_engine_ignores_stale_result_and_cleans_temp_dirs(tmp_path, monkeypa
     assert list(temp.iterdir()) == []
 
 
-def _runner_common():
-    spec = importlib.util.spec_from_file_location("qts_runner_common", RUNNERS / "common.py")
+# Moduli dei runner caricati nel processo dei test: `common` lo importa backtesting_runner.py da solo.
+RUNNER_MODULES = ("common", "qts_runner_common", "qts_backtesting_runner")
+
+
+@contextlib.contextmanager
+def isolated_runner_imports():
+    """
+    Carica i runner senza effetti sulla sessione: all'uscita `sys.path` torna com'era e
+    `sys.modules` perde i moduli dei runner (anche `common`, che il runner importa da solo).
+    """
+    saved_path = list(sys.path)
+    saved = {name: sys.modules[name] for name in RUNNER_MODULES if name in sys.modules}
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        folder = str(RUNNERS)
+        for name, module in list(sys.modules.items()):
+            if name in RUNNER_MODULES or str(getattr(module, "__file__", "") or "").startswith(folder):
+                del sys.modules[name]
+        sys.modules.update(saved)
+
+
+def load_runner_module(filename: str, name: str):
+    """Carica un file di tools/external_runners come modulo `name` (da usare in `isolated_runner_imports`)."""
+    spec = importlib.util.spec_from_file_location(name, RUNNERS / filename)
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module             # le dataclass cercano il modulo qui
+    sys.modules[name] = module                  # le dataclass cercano il modulo qui
     spec.loader.exec_module(module)
     return module
 
 
-def test_runner_load_frame_reads_prices_exactly(tmp_path):
-    common = _runner_common()
+@pytest.fixture
+def runner_modules():
+    """Fixture: dà `load_runner_module` e alla fine verifica che i runner non lascino tracce."""
+    with isolated_runner_imports():
+        yield load_runner_module
+    assert _runner_traces() == ([], [])
+
+
+def test_runner_load_frame_reads_prices_exactly(tmp_path, runner_modules):
+    common = runner_modules("common.py", "qts_runner_common")
     data = generate_mock_ohlcv("BTC-USD", "5d", "5m")
     config = ce.runner_config(StrategyParams(), start_index=50)
     csv, cfg = ce.write_runner_inputs(tmp_path, data, config)
@@ -550,8 +583,8 @@ def test_runner_load_frame_reads_prices_exactly(tmp_path):
         assert frame[column].dtype == np.float64
 
 
-def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path):
-    common = _runner_common()
+def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path, runner_modules):
+    common = runner_modules("common.py", "qts_runner_common")
     data = generate_mock_ohlcv("BTC-USD", "1y", "1d")
     data.iloc[7, data.columns.get_loc("high")] = np.nan
     config = ce.runner_config(StrategyParams(), start_index=50)
@@ -571,14 +604,10 @@ def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path):
         assert json.loads(out.read_text())["error"] == "runner_error"
 
 
-
-def test_backtesting_runner_fails_on_canceled_orders(tmp_path):
+def test_backtesting_runner_fails_on_canceled_orders(tmp_path, runner_modules):
     # Messaggio reale di Backtesting.py 0.6.6 quando manca il margine: deve fermare il runner, non passare.
-    spec = importlib.util.spec_from_file_location("qts_backtesting_runner", RUNNERS / "backtesting_runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = runner
-    spec.loader.exec_module(runner)
-    common = sys.modules["common"]
+    runner = runner_modules("backtesting_runner.py", "qts_backtesting_runner")
+    common = sys.modules["common"]              # importato dal runner; la fixture lo toglie alla fine
     job = common.Job("backtesting", tmp_path / "data.csv", {}, tmp_path / "result.json")
 
     class Caught:
@@ -594,3 +623,34 @@ def test_backtesting_runner_fails_on_canceled_orders(tmp_path):
     assert err.value.code == 4
     payload = json.loads(job.out.read_text())
     assert payload["error"] == "runner_error" and "insufficient margin" in payload["message"]
+
+
+def _runner_traces() -> tuple[list[str], list[str]]:
+    """Voci di `sys.path` e moduli di `sys.modules` che vengono dai runner (devono restare vuoti)."""
+    folder = str(RUNNERS)
+    paths = [p for p in sys.path if Path(p or ".").resolve() == RUNNERS]
+    modules = sorted(name for name, mod in list(sys.modules.items())
+                     if name in RUNNER_MODULES or str(getattr(mod, "__file__", "") or "").startswith(folder))
+    return paths, modules
+
+
+def test_loading_runners_leaves_the_session_unchanged():
+    # Il runner di Backtesting.py mette tools/external_runners in sys.path e importa `common`: dentro la
+    # fixture si vede, fuori deve sparire, così gli altri test non trovano un `common` qualsiasi.
+    path_before, modules_before = list(sys.path), set(sys.modules)
+    assert _runner_traces() == ([], [])
+    with isolated_runner_imports():
+        runner = load_runner_module("backtesting_runner.py", "qts_backtesting_runner")
+        common = load_runner_module("common.py", "qts_runner_common")
+        assert callable(runner.check_warnings) and callable(common.load_frame)
+        paths, modules = _runner_traces()
+        assert paths and {"common", "qts_backtesting_runner", "qts_runner_common"} <= set(modules)
+    assert sys.path == path_before
+    assert _runner_traces() == ([], [])
+    assert not {"common", "qts_backtesting_runner", "qts_runner_common"} & (set(sys.modules) - modules_before)
+
+
+def test_runner_tests_left_no_trace():
+    # Gira dopo i test che caricano i runner in questo file (pytest segue l'ordine del file).
+    assert _runner_traces() == ([], [])
+
