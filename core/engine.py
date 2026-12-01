@@ -15,10 +15,15 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import math
 import threading
 from collections import deque
 from datetime import datetime, timezone
+from typing import Callable
+
+import pandas as pd
 
 from config import Settings
 from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
@@ -37,7 +42,8 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, order_block_reason
+from utils import data_fetcher as _data_fetcher
+from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -55,6 +61,32 @@ def _block_reason(info) -> str | None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_now() -> pd.Timestamp:
+    # Letto dal modulo a ogni chiamata: chi sostituisce `utils.data_fetcher.utc_now` (i test lo
+    # fanno, e la serie mock finisce a quell'ora) sposta anche l'orologio del motore.
+    return _data_fetcher.utc_now()
+
+
+# Campi che `run_cycle` aggiunge o riscrive sopra l'uscita di `strategy.latest_signal`: tolti
+# questi (e rimessi `close` e `action` della strategia) da `last_signal` torna il segnale valutato.
+_ENGINE_SIGNAL_FIELDS = frozenset({
+    "signal_bar_close", "close", "crossover", "action", "order", "skipped", "data_source",
+    "orders_blocked", "evaluated_at", "signal_key", "signal_reused", "order_saved",
+})
+
+
+def _strategy_output_from(last_signal) -> dict | None:
+    """Uscita della strategia ricostruita da un `last_signal` salvato, o None se non si può."""
+    if not isinstance(last_signal, dict) or not {"signal_bar_close", "crossover", "signal"} <= set(last_signal):
+        return None
+    raw = {k: v for k, v in last_signal.items() if k not in _ENGINE_SIGNAL_FIELDS}
+    # Solo 0 o 1 interi: un last_signal alterato non deve trasformarsi in un ordine.
+    if isinstance(raw["signal"], bool) or raw["signal"] not in (0, 1) or not isinstance(raw["signal"], int):
+        return None
+    raw["close"], raw["action"] = last_signal["signal_bar_close"], last_signal["crossover"]
+    return raw
 
 
 def _share_pct(value) -> float:
@@ -82,6 +114,7 @@ class TradingEngine:
         broker: BaseBroker | None = None,
         sizer: Sizer | None = None,
         risk: RiskManager | None = None,
+        clock: Callable[[], pd.Timestamp] | None = None,
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
@@ -104,6 +137,10 @@ class TradingEngine:
         self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
         self.risk: RiskManager = risk or DataGuard(_block_reason)
         self.executor = Executor(self.broker)
+        # Ora attuale in UTC senza fuso (come l'indice dei dati): decide se l'ultima candela è chiusa.
+        self.clock: Callable[[], pd.Timestamp] = clock or _utc_now
+        # Ultima valutazione: {"key", "raw", "evaluator"}. Stessa chiave -> stesso segnale (punto 12).
+        self._signal_cache: dict | None = None
 
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -205,12 +242,12 @@ class TradingEngine:
                 raise ValueError(f"Prezzo dell'ultima barra non valido per {self.symbol}: {price!r} "
                                  "(atteso un numero finito maggiore di 0)")
 
-            # Con candele intraday l'ultima barra è ancora "in formazione": il
-            # segnale si calcola solo sulle candele chiuse, per non far
-            # oscillare BUY/SELL nel giro di pochi secondi.
-            intraday = self.cfg.data_interval not in {"1d", "5d", "1wk", "1mo", "3mo"}
-            closed = data.iloc[:-1] if intraday and len(data) > self.strategy.params.long_window + 1 else data
-            signal = self.strategy.latest_signal(closed)
+            # Il segnale si calcola solo sulle candele chiuse (punto 12): la candela in
+            # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
+            # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
+            closed = self._closed_bars(data)
+            signal_key = self._signal_key(closed, info)
+            signal, reused = self._evaluate(closed, signal_key)
             signal["signal_bar_close"] = signal["close"]
             signal["close"] = round(price, 4)
 
@@ -254,6 +291,8 @@ class TradingEngine:
             signal["data_source"] = info.source
             signal["orders_blocked"] = blocked
             signal["evaluated_at"] = _now()
+            signal["signal_key"] = signal_key
+            signal["signal_reused"] = reused
 
             self.last_signal = signal
             self.signal_history.append(signal)
@@ -272,6 +311,56 @@ class TradingEngine:
             raise
         finally:
             self._cycle_lock.release()
+
+    # ------------------------------------------- Candele chiuse (punto 12)
+    def _closed_bars(self, data):
+        """
+        Le candele chiuse di `data`: l'ultima si scarta se inizio + durata è ancora nel
+        futuro per `clock()` (vale per ogni intervallo: con SPY giornaliero la candela di
+        oggi, il cui indice è la mezzanotte di New York, si usa dalla mezzanotte dopo).
+        Come prima, si scarta solo se restano più di `long_window` candele: con meno la
+        strategia non avrebbe dati sufficienti, e si tiene quella in formazione (con un avviso).
+        """
+        last = pd.Timestamp(data.index[-1])
+        if last + interval_timedelta(self.cfg.data_interval) <= self.clock():
+            return data
+        if len(data) > self.strategy.params.long_window + 1:
+            return data.iloc[:-1]
+        logger.warning("Candela in formazione usata per il segnale su %s (%s): solo %d candele, "
+                       "scartandola non basterebbero alla strategia.", self.symbol, last.isoformat(), len(data))
+        return data
+
+    def _signal_key(self, closed, info) -> dict:
+        """
+        Cosa identifica una valutazione: ultima candela chiusa (inizio e close), fonte,
+        simbolo, intervallo, strategia e parametri. Passa da JSON, così quella salvata in
+        status.json (bot senza VM) si confronta con quella nuova.
+        """
+        params = self.strategy.params
+        params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        key = {"symbol": self.symbol, "interval": self.cfg.data_interval, "source": info.source,
+               "bar": pd.Timestamp(closed.index[-1]).isoformat(), "bar_close": float(closed["close"].iloc[-1]),
+               "strategy": self.strategy.name, "params": params}
+        return json.loads(json.dumps(key, default=str))
+
+    def _evaluate(self, closed, key: dict) -> tuple[dict, bool]:
+        """
+        (segnale della strategia, riusato?). Con la stessa chiave dell'ultima valutazione e la
+        stessa funzione di valutazione si riusa il segnale senza ricalcolarlo; la prima volta
+        la chiave può venire da `last_signal` (ricaricato da status.json dal bot senza VM).
+        """
+        method = self.strategy.latest_signal
+        evaluator = getattr(method, "__func__", method)
+        cache = self._signal_cache
+        if cache is None and isinstance(self.last_signal, dict) and self.last_signal.get("signal_key") == key:
+            raw = _strategy_output_from(self.last_signal)
+            cache = {"key": key, "raw": raw, "evaluator": None} if raw is not None else None
+        if cache is not None and cache["key"] == key and cache["evaluator"] in (None, evaluator):
+            logger.info("Segnale di %s riusato: candela %s già valutata.", self.symbol, key["bar"])
+            return dict(cache["raw"]), True
+        raw = self.strategy.latest_signal(closed)
+        self._signal_cache = {"key": key, "raw": dict(raw), "evaluator": evaluator}
+        return raw, False
 
     def _data_status(self) -> dict | None:
         """

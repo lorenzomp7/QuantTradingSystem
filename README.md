@@ -432,6 +432,28 @@ con dati vecchi una posizione aperta resta aperta finché i dati tornano validi,
 un'uscita decisa su prezzi sbagliati non è più sicura di un'entrata. Un ordine rifiutato
 (liquidità insufficiente) non viene ripetuto finché la cassa non cambia.
 
+**Solo candele chiuse (punto 12).** A ogni ciclo il bot scarta l'ultima candela se è ancora in
+formazione, cioè se il suo inizio più la durata dell'intervallo è nel futuro, per qualunque
+intervallo (prima solo per quelli intraday, e sempre l'ultima anche se già chiusa). Se scartarla
+lascerebbe alla strategia `long_window` candele o meno, la tiene, come prima, con un avviso nei log.
+Una candela chiusa già valutata con la stessa strategia e gli stessi parametri non si ricalcola:
+il segnale si riusa (`signal_reused` nel segnale, chiave in `signal_key`; senza VM la chiave passa
+da un'esecuzione all'altra in `status.json`), mentre prezzo del conto, controllo del rischio e
+confronto con la posizione si rifanno a ogni ciclo, così un ordine sospeso parte appena i dati
+tornano validi, anche nella stessa candela. Cosa cambia:
+
+- **BTC 1h** (bot senza VM, un ciclo all'ora al minuto 17): stesse decisioni di prima quando Yahoo
+  dà la candela in corso. Se Yahoo è in ritardo e l'ultima candela è già chiusa, ora la si usa
+  (prima si valutava quella precedente): il segnale arriva un'ora prima. Sulla VM, con un ciclo al
+  minuto, il calcolo del segnale si fa una volta per candela invece di 60.
+- **Azioni giornaliere** (per esempio `SPY`, `1d`): prima il segnale usava la candela di oggi con
+  un close non definitivo durante la seduta. Ora si usa l'ultima seduta chiusa. Yahoo data le
+  candele giornaliere alla mezzanotte di New York (le 05:00 UTC d'inverno, le 04:00 d'estate), quindi
+  la candela di oggi conta come chiusa solo dalla mezzanotte di New York dopo, circa 7-8 ore dopo la
+  chiusura delle 16:00: un ritardo prudente. Gli ordini partono quindi il giorno dopo il crossover, al
+  primo ciclo dopo quell'ora. Per settimanale e mensile vale la stessa regola (un mese conta 31
+  giorni: un febbraio si chiude per il bot tre giorni dopo).
+
 ```bash
 python -m utils.data_health                 # 0 = Yahoo sano, 1 = fonte bloccata o vecchia
 curl -f https://<servizio>/api/data-health  # 503 quando il bot non invierebbe ordini

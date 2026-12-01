@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from config import Settings
@@ -31,7 +32,7 @@ from core.pipeline import (
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
-from utils.data_fetcher import DataInfo, MarketDataFetcher, utc_now
+from utils.data_fetcher import DataInfo, MarketDataFetcher, generate_mock_ohlcv, utc_now
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -238,8 +239,11 @@ def _always(eng, monkeypatch, signal=1):
                         lambda data: {"timestamp": "t", "close": 1.0, "signal": signal, "action": "BUY"})
 
 
+# Cambiate di proposito con il punto 12: `signal_key` (candela e strategia valutate) e
+# `signal_reused` (segnale riusato senza ricalcolo, stessa candela chiusa).
 SIGNAL_KEYS = {"action", "close", "crossover", "data_source", "evaluated_at", "order", "orders_blocked",
-               "signal", "signal_bar_close", "skipped", "sma_long", "sma_short", "timestamp"}
+               "signal", "signal_bar_close", "signal_key", "signal_reused", "skipped", "sma_long", "sma_short",
+               "timestamp"}
 STATUS_KEYS = {"account", "cycles", "data", "data_interval", "data_period", "data_source", "last_data_source_used",
                "last_error", "last_run_at", "last_signal", "loop_interval_seconds", "params", "running",
                "started_at", "strategy", "symbol"}
@@ -544,3 +548,148 @@ def test_status_survives_a_risk_manager_that_cannot_review_without_a_price():
     assert sig["orders_blocked"] is None
     data = eng.status()["data"]                              # non solleva
     assert data["orders_blocked"] == "controllo non disponibile: TypeError: serve il prezzo"
+
+
+# ------------------------------------- Punto 12: solo candele chiuse, una valutazione per candela
+class _FixedFetcher:
+    """Restituisce sempre `self.data` (modificabile tra un ciclo e l'altro), come dati freschi."""
+
+    last_source_used = "mock"
+
+    def __init__(self, data, interval):
+        self.data, self.interval = data, interval
+
+    def pin(self, *a):
+        pass
+
+    def get_ohlcv_with_info(self, symbol, period, interval):
+        df = self.data.copy()
+        return df, DataInfo(symbol=symbol, interval=interval, requested_source="mock", source="mock",
+                            rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=0.0)
+
+
+def _clocked(interval="1h", symbol="BTC-USD", after=pd.Timedelta(minutes=30), data=None, **cfg_changes):
+    """Motore con dati fissi e orologio finto: `after` dopo l'inizio dell'ultima candela."""
+    cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval=interval,
+                  data_period="60d" if interval == "1h" else "1y", **cfg_changes)
+    if data is None:
+        data = generate_mock_ohlcv(symbol, cfg.data_period, interval)
+    fetcher = _FixedFetcher(data, interval)
+    clock = {"now": data.index[-1] + after}
+    eng = TradingEngine(cfg, fetcher=fetcher, broker=PaperBroker(initial_cash=10_000, fee_bps=0),
+                        clock=lambda: clock["now"])
+    calls = {"n": 0}
+    original = eng.strategy.generate_signals
+
+    def counted(d):
+        calls["n"] += 1
+        return original(d)
+
+    eng.strategy.generate_signals = counted
+    return eng, fetcher, clock, calls
+
+
+def test_two_cycles_in_the_same_candle_evaluate_once_but_still_mark_the_price():
+    eng, fetcher, clock, calls = _clocked()
+    first = eng.run_cycle()
+    assert calls["n"] == 1 and first["signal_reused"] is False
+    assert first["timestamp"] == fetcher.data.index[-2].isoformat()     # candela in formazione scartata
+    # Stessa candela chiusa, la candela in formazione si muove: prezzo nuovo, segnale riusato.
+    fetcher.data = fetcher.data.copy()
+    fetcher.data.iloc[-1, fetcher.data.columns.get_loc("close")] *= 1.01
+    clock["now"] += pd.Timedelta(minutes=10)
+    second = eng.run_cycle()
+    assert calls["n"] == 1 and second["signal_reused"] is True and eng.cycles == 2
+    assert second["signal_key"] == first["signal_key"]
+    for k in ("timestamp", "signal", "signal_bar_close", "crossover", "sma_short", "sma_long"):
+        assert second[k] == first[k]
+    new_price = float(fetcher.data["close"].iloc[-1])
+    assert second["close"] == round(new_price, 4) != first["close"]
+    assert eng.broker.last_prices[eng.symbol] == new_price                  # mark_price resta
+    # Candela nuova (la precedente si è chiusa): si ricalcola.
+    clock["now"] += pd.Timedelta(hours=1)
+    third = eng.run_cycle()
+    assert calls["n"] == 2 and third["signal_reused"] is False
+    assert third["timestamp"] == fetcher.data.index[-1].isoformat()
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "BTC-USD"])
+def test_daily_candle_still_open_is_discarded_and_used_once_closed(symbol):
+    eng, fetcher, clock, calls = _clocked(interval="1d", symbol=symbol, after=pd.Timedelta(hours=15))
+    assert eng.run_cycle()["timestamp"] == fetcher.data.index[-2].isoformat()   # seduta in corso
+    clock["now"] = fetcher.data.index[-1] + pd.Timedelta(days=1, minutes=1)
+    sig = eng.run_cycle()
+    assert sig["timestamp"] == fetcher.data.index[-1].isoformat() and calls["n"] == 2
+    assert sig["signal_bar_close"] == round(float(fetcher.data["close"].iloc[-1]), 4)
+
+
+def test_intraday_candle_already_closed_is_used():
+    # Prima si scartava sempre l'ultima candela intraday; ora solo se è ancora in formazione.
+    eng, fetcher, _, _ = _clocked(after=pd.Timedelta(hours=1))
+    assert eng.run_cycle()["timestamp"] == fetcher.data.index[-1].isoformat()
+
+
+def test_open_candle_is_kept_when_dropping_it_would_leave_too_few_bars(caplog):
+    # Stessa garanzia di prima: si scarta solo con più di long_window + 1 barre.
+    cfg = Settings()
+    data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(cfg.long_window + 1):]
+    eng, fetcher, _, _ = _clocked(data=data)
+    with caplog.at_level("WARNING"):
+        sig = eng.run_cycle()
+    assert sig["timestamp"] == data.index[-1].isoformat()
+    assert any("in formazione" in r.getMessage() for r in caplog.records)
+
+
+def test_changed_parameters_or_strategy_code_force_a_new_evaluation(monkeypatch):
+    eng, _, _, calls = _clocked()
+    eng.run_cycle()
+    eng.run_cycle()
+    assert calls["n"] == 1
+    eng.strategy.params = replace(eng.strategy.params, short_window=eng.strategy.params.short_window + 1)
+    assert eng.run_cycle()["signal_reused"] is False and calls["n"] == 2
+    eng.run_cycle()
+    assert calls["n"] == 2
+    _always(eng, monkeypatch, signal=1)                     # funzione di valutazione diversa
+    assert eng.run_cycle()["signal"] == 1
+
+
+def test_blocked_order_restarts_in_the_same_candle():
+    eng, _, _, calls = _clocked(trade_quantity=0.5)
+    gate = {"reason": "fermo per prova"}
+    eng.risk = _Fixed(lambda target: RiskDecision(target, gate["reason"]))
+    eng.strategy.latest_signal = lambda d: {**type(eng.strategy).latest_signal(eng.strategy, d), "signal": 1}
+    first = eng.run_cycle()
+    assert first["order"] is None and first["orders_blocked"] == "fermo per prova"
+    gate["reason"] = None                                    # dati tornati buoni, stessa candela
+    second = eng.run_cycle()
+    assert second["signal_reused"] is True and calls["n"] == 1
+    assert second["action"] == "BUY" and second["order"]["quantity"] == 0.5
+
+
+def test_signal_key_survives_a_restart_through_last_signal():
+    # Senza VM ogni ciclo è un processo nuovo: la chiave torna da status.json (last_signal).
+    eng, fetcher, clock, calls = _clocked()
+    first = json.loads(json.dumps(eng.run_cycle()))
+    again, _, _, calls2 = _clocked(data=fetcher.data)
+    again.last_signal = first
+    sig = again.run_cycle()
+    assert calls2["n"] == 0 and sig["signal_reused"] is True
+    for k in ("timestamp", "signal", "signal_bar_close", "crossover", "sma_short", "sma_long", "signal_key"):
+        assert sig[k] == first[k]
+    # Chiave diversa (altra candela) o last_signal di una versione precedente: si ricalcola.
+    for stale in ({**first, "signal_key": {**first["signal_key"], "bar": "2020-01-01T00:00:00"}},
+                  {k: v for k, v in first.items() if k != "signal_key"},
+                  {**first, "signal": "1"}):
+        other, _, _, calls3 = _clocked(data=fetcher.data)
+        other.last_signal = stale
+        assert other.run_cycle()["signal_reused"] is False and calls3["n"] == 1
+
+
+def test_engine_clock_defaults_to_utc_now_of_the_data_module(monkeypatch):
+    import utils.data_fetcher as df_mod
+
+    eng, fetcher, _, _ = _clocked()
+    eng.clock = TradingEngine(replace(Settings(), data_source="mock"),
+                              fetcher=MarketDataFetcher(source="mock")).clock
+    monkeypatch.setattr(df_mod, "utc_now", lambda: fetcher.data.index[-1] + pd.Timedelta(hours=2))
+    assert eng.run_cycle()["timestamp"] == fetcher.data.index[-1].isoformat()

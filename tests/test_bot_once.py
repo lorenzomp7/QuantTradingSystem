@@ -88,6 +88,37 @@ def test_state_carries_over_between_runs(env):
     assert reconcile_broker(broker).ok
 
 
+def test_same_candle_is_not_evaluated_again_in_the_next_run(env, monkeypatch):
+    # Punto 12 senza VM: la chiave della valutazione passa da status.json (last_signal.signal_key).
+    import pandas as pd
+
+    import core.engine as engine_mod
+
+    now = {"t": pd.Timestamp("2026-11-30 10:17:00")}
+    monkeypatch.setattr(df_mod, "utc_now", lambda: now["t"])
+    calls = {"n": 0}
+    original = engine_mod.MovingAverageCrossover.generate_signals
+
+    def counted(self, data):
+        calls["n"] += 1
+        return original(self, data)
+
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "generate_signals", counted)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    first = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 1 and first["signal_reused"] is False
+    assert first["timestamp"] == "2026-11-30T09:00:00"           # la candela delle 10 è in formazione
+    now["t"] += pd.Timedelta(minutes=30)                          # stessa candela
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    second = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 1 and second["signal_reused"] is True
+    assert second["signal_key"] == first["signal_key"] and second["signal"] == first["signal"]
+    now["t"] += pd.Timedelta(hours=1)                             # candela nuova
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    third = json.loads((env / "status.json").read_text())["last_signal"]
+    assert calls["n"] == 2 and third["timestamp"] == "2026-11-30T10:00:00"
+
+
 def test_logs_are_bounded(env, monkeypatch):
     monkeypatch.setattr(bot_once, "MAX_LOGS", 5)
     for _ in range(4):
