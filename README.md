@@ -616,7 +616,11 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
   (stato completo del paper broker), `status.json` (come `/api/status`, più `mode`, `cycles`,
   `last_rejection`, `broker_saved` e `blocked_cycles`), `logs.json` ed `equity.csv`. In
   `last_signal.signal_key` c'è la candela già valutata: l'esecuzione dopo, se la candela chiusa è la
-  stessa, riusa il segnale (punto 12). `broker_saved` è `false`
+  stessa, riusa il segnale (punto 12). Nel conto (`account`, anche in `/api/status`) il `pnl` si
+  divide in `realized_pnl` (trade chiusi, al netto delle commissioni) e `unrealized_pnl` (posizione
+  aperta al prezzo corrente meno il suo costo, commissione d'acquisto compresa), con la regola del
+  costo medio di `execution/reconcile.py`: la somma è il `pnl` entro 0,01 (punto 60, per ora senza
+  grafico né totali per mese). `broker_saved` è `false`
   quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
   prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
   solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.

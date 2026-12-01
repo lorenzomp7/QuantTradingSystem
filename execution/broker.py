@@ -501,15 +501,29 @@ class PaperBroker(BaseBroker):
         return b
 
     def get_account(self) -> dict:
+        """
+        Conto valorizzato agli ultimi prezzi. `pnl` (equity − capitale iniziale) si divide in
+        `realized_pnl`, utile dei trade chiusi al netto delle commissioni, e `unrealized_pnl`,
+        valore di mercato meno costo delle posizioni aperte (commissione d'acquisto compresa),
+        con la regola del costo medio di `execution/reconcile.py`: la somma torna al `pnl`
+        entro gli arrotondamenti (punto 60).
+        """
+        from execution.reconcile import reconcile   # puro: non richiama get_account
+
         with self._lock:
             market_value = sum(q * self.last_prices.get(s, 0.0) for s, q in self.positions.items())
             equity = self.cash + market_value
+            ledger = reconcile(self.initial_cash, self.fee_bps, [o.to_dict() for o in self.orders],
+                               self.last_prices)
+            open_cost = sum(ledger.avg_cost[s] * q for s, q in ledger.positions.items())
             return {
                 "broker": self.name,
                 "cash": round(self.cash, 2),
                 "market_value": round(market_value, 2),
                 "equity": round(equity, 2),
                 "pnl": round(equity - self.initial_cash, 2),
+                "realized_pnl": round(ledger.realized_pnl, 2) + 0.0,          # + 0.0: niente -0.0
+                "unrealized_pnl": round(ledger.market_value - open_cost, 2) + 0.0,
                 "positions": {s: q for s, q in self.positions.items() if q},
                 "orders": [o.to_dict() for o in self.orders[-50:]],
                 "rejected_orders": [o.to_dict() for o in list(self.rejected_orders)[-10:]],

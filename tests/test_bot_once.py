@@ -470,3 +470,11 @@ def test_valid_cycle_starts_the_counter_at_zero_and_old_states_count_from_zero(e
 
 def test_annotation_text_cannot_inject_workflow_commands():
     assert bot_once._annotation("a\n::warning::b\r%c") == "a%0A::warning::b%0D%25c"
+
+
+
+def test_status_account_has_realized_and_unrealized_pnl(env):
+    _open_position(env)                                       # stato scritto senza i campi nuovi
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    acct = json.loads((env / "status.json").read_text())["account"]
+    assert acct["realized_pnl"] + acct["unrealized_pnl"] == pytest.approx(acct["pnl"], abs=0.01)

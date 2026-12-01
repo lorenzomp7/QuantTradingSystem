@@ -285,6 +285,8 @@ def test_real_bot_state_still_loads(path):
     assert len(b.orders) == len(saved["orders"]) and b.positions == saved["positions"]
     assert all(o["status"] == STATUS_FILLED for o in saved["orders"])
     assert all(o["status"] == STATUS_REJECTED for o in saved.get("rejected_orders", []))
+    acct = b.get_account()                                     # punto 60 anche sugli stati veri
+    assert _sums_to_pnl(acct)
     assert path.read_text(encoding="utf-8") == text
 
 
@@ -381,3 +383,78 @@ def test_mark_price_rejects_invalid_prices(price):
     PaperBroker.from_state(json.loads(json.dumps(b.to_state())))
     b.mark_price("X", np.float64(101.5))
     assert b.last_prices == {"X": 101.5} and type(b.last_prices["X"]) is float
+
+
+# ------------------------------------ Punto 60: profitto realizzato e non realizzato
+def _split(acct):
+    return acct["realized_pnl"], acct["unrealized_pnl"]
+
+
+def _sums_to_pnl(acct) -> bool:
+    """realized + unrealized = pnl entro 0,01: tre valori arrotondati a 2 decimali ciascuno."""
+    return abs(round(acct["realized_pnl"] + acct["unrealized_pnl"] - acct["pnl"], 6)) <= 0.01
+
+
+def test_closed_trade_in_gain_is_all_realized():
+    b = PaperBroker(initial_cash=10_000, fee_bps=10, slippage_bps=5)
+    b.place_order("X", "BUY", 10, 100)
+    b.place_order("X", "SELL", 10, 120)
+    realized, unrealized = _split(b.get_account())
+    buy, sell = b.orders
+    expected = (10 * sell.price * (1 - 0.001)) - (10 * buy.price * (1 + 0.001))     # netto delle commissioni
+    assert realized == pytest.approx(expected, abs=0.01) and realized > 0
+    assert unrealized == 0
+    assert _sums_to_pnl(b.get_account())
+
+
+def test_open_position_is_unrealized_against_its_cost_with_the_buy_fee():
+    b = PaperBroker(initial_cash=10_000, fee_bps=10)
+    b.place_order("X", "BUY", 4, 100)                          # costo 400 + 0,40 di commissione
+    b.mark_price("X", 110)
+    acct = b.get_account()
+    assert acct["realized_pnl"] == 0
+    assert acct["unrealized_pnl"] == pytest.approx(4 * 110 - 400.4, abs=0.01)
+    assert acct["unrealized_pnl"] == pytest.approx(4 * (110 - reconcile_broker(b).avg_cost["X"]), abs=0.01)
+    b.place_order("X", "SELL", 1, 120)                          # chiusura parziale
+    acct = b.get_account()
+    assert acct["realized_pnl"] == pytest.approx(120 * 0.999 - 100.1, abs=0.01)
+    assert acct["unrealized_pnl"] == pytest.approx(3 * 120 - 3 * 100.1, abs=0.01)
+    assert _sums_to_pnl(acct)
+
+
+def test_realized_plus_unrealized_is_the_pnl_on_random_ledgers():
+    rng = np.random.default_rng(60)
+    for _ in range(200):
+        b = PaperBroker(initial_cash=float(rng.uniform(100, 1e6)), fee_bps=float(rng.uniform(0, 50)),
+                        slippage_bps=float(rng.uniform(0, 20)))
+        for _ in range(int(rng.integers(1, 30))):
+            sym = str(rng.choice(["A", "B"]))
+            price = float(rng.uniform(0.01, 5_000))
+            if rng.random() < 0.55:
+                b.place_order(sym, "BUY", float(rng.uniform(0.001, 1)) * b.cash / price / 1.01 or 1e-6, price)
+            else:
+                b.place_order(sym, "SELL", float(rng.uniform(0.1, 1.2)) * (b.get_position(sym) or 1), price)
+            if rng.random() < 0.3 and b.get_position(sym) > 0:
+                b.mark_price(sym, float(rng.uniform(0.01, 5_000)))
+        acct = b.get_account()
+        assert _sums_to_pnl(acct)
+
+
+def test_pnl_split_on_reloaded_states_old_and_new():
+    # Stato «vecchio»: ordini senza fee_bps (prima che fosse scritta ordine per ordine) e senza slippage.
+    b = PaperBroker(initial_cash=10_000, fee_bps=5)
+    b.place_order("BTC-USD", "BUY", 0.1, 60_000)
+    b.place_order("BTC-USD", "SELL", 0.04, 62_000)
+    b.mark_price("BTC-USD", 61_000)
+    old = json.loads(json.dumps(b.to_state()))
+    old.pop("slippage_bps")
+    for o in old["orders"]:
+        o.pop("fee_bps"); o.pop("reference_price")
+    for state in (old, json.loads(json.dumps(b.to_state()))):
+        again = PaperBroker.from_state(state)
+        acct, same = again.get_account(), b.get_account()
+        for k in ("cash", "market_value", "equity", "pnl", "realized_pnl", "unrealized_pnl"):
+            assert acct[k] == same[k]
+        assert acct["realized_pnl"] == pytest.approx(0.04 * 62_000 * 0.9995 - 0.04 * 60_000 * 1.0005, abs=0.01)
+        assert _sums_to_pnl(acct)
+        assert set(again.to_state()) == STATE_KEYS                # lo stato su disco non cambia
