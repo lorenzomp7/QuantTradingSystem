@@ -387,9 +387,9 @@ def test_last_rejection_follows_the_saved_broker(env, monkeypatch, unsaved):
     if unsaved:
         assert status["last_rejection"] == previous
     else:
-        side, qty, cash, price = status["last_rejection"]    # dalla memoria del ciclo
+        side, qty, cash, price, fee, slippage = status["last_rejection"]    # dalla memoria del ciclo
         assert (side, qty) == ("BUY", 1_000_000.0) and cash == pytest.approx(b.get_account()["cash"])
-        assert price > 0
+        assert price > 0 and (fee, slippage) == (5.0, 0.0)
         assert PaperBroker.from_state(json.loads((env / "broker.json").read_text())).rejected_count == 1
 
 
@@ -536,13 +536,18 @@ def test_log_lines_cannot_become_workflow_commands(monkeypatch, capsys):
     assert out[resume + 1:] == ["::error::riga 1%0A::warning::riga 2"]
 
 
-def test_commands_resume_even_when_the_run_raises(monkeypatch, capsys):
-    monkeypatch.setattr(bot_once, "run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto")))
-    with pytest.raises(RuntimeError):
-        bot_once.main(["--state-dir", "ignorata"])
+def test_unexpected_error_is_logged_while_commands_are_off(monkeypatch, capsys, caplog):
+    # Un'eccezione non intercettata stamperebbe il traceback dopo «::<token>::», a comandi riattivati:
+    # main la scrive nei log con i comandi spenti ed esce con 1.
+    monkeypatch.setattr(bot_once, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto\n::error::iniettato")))
+    with caplog.at_level("ERROR"):
+        assert bot_once.main(["--state-dir", "ignorata"]) == 1
     out = capsys.readouterr().out.splitlines()
     token = out[0].split("::")[2]
     assert out[-1] == f"::{token}::"
+    hits = [r for r in caplog.records if r.levelname == "ERROR" and r.exc_info]
+    assert len(hits) == 1 and "guasto" in str(hits[0].exc_info[1])
 
 
 def test_status_account_has_realized_and_unrealized_pnl(env):

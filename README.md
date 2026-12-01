@@ -545,7 +545,8 @@ formazione, per qualunque intervallo (prima solo per quelli intraday, e sempre l
 già chiusa). L'ultima candela conta come chiusa solo se inizio + durata + un minuto di margine (al
 massimo un quinto della durata) è passato sia per l'orologio del bot sia per l'ora in cui i dati
 sono stati scaricati (`fetched_at`): dati ripresi dalla cache, scaricati un attimo prima della
-chiusura, non chiudono la candela. Se c'è già una candela più nuova, quella prima è chiusa. Una
+chiusura, non chiudono la candela; senza l'ora del download l'ultima candela resta aperta (al
+massimo una candela di ritardo). Se c'è già una candela più nuova, quella prima è chiusa. Una
 candela `5d` vale 7 giorni di calendario (5 giorni di borsa): regola prudente, per non usarla prima
 che finisca. La candela in formazione non si usa mai: se le candele chiuse sono meno di
 `long_window + 1`, il bot non calcola il segnale e non invia ordini (`orders_blocked`: «dati
@@ -783,8 +784,10 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
   aperta al prezzo corrente meno il suo costo, commissione d'acquisto compresa), con la regola del
   costo medio di `execution/reconcile.py`: la somma è uguale al `pnl` entro un centesimo, perché
   ognuno dei tre è arrotondato a sé (punto 60, per ora senza grafico né totali per mese).
-  `last_rejection` è (lato, quantità, cassa, prezzo) dell'ultimo BUY rifiutato: lo stesso BUY si
-  riprova solo se cassa o quantità cambiano o se il prezzo scende. `broker_saved` è `false`
+  `last_rejection` è (lato, quantità, cassa, prezzo, `fee_bps`, `slippage_bps`) dell'ultimo BUY
+  rifiutato: lo stesso BUY si riprova solo se cassa o quantità cambiano o se il prezzo o un costo
+  scendono (una memoria salvata da una versione precedente, più corta, fa riprovare una volta).
+  `broker_saved` è `false`
   quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
   prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
   solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.
