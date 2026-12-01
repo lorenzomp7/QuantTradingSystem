@@ -33,6 +33,7 @@ from strategy.indicators import macd_histogram, rsi, stochastic_k
 from strategy.quant_model import (
     EXIT_LIMITS,
     BaseStrategy,
+    InsufficientDataError,
     check_bps,
     check_execution,
     check_exit_level,
@@ -127,7 +128,7 @@ class RsiMacdFuzzy(BaseStrategy):
             raise ValueError(f"Il DataFrame deve contenere le colonne {missing}.")
         warm = self.warmup_bars()
         if len(data) < warm + 2:
-            raise ValueError(f"Dati insufficienti: servono almeno {warm + 2} barre, ricevute {len(data)}.")
+            raise InsufficientDataError(f"Dati insufficienti: servono almeno {warm + 2} barre, ricevute {len(data)}.")
         p = self.params
         df = data.copy()
 
