@@ -156,3 +156,126 @@ def test_result_is_plain_json():
     assert json.loads(json.dumps(out, allow_nan=False)) == out
     assert isinstance(out["final_return_pct"]["p50"], float)
     assert np.isfinite(out["max_drawdown_pct"]["p5"])
+
+
+# ------------------------------------------------ Bande dell'equity dopo ogni trade (contratto I5)
+BAND_KEYS = ("p5", "p25", "p50", "p75", "p95")
+
+
+def test_bands_are_off_by_default_and_do_not_change_the_draws():
+    plain = monte_carlo(MIXED, n=300, seed=7, method="bootstrap")
+    assert "bands" not in plain
+    banded = monte_carlo(MIXED, n=300, seed=7, method="bootstrap", bands=True)
+    assert {k: v for k, v in banded.items() if k not in ("bands", "bands_note")} == plain
+    assert banded["bands_note"] is None
+
+
+def test_bands_format_and_actual_path_by_hand():
+    # Fattori 1.1, 0.8, 1.1: equity dopo ogni trade 1 → 1.1 → 0.88 → 0.968.
+    out = monte_carlo(_trades([10, -20, 10]), n=50, seed=1, bands=True)
+    b = out["bands"]
+    assert set(b) == {"step", *BAND_KEYS, "actual"}
+    assert b["step"] == [0, 1, 2, 3]
+    assert b["actual"] == pytest.approx([0.0, 10.0, -12.0, -3.2])
+    assert all(len(b[k]) == 4 for k in (*BAND_KEYS, "actual"))
+    assert all(b[k][0] == 0.0 for k in (*BAND_KEYS, "actual"))      # step 0 = capitale iniziale
+    assert b["actual"][-1] == out["actual"]["final_return_pct"]
+
+
+@pytest.mark.parametrize("method", ["shuffle", "bootstrap"])
+def test_bands_are_ordered_at_every_step(method):
+    b = monte_carlo(MIXED, n=400, seed=9, method=method, bands=True)["bands"]
+    for i in range(len(b["step"])):
+        assert b["p5"][i] <= b["p25"][i] <= b["p50"][i] <= b["p75"][i] <= b["p95"][i]
+    assert any(b["p5"][i] < b["p95"][i] for i in range(1, len(b["step"]) - 1))
+
+
+def test_shuffle_bands_end_on_the_actual_return():
+    out = monte_carlo(MIXED, n=500, seed=3, method="shuffle", bands=True)
+    b = out["bands"]
+    # Il prodotto dei fattori non dipende dall'ordine: all'ultimo step ogni percentile è il reale.
+    assert b["p50"][-1] == b["actual"][-1] == out["actual"]["final_return_pct"]
+    assert all(b[k][-1] == b["actual"][-1] for k in BAND_KEYS)
+
+
+def test_bootstrap_bands_end_on_the_final_return_percentiles():
+    out = monte_carlo(MIXED, n=500, seed=3, method="bootstrap", bands=True)
+    for k in BAND_KEYS:
+        assert out["bands"][k][-1] == pytest.approx(out["final_return_pct"][k], abs=1e-4)
+
+
+def test_bands_same_seed_same_numbers_and_chunk_independent(monkeypatch):
+    from strategy import research
+
+    a = monte_carlo(MIXED, n=257, seed=4, method="bootstrap", bands=True)
+    assert monte_carlo(MIXED, n=257, seed=4, method="bootstrap", bands=True) == a
+    monkeypatch.setattr(research, "_MC_CHUNK_VALUES", 1)                  # uno scenario per blocco
+    assert monte_carlo(MIXED, n=257, seed=4, method="bootstrap", bands=True) == a
+    assert monte_carlo(MIXED, n=257, seed=5, method="bootstrap", bands=True)["bands"] != a["bands"]
+
+
+def test_bands_keep_at_most_200_points_with_first_and_last_step():
+    trades = _trades(([1.5, -1.0, 0.7, -0.4] * 100)[:399])                # 399 trade → 400 step
+    b = monte_carlo(trades, n=50, seed=2, bands=True)["bands"]
+    assert len(b["step"]) == 200 and b["step"][0] == 0 and b["step"][-1] == 399
+    assert all(x < y for x, y in zip(b["step"], b["step"][1:]))
+    assert b["step"] == [i * 399 // 199 for i in range(200)]               # deterministico, solo interi
+    assert all(len(b[k]) == 200 for k in (*BAND_KEYS, "actual"))
+    full = np.concatenate(([1.0], np.cumprod(1 + trades["net_pct"].to_numpy() / 100)))
+    assert b["actual"] == pytest.approx(((full[b["step"]] - 1) * 100).tolist(), abs=1e-4)
+
+
+def test_bands_limit_on_simulated_values():
+    trades = _trades(([1.5, -1.0, 0.7, -0.4] * 100)[:399])                # K + 1 = 400
+    ok = monte_carlo(trades, n=5000, seed=2, bands=True)                    # 5000 · 400 = 2 000 000
+    assert ok["bands"] is not None and ok["bands_note"] is None
+    over = monte_carlo(trades, n=5001, seed=2, bands=True)                  # 2 000 400 > 2 000 000
+    assert over["bands"] is None and "2.000.000" in over["bands_note"]
+    assert over["final_return_pct"] == monte_carlo(trades, n=5001, seed=2)["final_return_pct"]
+
+
+def test_bands_without_closed_trades():
+    out = monte_carlo(_trades([5.0], status=["open"]), n=10, seed=1, bands=True)
+    assert out["bands"] is None and "nessun trade chiuso" in out["bands_note"]
+
+
+def test_bands_reject_non_boolean():
+    for bad in ("true", 1, None):
+        with pytest.raises(ValueError, match="bands"):
+            monte_carlo(MIXED, n=5, seed=1, bands=bad)
+
+
+def test_bands_pinned_numbers_same_on_every_version():
+    # Fissati con numpy 2.5 / pandas 2.3; gli stessi test girano con pandas 3.0.2 e numpy 2.4.
+    b = monte_carlo(MIXED, n=200, seed=11, method="bootstrap", bands=True)["bands"]
+    assert b["p5"][6] == -34.9156 and b["p50"][3] == 1.64 and b["p75"][9] == 21.5502
+    # L'ultimo step coincide con i percentili del rendimento finale già fissati sopra.
+    assert b["p5"][12] == -41.6476 and b["p95"][12] == 58.3393
+
+
+def test_bands_are_plain_json():
+    out = monte_carlo(MIXED, n=100, seed=5, method="bootstrap", bands=True)
+    assert json.loads(json.dumps(out, allow_nan=False)) == out
+    assert all(type(v) is int for v in out["bands"]["step"])
+    assert all(type(v) is float for k in (*BAND_KEYS, "actual") for v in out["bands"][k])
+
+
+@pytest.mark.parametrize(("execution", "offset"), [("next_open", 0), ("close", 1)])
+def test_band_actual_matches_backtest_equity_after_each_exit(execution, offset):
+    # Quota investita 40% (exposure 0,4) e slippage: actual[k] è l'equity del backtest dopo il k-esimo
+    # trade chiuso. Con next_open l'uscita si paga sulla barra di exit_time; con close l'equity del
+    # backtest la paga sulla barra dopo exit_time (rendimento close → close della barra successiva).
+    data = generate_mock_ohlcv("MC", period="5y")
+    res = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30, fee_bps=10, slippage_bps=5,
+                                                position_size_pct=40, execution=execution)).backtest(data,
+                                                                                                     bars_per_year=252)
+    closed = res.round_trips[res.round_trips["status"] == "closed"]
+    assert len(closed) > 10
+    b = monte_carlo(res.round_trips, n=5, seed=1, exposure=0.4, bands=True)["bands"]
+    eq, cap = res.equity_curve, res.metrics["initial_capital"]
+    expected = [(eq.iloc[eq.index.get_loc(t) + offset] / cap - 1) * 100 for t in closed["exit_time"]]
+    assert b["step"] == list(range(len(closed) + 1))
+    assert b["actual"][1:] == pytest.approx(expected, abs=1e-4)
+    # Con l'esposizione sbagliata (1 invece di 0,4) il percorso non coincide.
+    wrong = monte_carlo(res.round_trips, n=5, seed=1, exposure=1.0, bands=True)["bands"]["actual"][1:]
+    assert wrong != pytest.approx(expected, abs=1e-2)
