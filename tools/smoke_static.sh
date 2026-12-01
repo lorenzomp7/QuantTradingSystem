@@ -100,8 +100,21 @@ BT_LOOK="$(cat <<'EOF'
       if ((grey || lines.includes("liquidità")) && ds.data[i] !== ds.data[i - 1]) chart.movingFlat++;
     }
   }
+  // Grafico dei prezzi (Piano 19 e 45, Lightweight Charts): candele, segni degli ordini, drawdown, logo di TradingView.
+  const pc = typeof priceChart !== "undefined" && priceChart ? priceChart : null;
+  let price = null;
+  if (pc) {
+    const data = pc.candles.data(), pbox = $("price-box");
+    price = { candles: data.length, increasing: data.every((x, i) => !i || x.time > data[i - 1].time),
+      first: data.length ? data[0].time : null, last: data.length ? data[data.length - 1].time : null,
+      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.text === "BUY").length,
+      drawdown: pc.drawdown.data().length, ddMin: Math.min(0, ...pc.drawdown.data().map(x => x.value)), panes: pc.chart.panes().length,
+      height: pbox.clientHeight, width: pbox.clientWidth, overflow: pbox.scrollWidth - pbox.clientWidth,
+      canvases: [...pbox.querySelectorAll("canvas")].filter(c => c.width > 0 && c.height > 0).length,
+      logo: !!pbox.querySelector('a[href*="tradingview.com"]'), rows: document.querySelectorAll("#trades tbody tr[data-trip]").length };
+  }
   const root = document.documentElement, box = $("trades");
-  return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+  return { price, priceNote: shown("price-note") ? text("price-note") : "", params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
     mockClass: $("bt-mock").className, assumptions, staticSite: !!window.QTS_STATIC, benchNote: shown("bt-bench-note") ? text("bt-bench-note") : "",
     metricsMore: shown("metrics-more") ? { text: text("metrics-more"), expanded: $("metrics-more").getAttribute("aria-expanded") } : null,
     live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
@@ -297,6 +310,26 @@ if c:
     assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
     assert c["title"] == c["first"] + (" UTC" if intraday else "") and c["axis"] == ("Ora UTC" if intraday else ""), (c["title"], c["axis"])
     assert ("(ora UTC)" in c["aria"]) == intraday, c["aria"]
+# Grafico dei prezzi (Piano 19 e 45): una candela per barra della risposta, tempi UTC in secondi strettamente
+# crescenti, un segno per ordine eseguito, drawdown in un secondo riquadro, logo di TradingView (licenza),
+# righe dei trade cliccabili. Senza la libreria la riga sotto il riquadro lo dice.
+pc = g["price"]
+if pc:
+    from datetime import datetime, timezone
+
+    def utc(d):
+        dt = datetime.fromisoformat(d if "T" in d else d + "T00:00:00")
+        return int((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+
+    bars = body["bars"]
+    assert pc["candles"] == len(bars) == len(body["equity_curve"]) and pc["increasing"], pc
+    assert (pc["first"], pc["last"]) == (utc(bars[0]["date"]), utc(bars[-1]["date"])), (pc, bars[0]["date"], bars[-1]["date"])
+    assert pc["markers"] == len(body["trades"]) and pc["buys"] == sum(t["side"] == "BUY" for t in body["trades"]), (pc, len(body["trades"]))
+    assert pc["drawdown"] == len(body["equity_curve"]) and pc["panes"] == 2 and pc["ddMin"] <= 0, pc
+    assert pc["canvases"] > 0 and pc["height"] >= 300 and pc["width"] > 200 and pc["overflow"] <= 0 and pc["logo"], pc
+    assert pc["rows"] == len(g["rows"]), (pc["rows"], len(g["rows"]))
+else:
+    assert g["priceNote"].startswith("Grafico dei prezzi non disponibile: "), g["priceNote"]
 EOF
 }
 ! curl -s -o /dev/null --max-time 2 "$PAGE_URL/" || fail "la porta $PORT è già in uso: usa PORT=…"

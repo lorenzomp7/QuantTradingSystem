@@ -31,10 +31,16 @@
 # non inviato, ricarica al ritorno della rete) e bot in ritardo (badge IN RITARDO).
 # Esce con 0 se tutto passa, con 1 al primo controllo fallito.
 #
+# Giro 4: grafico dei prezzi con Lightweight Charts (candele, medie, un segno per ordine, drawdown, clic su una
+# riga dei trade che porta il grafico su quel tratto), Subresource Integrity sui due script del CDN (una copia
+# alterata viene rifiutata dal browser) e un backtest con il motore a eventi uguale a /api/backtest?engine=events.
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
-# oppure CHARTJS_FILE=…/chart.umd.js per servirlo da un file locale (npm i chart.js@4.4.1).
+# oppure CHARTJS_FILE=…/chart.umd.js per servirlo da un file locale (npm pack chart.js@4.4.1);
+# allo stesso modo ALLOW_NO_LWC=1 o LWC_FILE=…/lightweight-charts.standalone.production.js
+# (npm pack lightweight-charts@5.3.0). Le copie locali si caricano con lo stesso integrity dei tag della
+# pagina: il browser verifica l'hash (vedi .claude/references/librerie-cdn.md).
 # Con BASE_URL lo script non avvia il server e non cambia lo stato del bot remoto: con
 # API_KEY prova Avvia solo se il bot è già acceso (risposta "già in esecuzione"), mai
 # Ferma. ALLOW_CONTROL=1 dà il consenso ad avviarlo e fermarlo (esegue un ciclo vero sul
@@ -202,8 +208,21 @@ BT_LOOK="$(cat <<'EOF'
       if ((grey || lines.includes("liquidità")) && ds.data[i] !== ds.data[i - 1]) chart.movingFlat++;
     }
   }
+  // Grafico dei prezzi (Piano 19 e 45, Lightweight Charts): candele, segni degli ordini, drawdown, logo di TradingView.
+  const pc = typeof priceChart !== "undefined" && priceChart ? priceChart : null;
+  let price = null;
+  if (pc) {
+    const data = pc.candles.data(), pbox = $("price-box");
+    price = { candles: data.length, increasing: data.every((x, i) => !i || x.time > data[i - 1].time),
+      first: data.length ? data[0].time : null, last: data.length ? data[data.length - 1].time : null,
+      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.text === "BUY").length,
+      drawdown: pc.drawdown.data().length, ddMin: Math.min(0, ...pc.drawdown.data().map(x => x.value)), panes: pc.chart.panes().length,
+      height: pbox.clientHeight, width: pbox.clientWidth, overflow: pbox.scrollWidth - pbox.clientWidth,
+      canvases: [...pbox.querySelectorAll("canvas")].filter(c => c.width > 0 && c.height > 0).length,
+      logo: !!pbox.querySelector('a[href*="tradingview.com"]'), rows: document.querySelectorAll("#trades tbody tr[data-trip]").length };
+  }
   const root = document.documentElement, box = $("trades");
-  return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+  return { price, priceNote: shown("price-note") ? text("price-note") : "", params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
     mockClass: $("bt-mock").className, assumptions, staticSite: !!window.QTS_STATIC, benchNote: shown("bt-bench-note") ? text("bt-bench-note") : "",
     metricsMore: shown("metrics-more") ? { text: text("metrics-more"), expanded: $("metrics-more").getAttribute("aria-expanded") } : null,
     live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
@@ -399,21 +418,79 @@ if c:
     assert c["first"] in c["aria"] and c["last"] in c["aria"], c["aria"]
     assert c["title"] == c["first"] + (" UTC" if intraday else "") and c["axis"] == ("Ora UTC" if intraday else ""), (c["title"], c["axis"])
     assert ("(ora UTC)" in c["aria"]) == intraday, c["aria"]
+# Grafico dei prezzi (Piano 19 e 45): una candela per barra della risposta, tempi UTC in secondi strettamente
+# crescenti, un segno per ordine eseguito, drawdown in un secondo riquadro, logo di TradingView (licenza),
+# righe dei trade cliccabili. Senza la libreria la riga sotto il riquadro lo dice.
+pc = g["price"]
+if pc:
+    from datetime import datetime, timezone
+
+    def utc(d):
+        dt = datetime.fromisoformat(d if "T" in d else d + "T00:00:00")
+        return int((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+
+    bars = body["bars"]
+    assert pc["candles"] == len(bars) == len(body["equity_curve"]) and pc["increasing"], pc
+    assert (pc["first"], pc["last"]) == (utc(bars[0]["date"]), utc(bars[-1]["date"])), (pc, bars[0]["date"], bars[-1]["date"])
+    assert pc["markers"] == len(body["trades"]) and pc["buys"] == sum(t["side"] == "BUY" for t in body["trades"]), (pc, len(body["trades"]))
+    assert pc["drawdown"] == len(body["equity_curve"]) and pc["panes"] == 2 and pc["ddMin"] <= 0, pc
+    assert pc["canvases"] > 0 and pc["height"] >= 300 and pc["width"] > 200 and pc["overflow"] <= 0 and pc["logo"], pc
+    assert pc["rows"] == len(g["rows"]), (pc["rows"], len(g["rows"]))
+else:
+    assert g["priceNote"].startswith("Grafico dei prezzi non disponibile: "), g["priceNote"]
 EOF
 }
 
 # ------------------------------------------------------------- Pagina e grafico
+# Copie locali delle librerie (rete chiusa): servite con CORS, perché la pagina le chiede con crossorigin e
+# integrity come i suoi tag del CDN; lwc-alterato.js è la stessa libreria con un byte in più (SRI deve rifiutarla).
 CHARTJS_URL=""
-if [[ -n "${CHARTJS_FILE:-}" ]]; then
-  [[ -f "$CHARTJS_FILE" ]] || fail "CHARTJS_FILE non trovato: $CHARTJS_FILE"
-  CHART_PORT=$((PORT + 1))
-  python -m http.server "$CHART_PORT" --bind 127.0.0.1 --directory "$(dirname "$CHARTJS_FILE")" \
-    >"$OUT_DIR/chartjs-server.log" 2>&1 &
+LWC_URL=""
+LIBS="$OUT_DIR/libs"
+if [[ -n "${CHARTJS_FILE:-}${LWC_FILE:-}" ]]; then
+  mkdir -p "$LIBS"
+  LIB_BASE="http://127.0.0.1:$((PORT + 1))"
+  if [[ -n "${CHARTJS_FILE:-}" ]]; then
+    [[ -f "$CHARTJS_FILE" ]] || fail "CHARTJS_FILE non trovato: $CHARTJS_FILE"
+    cp "$CHARTJS_FILE" "$LIBS/chart.umd.js"
+    CHARTJS_URL="$LIB_BASE/chart.umd.js"
+  fi
+  if [[ -n "${LWC_FILE:-}" ]]; then
+    [[ -f "$LWC_FILE" ]] || fail "LWC_FILE non trovato: $LWC_FILE"
+    cp "$LWC_FILE" "$LIBS/lwc.js"
+    { cat "$LWC_FILE"; echo "/* copia alterata */"; } > "$LIBS/lwc-alterato.js"
+    LWC_URL="$LIB_BASE/lwc.js"
+  fi
+  python3 - "$LIBS" "$((PORT + 1))" >"$OUT_DIR/libs-server.log" 2>&1 <<'EOF' &
+import functools, http.server, sys
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        super().end_headers()
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), functools.partial(Handler, directory=sys.argv[1])).serve_forever()
+EOF
   CHART_PID=$!
-  CHARTJS_URL="http://127.0.0.1:${CHART_PORT}/$(basename "$CHARTJS_FILE")"
-  for _ in $(seq 1 20); do curl -fs -o /dev/null "$CHARTJS_URL" && break; sleep 0.25; done
-  ok "Chart.js servito in locale da $CHARTJS_URL"
+  for _ in $(seq 1 20); do curl -fs -o /dev/null "$LIB_BASE/" && break; sleep 0.25; done
+  ok "librerie servite in locale da $LIB_BASE (Chart.js: ${CHARTJS_URL:-no}, Lightweight Charts: ${LWC_URL:-no})"
 fi
+# Carica le copie locali delle librerie che il CDN non ha dato, con l'integrity del tag della pagina, e rifà il backtest.
+load_local_libs() {
+  js "(async () => {
+    const want = [['Chart', 'chart.js@', '$CHARTJS_URL'], ['LightweightCharts', 'lightweight-charts@', '$LWC_URL']];
+    const loaded = [];
+    for (const [name, pkg, url] of want) {
+      if (!url || window[name]) continue;
+      const tag = document.querySelector('script[src*=\"/npm/' + pkg + '\"]');
+      await new Promise((res, rej) => { const s = document.createElement('script');
+        s.integrity = tag.integrity; s.crossOrigin = 'anonymous'; s.src = url;
+        s.onload = () => res(true); s.onerror = () => rej('copia locale di ' + name + ' rifiutata o mancante');
+        document.head.appendChild(s); });
+      loaded.push(name);
+    }
+    if (loaded.length) await backtest();
+    return loaded;
+  })()"
+}
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -421,13 +498,12 @@ for vp in "1280 800" "390 844"; do
   ab console --clear >/dev/null 2>&1 || true
   ab open "$PAGE_URL/" >/dev/null
   ab wait --text "Rendimento" >/dev/null || fail "[$W×$H] il backtest non mostra le metriche"
-  if [[ -n "$CHARTJS_URL" ]] && [[ "$(js '!!window.Chart')" == false ]]; then
-    # CDN non raggiungibile: si carica la copia locale e si ridisegna il grafico.
-    js "new Promise((res, rej) => { const s = document.createElement('script');
-         s.src = '$CHARTJS_URL'; s.onload = () => res(true); s.onerror = () => rej('load');
-         document.head.appendChild(s); })" >/dev/null
-    js 'backtest().then(() => true)' >/dev/null
-  fi
+  # CDN non raggiungibile: le copie locali, con lo stesso integrity, e il backtest ridisegnato.
+  [[ -n "$CHARTJS_URL$LWC_URL" ]] && { load_local_libs >/dev/null || fail "[$W×$H] copie locali delle librerie non caricate"; }
+  sri="$(js '[...document.querySelectorAll("script[src]")].filter(s => /^https?:/.test(s.getAttribute("src")))
+    .map(s => [s.getAttribute("src"), /^sha384-/.test(s.integrity), s.crossOrigin])')"
+  python3 -c 'import json,sys; t=json.loads(sys.argv[1]); assert sum("cdn.jsdelivr.net/npm/" in u for u, _, _ in t) == 2 and all(i and c == "anonymous" for _, i, c in t), t' "$sri" \
+    || fail "[$W×$H] script del CDN senza integrity o crossorigin: $sri"
 
   metrics="$(js 'document.querySelectorAll("#metrics .metric").length')"
   # La tabella dei costi può stare nel riquadro chiuso (a 390 px): si aspetta che esista, non che si veda.
@@ -449,6 +525,10 @@ for vp in "1280 800" "390 844"; do
     [[ "$points" -gt 0 && "$filled" == "$points" ]] || fail "[$W×$H] grafico vuoto o con valori non numerici ($filled/$points)"
     ok "[$W×$H] grafico con $points punti"
   fi
+  if [[ "$(js '!!window.LightweightCharts')" == false ]]; then
+    [[ "${ALLOW_NO_LWC:-0}" == 1 ]] || fail "[$W×$H] Lightweight Charts non caricato dal CDN: niente grafico dei prezzi (ALLOW_NO_LWC=1 per ignorare, o LWC_FILE=…)"
+    echo "! [$W×$H] Lightweight Charts non disponibile (rete chiusa): grafico dei prezzi non verificato"
+  fi
 
   # La scheda del backtest contro la risposta dell'API agli stessi parametri della pagina. È
   # una seconda chiamata, fatta con curl dopo quella della pagina: con BASE_URL su una
@@ -462,6 +542,18 @@ for vp in "1280 800" "390 844"; do
   check_backtest_card "[$W×$H]" "$card" "$OUT_DIR/backtest.json"
   python3 -c 'import json,sys; assert not json.loads(sys.argv[1])["advancedOpen"]' "$card" \
     || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
+  if [[ "$(js '!!window.LightweightCharts')" == true ]]; then
+    # Clic vero sulla prima riga della tabella (il trade più recente): il grafico dei prezzi va su quel tratto.
+    ab scrollintoview "#trades tbody tr[data-trip]" >/dev/null
+    ab click "#trades tbody tr[data-trip]" >/dev/null
+    sleep 0.5
+    trip="$(js '(() => { const r = priceChart.chart.timeScale().getVisibleRange(), i = Number(document.querySelector("#trades tbody tr[data-trip]").dataset.trip);
+      return { range: r, want: tripWindow(lastTrips[i], priceChart.times), trip: lastTrips[i] }; })()')"
+    python3 -c 'import json,sys; u=json.loads(sys.argv[1]); assert u["want"] and u["range"] == u["want"], u' "$trip" \
+      || fail "[$W×$H] clic sulla riga del trade: il grafico dei prezzi non mostra quel tratto: $trip"
+    ab screenshot "$OUT_DIR/prezzi-${W}x${H}.png" >/dev/null
+    ok "[$W×$H] grafico dei prezzi: $(python3 -c 'import json,sys; p=json.loads(sys.argv[1])["price"]; print("%d candele, %d segni (uno per ordine), drawdown fino a %.2f%%, logo TradingView;" % (p["candles"], p["markers"], p["ddMin"]))' "$card") clic sulla riga → tratto del trade ($OUT_DIR/prezzi-${W}x${H}.png)"
+  fi
   ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
@@ -492,6 +584,55 @@ print(len(bad))')"
   ab screenshot --full "$OUT_DIR/dashboard-${W}x${H}-full.png" >/dev/null   # pagina intera, con «Altre statistiche» aperta
   ok "[$W×$H] pagina senza errori, screenshot in $OUT_DIR/dashboard-${W}x${H}.png (pagina intera: …-full.png)"
 done
+
+# ------------------------------------------- Subresource Integrity (Piano 66)
+# Una copia alterata di Lightweight Charts con l'integrity della pagina: il browser non la esegue.
+if [[ -n "$LWC_URL" ]]; then
+  rejected="$(js "new Promise(res => { const tag = document.querySelector('script[src*=\"/npm/lightweight-charts@\"]');
+    const s = document.createElement('script'); s.integrity = tag.integrity; s.crossOrigin = 'anonymous';
+    s.src = '${LWC_URL%/lwc.js}/lwc-alterato.js'; s.onload = () => res('eseguita'); s.onerror = () => res('rifiutata');
+    document.head.appendChild(s); })")"
+  [[ "$rejected" == '"rifiutata"' ]] || fail "SRI: la copia alterata di Lightweight Charts è stata $rejected"
+  ab console --clear >/dev/null 2>&1 || true   # il rifiuto lascia un errore in console: voluto
+  ok "SRI attivo: la copia alterata di Lightweight Charts (un commento in più) è rifiutata dal browser, quella del pacchetto npm no"
+fi
+
+# ------------------------------------------- Motore a eventi (giro 4)
+# «Opzioni avanzate»: motore a eventi con quantità fissa 3; la scheda deve dire esattamente ciò che dà
+# /api/backtest con gli stessi parametri, e la tabella dei costi resta quella del motore vettorizzato.
+ab set viewport 1280 800 >/dev/null
+js '(() => { document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
+ab select "#bt-engine" "events" >/dev/null
+ab fill "#bt-qty" "3" >/dev/null
+ab click "#bt-run" >/dev/null
+ab wait --fn '!document.getElementById("bt-engine-used").hidden && !!document.querySelector("#costs table")' >/dev/null \
+  || fail "motore a eventi: la scheda non arriva: $(ab get text '#bt-params' 2>/dev/null)"
+query="$(js 'readForm().bq.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+[[ "$query" == *"engine=events&trade_quantity=3" ]] || fail "motore a eventi: richiesta $query"
+costs_q="$(js 'readForm().q.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+[[ "$costs_q" != *engine* ]] || fail "i costi non devono ricevere il motore: $costs_q"
+curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest-events.json" || fail "$API_URL/api/backtest?$query non risponde"
+js 'document.getElementById("more-stats").open = false' >/dev/null   # BT_LOOK la riapre: il controllo la vuole chiusa all'inizio
+card="$(js "$BT_LOOK")"
+check_backtest_card "[eventi]" "$card" "$OUT_DIR/backtest-events.json"
+events="$(js '({ note: document.getElementById("bt-engine-used").textContent,
+  engine: document.querySelector("#bt-assumptions-body [data-field=engine]").textContent,
+  sizing: document.querySelector("#bt-assumptions-body [data-field=sizing]").textContent })')"
+python3 - "$events" "$OUT_DIR/backtest-events.json" <<'EOF' || fail "motore a eventi: note diverse dalla risposta: $events"
+import json, sys
+u, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+assert body["assumptions"]["engine"] == "events" and body["metrics"]["trade_quantity"] == 3.0, body["assumptions"]
+assert {t["quantity"] for t in body["trades"]} == {3.0} and all("order_id" not in t for t in body["trades"])
+assert u["note"].startswith("Motore a eventi: ordini veri del PaperBroker, quantità fissa 3 a ogni acquisto; ordini rifiutati %d, saltati %d."
+                            % (len(body["rejected"]), len(body["skipped"]))), u["note"]
+assert u["engine"].startswith("backtest a eventi") and u["sizing"] == "quantità fissa 3 a ogni acquisto (TRADE_QUANTITY)", u
+EOF
+ab screenshot "$OUT_DIR/eventi-1280x800.png" >/dev/null
+ok "motore a eventi: scheda uguale a /api/backtest?…&engine=events&trade_quantity=3 ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["note"])' "$events")); costi senza motore"
+# Si torna al motore predefinito per le prove dopo.
+ab select "#bt-engine" "vectorized" >/dev/null
+ab fill "#bt-qty" "0" >/dev/null
+js '(() => { document.getElementById("bt-advanced").open = false; return backtest().then(() => true); })()' >/dev/null
 
 # ------------------------------------------- Backtest: risposte fuori ordine
 # Due backtest uno dopo l'altro, con la risposta del primo (periodo 2y) trattenuta 4 secondi:

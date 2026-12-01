@@ -232,7 +232,7 @@ const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
 // Valori e attributi scritti nell'HTML della pagina (value dei campi, aria-label del canvas).
 const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
-function makePage({ online = true, staticSite = false, chartLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined } = {}) {
+function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
   const net = { online, confirm: confirmAnswer };
@@ -278,7 +278,29 @@ function makePage({ online = true, staticSite = false, chartLib = true, wide = t
   const charts = [];
   class FakeChart { constructor(canvas, config) { this.config = config; this.destroyed = false; charts.push(this); }
     destroy() { this.destroyed = true; } }
-  const ctx = { ...(chartLib ? { Chart: FakeChart } : {}), document: doc, navigator: { get onLine() { return net.online; } }, localStorage: empty, sessionStorage: store,
+  // Finto Lightweight Charts: controlla ciò che la libreria vera rifiuterebbe (tempi non crescenti, marker fuori
+  // ordine o su un tempo senza candela) e conserva serie, pannelli, marker e tratto visibile per le prove.
+  const lwcCharts = [];
+  const FakeLWC = { CandlestickSeries: "Candlestick", LineSeries: "Line", AreaSeries: "Area",
+    createChart(el, opts) {
+      const c = { el, opts, series: [], removed: false, range: null, fitted: 0, factors: [],
+        addSeries(type, o = {}, pane = 0) {
+          const s = { type, opts: o, pane, data: [], markers: null, setData(d) {
+            d.forEach((x, i) => { if (!Number.isInteger(x.time) || (i && x.time <= d[i - 1].time)) throw new Error("tempi non strettamente crescenti"); });
+            this.data = d; } };
+          c.series.push(s); return s; },
+        panes() { const n = Math.max(0, ...c.series.map(s => s.pane)) + 1;
+          return Array.from({ length: n }, (_, i) => ({ setStretchFactor: (f) => { c.factors[i] = f; } })); },
+        timeScale() { return { fitContent: () => { c.fitted++; }, setVisibleRange: (r) => { c.range = r; } }; },
+        remove() { c.removed = true; } };
+      lwcCharts.push(c); return c; },
+    createSeriesMarkers(series, markers) {
+      const times = new Set(series.data.map(x => x.time));
+      markers.forEach((m, i) => { if (!times.has(m.time)) throw new Error("marker senza candela");
+        if (i && m.time < markers[i - 1].time) throw new Error("marker fuori ordine"); });
+      series.markers = markers;
+      return { markers: () => markers, setMarkers: (m) => { series.markers = m; } }; } };
+  const ctx = { ...(chartLib ? { Chart: FakeChart } : {}), ...(lwcLib ? { LightweightCharts: FakeLWC } : {}), document: doc, navigator: { get onLine() { return net.online; } }, localStorage: empty, sessionStorage: store,
     confirm: (text) => { asked.push(text); return net.confirm; }, crypto,
     matchMedia: (q) => ({ matches: q === "(min-width: 600px)" ? wide : false }),
     console, URL, URLSearchParams, AbortController,
@@ -341,14 +363,16 @@ function makePage({ online = true, staticSite = false, chartLib = true, wide = t
   // La scheda del backtest: testo, markup e visibilità di ogni suo pezzo.
   const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "more-stats-body",
                   "trades", "trades-summary", "trades-more", "costs", "bt-run", "bt-mock", "bt-bot", "bt-bot-note", "bt-period-auto",
-                  "metrics-more", "bt-bench-note", "bt-assumptions", "bt-assumptions-body"];
+                  "metrics-more", "bt-bench-note", "bt-assumptions", "bt-assumptions-body", "bt-engine-used", "price-note", "price-wrap",
+                  "trades-hint"];
   const bt = () => ({ ...Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
     busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded"), cls: el(id).className }])),
     cardBusy: el("metrics").closest().getAttribute("aria-busy") });
   // Il modulo del backtest: valore di ogni campo e periodi non selezionabili.
   const FORM = { symbol: "bt-symbol", interval: "bt-interval", period: "bt-period", short_window: "bt-short", long_window: "bt-long",
                  initial_capital: "bt-capital", fee_bps: "bt-fee", slippage_bps: "bt-slippage", execution: "bt-exec",
-                 position_size_pct: "bt-size", stop_loss_pct: "bt-stop", take_profit_pct: "bt-target", trailing_pct: "bt-trailing" };
+                 position_size_pct: "bt-size", stop_loss_pct: "bt-stop", take_profit_pct: "bt-target", trailing_pct: "bt-trailing",
+                 engine: "bt-engine", trade_quantity: "bt-qty" };
   const form = () => ({ ...Object.fromEntries(Object.entries(FORM).map(([k, id]) => [k, el(id).value])),
     disabled: el("bt-period").options.filter(o => o.disabled).map(o => o.value),
     options: Object.fromEntries(["bt-interval", "bt-period", "bt-exec"].map(id => [id, el(id).options.map(o => [o.value, o.textContent])])) });
@@ -381,7 +405,19 @@ function makePage({ online = true, staticSite = false, chartLib = true, wide = t
     if (status === 200 && open("/api/backtest/costs").length) await respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
     return bt();
   };
-  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, form, query, change, input, invalid, memory, asked, calls,
+  // Il grafico dei prezzi in pagina (l'ultimo non rimosso), dalla configurazione data al finto Lightweight Charts.
+  const lwc = () => {
+    const live = lwcCharts.filter(c => !c.removed);
+    if (!live.length) return { live: 0, made: lwcCharts.length };
+    const c = live[live.length - 1], by = (t) => c.series.filter(s => s.type === t);
+    const candles = by("Candlestick")[0];
+    return { live: live.length, made: lwcCharts.length, opts: c.opts, range: c.range, fitted: c.fitted, factors: c.factors,
+      candles: candles ? candles.data : [], markers: candles ? candles.markers : null,
+      lines: by("Line").map(s => ({ title: s.opts.title, pane: s.pane, data: s.data })),
+      area: by("Area").map(s => ({ title: s.opts.title, pane: s.pane, data: s.data, tick: s.opts.priceFormat.formatter(-12.345) })),
+      aria: el("price-box").getAttribute("aria-label") };
+  };
+  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, lwc, form, query, change, input, invalid, memory, asked, calls,
     sentTo: (part) => calls.filter(c => c.url.includes(part)).length,
     timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
@@ -424,6 +460,10 @@ const BT = (metrics = {}, extra = {}) => ({
                 TRIP({ entry_time: "2026-08-25", exit_time: "2026-11-27", bars: 68, net_pct: 5.3806, pnl: 516.02, status: "open", exit_reason: null })],
   symbol: "SPY", interval: "1d", period: "2y", data_source: "mock", ...extra });
 
+// Barre del grafico dei prezzi per una risposta: una per punto della curva, con OHLC e medie.
+const BARS = (curve, base = 100) => curve.map((p, i) => ({ date: p.date, open: base + i, high: base + i + 2, low: base + i - 2,
+  close: base + i + 1, sma_short: base + i, sma_long: base + i - 1 }));
+
 // Pagina aperta con il primo caricamento già riuscito.
 async function loaded(options, status = STATUS(), logs = LOGS()) {
   const page = makePage(options);
@@ -434,8 +474,8 @@ async function loaded(options, status = STATUS(), logs = LOGS()) {
 }
 
 (async () => {
-  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", `return (async () => { ${process.argv[3]} })();`);
-  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP)));
+  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", "BARS", `return (async () => { ${process.argv[3]} })();`);
+  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP, BARS)));
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
@@ -2137,10 +2177,17 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
     assert odd["query"]["position_size_pct"] == "75"
     assert odd["bt-bot-note"]["text"].startswith("Configurazione del bot caricata in parte: solo simbolo, candele, periodo, SMA breve, "
                                                  "SMA lunga, capitale, commissione e slippage (lo stato del bot non dice altro).")
-    # Quantità fissa: il backtest non la modella e usa la quota in percentuale (quella del bot, se c'è).
+    # Quantità fissa (giro 4): il backtest passa al motore a eventi con la quantità del bot; la quota resta nel modulo.
     assert fixed["query"]["position_size_pct"] == "30"
+    assert fixed["query"]["engine"] == "events" and fixed["query"]["trade_quantity"] == "2.5"
+    assert (fixed["form"]["engine"], fixed["form"]["trade_quantity"]) == ("events", "2,5")
     assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
-        "Il bot compra una quantità fissa: il backtest usa la quota 30% (POSITION_SIZE_PCT). Stop svuotati: il bot non li usa.")
+        "Il bot compra una quantità fissa (2,5): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker. "
+        "Stop svuotati: il bot non li usa.")
+    # Senza quantità fissa il motore torna vettorizzato e la quantità a 0: la richiesta è quella di sempre.
+    for view in (half, full, odd, none, old):
+        assert "engine" not in view["query"] and "trade_quantity" not in view["query"], view["query"]
+        assert (view["form"]["engine"], view["form"]["trade_quantity"]) == ("vectorized", "0")
     # Il bot non investe (quota 0): il backtest non può usare 0, resta la quota del modulo.
     assert none["query"]["position_size_pct"] == "75"
     assert none["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
@@ -2286,7 +2333,7 @@ def check_form(**changes):
 @needs_node
 def test_form_values_are_checked_in_italian_before_sending():
     ok = check_form()
-    assert ok["errors"] == [] and ok["values"] == {**VALID, **NO_STOPS}
+    assert ok["errors"] == [] and ok["values"] == {**VALID, **NO_STOPS, "trade_quantity": ""}
     one = lambda **c: [(e["field"], e["text"]) for e in check_form(**c)["errors"]]
     assert one(symbol="  ") == [("symbol", "Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD.")]
     assert one(symbol="X" * 21) == [("symbol", "Simbolo: al massimo 20 caratteri.")]
@@ -2315,7 +2362,7 @@ def test_position_size_and_stops_are_checked_with_the_api_limits():
     one = lambda **c: [(e["field"], e["text"]) for e in check_form(**c)["errors"]]
     got = check_form(position_size_pct="50,5", stop_loss_pct=" 2,5 ", take_profit_pct="1000", trailing_pct="99.9")
     assert got["errors"] == [] and got["values"] == {**VALID, "position_size_pct": "50.5", "stop_loss_pct": "2.5",
-                                                     "take_profit_pct": "1000", "trailing_pct": "99.9"}
+                                                     "take_profit_pct": "1000", "trailing_pct": "99.9", "trade_quantity": ""}
     assert check_form(position_size_pct="100", stop_loss_pct="   ")["values"]["stop_loss_pct"] == ""
     for bad in ("", "0", "0,0", "100,01", "101", "-5", "x", "1e2"):
         assert one(position_size_pct=bad) == [("position_size_pct",
@@ -2679,8 +2726,9 @@ def test_fixed_quantity_with_a_bot_that_has_no_share_uses_the_form_share(page):
       return { ...p.bt(), query: p.query("/api/backtest?") };
     """)
     assert u["query"]["position_size_pct"] == "60"
+    assert u["query"]["engine"] == "events" and u["query"]["trade_quantity"] == "3"
     assert u["bt-bot-note"]["text"] == ("Configurazione del bot caricata: SPY, candele 1d, periodo 2y. "
-        "Il bot compra una quantità fissa: il backtest usa la quota del modulo, 60%.")
+        "Il bot compra una quantità fissa (3): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker.")
 
 
 def test_chart_legend_says_the_combined_marker_is_for_next_open():
@@ -3056,3 +3104,258 @@ def test_page_a_failed_older_command_does_not_mark_the_newer_one(page):
       return p.el("msg").textContent;
     """)
     assert u == "Ferma: Bot fermato"
+
+
+# ------------------------------------------------- Giro 4: motore a eventi nella pagina
+def test_engine_and_fixed_quantity_are_in_the_advanced_block():
+    advanced = re.search(r'<details id="bt-advanced".*?</details>', HTML, re.S).group(0)
+    for element_id in ("bt-engine", "bt-qty", "bt-engine-help"):
+        assert f'id="{element_id}"' in advanced, element_id
+    help_text = re.search(r'id="bt-engine-help">(.*?)</div>', HTML).group(1)
+    assert "ordini veri del PaperBroker" in help_text and "sempre il motore vettorizzato" in help_text
+    assert re.search(r'id="costs-engine-note"[^>]*>Sempre con il motore vettorizzato', HTML)
+
+
+def test_events_engine_goes_only_to_the_backtest_request(page):
+    first, sent, costs, static = page("""
+      const p = await loaded();
+      const first = p.query("/api/backtest?");
+      await p.backtested(BT());
+      p.change("bt-engine", "events"); p.el("bt-qty").value = "2,5";
+      p.el("bt-run").click(); await p.settle();
+      const sent = p.query("/api/backtest?");
+      await p.respond("/api/backtest", 200, BT());
+      const costs = p.query("/api/backtest/costs");
+      const s = makePage({ staticSite: true }); await s.settle();
+      let got = null;
+      s.ctx.__seen = (path, q) => { if (path === "/api/backtest") got = Object.fromEntries(q.entries()); };
+      s.run("staticGet = async (path, q) => { __seen(path, q); return new Promise(() => {}); }");
+      s.el("bt-engine").value = "events"; s.el("bt-qty").value = "";
+      s.run("backtest()"); await s.settle();
+      return [first, sent, costs, got];
+    """)
+    assert "engine" not in first and "trade_quantity" not in first, "col motore predefinito la richiesta è quella di sempre"
+    assert sent == {**FIRST_QUERY, "engine": "events", "trade_quantity": "2.5"}
+    assert costs == FIRST_QUERY, "costi (e studi) restano vettorizzati: niente motore né quantità"
+    assert static == {**FIRST_QUERY, "engine": "events", "trade_quantity": "0"}, "quantità vuota = 0, detto esplicitamente"
+
+
+def test_fixed_quantity_with_the_vectorized_engine_is_stopped_in_the_browser(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("bt-advanced").open = false; p.el("bt-qty").value = "3";
+      const before = p.sentTo("/api/backtest");
+      p.el("bt-run").click(); await p.settle();
+      return { ...p.bt(), sent: p.sentTo("/api/backtest") - before, invalid: p.invalid(), focus: p.look().focus,
+               advanced: p.el("bt-advanced").open };
+    """)
+    assert u["sent"] == 0 and u["invalid"] == ["trade_quantity"] and u["focus"] == "bt-qty" and u["advanced"] is True
+    assert u["bt-params"]["text"] == ("Errore: Quantità fissa: vale solo con il motore a eventi. Scegli «A eventi» in Motore "
+                                      "del backtest, oppure scrivi 0.")
+
+
+@needs_node
+def test_fixed_quantity_is_checked_like_the_api():
+    one = lambda **c: [(e["field"], e["text"]) for e in check_form(**c)["errors"]]
+    assert check_form(trade_quantity="2,5", engine="events")["values"]["trade_quantity"] == "2.5"
+    assert check_form(trade_quantity="0")["errors"] == [] and check_form(trade_quantity="")["errors"] == []
+    for bad in ("-1", "x", "1e3", "1000000000001"):
+        assert one(trade_quantity=bad, engine="events") == [("trade_quantity", "Quantità fissa: scrivi un numero tra 0 e "
+            "1000000000000, oppure lascia il campo vuoto per spegnere la quantità fissa (resta la quota investita).")], bad
+
+
+def test_events_answer_says_how_it_bought_and_the_orders_it_skipped(page):
+    u = page("""
+      const p = await loaded();
+      p.change("bt-engine", "events"); p.el("bt-qty").value = "3";
+      p.el("bt-run").click(); await p.settle();
+      const ev = BT({ engine: "events", sizing: "fixed", trade_quantity: 3, position_size_pct: null, strict: false },
+        { rejected: [{ date: "2025-03-04", side: "BUY", price: 1, quantity: 3, reason: "cassa" }], skipped: [],
+          assumptions: { engine: "events", sizing: { position_size_pct: null, trade_quantity: 3, trade_quantity_modeled: true },
+                         execution: { mode: "next_open", rule: "r" } } });
+      const fixed = await p.backtested(ev);
+      p.change("bt-qty", "0"); p.el("bt-run").click(); await p.settle();
+      const share = await p.backtested(BT({ engine: "events", sizing: "percent", trade_quantity: 0, position_size_pct: 40 },
+        { rejected: [], skipped: [{}, {}], assumptions: { engine: "events", sizing: { position_size_pct: 40, trade_quantity: 0,
+          trade_quantity_modeled: true } } }));
+      p.change("bt-engine", "vectorized"); p.el("bt-run").click(); await p.settle();
+      const vec = await p.backtested(BT());
+      return { fixed, share, vec };
+    """)
+    assert not u["fixed"]["bt-engine-used"]["hidden"]
+    assert u["fixed"]["bt-engine-used"]["text"] == ("Motore a eventi: ordini veri del PaperBroker, quantità fissa 3 a ogni acquisto; "
+        "ordini rifiutati 1, saltati 0. La sensibilità ai costi resta del motore vettorizzato.")
+    rows = dict(re.findall(r'data-field="(\w+)">([^<]*)<', u["fixed"]["bt-assumptions-body"]["html"]))
+    assert rows["engine"] == "backtest a eventi: ordini veri del PaperBroker, barra per barra come il bot"
+    assert rows["sizing"] == "quantità fissa 3 a ogni acquisto (TRADE_QUANTITY)"
+    assert u["share"]["bt-engine-used"]["text"].startswith("Motore a eventi: ordini veri del PaperBroker, quota 40% della cassa a "
+                                                      "ogni acquisto; ordini rifiutati 0, saltati 2.")
+    assert u["vec"]["bt-engine-used"]["hidden"] and u["vec"]["bt-engine-used"]["text"] == ""
+
+
+# ------------------------------------------------------ Giro 4: grafico dei prezzi (Piano 19 e 45)
+@needs_node
+def test_api_dates_become_utc_seconds():
+    assert run_js('[utcSeconds("2025-03-03"), utcSeconds("2026-11-27T13:35:00"), utcSeconds("2026-11-27T13:35"),'
+                  ' utcSeconds("2026-11-27T09:35:00-04:00"), utcSeconds("2026-11-27T13:35:00Z"), utcSeconds("boh"), utcSeconds(null)]') == \
+        [1740960000, 1795786500, 1795786500, 1795786500, 1795786500, None, None]
+
+
+@needs_node
+def test_drawdown_is_computed_from_the_equity():
+    assert run_js("drawdownPct([100, 110, 99, 120, null, 90])") == [0, 0, pytest.approx(-10), 0, None, -25]
+
+
+@needs_node
+def test_price_series_and_markers():
+    u = run_js("""(() => {
+      const bars = [{ date: "2025-03-03", open: 1, high: 2, low: 0.5, close: 1.5, sma_short: 1.2, sma_long: null },
+                    { date: "2025-03-04", open: null, high: null, low: null, close: 1.6, sma_short: 1.3, sma_long: 1.1 },
+                    { date: "2025-03-04", open: 1, high: 2, low: 1, close: 1.7 },        // stessa data: saltata
+                    { date: "boh", close: 1 },
+                    { date: "2025-03-05", open: 1.6, high: 1.9, low: 1.4, close: 1.8, sma_short: 1.4, sma_long: 1.2 }];
+      const s = priceSeries(bars);
+      const m = priceMarkers([{ date: "2025-03-05", side: "SELL" }, { date: "2025-03-04", side: "BUY" },
+                              { date: "2025-03-05", side: "BUY" }, { date: "2024-01-01", side: "BUY" }, { date: "2025-03-04", side: "X" }], s.index);
+      return { s, m, w: tripWindow({ entry_time: "2025-03-04", exit_time: "2025-03-05", status: "closed" }, s.candles.map(c => c.time)),
+               open: tripWindow({ entry_time: "2025-03-03", exit_time: null, status: "open" }, s.candles.map(c => c.time)),
+               none: tripWindow({ entry_time: "2020-01-01" }, s.candles.map(c => c.time)) };
+    })()""")
+    s, m = u["s"], u["m"]
+    assert [c["time"] for c in s["candles"]] == [1740960000, 1741046400, 1741132800] and s["skipped"] == 2
+    assert s["candles"][1] == {"time": 1741046400, "open": 1.6, "high": 1.6, "low": 1.6, "close": 1.6}
+    assert [x["time"] for x in s["short"]] == [1740960000, 1741046400, 1741132800] and len(s["long"]) == 2
+    assert [(x["time"], x["text"], x["position"], x["shape"]) for x in m["markers"]] == [
+        (1741046400, "BUY", "belowBar", "arrowUp"), (1741132800, "SELL", "aboveBar", "arrowDown"),
+        (1741132800, "BUY", "belowBar", "arrowUp")]
+    assert m["missing"] == 2
+    assert u["w"] == {"from": 1740960000, "to": 1741132800} and u["open"]["to"] == 1741132800 and u["none"] is None
+
+
+def _curve(n=40, start="2025-03-03"):
+    import datetime
+    d0 = datetime.date.fromisoformat(start)
+    return [{"date": (d0 + datetime.timedelta(days=i)).isoformat(), "equity": 10000 + (i % 7) * 50 - i * 3,
+             "benchmark": 10000 + i, "in_market": i % 2} for i in range(n)]
+
+
+def test_price_chart_draws_candles_averages_markers_and_drawdown(page):
+    curve = _curve()
+    trades = [{"date": curve[5]["date"], "side": "BUY", "price": 1}, {"date": curve[9]["date"], "side": "SELL", "price": 1},
+              {"date": curve[20]["date"], "side": "BUY", "price": 1}, {"date": curve[20]["date"], "side": "SELL", "price": 1},
+              {"date": curve[30]["date"], "side": "BUY", "price": 1}]
+    trips = [{"entry_time": curve[5]["date"], "exit_time": curve[9]["date"], "status": "closed", "bars": 4},
+             {"entry_time": curve[20]["date"], "exit_time": curve[20]["date"], "status": "closed", "bars": 0},
+             {"entry_time": curve[30]["date"], "exit_time": curve[39]["date"], "status": "open", "bars": 9}]
+    u = page(f"""
+      const p = await loaded();
+      const curve = {json.dumps(curve)};
+      const body = BT({{}}, {{ equity_curve: curve, trades: {json.dumps(trades)}, round_trips: {json.dumps(trips)}, bars: BARS(curve) }});
+      const view = await p.backtested(body);
+      const g = p.lwc();
+      p.run("showTrip(0)"); const first = p.lwc().range;
+      p.run("showTrip(2)"); const open = p.lwc().range;
+      const rows = (view.trades.html.match(/<tr[^>]*data-trip="(\\d+)"/g) || []).map(r => r.match(/data-trip="(\\d+)"/)[1]);
+      // Un nuovo backtest toglie il grafico di prima.
+      p.el("bt-run").click(); await p.settle();
+      const during = p.lwc();
+      const utcHidden = p.el("price-utc").hidden;
+      return {{ g, first, open, rows, view, during, utcHidden }};
+    """)
+    g = u["g"]
+    assert g["live"] == 1 and g["opts"]["autoSize"] is True and g["opts"]["layout"]["attributionLogo"] is True
+    assert len(g["candles"]) == len(curve) and g["fitted"] == 1
+    times = [c["time"] for c in g["candles"]]
+    assert times == sorted(set(times)) and times[0] == 1740960000, "secondi UTC, strettamente crescenti"
+    assert [(x["title"], x["pane"], len(x["data"])) for x in g["lines"]] == [("SMA breve", 0, 40), ("SMA lunga", 0, 40)]
+    assert len(g["markers"]) == len(trades), "un segno per ordine eseguito"
+    assert [m["text"] for m in g["markers"]] == ["BUY", "SELL", "BUY", "SELL", "BUY"]
+    (dd,) = g["area"]
+    assert dd["pane"] == 1 and dd["title"] == "Drawdown %" and dd["tick"] == "-12,35%" and len(dd["data"]) == len(curve)
+    assert dd["data"][0]["value"] == 0 and min(x["value"] for x in dd["data"]) < 0 and g["factors"] == [3, 1]
+    assert "3 ordini" not in g["aria"] and "5 ordini eseguiti" in g["aria"] and "SPY" in g["aria"]
+    # Clic sulle righe: il tratto del trade con margine; l'aperto arriva all'ultima candela.
+    assert u["first"] == {"from": times[2], "to": times[12]} and u["open"]["to"] == times[-1]
+    assert u["rows"] == ["2", "1", "0"], "data-trip: posizione in round_trips (la tabella parte dal più recente)"
+    assert not u["view"]["trades-hint"]["hidden"] and u["view"]["price-note"]["hidden"]
+    assert u["during"]["live"] == 0, "durante il nuovo calcolo non resta il grafico di prima"
+    assert u["utcHidden"] is True, "con candele giornaliere la legenda non parla di UTC"
+
+
+def test_price_chart_says_why_it_is_missing(page):
+    u = page("""
+      const out = {};
+      const curve = BT().equity_curve;
+      let p = await loaded({ lwcLib: false });
+      out.nolib = { ...(await p.backtested(BT({}, { bars: BARS(curve) }))), lwc: p.lwc() };
+      p = await loaded();
+      out.old = { ...(await p.backtested(BT())), lwc: p.lwc() };
+      return out;
+    """)
+    for key, why in (("nolib", "la libreria Lightweight Charts non si è caricata"),
+                     ("old", "la risposta dell'API non ha le candele (versione precedente)")):
+        v = u[key]
+        assert v["price-note"]["text"] == f"Grafico dei prezzi non disponibile: {why}." and not v["price-note"]["hidden"], v["price-note"]
+        assert v["price-wrap"]["hidden"] and v["lwc"]["live"] == 0 and v["trades-hint"]["hidden"]
+        assert "data-trip" not in v["trades"]["html"], "senza grafico le righe non promettono di mostrare nulla"
+
+
+def test_intraday_price_chart_shows_the_time_in_utc(page):
+    curve = [{"date": f"2026-11-27T{9 + i // 12:02d}:{(i % 12) * 5:02d}:00", "equity": 10000 - i, "benchmark": 10000, "in_market": 1}
+             for i in range(30)]
+    u = page(f"""
+      const p = await loaded();
+      const curve = {json.dumps(curve)};
+      await p.backtested(BT({{ end: curve[29].date, start: curve[0].date }}, {{ equity_curve: curve, trades: [], round_trips: [],
+        bars: BARS(curve), interval: "5m" }}));
+      return {{ ...p.lwc(), utcHidden: p.el("price-utc").hidden }};
+    """)
+    assert u["opts"]["timeScale"]["timeVisible"] is True and u["candles"][1]["time"] - u["candles"][0]["time"] == 300
+    assert u["candles"][0]["time"] == 1795770000 and "(ora UTC)" in u["aria"] and u["markers"] == []
+    assert u["utcHidden"] is False
+
+
+def test_price_chart_legend_credits_tradingview():
+    legend = re.search(r'<div id="price-wrap">.*?</small>', HTML, re.S).group(0)
+    assert 'href="https://www.tradingview.com/"' in legend and "Lightweight Charts" in legend and "UTC" in legend
+    assert "attributionLogo: true" in function_body("drawPriceChart")
+
+
+# ------------------------------------------------------ Giro 4: Subresource Integrity (Piano 66)
+def test_every_external_script_has_subresource_integrity():
+    tags = re.findall(r"<script\b[^>]*>", HTML)
+    external = [t for t in tags if re.search(r'\bsrc="https?://', t)]
+    assert len(external) == 2, external
+    for tag in external:
+        assert re.search(r'\bintegrity="sha384-[A-Za-z0-9+/]{64}"', tag), tag
+        assert 'crossorigin="anonymous"' in tag, tag
+        assert re.search(r'src="https://cdn\.jsdelivr\.net/npm/[a-z.-]+@\d+\.\d+\.\d+/dist/[\w.-]+\.js"', tag), \
+            "versione esatta, file del pacchetto npm così com'è (l'hash vale per quei byte)"
+    # Lo script della pagina resta l'unico <script> senza attributi (SCRIPT lo cerca così).
+    assert tags.count("<script>") == 1
+    assert 'src="https://cdn.jsdelivr.net/npm/lightweight-charts@5.3.0/dist/lightweight-charts.standalone.production.js"' in HTML
+
+
+def test_cdn_hashes_match_the_npm_files_when_they_are_at_hand():
+    # Con i pacchetti npm scaricati (vedi .claude/references/librerie-cdn.md) l'hash si ricalcola dai file.
+    import base64
+    import hashlib
+    import os
+
+    checked = 0
+    for env, name in (("CHARTJS_FILE", "chart.js"), ("LWC_FILE", "lightweight-charts")):
+        path = os.environ.get(env)
+        if not path or not Path(path).is_file():
+            continue
+        digest = base64.b64encode(hashlib.sha384(Path(path).read_bytes()).digest()).decode()
+        tag = re.search(rf'<script src="[^"]*/npm/{re.escape(name)}@[^"]*"[^>]*>', HTML).group(0)
+        assert f'integrity="sha384-{digest}"' in tag, (env, digest)
+        checked += 1
+    if not checked:
+        pytest.skip("CHARTJS_FILE e LWC_FILE non impostate")
+
+
+def test_every_id_in_the_page_is_unique():
+    ids = re.findall(r'\bid="([^"]+)"', HTML)
+    assert sorted({i for i in ids if ids.count(i) > 1}) == []

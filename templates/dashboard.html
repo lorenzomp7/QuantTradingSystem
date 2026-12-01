@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QuantTradingSystem</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f1419'/%3E%3Cg stroke-linecap='round' stroke-width='3'%3E%3Cpath d='M17 30v22' stroke='%23ef4444'/%3E%3Cpath d='M32 20v26' stroke='%2322c55e'/%3E%3Cpath d='M47 10v24' stroke='%2322c55e'/%3E%3C/g%3E%3Crect x='12' y='35' width='10' height='12' rx='2' fill='%23ef4444'/%3E%3Crect x='27' y='25' width='10' height='16' rx='2' fill='%2322c55e'/%3E%3Crect x='42' y='14' width='10' height='15' rx='2' fill='%2322c55e'/%3E%3C/svg%3E">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<!-- Librerie dal CDN jsDelivr: i file dei pacchetti npm così come sono, con Subresource Integrity (Piano 66). Se il
+     file servito non è quello atteso il browser non lo esegue. Hash sha384 dei file dei pacchetti npm (come calcolarli:
+     .claude/references/librerie-cdn.md). Chart.js (MIT) disegna l'equity, Lightweight Charts™ (Apache-2.0, TradingView)
+     candele, medie, ordini e drawdown. -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js" integrity="sha384-dug+JxfBvklEQdJ4AYuBBAIScUz0bVN73xpy273gcAwHjb3qI0fXmuYNaNfdyYJG" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@5.3.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-qGyrXqhWsMe1Lr86L5fJi0yolgjPNWh66KdDZpqJs28GQzwhNfqrIi26VP6NJ0EP" crossorigin="anonymous"></script>
 <style>
   :root { --bg:#0f1419; --card:#1a2029; --fg:#e6e9ed; --muted:#8b95a1; --accent:#3b82f6;
           --green:#22c55e; --red:#ef4444; --border:#2a3240; }
@@ -85,6 +90,13 @@
   #status:focus-visible, #account:focus-visible, #logs:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
   /* La data completa è nel title (mouse) e si apre anche con il fuoco: Tab da tastiera, tocco sul telefono. */
   time.ago { cursor:help; position:relative; text-decoration:underline dotted; text-underline-offset:3px; }
+  /* Grafico dei prezzi (Piano 19 e 45): Lightweight Charts si adatta al riquadro (autoSize). */
+  #price-box { position:relative; height:400px; }
+  @media (max-width:480px) { #price-box { height:340px; } }
+  /* Righe dei trade: un clic (o Invio) mostra quel tratto nel grafico dei prezzi. */
+  table.trades tbody tr[data-trip] { cursor:pointer; }
+  table.trades tbody tr[data-trip]:hover td { background:rgba(59,130,246,.12); }
+  table.trades tbody tr[data-trip]:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
     background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
 </style>
@@ -140,6 +152,11 @@
         <label>Take profit (%)<input id="bt-target" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
         <label>Trailing stop (%)<input id="bt-trailing" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
       </div>
+      <div class="row">
+        <label>Motore del backtest<select id="bt-engine" aria-describedby="bt-engine-help"></select></label>
+        <label>Quantità fissa<input id="bt-qty" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-engine-help" value="0"></label>
+      </div>
+      <div class="bt-note" id="bt-engine-help">Motore a eventi: ordini veri del PaperBroker, barra per barra come il bot (gli stop non sono modellati). Quantità fissa: unità comprate a ogni acquisto, come TRADE_QUANTITY del bot; solo con il motore a eventi, 0 = quota investita. Sensibilità ai costi e studi usano sempre il motore vettorizzato.</div>
       <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Gli stop valgono solo nel backtest: il bot non li applica.</div>
       <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
       <div class="bt-note" id="bt-exec-note">«Al close del segnale» compra e vende al prezzo che ha generato il segnale: nella realtà non si può, serve solo per confronto con i risultati di prima.</div>
@@ -154,6 +171,7 @@
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
     <div class="bt-note" id="bt-stops" hidden></div>
+    <div class="bt-note" id="bt-engine-used" hidden></div>
     <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
     <button id="metrics-more" type="button" class="secondary" aria-controls="metrics" aria-expanded="false" hidden></button>
@@ -169,12 +187,20 @@
     </details>
     <div style="position:relative; height:300px;"><canvas id="chart" role="img" aria-label="Grafico dell'equity: nessun grafico disegnato"></canvas></div>
     <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione · <span style="color:var(--green)">◆</span> BUY e SELL sulla stessa barra (con next_open: uscita nella barra d'ingresso)</small>
+    <h2 style="margin-top:16px;">Prezzi e drawdown</h2>
+    <div id="price-wrap">
+      <div id="price-box" role="img" aria-label="Grafico dei prezzi: nessun grafico disegnato"></div>
+      <small style="color:var(--muted)">Candele del periodo valutato · <span style="color:#60a5fa">blu</span> = SMA breve · <span style="color:#f59e0b">arancio</span> = SMA lunga · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL, un segno per ordine eseguito · sotto: drawdown % della strategia<span id="price-utc" hidden> · ore in UTC</span>. Grafico: <a href="https://www.tradingview.com/" target="_blank" rel="noopener" style="color:var(--accent)">TradingView Lightweight Charts™</a>, Copyright © TradingView, Inc.</small>
+    </div>
+    <div class="bt-note" id="price-note" hidden></div>
     <h2 style="margin-top:16px;">Trade</h2>
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
+    <div class="bt-note" id="trades-hint" hidden>Clic, tocco o Invio su una riga: il grafico dei prezzi mostra quel trade.</div>
     <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" aria-controls="trades" aria-expanded="false" hidden></button>
     <details id="costs-box" class="fold" style="margin-top:16px;">
       <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
+      <div class="bt-note" id="costs-engine-note" style="margin:0 0 8px;">Sempre con il motore vettorizzato, anche quando il backtest sopra usa quello a eventi.</div>
       <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
     </details>
   </section>
@@ -191,7 +217,7 @@
 <script src="config.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
-let chart;
+let chart, priceChart = null;
 // La chiave resta solo per questa scheda (sessionStorage): su GitHub Pages l'origine
 // lorenzomp7.github.io è condivisa da tutte le pagine dell'account, e localStorage con lei.
 try { localStorage.removeItem("qts_api_key"); $("apikey").value = sessionStorage.getItem("qts_api_key") || ""; } catch (e) {}
@@ -408,7 +434,9 @@ const FORM_NUMBERS = [
   ["position_size_pct", "Quota investita (%)", 0, 100, false, true, false],
   ["stop_loss_pct", "Stop loss (%)", 0, 100, false, true, true, "lo stop loss"],
   ["take_profit_pct", "Take profit (%)", 0, 1000, false, true, false, "il take profit"],
-  ["trailing_pct", "Trailing stop (%)", 0, 100, false, true, true, "il trailing stop"]];
+  ["trailing_pct", "Trailing stop (%)", 0, 100, false, true, true, "il trailing stop"],
+  // Quantità fissa (TRADE_QUANTITY, giro 4): vuota o 0 = quota investita; > 0 solo con il motore a eventi.
+  ["trade_quantity", "Quantità fissa", 0, 1e12, false, false, false, "la quantità fissa (resta la quota investita)"]];
 // n rispetta i limiti del campo? Estremi esclusi con minOut / maxOut. Lo usano sia il controllo
 // dell'intervallo sia quello dell'«ambiguo».
 function withinLimits(n, min, max, minOut = false, maxOut = false) {
@@ -443,6 +471,9 @@ function checkValues(raw) {
   }
   if ("short_window" in parsed && "long_window" in parsed && parsed.short_window >= parsed.long_window)
     errors.push({ field: "short_window", text: `SMA breve deve essere minore di SMA lunga (ora ${parsed.short_window} e ${parsed.long_window}).` });
+  // Come l'API: il backtest vettorizzato non modella la quantità fissa (422 se la si chiede).
+  if (parsed.trade_quantity > 0 && raw.engine !== "events")
+    errors.push({ field: "trade_quantity", text: "Quantità fissa: vale solo con il motore a eventi. Scegli «A eventi» in Motore del backtest, oppure scrivi 0." });
   const order = ["symbol", ...FORM_NUMBERS.map(f => f[0])];
   errors.sort((a, b) => order.indexOf(a.field) - order.indexOf(b.field));
   return { values, errors };
@@ -515,6 +546,7 @@ function assumptionRows(a, asOf) {
   const stops = a.stops && typeof a.stops === "object" ? [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
     .filter(([k]) => isNum(a.stops[k])).map(([k, label]) => `${label} ${plain(a.stops[k])}%`) : [];
   const sizing = a.sizing && typeof a.sizing === "object" ? a.sizing : {};
+  const fixedQty = sizing.trade_quantity_modeled === true && isNum(sizing.trade_quantity) && sizing.trade_quantity > 0;
   const ann = a.annualization && typeof a.annualization === "object" ? a.annualization : {};
   const execution = a.execution && typeof a.execution === "object" ? a.execution : {};
   return [
@@ -524,13 +556,14 @@ function assumptionRows(a, asOf) {
     ["execution", "Esecuzione", txt(execution.rule)],
     ["fee_bps", "Commissione", `${num(a.fee_bps)} bps a ogni cambio di posizione`],
     ["slippage_bps", "Slippage", `${num(a.slippage_bps)} bps sul prezzo eseguito, a sfavore`],
-    ["sizing", "Dimensionamento", `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
-      (sizing.trade_quantity_modeled === false ? "; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest" : "")],
+    ["sizing", "Dimensionamento", fixedQty ? `quantità fissa ${plain(sizing.trade_quantity)} a ogni acquisto (TRADE_QUANTITY)`
+      : `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
+        (sizing.trade_quantity_modeled === false ? "; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest" : "")],
     ["stops", "Stop", stops.length ? `${stops.join(" · ")} (solo nel backtest: il bot non li applica)` : "spenti"],
     ["annualization", "Annualizzazione", `${num(ann.bars_per_year)} barre l'anno` +
       (ann.method === "market" ? " (dal mercato e dalle candele)" : ann.method === "measured" ? " (misurate dalle date dei dati)" : "")],
     ["initial_capital", "Capitale iniziale", num(a.initial_capital)],
-    ["engine", "Motore", a.engine === "vectorized" ? "backtest vettorizzato" : txt(a.engine)],
+    ["engine", "Motore", engineText(a.engine)],
     ["dataset_sha256", "Impronta dei dati (SHA-256)", `${txt(a.dataset_sha256)}` + (isNum(a.dataset_rows) ? ` · ${num(a.dataset_rows)} barre` : "")],
   ];
 }
@@ -563,6 +596,76 @@ function stopConfirmText(s) {
 // ("open" o "closed" in sessionStorage); senza, aperti su schermi larghi e chiusi sul telefono.
 function foldOpen(saved, wide) {
   return saved === "open" ? true : saved === "closed" ? false : !!wide;
+}
+// Il motore del backtest in parole (assumptions.engine, metrics.engine).
+function engineText(engine) {
+  return engine === "vectorized" ? "backtest vettorizzato"
+       : engine === "events" ? "backtest a eventi: ordini veri del PaperBroker, barra per barra come il bot" : txt(engine);
+}
+
+// Grafico dei prezzi (Piano 19 e 45). Lightweight Charts vuole il tempo in secondi UTC, strettamente crescente.
+// Date dell'API: «2025-03-03» (mezzanotte UTC), «2026-11-27T13:35:00» (ora UTC senza offset) o con un offset.
+// null se non è una data.
+function utcSeconds(v) {
+  if (typeof v !== "string") return null;
+  let ms = NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) ms = Date.parse(v + "T00:00:00Z");
+  else { const m = STAMP.exec(v); if (m) ms = Date.parse(m[3] ? v : v + "Z"); }
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+// Drawdown % di ogni punto dell'equity: (equity / massimo raggiunto fin lì − 1) × 100; null dove manca un numero.
+function drawdownPct(equity) {
+  let peak = -Infinity;
+  return equity.map(v => {
+    if (typeof v !== "number" || !Number.isFinite(v)) return null;
+    peak = Math.max(peak, v);
+    return peak > 0 ? (v / peak - 1) * 100 : 0;
+  });
+}
+// Serie del grafico dai `bars` della risposta: candele (open/high/low mancanti = close), medie mobili dove ci sono,
+// tempi in secondi UTC. Una barra con la data illeggibile o non successiva alla precedente si salta (`skipped`).
+// `index` porta dalla data dell'API al tempo del grafico.
+function priceSeries(bars) {
+  const candles = [], short = [], long = [], index = {};
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  let last = -Infinity, skipped = 0;
+  for (const b of Array.isArray(bars) ? bars : []) {
+    const t = b && utcSeconds(b.date);
+    if (t === null || t === undefined || t <= last || !isNum(b.close)) { skipped++; continue; }
+    last = t; index[b.date] = t;
+    const c = b.close, o = isNum(b.open) ? b.open : c;
+    candles.push({ time: t, open: o, high: isNum(b.high) ? b.high : Math.max(o, c), low: isNum(b.low) ? b.low : Math.min(o, c), close: c });
+    if (isNum(b.sma_short)) short.push({ time: t, value: b.sma_short });
+    if (isNum(b.sma_long)) long.push({ time: t, value: b.sma_long });
+  }
+  return { candles, short, long, index, skipped };
+}
+// Un segno per ordine eseguito (BUY verde sotto la candela, SELL rosso sopra), sulla candela della sua data
+// (`index` di priceSeries), in ordine di tempo; a parità l'ordine della risposta. Gli ordini senza candela si contano.
+function priceMarkers(trades, index) {
+  const out = [];
+  let missing = 0;
+  (Array.isArray(trades) ? trades : []).forEach((t, i) => {
+    const time = t && has(index, t.date) ? index[t.date] : null;
+    if (time === null || (t.side !== "BUY" && t.side !== "SELL")) { missing++; return; }
+    const buy = t.side === "BUY";
+    out.push({ time, position: buy ? "belowBar" : "aboveBar", color: buy ? "#22c55e" : "#ef4444",
+               shape: buy ? "arrowUp" : "arrowDown", text: t.side, i });
+  });
+  out.sort((a, b) => a.time - b.time || a.i - b.i);
+  return { markers: out.map(({ i, ...m }) => m), missing };
+}
+// Tratto del grafico per un trade (riga di round_trips): dall'ingresso all'uscita (l'aperto fino all'ultima
+// candela) con un margine di un quarto della durata, almeno 3 candele per parte. `times` = tempi delle candele.
+function tripWindow(trip, times) {
+  if (!trip || !Array.isArray(times) || !times.length) return null;
+  const at = (v) => { const t = utcSeconds(v); return t === null ? -1 : times.indexOf(t); };
+  const a = at(trip.entry_time);
+  if (a < 0) return null;
+  let b = trip.status === "open" || trip.exit_time === null || trip.exit_time === undefined ? times.length - 1 : at(trip.exit_time);
+  if (b < a) b = a;
+  const pad = Math.max(3, Math.ceil((b - a) / 4));
+  return { from: times[Math.max(0, a - pad)], to: times[Math.min(times.length - 1, b + pad)] };
 }
 // --- funzioni pure: fine ---
 
@@ -1054,6 +1157,7 @@ function fillSelect(id, table, value) {
 fillSelect("bt-interval", BT_INTERVALS, "1d");
 fillSelect("bt-period", BT_PERIODS, "2y");
 fillSelect("bt-exec", { next_open: "All'apertura della barra successiva", close: "Al close del segnale (solo per confronto)" }, "next_open");
+fillSelect("bt-engine", { vectorized: "Vettorizzato (veloce)", events: "A eventi (ordini del PaperBroker)" }, "vectorized");
 // I periodi che l'API rifiuterebbe per l'intervallo scelto non si possono scegliere; se quello
 // scelto non è più ammesso si passa al più lungo ammesso, e una riga sotto il modulo lo dice
 // (visibile, non annunciata: la regione viva della scheda è una sola). `byUser`: la persona
@@ -1078,21 +1182,26 @@ syncPeriods();
 // ha rimesso nel modulo i valori di prima di un ricaricamento, una coppia candele/periodo
 // non ammessa non parte.
 // La quota investita va sempre (100 all'apertura: il backtest iniziale è quello di sempre); gli
-// stop solo se compilati, perché vuoti sono spenti.
+// stop solo se compilati, perché vuoti sono spenti. Motore e quantità fissa (giro 4) solo nella
+// richiesta di /api/backtest e solo col motore a eventi: `q` (costi e studi) resta vettorizzata, e
+// col motore predefinito la richiesta del backtest è quella di sempre.
 const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "bt-long", initial_capital: "bt-capital",
                    fee_bps: "bt-fee", slippage_bps: "bt-slippage", position_size_pct: "bt-size", stop_loss_pct: "bt-stop",
-                   take_profit_pct: "bt-target", trailing_pct: "bt-trailing" };
-const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct"];
+                   take_profit_pct: "bt-target", trailing_pct: "bt-trailing", trade_quantity: "bt-qty" };
+const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity"];
 const STOP_FIELDS = ["stop_loss_pct", "take_profit_pct", "trailing_pct"];
 function readForm() {
   syncPeriods();
-  const { values, errors } = checkValues(Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])));
+  const engine = $("bt-engine").value;
+  const { values, errors } = checkValues({ ...Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])), engine });
   const q = new URLSearchParams({ symbol: values.symbol, interval: $("bt-interval").value, period: $("bt-period").value,
     short_window: values.short_window, long_window: values.long_window, initial_capital: values.initial_capital,
     fee_bps: values.fee_bps, slippage_bps: values.slippage_bps, execution: $("bt-exec").value,
     position_size_pct: values.position_size_pct });
   for (const k of STOP_FIELDS) if (values[k]) q.set(k, values[k]);
-  return { q, errors };
+  const bq = new URLSearchParams(q);
+  if (engine === "events") { bq.set("engine", "events"); bq.set("trade_quantity", values.trade_quantity || "0"); }
+  return { q, bq, errors };
 }
 function formQuery() { return readForm().q; }
 // Segna i campi sbagliati (aria-invalid) e toglie il segno agli altri.
@@ -1110,8 +1219,9 @@ const TRADE_ROWS = 10;
 const CHART_LABEL = $("chart").getAttribute("aria-label");
 let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
-  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "trades-more",
-                    "metrics-more", "bt-bench-note", "bt-assumptions"]) $(id).hidden = true;
+  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-pending", "bt-sample", "trades-more",
+                    "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint"]) $(id).hidden = true;
+  clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
   $("trades-summary").textContent = "";
@@ -1145,7 +1255,7 @@ $("bt-run").addEventListener("click", runBacktest);
 // «Usa la configurazione del bot»: attivo quando lo stato del bot è arrivato e dice almeno un
 // parametro; altrimenti disattivato (aria-disabled), con il motivo scritto sotto.
 let botKnown = false;   // lo stato del bot è stato chiesto almeno una volta (bene o male)
-const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi e quota investita del bot (stop spenti) ed esegue il backtest.";
+const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi, quota investita e quantità fissa del bot (stop spenti) ed esegue il backtest; con una quantità fissa usa il motore a eventi.";
 function syncBotButton() {
   const button = $("bt-bot"), note = $("bt-bot-note"), cfg = botConfig(lastStatus);
   const why = cfg ? "" : !botKnown ? "Configurazione del bot: in caricamento…"
@@ -1164,7 +1274,7 @@ function syncBotButton() {
 // Modulo toccato dopo «Usa la configurazione del bot»: non è più la configurazione del bot,
 // e la riga torna a dire cosa fa il pulsante.
 for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec",
-                  "bt-size", "bt-stop", "bt-target", "bt-trailing"]) {
+                  "bt-size", "bt-stop", "bt-target", "bt-trailing", "bt-engine", "bt-qty"]) {
   for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
     if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
   });
@@ -1181,6 +1291,11 @@ function useBotConfig() {
   // Quota del bot (Piano 13): il backtest l'accetta tra 0 (escluso) e 100. Con 0 il bot non compra: resta quella del modulo.
   if (cfg.position_size_pct > 0) set("bt-size", cfg.position_size_pct);
   $("bt-exec").value = "next_open";   // il bot non esegue mai al close del segnale
+  // Quantità fissa del bot (TRADE_QUANTITY > 0): la modella solo il motore a eventi, con gli ordini del PaperBroker.
+  const fixed = cfg.trade_quantity !== undefined;
+  $("bt-engine").value = fixed ? "events" : "vectorized";
+  $("bt-qty").value = fixed ? plain(cfg.trade_quantity) : "0";
+  $("bt-qty").removeAttribute("aria-invalid");
   // Gli stop sono solo del backtest (Piano 37): il bot non li ha, quindi si spengono.
   const cleared = ["bt-stop", "bt-target", "bt-trailing"].some(id => $(id).value.trim() !== "");
   for (const id of ["bt-stop", "bt-target", "bt-trailing"]) { $(id).value = ""; $(id).removeAttribute("aria-invalid"); }
@@ -1188,13 +1303,13 @@ function useBotConfig() {
   // Come il bot compra. Quota del bot (> 0) senza quantità fissa: è la sua configurazione, detta se non è
   // 100. Con la quantità fissa (che il backtest non modella) la quota è solo quella che usa il backtest.
   // Quota 0: il bot non compra e resta la quota del modulo, detta solo se è valida (mai «abc%»).
-  const size = cfg.position_size_pct, fixed = cfg.trade_quantity !== undefined, loadedSize = size > 0;
+  const size = cfg.position_size_pct, loadedSize = size > 0;
   const sizeText = loadedSize && !fixed && size !== 100 ? `, quota investita ${plain(size)}%` : "";
   const mine = checkValues({ position_size_pct: $("bt-size").value });
   const mineOk = !mine.errors.some(e => e.field === "position_size_pct");
   const formSize = mineOk ? `la quota del modulo, ${plain(Number(mine.values.position_size_pct))}%`
                           : "la quota del modulo, che ora non è valida: correggila";
-  const sizing = (fixed ? ` Il bot compra una quantità fissa: il backtest usa ${loadedSize ? `la quota ${plain(size)}% (POSITION_SIZE_PCT)` : formSize}.`
+  const sizing = (fixed ? ` Il bot compra una quantità fissa (${plain(cfg.trade_quantity)}): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker.`
                         : size === 0 ? ` Il bot non investe (quota 0%): il backtest usa ${formSize}.` : "")
     + (cleared ? " Stop svuotati: il bot non li usa." : "");
   // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
@@ -1262,7 +1377,7 @@ function failureText(e) {
 // `byUser`: chiesto con il pulsante; se il modulo ha un valore sbagliato il fuoco va su quel campo.
 async function backtest(byUser = false) {
   const seq = ++btSeq;
-  const { q, errors } = readForm();
+  const { q, bq, errors } = readForm();
   // L'errore è scritto come testo, mai come markup (può contenere il «detail» del server),
   // nella riga annunciata dagli screen reader.
   const fail = (text) => {
@@ -1285,7 +1400,7 @@ async function backtest(byUser = false) {
   setBusy(true);
   $("metrics").innerHTML = STATIC && !pyLoaded ? "<small>Preparo Python nel browser (la prima volta scarica circa 20 MB)…</small>" : "<small>Calcolo in corso…</small>";
   let r, why = null;
-  try { r = await backtestGet("/api/backtest", q); }
+  try { r = await backtestGet("/api/backtest", bq); }
   catch (e) { why = failureText(e); }
   if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest: questa risposta non conta più
   setBusy(false);
@@ -1303,6 +1418,7 @@ async function backtest(byUser = false) {
     drawMoreStats(body.metrics);
     drawTrades();
     drawChart(body);
+    drawPriceChart(body);
   } catch (e) { return fail("Errore: risposta non valida."); }
   costs(q, seq);
 }
@@ -1390,6 +1506,16 @@ function drawNotes(body) {
     .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${plain(params[k])}%`);
   $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. Gli stop valgono solo nel backtest: il bot non li applica.` : "";
   $("bt-stops").hidden = !stops.length;
+  // Motore a eventi (giro 4): come compra, e gli ordini che il PaperBroker ha rifiutato o che non sono partiti.
+  const events = m.engine === "events" || (body.assumptions && body.assumptions.engine === "events");
+  const count = (v) => (Array.isArray(v) ? v.length : null);
+  const qty = typeof m.trade_quantity === "number" && Number.isFinite(m.trade_quantity) && m.trade_quantity > 0 ? m.trade_quantity : 0;
+  const rejected = count(body.rejected), skipped = count(body.skipped);
+  $("bt-engine-used").textContent = !events ? "" : "Motore a eventi: ordini veri del PaperBroker, " +
+    (qty ? `quantità fissa ${plain(qty)} a ogni acquisto` : `quota ${shareText(m.position_size_pct ?? params.position_size_pct)}% della cassa a ogni acquisto`) +
+    (rejected === null && skipped === null ? "." : `; ordini rifiutati ${num(rejected ?? 0)}, saltati ${num(skipped ?? 0)}.`) +
+    " La sensibilità ai costi resta del motore vettorizzato.";
+  $("bt-engine-used").hidden = !events;
   // Avviso rosso (Piano 20): dati simulati, chiesti o di ripiego (`assumptions.data_warning`).
   $("bt-mock").hidden = !(body.data_source === "mock" || (body.assumptions && body.assumptions.data_warning === true));
 
@@ -1473,17 +1599,30 @@ function drawTrades() {
   // Il trade aperto non ha un'uscita: è valorizzato all'ultimo close del periodo (la data è
   // la fine del periodo valutato, scritta sopra; qui allargherebbe la tabella sui telefoni).
   const exit = (t) => t.status !== "open" ? when(t.exit_time) : txt(t.exit_time) === "—" ? "—" : "— (ultimo close)";
-  const rows = (showAllTrades ? all : all.slice(0, TRADE_ROWS)).map(t =>
-    `<tr${t.status === "open" ? ' class="open"' : ""}><td>${esc(when(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
+  // data-trip: posizione del trade in lastTrips (la tabella li mostra dal più recente). Un clic lo mostra nel grafico dei prezzi.
+  const go = !!priceChart;
+  const rows = (showAllTrades ? all : all.slice(0, TRADE_ROWS)).map((t, k) =>
+    `<tr${t.status === "open" ? ' class="open"' : ""}${go ? ` data-trip="${lastTrips.length - 1 - k}" tabindex="0" title="Mostra questo trade nel grafico dei prezzi"` : ""}>` +
+    `<td>${esc(when(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
     `<td>${esc(num(t.bars))}</td><td${tone(t.net_pct)}>${esc(signed(t.net_pct, 2))}</td><td${tone(t.pnl)}>${esc(signed(t.pnl, 2))}</td>` +
     `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td>` +
     `<td>${esc(t.status === "open" ? "—" : reasonText(t.exit_reason))}</td></tr>`).join("");
   const utc = all.some(t => timeKind(t.entry_time) === "utc") ? " (UTC)" : "";   // intraday: l'ora è UTC
+  $("trades-hint").hidden = !go;
   $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso${utc}</th><th scope="col">Uscita${utc}</th>` +
     `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Commissioni</th>` +
     `<th scope="col">Stato</th><th scope="col">Motivo</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 $("trades-more").addEventListener("click", () => { showAllTrades = !showAllTrades; drawTrades(); });
+// Clic (o Invio e spazio da tastiera) su una riga dei trade: il grafico dei prezzi mostra quel tratto.
+const tripRow = (e) => { const tr = e && e.target && typeof e.target.closest === "function" ? e.target.closest("tr[data-trip]") : null;
+  return tr ? Number(tr.dataset.trip) : null; };
+$("trades").addEventListener("click", (e) => { const i = tripRow(e); if (i !== null) showTrip(i); });
+$("trades").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const i = tripRow(e);
+  if (i !== null) { e.preventDefault(); showTrip(i); }
+});
 
 function drawChart(body) {
   // Etichette dell'asse e titolo del tooltip: la data, con l'ora se le candele sono intraday (vedi when()).
@@ -1545,6 +1684,85 @@ function drawChart(body) {
                                ...side[i].map(s => `Trade: ${s}` + (s === "SELL" && protective[i] ? ` (${reasonText(protective[i])})` : ""))];
                      } } } } } });
   }
+}
+
+// Grafico dei prezzi (Piano 19 e 45) con Lightweight Charts: sopra candele, SMA breve e lunga e un segno per
+// ordine eseguito (createSeriesMarkers); sotto il drawdown % della strategia, calcolato qui dall'equity. Tempi in
+// secondi UTC; il grafico segue la larghezza del riquadro (autoSize). Il logo di TradingView resta acceso (licenza).
+// Senza la libreria (CDN non raggiungibile o file rifiutato da Subresource Integrity) o senza `bars` (API più
+// vecchia) la riga sotto dice perché.
+const PRICE_LABEL = $("price-box").getAttribute("aria-label");
+function clearPriceChart() {
+  if (priceChart) { try { priceChart.chart.remove(); } catch (e) {} priceChart = null; }
+  $("price-box").setAttribute("aria-label", PRICE_LABEL);
+}
+function drawPriceChart(body) {
+  clearPriceChart();
+  const L = window.LightweightCharts, note = $("price-note");
+  const series = priceSeries(body.bars);
+  const why = !L || typeof L.createChart !== "function" ? "la libreria Lightweight Charts non si è caricata"
+            : !Array.isArray(body.bars) ? "la risposta dell'API non ha le candele (versione precedente)"
+            : !series.candles.length ? "nessuna candela leggibile" : "";
+  $("price-wrap").hidden = !!why;
+  note.textContent = why ? `Grafico dei prezzi non disponibile: ${why}.` : "";
+  note.hidden = !why;
+  if (why) { drawTrades(); return; }
+  const intraday = body.bars.some(b => b && timeKind(b.date) === "utc");
+  $("price-utc").hidden = !intraday;   // «UTC» si scrive solo con candele intraday, come nel resto della scheda
+  const grid = "#232b36";
+  const chartApi = L.createChart($("price-box"), { autoSize: true,
+    layout: { background: { type: "solid", color: "#1a2029" }, textColor: "#8b95a1", attributionLogo: true,
+              panes: { separatorColor: "#2a3240", enableResize: false } },
+    grid: { vertLines: { color: grid }, horzLines: { color: grid } },
+    localization: { locale: "it-IT" },
+    rightPriceScale: { borderColor: "#2a3240" },
+    timeScale: { borderColor: "#2a3240", timeVisible: intraday, secondsVisible: false },
+    crosshair: { mode: 0 } });
+  // Prezzi scritti come nel resto della scheda (num: all'italiana, al massimo 4 decimali); il drawdown in %.
+  const prices = { type: "custom", minMove: 0.0001, formatter: (v) => num(v) };
+  const candles = chartApi.addSeries(L.CandlestickSeries, { upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
+    wickUpColor: "#22c55e", wickDownColor: "#ef4444", priceLineVisible: false, priceFormat: prices });
+  candles.setData(series.candles);
+  const line = (color, title, data) => {
+    if (!data.length) return null;
+    const s = chartApi.addSeries(L.LineSeries, { color, lineWidth: 2, title, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, priceFormat: prices });
+    s.setData(data);
+    return s;
+  };
+  line("#60a5fa", "SMA breve", series.short);
+  line("#f59e0b", "SMA lunga", series.long);
+  const { markers, missing } = priceMarkers(body.trades, series.index);
+  const markerApi = L.createSeriesMarkers(candles, markers);
+  // Drawdown % sulle stesse date: pannello sotto.
+  const curve = body.equity_curve.filter(p => p && has(series.index, p.date));
+  const dd = drawdownPct(curve.map(p => p.equity));
+  const ddSeries = chartApi.addSeries(L.AreaSeries, { lineColor: "#f87171", topColor: "rgba(239,68,68,.05)", bottomColor: "rgba(239,68,68,.35)",
+    lineWidth: 1, title: "Drawdown %", priceLineVisible: false, invertFilledArea: true,
+    priceFormat: { type: "custom", minMove: 0.01, formatter: (v) => `${num(v, 2)}%` } }, 1);
+  ddSeries.setData(curve.map((p, i) => ({ time: series.index[p.date], value: dd[i] })).filter(x => x.value !== null));
+  const panes = chartApi.panes();
+  if (panes.length > 1) { panes[0].setStretchFactor(3); panes[1].setStretchFactor(1); }
+  chartApi.timeScale().fitContent();
+  priceChart = { chart: chartApi, candles, markers: markerApi, drawdown: ddSeries, times: series.candles.map(c => c.time) };
+  $("price-box").setAttribute("aria-label", `Grafico dei prezzi di ${txt(body.symbol)}: candele, SMA breve e lunga, ` +
+    `${num(markers.length)} ordini eseguiti e drawdown, dal ${when(body.bars[0].date)} al ${when(body.bars[body.bars.length - 1].date)}` +
+    `${intraday ? " (ora UTC)" : ""}. I trade sono nella tabella qui sotto.`);
+  if (missing || series.skipped) {
+    note.textContent = `Grafico dei prezzi: ${missing ? `${num(missing)} ordini senza candela non segnati` : ""}` +
+      `${missing && series.skipped ? "; " : ""}${series.skipped ? `${num(series.skipped)} candele con data non valida saltate` : ""}.`;
+    note.hidden = false;
+  }
+  drawTrades();   // le righe diventano cliccabili
+}
+// Mostra il trade numero `i` di lastTrips nel grafico dei prezzi (clic su una riga della tabella).
+function showTrip(i) {
+  if (!priceChart || !lastTrips || !lastTrips[i]) return;
+  const w = tripWindow(lastTrips[i], priceChart.times);
+  if (!w) return;
+  priceChart.chart.timeScale().setVisibleRange(w);
+  const box = $("price-box");
+  if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 async function costs(q, seq) {
