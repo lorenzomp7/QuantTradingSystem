@@ -689,6 +689,8 @@ _MC_PERCENTILES = (5, 25, 50, 75, 95)
 _MC_CHUNK_VALUES = 250_000
 _MC_MAX_SIMULATIONS = 10_000
 _MC_MAX_VALUES = 20_000_000    # n · trade: oltre, troppi secondi di calcolo nel browser
+_MC_MAX_BAND_VALUES = 2_000_000   # n · (trade + 1) per le bande: oltre, bands = None con una nota
+_MC_MAX_BAND_POINTS = 200         # punti delle bande al massimo (step sottocampionati)
 
 
 def _closed_net_pct(round_trips) -> np.ndarray:
@@ -706,12 +708,28 @@ def _closed_net_pct(round_trips) -> np.ndarray:
     return values
 
 
-def _paths(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Rendimento finale e max drawdown (frazioni) di ogni riga di fattori, partendo da equity 1."""
+def _paths(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rendimento finale, max drawdown (frazioni) ed equity dopo ogni trade di ogni riga di fattori (da 1)."""
     equity = np.cumprod(factors, axis=1)
     peaks = np.maximum(np.maximum.accumulate(equity, axis=1), 1.0)   # il capitale iniziale è il primo massimo
     drawdown = np.minimum((equity / peaks).min(axis=1) - 1.0, 0.0)
-    return equity[:, -1] - 1.0, drawdown
+    return equity[:, -1] - 1.0, drawdown, equity
+
+
+def _band_steps(k: int) -> np.ndarray:
+    """
+    Step delle bande (0 = capitale iniziale, j = dopo il j-esimo trade chiuso): tutti fino a
+    `_MC_MAX_BAND_POINTS`, altrimenti `_MC_MAX_BAND_POINTS` step con il primo e l'ultimo, scelti
+    con soli interi (i · K // (punti − 1)): stessi step su ogni versione di numpy, nessun doppione
+    perché K / (punti − 1) > 1.
+    """
+    if k + 1 <= _MC_MAX_BAND_POINTS:
+        return np.arange(k + 1)
+    return np.arange(_MC_MAX_BAND_POINTS) * k // (_MC_MAX_BAND_POINTS - 1)
+
+
+def _round_list(values: np.ndarray) -> list[float]:
+    return [round(float(v), 4) + 0.0 for v in values]           # niente −0.0, solo float di Python
 
 
 def _pct_summary(values: np.ndarray) -> dict:
@@ -720,7 +738,7 @@ def _pct_summary(values: np.ndarray) -> dict:
 
 
 def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "shuffle",
-                exposure: float = 1.0) -> dict:
+                exposure: float = 1.0, bands: bool = False) -> dict:
     """
     Monte Carlo sui trade chiusi: quanto rendimento finale e drawdown dipendono
     dall'ordine (o dalla scelta) dei trade (punto 17 del Piano).
@@ -757,8 +775,19 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
     (`_MC_CHUNK_VALUES`, 250 000 valori: picco di circa 12 MB anche su telefono),
     così la memoria resta limitata e il risultato non dipende dai blocchi.
 
+    Con `bands=True` il risultato ha anche `bands` (per il grafico a ventaglio, punto 17):
+    `{"step": [0, …, K], "p5", "p25", "p50", "p75", "p95", "actual"}`, liste parallele in
+    punti percentuali di rendimento dal capitale. Lo step j è l'equity dopo il j-esimo trade
+    chiuso (0 = capitale iniziale, tutto a 0), K = trade chiusi; `actual` è il percorso reale,
+    i percentili sono calcolati su tutti gli scenari a ogni step. Con più di 200 step se ne
+    tengono 200 (`_band_steps`, primo e ultimo compresi, scelti in modo deterministico). Se
+    n · (K + 1) > 2 000 000 le bande non si calcolano: `bands` è None e `bands_note` dice perché
+    (None quando ci sono). Le bande non toccano i numeri casuali: gli altri campi restano
+    identici a `bands=False`, che non aggiunge né `bands` né `bands_note`.
+
     Limiti: `n` intero tra 1 e 10 000, n · trade <= 20 milioni, `seed` intero in
-    [0, 2**32) (limite di RandomState); booleani rifiutati per `n`, `seed` ed `exposure`.
+    [0, 2**32) (limite di RandomState); booleani rifiutati per `n`, `seed` ed `exposure`,
+    `bands` solo booleano.
     """
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or not 1 <= n <= _MC_MAX_SIMULATIONS:
         raise ValueError(f"n deve essere un intero tra 1 e {_MC_MAX_SIMULATIONS}.")
@@ -769,6 +798,8 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
     if (isinstance(exposure, bool) or not isinstance(exposure, (int, float, np.integer, np.floating))
             or not 0 < float(exposure) <= 1):
         raise ValueError("exposure deve essere un numero in (0, 1] (position_size_pct / 100).")
+    if not isinstance(bands, (bool, np.bool_)):
+        raise ValueError("bands deve essere True o False.")
     exposure = float(exposure)
     net = _closed_net_pct(round_trips)
     k = len(net)
@@ -776,21 +807,40 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
         raise ValueError(f"Troppi valori da simulare: n · trade = {n} · {k} > {_MC_MAX_VALUES:,}; riduci n.")
     out = {"method": method, "simulations": int(n), "seed": int(seed), "exposure": exposure,
            "trades": k, "level": "closed_trades", "sample_warning": k < 30}
+    band_note = None
+    if bands and k == 0:
+        band_note = "nessun trade chiuso: niente bande"
+    elif bands and n * (k + 1) > _MC_MAX_BAND_VALUES:
+        band_note = (f"bande non calcolate: n · (trade + 1) = {n} · {k + 1} > 2.000.000; "
+                     f"riduci n per averle")
+    want_bands = bool(bands) and band_note is None
+    extra = {"bands": None, "bands_note": band_note} if bands else {}
     if k == 0:
         return {**out, "actual": None, "final_return_pct": None, "max_drawdown_pct": None,
-                "note": "nessun trade chiuso: niente da simulare"}
+                "note": "nessun trade chiuso: niente da simulare", **extra}
 
     factors = 1.0 + exposure * net / 100.0
-    real_final, real_dd = _paths(factors[None, :])
+    real_final, real_dd, real_eq = _paths(factors[None, :])
+    steps = _band_steps(k)
+    cols = steps[1:] - 1                   # colonna dell'equity dopo il trade j (lo step 0 è il capitale)
     rng = np.random.RandomState(seed)
-    finals, drawdowns = [], []
+    finals, drawdowns, band_parts = [], [], []
     rows = max(1, _MC_CHUNK_VALUES // k)
     for first in range(0, n, rows):
         u = rng.random_sample((min(rows, n - first), k))
         idx = np.argsort(u, axis=1, kind="stable") if method == "shuffle" else np.minimum((u * k).astype(int), k - 1)
-        f, d = _paths(factors[idx])
+        f, d, eq = _paths(factors[idx])
         finals.append(f)
         drawdowns.append(d)
+        if want_bands:
+            band_parts.append(eq[:, cols])          # solo gli step tenuti: al massimo n · 200 valori
+    if want_bands:
+        q = np.percentile((np.concatenate(band_parts) - 1.0) * 100, _MC_PERCENTILES, axis=0)
+        extra["bands"] = {
+            "step": [int(s) for s in steps],
+            **{f"p{p}": [0.0] + _round_list(row) for p, row in zip(_MC_PERCENTILES, q)},
+            "actual": [0.0] + _round_list((real_eq[0, cols] - 1.0) * 100),
+        }
     return {
         **out,
         "actual": {"final_return_pct": _pct(real_final[0]), "max_drawdown_pct": _pct(real_dd[0])},
@@ -798,4 +848,5 @@ def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "sh
         "max_drawdown_pct": _pct_summary(np.concatenate(drawdowns)),
         "note": "drawdown sull'equity a fine trade: sottostima quello per barra, non confrontarlo "
                 "con max_drawdown_pct del backtest",
+        **extra,
     }
