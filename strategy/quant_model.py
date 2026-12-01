@@ -48,6 +48,14 @@ from strategy.metrics import (
 # di barre l'anno del mercato e dell'intervallo (vedi strategy/metrics.py).
 TRADING_DAYS_PER_YEAR = DEFAULT_BARS_PER_YEAR
 
+class InsufficientDataError(ValueError):
+    """
+    Dati troppo pochi perché la strategia calcoli il segnale («Dati insufficienti: servono almeno
+    N barre, ricevute M.»). Sottoclasse di `ValueError`: chi intercetta `ValueError` non cambia; il
+    bot la distingue da un errore vero e la mostra come «dati insufficienti».
+    """
+
+
 # Regole d'esecuzione degli ordini: all'open della barra dopo il segnale
 # (predefinita) oppure al close della barra del segnale (solo per confronto).
 EXECUTIONS = ("next_open", "close")
@@ -484,7 +492,7 @@ class MovingAverageCrossover(BaseStrategy):
         if "close" not in data.columns:
             raise ValueError("Il DataFrame deve contenere la colonna 'close'.")
         if len(data) < self.params.long_window:
-            raise ValueError(
+            raise InsufficientDataError(
                 f"Dati insufficienti: servono almeno {self.params.long_window} barre, "
                 f"ricevute {len(data)}."
             )
