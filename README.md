@@ -942,12 +942,32 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
 | `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero ≥ 0) |
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
+| `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
+
+**Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
+a ogni ciclo, in una sola transazione SQLite (giornale WAL), l'istantanea del conto (`broker.to_state()`),
+lo storico dei segnali, l'ultimo segnale, lo stato delle protezioni, la memoria del BUY rifiutato e il
+numero di cicli (tabella `snapshots`), più l'ordine del ciclo (`orders`), una riga di equity su dati veri
+(`equity_snapshots`) e il segnale (`signals`); la versione dello schema è in `meta`. All'avvio il conto
+si ricarica con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini valgono
+`FEE_BPS` e `SLIPPAGE_BPS` della configurazione). Un errore di scrittura (disco pieno, file bloccato)
+**non ferma il ciclo**: compare nei log come errore e in `/api/status` → `state_db` (`last_error`,
+`failed_writes`, `writes`, `last_write_at`, `loaded`, `loaded_cycles`, `suspended`; `null` se spento), e
+il ciclo dopo riprova. Un archivio **illeggibile** (file non SQLite, versione diversa, JSON rotto, conto
+che non torna con i suoi ordini, cartella inesistente) **non si sostituisce mai con un conto nuovo**: il
+bot parte con gli ordini sospesi e il motivo in `orders_blocked` («archivio … illeggibile, ordini
+sospesi …») e non scrive sul file; va controllato o spostato a mano. Solo con il broker paper (con un
+altro broker l'archivio resta spento e `state_db` dice perché) e solo quando il motore crea da sé il
+broker: `tools/bot_once.py` (bot senza VM) la ignora, il suo stato resta nei file del branch `bot-state`.
+**Sulla VM non si attiva da solo**: servono la variabile e un volume per il file in `deploy/compose.yml`,
+che non si cambia senza una richiesta esplicita dell'utente; finché non c'è, lo stato resta in memoria
+come descritto sotto.
 
 ### Note operative
 

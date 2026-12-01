@@ -52,6 +52,10 @@ logs/
 *.parquet
 *.sqlite
 *.db
+# Archivio del bot (STATE_DB_PATH, voce 14): giornale WAL e file temporanei di SQLite
+*.db-wal
+*.db-shm
+*.db-journal
 
 # ---------------------------------------------------------------
 # Notebook e IDE

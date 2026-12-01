@@ -271,8 +271,10 @@ class TradingEngine:
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
-        # Archivio facoltativo (voce 14, core/state_store.py): lo collega `attach_state_store`.
+        # Archivio facoltativo (voce 14, core/state_store.py): acceso da STATE_DB_PATH alla fine
+        # del costruttore, solo se il motore crea da sé il broker paper.
         self.state_store = None
+        self._state_db_off: dict | None = None     # configurato ma non acceso: perché
         self.executor = Executor(self.broker)
         # Ora attuale in UTC senza fuso (come l'indice dei dati): decide se l'ultima candela è chiusa.
         self.clock: Callable[[], pd.Timestamp] = clock or _utc_now
@@ -298,6 +300,83 @@ class TradingEngine:
         if hasattr(self.fetcher, "pin"):
             self.fetcher.pin(self.symbol, cfg.data_period, cfg.data_interval)
         self.signal_history: deque[dict] = deque(maxlen=200)
+        path = str(getattr(cfg, "state_db_path", "") or "").strip()
+        if path and broker is None:
+            # Un broker passato da fuori (tools/bot_once.py, prove) ha il suo stato altrove.
+            self._open_state_store(path)
+
+    # ------------------------------------------------------- Archivio (voce 14)
+    def _open_state_store(self, path: str) -> None:
+        """
+        Apre l'archivio e, se contiene un'istantanea, riprende conto (riconciliato con
+        `PaperBroker.from_state`), segnali, cicli, memoria del rifiuto e protezioni. Un archivio
+        illeggibile non si sostituisce mai con un conto nuovo: il motore parte, ma con gli ordini
+        sospesi (`_store_block`) e senza scrivere sul file. Solo con il broker paper.
+        """
+        if not isinstance(self.broker, PaperBroker):
+            reason = f"STATE_DB_PATH vale solo con il broker paper (BROKER={self.cfg.broker!r}): archivio spento"
+            self._state_db_off = {"enabled": False, "path": path, "reason": reason}
+            logger.warning("%s", reason)
+            return
+        from core.state_store import StateStore, StateStoreError   # sqlite3 solo con l'archivio acceso
+
+        store = StateStore(path)
+        self.state_store = store
+        try:
+            store.open()
+            snap = store.load()
+            if snap is None:
+                logger.info("Archivio %s vuoto: si parte dal conto iniziale e lo si scrive a ogni ciclo.", path)
+                return
+            broker = PaperBroker.from_state(snap["broker_state"])
+            broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
+            rejection = snap["last_rejection"]
+        except (StateStoreError, ValueError, TypeError, KeyError) as exc:
+            store.suspended = (f"archivio {path} illeggibile, ordini sospesi (il file resta com'è e non si "
+                               f"riparte da un conto nuovo): {type(exc).__name__}: {exc}")
+            store.close()
+            logger.error("%s", store.suspended)
+            return
+        self.broker = self.executor.broker = broker
+        self.executor.last_rejection = tuple(rejection) if rejection else None
+        self.signal_history.extend(snap["signal_history"])
+        self.last_signal = snap["last_signal"]
+        self.cycles = snap["cycles"]
+        if self.protection is not None and snap["risk_state"] is not None:
+            try:
+                self.protection.load_state(snap["risk_state"])
+            except ValueError as exc:      # come in bot_once: le protezioni ripartono da zero
+                logger.warning("Archivio %s: risk_state illeggibile (%s): le protezioni ripartono da zero.",
+                               path, exc)
+        store.loaded, store.loaded_cycles = True, snap["cycles"]
+        logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", path, self.cycles, len(broker.orders))
+
+    @property
+    def _store_block(self) -> str | None:
+        """Motivo per sospendere gli ordini dato dall'archivio (illeggibile), o None."""
+        return self.state_store.suspended if self.state_store is not None else None
+
+    def _archive(self, signal: dict, info) -> None:
+        """
+        Scrive il ciclo nell'archivio, se acceso: una transazione. Un errore non ferma il ciclo:
+        va nei log (ERROR) e in /api/status["state_db"]. Lo stato del conto si salva solo se si
+        ricarica (come in bot_once): altrimenti resta l'ultimo buono.
+        """
+        store = self.state_store
+        if store is None or store.suspended:
+            return
+        try:
+            state = self.broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(state)))
+            store.record_cycle(
+                broker_state=state, signal=signal, signal_history=list(self.signal_history),
+                risk_state=self.protection.to_state() if self.protection is not None else None,
+                last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+        except Exception as exc:
+            store.failed(exc)
+            logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s: %s",
+                         store.path, type(exc).__name__, exc)
 
     # ------------------------------------------------------------ Stato
     @property
@@ -361,7 +440,7 @@ class TradingEngine:
             "strategy_params": json.loads(json.dumps(strategy_params, default=str)),
             # Protezioni (voce 23) e archivio (voce 14): None se spenti.
             "risk": self.protection.status() if self.protection is not None else None,
-            "state_db": self.state_store.status() if self.state_store is not None else None,
+            "state_db": (self.state_store.status() if self.state_store is not None else self._state_db_off),
         }
 
     # ------------------------------------------------------- Un ciclo
@@ -428,7 +507,7 @@ class TradingEngine:
             # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
-            blocked = "; ".join(r for r in (short, decision.blocked) if r) or None
+            blocked = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             target = None if short else decision.target
             if decision.note:
                 logger.warning("Protezioni su %s: %s", self.symbol, decision.note)
@@ -475,6 +554,7 @@ class TradingEngine:
             self.last_run_at = signal["evaluated_at"]
             self.last_error = None
             self.cycles += 1
+            self._archive(signal, info)
             logger.info(
                 "Ciclo #%d %s: close=%.2f signal=%s action=%s order=%s",
                 self.cycles, self.symbol, price, signal["signal"], signal["action"],
@@ -655,8 +735,9 @@ class TradingEngine:
             out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
         except Exception as exc:
             out["orders_blocked"] = f"controllo non disponibile: {type(exc).__name__}: {exc}"
-        if self._short_data:                       # candele chiuse insufficienti nell'ultimo ciclo
-            out["orders_blocked"] = "; ".join(r for r in (self._short_data, out["orders_blocked"]) if r)
+        if self._short_data or self._store_block:  # candele insufficienti, archivio illeggibile
+            out["orders_blocked"] = "; ".join(
+                r for r in (self._short_data, self._store_block, out["orders_blocked"]) if r)
         return out
 
     def _cash(self) -> float | None:
