@@ -48,14 +48,19 @@ Il modulo non importa `config` né il motore; il motore lo importa solo con l'ar
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 1
+LOST_ARCHIVE_WARNING = "archivio mancante ma lock presente: possibile perdita dell'archivio"
 EQUITY_KEEP_DAYS = 365          # righe di equity_snapshots tenute (sulla VM ~525 000 righe l'anno)
 PRUNE_EVERY = 1_000             # pulizia di equity_snapshots ogni tante scritture (e alla prima)
 
@@ -112,22 +117,30 @@ def _loads(name: str, raw: Any, kind: type | tuple | None = None) -> Any:
     return value
 
 
-def _lock_file(fh) -> bool:
-    """Lock esclusivo non bloccante su `fh` (False se lo tiene un altro processo)."""
+# Errori del lock che vogliono dire «occupato» (gli altri: il filesystem non lo supporta, ENOLCK...).
+_BUSY = {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
+
+
+def _lock_file(fh) -> str | None:
+    """
+    Lock esclusivo non bloccante su `fh`: None se preso, "busy" se lo tiene già qualcun altro,
+    altrimenti il testo dell'errore (filesystem senza lock: ENOLCK, ENOTSUP, ...).
+    """
     try:
         import fcntl
     except ImportError:                                   # Windows
         import msvcrt
         try:
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
+            return None
+        except OSError as exc:
+            return "busy" if exc.errno in _BUSY else f"{exc.strerror or exc} (errno {exc.errno})"
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
+        return None
+    except OSError as exc:
+        # Su Linux flock dà EWOULDBLOCK (= EAGAIN) anche per un altro descrittore dello stesso processo.
+        return "busy" if exc.errno in _BUSY else f"{exc.strerror or exc} (errno {exc.errno})"
 
 
 def _signal_mark(signal: dict) -> str:
@@ -162,6 +175,7 @@ class StateStore:
         self.last_write_at: str | None = None
         self.last_error: str | None = None
         self.suspended: str | None = None
+        self.warning: str | None = None          # avviso che non sospende gli ordini
 
     def public(self, exc: BaseException | str) -> str:
         """Testo per /api/status: il percorso completo diventa il nome del file."""
@@ -177,6 +191,13 @@ class StateStore:
         vuoto senza essere stato appena creato o se non è un archivio del bot di questa versione.
         """
         existed = os.path.exists(self.path)
+        lock_path = self.path + ".lock"
+        if not existed and os.path.exists(lock_path):
+            # Il lock resta dopo ogni avvio: lock senza archivio = l'archivio c'era ed è sparito
+            # (cancellato o spostato). Il file nuovo è legittimo, quindi gli ordini non si fermano,
+            # ma va detto: il conto riparte dal capitale iniziale.
+            self.warning = LOST_ARCHIVE_WARNING
+            logger.warning("Archivio %s: %s (si riparte da un conto nuovo).", self.name, LOST_ARCHIVE_WARNING)
         if existed and os.path.isfile(self.path) and os.path.getsize(self.path) == 0:
             raise StateStoreError(f"il file {self.name} esiste ma è vuoto (0 byte): non è un archivio "
                                   "appena creato dal bot, potrebbe essere un conto perso")
@@ -186,13 +207,18 @@ class StateStore:
         # Un solo proprietario: lock esclusivo su un file accanto all'archivio (non sul file del
         # database: SQLite usa lock POSIX, che si perderebbero chiudendo un altro descrittore).
         try:
-            fh = open(self.path + ".lock", "a+b")
+            fh = open(lock_path, "a+b")
         except OSError as exc:
             raise StateStoreError(f"lock di {self.name} non apribile: {self.public(exc)}") from exc
-        if not _lock_file(fh):
+        problem = _lock_file(fh)
+        if problem == "busy":
             fh.close()
-            raise StateStoreError(f"archivio {self.name} già in uso da un altro processo (lock esclusivo "
-                                  "occupato): un solo bot per archivio")
+            raise StateStoreError(f"archivio {self.name} già in uso da un altro processo o da un altro motore "
+                                  "di questo processo (lock esclusivo occupato): un solo bot per archivio")
+        if problem is not None:
+            fh.close()
+            raise StateStoreError(f"il filesystem non supporta il lock: {self.public(problem)}; senza lock due "
+                                  f"bot potrebbero scrivere su {self.name} (serve un disco locale)")
         try:
             self._open_db(existed)
         except BaseException:
@@ -442,4 +468,4 @@ class StateStore:
         """Per `/api/status["state_db"]`: nome del file, caricamento, scritture riuscite e non."""
         return {"enabled": True, "path": self.name, "loaded": self.loaded, "loaded_cycles": self.loaded_cycles,
                 "writes": self.writes, "failed_writes": self.failed_writes, "last_write_at": self.last_write_at,
-                "last_error": self.last_error, "suspended": self.suspended}
+                "last_error": self.last_error, "suspended": self.suspended, "warning": self.warning}

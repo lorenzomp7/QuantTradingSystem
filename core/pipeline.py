@@ -635,11 +635,12 @@ class Executor:
             key = None
         order = self.broker.place_order(intent.symbol, intent.side, intent.quantity, intent.reference_price,
                                         timestamp=timestamp)
-        if order.status != _REJECTED and intent.reason not in (None, "", "signal") \
+        if order.status != _REJECTED and intent.reason == RISK_STOP_REASON \
                 and getattr(order, "reason", None) is None:
-            # Un'uscita che non viene dal segnale (stop delle protezioni, I7): il motivo resta
-            # sull'ordine eseguito (broker.json, archivio, equity.csv). Quelli del segnale restano
-            # come sempre, senza motivo; quello di un rifiuto non si tocca.
+            # Stop delle protezioni del bot (I7): il motivo resta sull'ordine eseguito (broker.json,
+            # archivio, equity.csv). Solo questo: le uscite della strategia nel backtest a eventi
+            # (stop_loss, take_profit, trailing_stop) registrano il motivo da sé, e gli ordini del
+            # segnale restano come sempre, senza motivo; quello di un rifiuto non si tocca.
             order.reason = intent.reason
         if key is not None:
             self.last_rejection = key if order.status == _REJECTED else None

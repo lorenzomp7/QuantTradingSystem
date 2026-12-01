@@ -101,7 +101,8 @@ def _append_equity(path: Path, row: dict) -> None:
     if rows is not None:                                   # migrazione: una volta sola
         tmp = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("w", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=fields, restval="")
+            # extrasaction="ignore": una riga più lunga dell'intestazione (chiave None) non blocca.
+            w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
             w.writeheader()
             w.writerows(rows)
         tmp.replace(path)
@@ -366,14 +367,22 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     if enabled and not error and not fallback:
         acct, sig = status["account"], status["last_signal"] or {}
         order = sig.get("order") or {}
-        _append_equity(state_dir / "equity.csv", {
-            "timestamp": status["last_run_at"], "price": sig.get("close"), "cash": acct.get("cash"),
-            "equity": acct.get("equity"), "position": acct.get("positions", {}).get(cfg.symbol, 0),
-            "action": sig.get("action"), "data_source": sig.get("data_source"),
-            "orders_blocked": sig.get("orders_blocked") or "",
-            # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore).
-            EQUITY_REASON: order.get("reason") if order.get("status") == "filled" else "",
-        })
+        try:
+            _append_equity(state_dir / "equity.csv", {
+                "timestamp": status["last_run_at"], "price": sig.get("close"), "cash": acct.get("cash"),
+                "equity": acct.get("equity"), "position": acct.get("positions", {}).get(cfg.symbol, 0),
+                "action": sig.get("action"), "data_source": sig.get("data_source"),
+                "orders_blocked": sig.get("orders_blocked") or "",
+                # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore).
+                EQUITY_REASON: order.get("reason") if order.get("status") == "filled" else "",
+            })
+        except (OSError, ValueError, csv.Error) as exc:   # UnicodeDecodeError è un ValueError
+            # Conto e stato sono già salvati: la storia dell'equity è solo un diario. Niente riga
+            # (né colonna order_reason) in questa run, un avviso nella run invece di una run rossa.
+            note = (f"equity.csv illeggibile ({type(exc).__name__}: {exc}): riga di questa run non scritta; "
+                    "conto e stato sono salvati. Controlla o rinomina il file.")
+            logger.warning("%s", note)
+            warnings.append(note)
     notes = [("warning", text) for text in warnings]
     if code == 0 and blocked_alert:
         # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.

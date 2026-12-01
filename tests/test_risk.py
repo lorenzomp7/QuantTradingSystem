@@ -783,3 +783,26 @@ def test_drawdown_uses_the_closed_candle_not_the_live_price(monkeypatch):
     fetcher.close = 50.0
     eng.run_cycle()
     assert eng.status()["risk"]["paused"] is False
+
+
+def test_unreadable_equity_csv_is_a_warning_not_a_red_run(bot_env, capsys):
+    from tools import bot_once
+
+    assert bot_once.main(["--state-dir", str(bot_env)]) == 0
+    (bot_env / "equity.csv").write_bytes(b"\xff\xfe\x00timestamp,\xc3\x28price\n")      # codifica rotta
+    capsys.readouterr()
+    assert bot_once.main(["--state-dir", str(bot_env)]) == 0
+    assert _status(bot_env)["cycles"] == 2 and _status(bot_env)["last_error"] is None   # stato salvato
+    out = capsys.readouterr().out.splitlines()
+    assert [line for line in out if line.startswith("::warning::") and "equity.csv" in line]
+
+
+def test_equity_migration_tolerates_rows_longer_than_the_header(tmp_path):
+    from tools import bot_once
+
+    path = tmp_path / "equity.csv"
+    path.write_text(",".join(bot_once.EQUITY_FIELDS) + "\n" + ",".join(["x"] * 10) + "\n", encoding="utf-8")
+    bot_once._append_equity(path, {"timestamp": "t", "order_reason": "risk_stop_loss"})
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0].split(",") == bot_once.EQUITY_FIELDS + ["order_reason"] and len(lines) == 3
+    assert lines[-1].endswith(",risk_stop_loss")

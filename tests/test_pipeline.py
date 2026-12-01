@@ -1043,3 +1043,16 @@ def test_status_works_for_a_strategy_without_moving_average_windows():
     json.dumps(status)
     ma = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()
     assert ma["params"]["short_window"] == cfg.short_window and ma["strategy_params"]["long_window"] == cfg.long_window
+
+
+def test_executor_writes_only_the_bot_stop_reason_on_the_order():
+    # I7 senza cambiare il backtest a eventi di A: le sue uscite della strategia (stop_loss,
+    # take_profit, trailing_stop) passano dall'Executor ma registrano il motivo da sé.
+    from core.pipeline import RISK_STOP_REASON
+
+    for reason, expected in ((RISK_STOP_REASON, RISK_STOP_REASON), ("stop_loss", None), ("take_profit", None),
+                             ("signal", None)):
+        broker = PaperBroker(initial_cash=1_000, fee_bps=0)
+        broker.place_order("X", "BUY", 1.0, 100.0)
+        order = Executor(broker).execute(OrderIntent("X", "SELL", 1.0, 100.0, reason))
+        assert order.status == STATUS_FILLED and order.reason == expected, reason

@@ -907,7 +907,8 @@ avviso nei log. Cambiare `RISK_COOLDOWN_BARS` accorcia una pausa in corso alla n
 una protezione ne cancella lo stato. Una pausa non è un ciclo sospeso: `blocked_cycles` resta 0. Il
 primo stop del bot aggiunge a `equity.csv` la colonna `order_reason` in fondo (`risk_stop_loss` sulla
 riga dello stop, vuota sulle altre, comprese quelle di prima): con le protezioni spente il file resta
-con le colonne di sempre.
+con le colonne di sempre. Un `equity.csv` illeggibile (codifica sbagliata, CSV rovinato) non rende rossa
+la run: conto e stato sono già salvati, la riga di quella run non si scrive e c'è un `::warning::`.
 
 Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
@@ -986,7 +987,12 @@ con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini
   `sqlite3 bot.db ".backup copia.db"` (o `Connection.backup` di Python), non la copia del file mentre
   il bot scrive.
 - **Un solo bot per archivio**: un lock esclusivo su `<file>.lock` per tutta la vita del processo. Un
-  secondo processo sullo stesso file non lo apre e ha gli ordini sospesi.
+  secondo processo (o un secondo motore nello stesso processo) sullo stesso file non lo apre e ha gli
+  ordini sospesi («già in uso»). Su un filesystem che non supporta il lock (ENOLCK, ENOTSUP, tipico dei
+  dischi di rete) l'archivio non si apre e il motivo lo dice («il filesystem non supporta il lock»). Il
+  file `<file>.lock` resta dopo ogni avvio: se c'è il lock ma non l'archivio (cancellato o spostato),
+  il bot riparte da un conto nuovo, che è legittimo e non sospende gli ordini, ma scrive un avviso nei
+  log e in `state_db.warning` («archivio mancante ma lock presente: possibile perdita dell'archivio»).
 - Un errore di scrittura (disco pieno, file bloccato) **non ferma il ciclo**: compare nei log come
   errore e in `/api/status` → `state_db` (`path`, solo il nome del file; `last_error`, `failed_writes`,
   `writes`, `last_write_at`, `loaded`, `loaded_cycles`, `suspended`; `null` se spento), e il ciclo dopo

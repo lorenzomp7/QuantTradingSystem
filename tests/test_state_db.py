@@ -438,3 +438,51 @@ def test_unreadable_risk_state_in_the_archive_is_visible(tmp_path, monkeypatch):
     again, _ = _engine(db, monkeypatch, k=fetcher.k, risk_stop_loss_pct=5.0)
     assert again.status()["state_db"]["suspended"] is None
     assert "risk_state" in again.status()["risk"]["last_note"]
+
+
+# ------------------------------------------------- Rifiniture dopo la verifica di chiusura
+def test_second_engine_in_the_same_process_says_the_archive_is_in_use(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    first, _ = _engine(db, monkeypatch)
+    second, _ = _engine(db, monkeypatch)
+    st = second.status()["state_db"]
+    assert "già in uso" in st["suspended"] and "non supporta" not in st["suspended"]
+    first.state_store.close()
+
+
+def test_filesystem_without_locks_has_its_own_message(tmp_path, monkeypatch):
+    import errno
+
+    fcntl = pytest.importorskip("fcntl")
+
+    def no_locks(fd, op):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    eng, _ = _engine(tmp_path / "bot.db", monkeypatch)
+    st = eng.status()["state_db"]
+    assert "il filesystem non supporta il lock" in st["suspended"] and "già in uso" not in st["suspended"]
+    assert eng.run_cycle()["order"] is None
+
+
+def test_lock_left_without_its_archive_is_reported_but_not_blocking(tmp_path, monkeypatch, caplog):
+    import logging
+
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch)
+    _cycles(eng, fetcher, 2)
+    eng.state_store.close()
+    for extra in ("", "-wal", "-shm"):
+        (tmp_path / f"bot.db{extra}").unlink(missing_ok=True)
+    assert (tmp_path / "bot.db.lock").exists()
+    with caplog.at_level(logging.WARNING):
+        again, f2 = _engine(db, monkeypatch, k=fetcher.k)
+    st = again.status()["state_db"]
+    assert st["warning"] == "archivio mancante ma lock presente: possibile perdita dell'archivio"
+    assert st["suspended"] is None and st["loaded"] is False
+    assert any("possibile perdita" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+    assert _cycles(again, f2, 1)[0]["orders_blocked"] is None
+    again.state_store.close()
+    # Primo avvio vero (nessun lock): nessun avviso.
+    fresh, _ = _engine(tmp_path / "nuovo.db", monkeypatch)
+    assert fresh.status()["state_db"]["warning"] is None
