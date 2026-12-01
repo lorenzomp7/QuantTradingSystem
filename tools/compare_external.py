@@ -53,11 +53,13 @@ Regole rese uguali:
   ha la modalità `buy_and_hold` (compra all'open di `start_index + 1`, paga la
   commissione, non vende) confrontata con `benchmark_curve` di QTS.
 * Tolleranze: numero, lato e data dei trade esatti; prezzo eseguito relativo
-  <= 1e-9; max drawdown <= 0,1 punti (le curve partono dalla stessa barra).
+  <= 1e-9; max drawdown della curva corretta (vedi sotto) <= 0,1 punti, le
+  curve partono dalla stessa barra.
   Equity: lo scarto noto c² per ingresso si toglie moltiplicando l'equity del
   motore per (1 − c²)^ingressi (1 ingresso per il Buy & Hold); equity finale,
   curva intera e Buy & Hold corretti devono coincidere entro 1e-6 relativo.
-  Le righe grezze (`final_equity`, `buy_and_hold_final`) sono solo informative:
+  Le righe grezze (`final_equity`, `buy_and_hold_final`, `max_drawdown_pct`)
+  sono solo informative:
   con 50 bps e decine di ingressi superano lo 0,1% senza alcun errore, mentre
   lo 0,1% non vedrebbe una commissione sbagliata sul Buy & Hold.
 * OHLC completi: un valore mancante o non finito è un errore del runner.
@@ -500,14 +502,20 @@ def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineRe
 
     Scarto noto: QTS paga la commissione come equity·(1 − c), i motori comprano
     liquidità / (open·(1 + c)); ogni ingresso li separa di un fattore 1 − c².
-    Le righe `final_equity` e `buy_and_hold_final` mostrano lo scarto grezzo e
-    sono solo informative (con 50 bps e decine di ingressi supera lo 0,1% senza
+    Le righe `final_equity`, `buy_and_hold_final` e `max_drawdown_pct` mostrano
+    lo scarto grezzo e sono solo informative (con 50 bps e decine di ingressi supera lo 0,1% senza
     alcun errore). Decidono le righe corrette, motore · (1 − c²)^ingressi,
     entro `corrected_rtol`: così una commissione sbagliata anche di poco si vede.
+    Anche il drawdown che decide è quello della curva corretta (se le curve hanno
+    la stessa lunghezza; altrimenti la riga della curva è già «DIVERSO»).
     """
     t = compare_trades(reference["trades"], result.trades, price_rtol)
-    other_dd = max_drawdown_pct(result.equity)
     k = 1 - fee ** 2
+    raw_dd = max_drawdown_pct(result.equity)
+    same_length = len(result.equity) == len(reference["equity"])
+    fixed_curve = ([b * k ** n for b, n in zip(result.equity, reference["entry_counts"])] if same_length
+                   else list(result.equity))
+    fixed_dd = max_drawdown_pct(fixed_curve)
 
     def rel(a: float, b: float) -> float:
         return b / a - 1 if a else float("inf")
@@ -518,13 +526,9 @@ def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineRe
 
     entries = reference["entry_counts"][-1]
     final_fixed = result.final_equity * k ** entries
-    if len(result.equity) == len(reference["equity"]):
-        curve_gap = max(abs(rel(a, b * k ** n)) for a, b, n in
-                        zip(reference["equity"], result.equity, reference["entry_counts"]))
-    else:
-        curve_gap = float("inf")
+    curve_gap = (max(abs(rel(a, b)) for a, b in zip(reference["equity"], fixed_curve)) if same_length
+                 else float("inf"))
     bh_fixed = buy_and_hold.final_equity * k
-    dd = other_dd - reference["max_drawdown_pct"]
     eq_raw = rel(reference["final_equity"], result.final_equity) * 100
     bh_raw = rel(reference["benchmark_final"], buy_and_hold.final_equity) * 100
     return [
@@ -544,7 +548,11 @@ def compare_engine(reference: dict, result: EngineResult, buy_and_hold: EngineRe
             info=True),
         row("buy_and_hold_corretto", reference["benchmark_final"], bh_fixed, rel(reference["benchmark_final"], bh_fixed),
             abs(rel(reference["benchmark_final"], bh_fixed)) <= corrected_rtol, "rel"),
-        row("max_drawdown_pct", reference["max_drawdown_pct"], other_dd, dd, abs(dd) <= tolerance_pct, "punti"),
+        row("max_drawdown_pct", reference["max_drawdown_pct"], raw_dd, raw_dd - reference["max_drawdown_pct"], None,
+            "punti", info=True),
+        row("max_drawdown_pct_corretto", reference["max_drawdown_pct"], fixed_dd,
+            fixed_dd - reference["max_drawdown_pct"], abs(fixed_dd - reference["max_drawdown_pct"]) <= tolerance_pct,
+            "punti"),
         row("pending_order", reference["pending_order"], result.pending_order,
             0 if reference["pending_order"] == result.pending_order else 1,
             reference["pending_order"] == result.pending_order),
@@ -557,12 +565,12 @@ def format_engine_table(rows: list[dict], label: str) -> str:
             return str(v)
         return f"{v:d}" if isinstance(v, (int, bool)) else f"{v:.6g}" if abs(v) < 1 else f"{v:.4f}"
 
-    lines = [f"{'misura':<23}{'QTS':>16}{label:>18}{'differenza':>15} {'unità':<8} esito"]
+    lines = [f"{'misura':<26}{'QTS':>16}{label:>18}{'differenza':>15} {'unità':<8} esito"]
     for r in rows:
         diff = r["differenza"]
         shown = f"{diff:d}" if isinstance(diff, int) else f"{diff:+.3e}"
         verdict = "info" if r.get("informativa") else "ok" if r["ok"] else "DIVERSO"
-        lines.append(f"{r['misura']:<23}{cell(r['QTS']):>16}{cell(r['altro']):>18}{shown:>15} {r['unita']:<8} "
+        lines.append(f"{r['misura']:<26}{cell(r['QTS']):>16}{cell(r['altro']):>18}{shown:>15} {r['unita']:<8} "
                      f"{verdict}")
     return "\n".join(lines)
 

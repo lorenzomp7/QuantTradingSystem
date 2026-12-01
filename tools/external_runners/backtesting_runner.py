@@ -40,6 +40,16 @@ PRICE_SCALE = 1e6      # unità intere di Backtesting.py = milionesimi dell'unit
 PAD_BARS = 1           # barra aggiunta in testa: `next()` parte dalla barra 1
 
 
+def check_warnings(job: common.Job, caught) -> None:
+    """
+    Un ordine cancellato dalla libreria (in 0.6.6: «Broker canceled the relative-sized order due
+    to insufficient margin …») cambierebbe i trade in silenzio: è un errore del runner, codice 4.
+    """
+    canceled = [str(w.message) for w in caught if "cancel" in str(w.message).lower()]
+    if canceled:
+        common.fail(job, "runner_error", "ordini cancellati da Backtesting.py: " + "; ".join(canceled[:3]))
+
+
 def main(argv: list[str]) -> int:
     job = common.parse_args("backtesting", argv)
     return common.run(job, execute)
@@ -86,10 +96,7 @@ def execute(job: common.Job) -> int:
         test = backtesting.Backtest(feed, Runner, cash=job.cash, commission=job.fee, trade_on_close=False,
                                     exclusive_orders=False, finalize_trades=False)
         stats = test.run()
-    # Un ordine cancellato (per esempio per margine insufficiente) cambierebbe i trade in silenzio.
-    canceled = [str(w.message) for w in caught if "cancel" in str(w.message).lower()]
-    if canceled:
-        common.fail(job, "runner_error", "ordini cancellati da Backtesting.py: " + "; ".join(canceled[:3]))
+    check_warnings(job, caught)
 
     strategy = stats["_strategy"]
     trades = []

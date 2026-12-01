@@ -18,8 +18,6 @@ Regole rese uguali a QTS (`execution="next_open"`):
   si legge solo l'open, che è il prezzo d'esecuzione;
 * la barra di ogni trade si ricava da `order.executed.dt` (data registrata dal
   broker), non dal contatore delle barre della strategia;
-* la barra di ogni trade si ricava da `order.executed.dt` (data registrata dal
-  broker), non dal contatore delle barre della strategia;
 * quantità = liquidità / (open · (1 + fee)), frazionaria; commissione in
   percentuale del controvalore, in ingresso e in uscita, slippage 0;
 * nessuna operazione prima di `start_index`: il primo ordine si esegue

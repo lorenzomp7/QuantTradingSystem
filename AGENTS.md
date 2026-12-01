@@ -52,11 +52,12 @@ comandi davvero eseguiti e i loro esiti.
   `tools/compare_external.py` lo fa per tutti e tre (`--engine vibe|backtesting|backtrader|all`;
   regole e tolleranze nel suo docstring). Backtesting.py (AGPL-3.0) e Backtrader (GPLv3+) sono
   solo strumenti di prova: stanno in `requirements-compare.txt`, in un ambiente separato, e
-  girano in sottoprocesso dai runner di `tools/external_runners/`. Mai in `requirements.txt`,
+  girano in sottoprocesso dai runner di `tools/external_runners/` (dipendenze fissate in
+  `constraints-compare.txt`). Mai in `requirements.txt`,
   `requirements-dev.txt`, nel `Dockerfile` o nei file del sito statico, e nessun codice copiato
   da loro (i runner e `requirements-compare.txt` finiscono nell'immagine perché `COPY . .` copia
-  tutta la repo, ma lì nessuno installa né esegue le librerie). L'equity si confronta dopo aver
-  tolto lo scarto noto (1 − c²)^ingressi, entro 1e-6. Se un confronto dà «DIVERSO», non
+  tutta la repo, ma lì nessuno installa né esegue le librerie). Equity e drawdown si confrontano dopo
+  aver tolto lo scarto noto (1 − c²)^ingressi (equity entro 1e-6). Se un confronto dà «DIVERSO», non
   allargare le tolleranze: trova la regola che non coincide.
 - Il sito senza server esegue `strategy/` e `utils/` nel browser (Pyodide 314.0.8, che ha
   pandas 3 mentre il server usa pandas 2): niente import di rete o di FastAPI a livello di

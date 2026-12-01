@@ -13,7 +13,9 @@
 # nessuno li installa né li esegue lì: le librerie non sono nell'immagine né nel sito statico.
 # Non distribuirle insieme all'app.
 #
-# Versioni fissate, quelle con cui il confronto è stato verificato (Python 3.13), con
-# pandas 2.3.3 e pandas 3.1.1 (pandas non è fissato: arriva con Backtesting.py).
+# Versioni fissate, quelle con cui il confronto è stato verificato (Python 3.13). Le dipendenze
+# (pandas, numpy, bokeh e le loro) sono fissate in constraints-compare.txt: provato con
+# pandas 2.3.3 e pandas 3.1.1, il file fissa 3.1.1.
+-c constraints-compare.txt
 backtesting==0.6.6
 backtrader==1.9.78.123

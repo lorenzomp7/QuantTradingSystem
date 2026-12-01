@@ -89,6 +89,43 @@ def test_high_fee_intraday_matches_after_known_correction(engine, tmp_path):
 
 
 @pytest.mark.parametrize("engine", list(ce.ENGINES))
+def test_very_high_fee_drawdown_is_compared_on_corrected_curve(engine, tmp_path):
+    # 150 bps su 5d-5m: il drawdown grezzo si scosta di più di 0,1 punti per il solo scarto c²; quello
+    # sulla curva corretta resta uguale e decide l'esito.
+    python = compare_python(engine)
+    params = StrategyParams(short_window=20, long_window=50, fee_bps=150)
+    report = ce.compare_with_engine(engine, python, ce.engine_data("BTC-USD", "5d-5m"), params, TOLERANCE_PCT,
+                                    workdir=tmp_path)
+    rows = {r["misura"]: r for r in report["rows"]}
+    table = ce.format_engine_table(report["rows"], report["label"])
+    print(f"\n{report['label']} · 5d-5m · 150 bps\n{table}")
+    assert abs(rows["max_drawdown_pct"]["differenza"]) > TOLERANCE_PCT and rows["max_drawdown_pct"]["informativa"]
+    assert abs(rows["max_drawdown_pct_corretto"]["differenza"]) <= 1e-6, table
+    assert report["ok"], table
+
+
+@pytest.mark.parametrize("engine", list(ce.ENGINES))
+def test_runner_error_inside_work_is_reported_without_traceback(engine, tmp_path):
+    # Una colonna di segnali non numerica fa sollevare il lavoro del runner, dopo l'import della libreria:
+    # codice 4 e JSON runner_error, nessun traceback.
+    python = compare_python(engine)
+    hand = pd.DataFrame({"open": OPEN, "close": CLOSE, "sig": ["x"] * len(CLOSE)},
+                        index=pd.date_range("2024-01-01", periods=len(CLOSE), freq="D"))
+    config = ce.runner_config(StrategyParams(short_window=1, long_window=2, fee_bps=0), 0,
+                              mode="signal_column", signal_column="sig")
+    csv, cfg = ce.write_runner_inputs(tmp_path, hand, config)
+    out = tmp_path / "result.json"
+    proc = subprocess.run([python, str(ce.ENGINES[engine]["runner"]), str(csv), str(cfg), str(out)],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 4, proc.stderr
+    assert "Traceback" not in proc.stderr
+    payload = json.loads(out.read_text())
+    assert payload["error"] == "runner_error" and "ValueError" in payload["message"]
+    with pytest.raises(RuntimeError, match="ha fallito"):
+        ce.run_engine(engine, python, hand, config, tmp_path / "di-nuovo")
+
+
+@pytest.mark.parametrize("engine", list(ce.ENGINES))
 def test_runner_refuses_missing_ohlc(engine, tmp_path):
     python = compare_python(engine)
     data = ce.engine_data("BTC-USD", "2y-1d")
@@ -106,7 +143,8 @@ def test_runner_reads_prices_exactly_in_compare_environment(tmp_path):
     expected = tmp_path / "expected.json"
     expected.write_text(json.dumps({c: data[c].tolist() for c in ("open", "high", "low", "close")}))
     snippet = (
-        "import json, sys, warnings; from pathlib import Path; warnings.simplefilter('error', FutureWarning); "
+        "import json, sys, warnings; from pathlib import Path; import pandas; "
+        "warnings.simplefilter('error'); "           # anche Pandas4Warning (DeprecationWarning) di float_precision
         "sys.path.insert(0, sys.argv[1]); import common; "
         "job = common.Job('backtesting', Path(sys.argv[2]), json.loads(sys.argv[3]), Path(sys.argv[4])); "
         "f = common.load_frame(job); e = json.load(open(sys.argv[5])); "
