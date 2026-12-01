@@ -638,3 +638,64 @@ def test_blocked_sells_are_counted():
     assert ev.skipped["side"].tolist() == ["SELL", "SELL"]
     assert (ev.skipped["reason"] == "vendite sospese").all()
     assert ev.metrics["skipped_sells"] == 2 and ev.metrics["skipped_buys"] == 0
+
+
+# -------------------------------------- RiskContext completo e note (interfaccia I2)
+class _Recorder(NoRisk):
+    """Registra i RiskContext ricevuti; con `pause` toglie i BUY e lascia una nota (non un blocco)."""
+
+    def __init__(self, pause: bool = False) -> None:
+        self.contexts = []
+        self.pause = pause
+
+    def review(self, target, context):
+        self.contexts.append(context)
+        if self.pause and target is not None and target.weight > 0:
+            return RiskDecision(target=None, note="pausa dopo la perdita")
+        return RiskDecision(target=target)
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+def test_risk_context_has_bar_equity_and_entry_price(execution):
+    data = _data("spy_2y_1d")
+    risk = _Recorder()
+    ev = run_event_backtest(_ma(fee_bps=5, slippage_bps=5, execution=execution), data, risk=risk, strict=False)
+    eval_index = ev.equity_curve.index
+    assert [c.bar for c in risk.contexts] == [ts.isoformat() for ts in eval_index]
+    # equity = cassa + posizione × close con i valori esatti del broker: la stessa della curva.
+    np.testing.assert_array_equal([c.equity for c in risk.contexts], ev.equity_curve.to_numpy())
+    # entry_price: prezzo eseguito dell'ultimo BUY se la posizione è aperta quando si decide, altrimenti None.
+    buys = ev.trades[ev.trades["side"] == "BUY"]
+    open_entry = None
+    trades = list(zip(ev.trades.index, ev.trades["side"], ev.trades["price"]))
+    k = 0
+    for ts, ctx in zip(eval_index, risk.contexts):
+        while k < len(trades) and trades[k][0] <= ts and (execution == "next_open" or trades[k][0] < ts):
+            open_entry = trades[k][2] if trades[k][1] == "BUY" else None
+            k += 1
+        assert ctx.entry_price == open_entry, ts
+    assert len(buys) >= 2 and any(c.entry_price is not None for c in risk.contexts)
+
+
+def test_risk_note_skips_the_due_buy_without_blocking():
+    data = _hand()
+    risk = _Recorder(pause=True)
+    ev = run_event_backtest(_fixed(), data, risk=risk, bars_per_year=252, strict=False)
+    assert ev.trades.empty and ev.rejected.empty
+    # Un BUY dovuto per ogni barra con segnale 1 e nessuna posizione: una voce con la nota, lato BUY.
+    due = [t for t in range(len(data)) if SIGNAL[t] == 1]
+    assert list(ev.skipped.index) == [data.index[t] for t in due]
+    assert set(ev.skipped["reason"]) == {"pausa dopo la perdita"} and set(ev.skipped["side"]) == {"BUY"}
+    assert ev.metrics["skipped_buys"] == len(due) and ev.metrics["skipped_sells"] == 0
+    assert ev.metrics["pending_order"] is None
+
+
+def test_risk_note_with_a_target_is_not_a_skip():
+    class NoteOnly(NoRisk):
+        def review(self, target, context):
+            return RiskDecision(target=target, note="solo informazione")
+
+    ev = run_event_backtest(_fixed(), _hand(), risk=NoteOnly(), bars_per_year=252, strict=False)
+    plain = run_event_backtest(_fixed(), _hand(), bars_per_year=252, strict=False)
+    pd.testing.assert_frame_equal(_without_ids(ev.trades), _without_ids(plain.trades))
+    assert ev.skipped.empty

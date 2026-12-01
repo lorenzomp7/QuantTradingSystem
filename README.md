@@ -511,7 +511,11 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   La quota segue il vettorizzato e `/api/backtest`: 0 < quota <= 100, altrimenti `ValueError` (il bot
   limiterebbe 150 a 100; la sua quota effettiva è `resolve_position_size(None, POSITION_SIZE_PCT)`).
   Un BUY rifiutato (cassa insufficiente) va in `rejected`; come nel bot (stesso `Executor`) si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa.
-- `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`); `DataGuard`, che
+- `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`) e, in `RiskContext`,
+  `bar` (data ISO della barra su cui si decide), `equity` (cassa + posizione × close, valori esatti
+  del broker: la stessa della curva) ed `entry_price` (prezzo eseguito dell'ultimo BUY se la posizione
+  è aperta, altrimenti None). Una decisione con `target` None e `note` (protezione voluta, non un
+  blocco) quando era dovuto un BUY dà una voce in `skipped` con la nota come motivo. `DataGuard`, che
   controlla provenienza ed età dei dati, qui non ha senso ed è un `ValueError`.
 - Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità, commissione
   e la data della barra d'esecuzione, la stessa del registro del broker), Buy & Hold e metriche come il

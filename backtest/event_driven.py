@@ -248,8 +248,13 @@ def run_event_backtest(
     `trade_quantity` > 0 (<= 0 = quota), altrimenti `position_size_pct`
     (None = quello della strategia; 0 < quota <= 100, come il vettorizzato)
     della cassa a ogni BUY. `risk` (predefinito `NoRisk`) riceve il target con
-    il prezzo del close e la vista del conto, senza `data_info`: `DataGuard`,
-    che controlla provenienza ed età dei dati, qui è un `ValueError`.
+    `RiskContext`: prezzo del close, vista del conto, `bar` (ISO della barra),
+    `equity` (cassa + posizione × close, esatti del broker) ed `entry_price`
+    (prezzo eseguito dell'ultimo BUY se in posizione, altrimenti None), senza
+    `data_info`: `DataGuard`, che controlla provenienza ed età dei dati, qui è
+    un `ValueError`. `blocked` ferma l'ordine dovuto (voce in `skipped`); un
+    `target` None con `note` quando era dovuto un BUY è una protezione voluta:
+    voce in `skipped` con la nota come motivo, senza blocco.
 
     `strict=True`: a ogni barra la strategia riceve solo `data.iloc[:t+1]`
     (`latest_signal`), quindi nessun dato futuro, a costo di O(n²) (circa
@@ -355,7 +360,8 @@ def run_event_backtest(
 
     # Trade aperto per le uscite protettive: prezzo d'ingresso eseguito, livelli, picco del trailing e barra
     # dell'ingresso; `stopped` = uscito per uno stop e segnale ancora a 1 (nessun rientro finché non torna a 0).
-    state: dict[str, Any] = {"trade": None, "stopped": False}
+    # `entry_price`: prezzo eseguito dell'ultimo BUY (per `RiskContext`, anche senza stop).
+    state: dict[str, Any] = {"trade": None, "stopped": False, "entry_price": None}
 
     def decide(t: int) -> Target | None:
         """Target dal segnale di t, dopo il controllo del rischio (None se fermato o senza segnale)."""
@@ -364,15 +370,22 @@ def run_event_backtest(
             state["stopped"] = False
         target = target_from_signal(symbol, value) if value in (0, 1) else None
         account = account_view(broker, symbol, fee_bps=fee_bps, slippage_bps=slippage_bps)
-        decision = risk.review(target, RiskContext(price=float(close[t]), account=account))
+        position = broker.positions.get(symbol, 0.0)
+        context = RiskContext(price=float(close[t]), account=account, bar=index[t].isoformat(),
+                              equity=broker.cash + position * float(close[t]),
+                              entry_price=state["entry_price"] if position > 0 else None)
+        decision = risk.review(target, context)
         if decision.blocked:
             side = would_trade(decision.target if decision.target is not None else target)
             if side is not None:
                 quantity = broker.get_position(symbol) if side == "SELL" else 0.0
                 skip(t, side, close[t], quantity, decision.blocked)
             return None
-        if state["stopped"] and decision.target is not None and decision.target.weight > 0:
+        if state["stopped"] and target is not None and target.weight > 0:
             return None                                # dopo uno stop: niente rientro con il segnale a 1
+        if decision.target is None and decision.note and would_trade(target) == "BUY":
+            skip(t, "BUY", close[t], 0.0, decision.note)    # protezione voluta: BUY non inviato, non un blocco
+            return None
         return decision.target
 
     def record(order, t: int, reason: str = "signal") -> None:
@@ -380,6 +393,7 @@ def run_event_backtest(
             fee = order.quantity * order.price * order.fee_bps / 10_000
             trades.append((order.side, order.price, order.quantity, fee, reason, order.id))
             trade_bars.append(t)
+            state["entry_price"] = float(order.price) if order.side == "BUY" else None
             if order.side == "BUY" and levels:
                 p_in = float(order.price)
                 state["trade"] = {"bar": t, "peak": p_in,
