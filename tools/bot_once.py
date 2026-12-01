@@ -231,12 +231,16 @@ def run(state_dir: Path, enabled: bool) -> int:
     finally:
         logging.getLogger().removeHandler(handler)
 
+    # La memoria del BUY rifiutato va con il conto: se broker.json non si riscrive resta quella di
+    # prima, altrimenti il prossimo ciclo salterebbe un BUY mai rifiutato dal conto su disco (o lo
+    # ripeterebbe, se un BUY eseguito solo in memoria l'aveva azzerata).
+    rejection = engine._last_rejection if broker_state is not None else prev_rejection
     status.update({
         "running": enabled,
         "mode": "github-actions",
         "schedule": os.getenv("BOT_SCHEDULE", "ogni ora"),
         "last_error": error or status.get("last_error"),
-        "last_rejection": list(engine._last_rejection) if engine._last_rejection else None,
+        "last_rejection": list(rejection) if rejection else None,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
     if status.get("data") is None and prev.get("data"):

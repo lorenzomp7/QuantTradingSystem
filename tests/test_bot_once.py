@@ -325,6 +325,42 @@ def test_unsaved_order_is_not_reported_as_done(env, monkeypatch, signal, side, o
     assert not (env / "equity.csv").exists()
 
 
+@pytest.mark.parametrize("unsaved", [True, False])
+def test_last_rejection_follows_the_saved_broker(env, monkeypatch, unsaved):
+    # La memoria del BUY rifiutato va con il conto: se broker.json non si riscrive, in status.json
+    # resta quella di prima (il rifiuto di questo ciclo esiste solo in memoria).
+    _open_position(env, qty=0.01)
+    b = PaperBroker.from_state(json.loads((env / "broker.json").read_text()))
+    b.place_order("BTC-USD", "SELL", 0.01, 60_000.0)          # niente posizione: il BUY si tenta
+    (env / "broker.json").write_text(json.dumps(b.to_state()))
+    previous = ["BUY", 777.0, 1.0]                            # chiave diversa: il BUY parte davvero
+    (env / "status.json").write_text(json.dumps({"cycles": 4, "last_rejection": previous}))
+    import core.engine as engine_mod
+    from core.engine import TradingEngine
+
+    monkeypatch.setenv("TRADE_QUANTITY", "1000000")
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 1, "action": "BUY"})
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        sig = original(self)
+        if unsaved:
+            self.broker.last_prices["BTC-USD"] = 0.0
+        return sig
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == (1 if unsaved else 0)
+    status = json.loads((env / "status.json").read_text())
+    assert status["broker_saved"] is (not unsaved)
+    if unsaved:
+        assert status["last_rejection"] == previous
+    else:
+        side, qty, cash = status["last_rejection"]           # dalla memoria del ciclo
+        assert (side, qty) == ("BUY", 1_000_000.0) and cash == pytest.approx(b.get_account()["cash"])
+        assert PaperBroker.from_state(json.loads((env / "broker.json").read_text())).rejected_count == 1
+
+
 def test_status_failure_still_writes_status_and_logs(env, monkeypatch):
     assert bot_once.main(["--state-dir", str(env)]) == 0
     from core.engine import TradingEngine
