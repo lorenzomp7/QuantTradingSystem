@@ -495,8 +495,7 @@ def test_status_params_work_as_backtest_query():
     assert static_api.backtest({k: str(v) for k, v in q.items()}, None)["interval"] == status["params"]["interval"]
 
 
-@pytest.mark.parametrize("pct, shown", [(150.0, 100.0), (100.0, 100.0), (37.5, 37.5), (-5.0, 0.0), (0.0, 0.0),
-                                        (float("inf"), 100.0), (float("nan"), 0.0)])
+@pytest.mark.parametrize("pct, shown", [(150.0, 100.0), (100.0, 100.0), (37.5, 37.5), (-5.0, 0.0), (0.0, 0.0)])
 def test_status_position_size_is_the_share_the_bot_really_invests(pct, shown):
     # Il bot limita POSITION_SIZE_PCT a [0, 100] (PercentOfCashSizer): /api/status dice quella quota, non il
     # valore grezzo, così i params passati a /api/backtest non danno 422 (con 150 prima succedeva).
@@ -505,7 +504,7 @@ def test_status_position_size_is_the_share_the_bot_really_invests(pct, shown):
     assert params["position_size_pct"] == shown and params["trade_quantity"] == 0.0
 
 
-@pytest.mark.parametrize("qty, shown", [(0.0, 0.0), (2.5, 2.5), (-3.0, 0.0), (float("nan"), 0.0), (float("-inf"), 0.0)])
+@pytest.mark.parametrize("qty, shown", [(0.0, 0.0), (2.5, 2.5), (-3.0, 0.0)])
 def test_status_says_whether_the_bot_buys_a_fixed_quantity(qty, shown):
     # trade_quantity > 0: il bot compra sempre quella quantità (FixedQuantitySizer); altrimenti 0 = non usata,
     # come fa sizer_from_settings (NaN e valori ≤ 0 non attivano la quantità fissa).
@@ -514,6 +513,18 @@ def test_status_says_whether_the_bot_buys_a_fixed_quantity(qty, shown):
     params = engine.status()["params"]
     assert params["trade_quantity"] == shown and params["position_size_pct"] == 60.0
     assert (type(engine.sizer).__name__ == "FixedQuantitySizer") == (shown > 0)
+
+
+@pytest.mark.parametrize("field", ["position_size_pct", "trade_quantity"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_sizing_never_reaches_status(field, value):
+    # Settings rifiuta all'avvio quota e quantità non finite; le funzioni di /api/status tengono comunque
+    # una protezione per configurazioni costruite a mano (NaN = 0, quota limitata a [0, 100]).
+    with pytest.raises(ValueError, match="numero finito"):
+        replace(Settings(), data_source="mock", **{field: value})
+    from core.engine import _fixed_quantity, _share_pct
+    assert _share_pct(value) == (100.0 if value == float("inf") else 0.0)
+    assert _fixed_quantity(value) == 0.0
 
 
 def test_status_params_with_an_oversized_share_still_work_as_backtest_query(monkeypatch):
