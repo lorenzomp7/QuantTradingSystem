@@ -781,7 +781,11 @@ def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
     slippage, già dentro `returns`, pesano così solo sulla quota investita:
     all'ingresso w·E·c.
 
-    Tutto in numpy, senza cicli, su una serie (una dimensione).
+    Tutto in numpy, senza cicli, su una serie (una dimensione). G si calcola
+    per tratto, in logaritmi (somma di log(1 + r) dall'ingresso), e il
+    rendimento della barra come V_t / V_{t−1} (V = 1 prima dell'ingresso): un
+    prodotto su tutta la serie, con costi estremi, scenderebbe sotto 1e-308 e
+    perderebbe precisione.
     """
     if not (np.isfinite(w) and 0 < w <= 1):
         raise ValueError(f"w deve essere un numero finito tra 0 (escluso) e 1 (compreso), ricevuto {w!r}.")
@@ -792,19 +796,20 @@ def scale_exposure(returns, entry_mask, w: float) -> np.ndarray:
     starts = np.flatnonzero(entry)
     if not len(starts):
         return r.copy()
-    growth = np.cumprod(1 + r)
-    # Livello raggiunto alla barra prima di ogni ingresso (1 se l'ingresso è sulla prima barra).
-    base = np.where(starts > 0, growth[np.maximum(starts - 1, 0)], 1.0)
+    with np.errstate(divide="ignore"):
+        log_growth = np.cumsum(np.log1p(r))           # log Π (1 + r) dall'inizio
+    # Valore all'ingresso di ogni tratto (la barra prima; 0 se l'ingresso è sulla prima barra).
+    base = np.where(starts > 0, log_growth[np.maximum(starts - 1, 0)], 0.0)
     trade = np.cumsum(entry) - 1                      # indice del trade corrente, −1 prima del primo
     inside = trade >= 0
     value = np.ones_like(r)                           # V_t
-    value[inside] = (1 - w) + w * growth[inside] / base[trade[inside]]
-    ends = np.append(starts[1:] - 1, len(r) - 1)      # ultima barra di ogni tratto
-    before = base[0] * np.concatenate(([1.0], np.cumprod(value[ends])[:-1]))   # Π_{j<k} V_fine,j
-    level = growth.copy()                             # E_t / E_0
-    level[inside] = before[trade[inside]] * value[inside]
-    previous = np.concatenate(([1.0], level[:-1]))
-    return level / previous - 1
+    with np.errstate(invalid="ignore", over="ignore"):
+        value[inside] = (1 - w) + w * np.exp(log_growth[inside] - base[trade[inside]])
+    previous = np.concatenate(([1.0], value[:-1]))
+    previous[entry] = 1.0                             # all'ingresso si riparte dalla cassa: V_{t−1} = 1
+    out = r.copy()                                    # prima del primo ingresso: rendimenti al 100%
+    out[inside] = value[inside] / previous[inside] - 1
+    return out
 
 
 def path_trades(path: PositionPath, execution: str) -> pd.DataFrame:

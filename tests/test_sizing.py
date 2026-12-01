@@ -10,7 +10,7 @@ from config import Settings
 from core.engine import TradingEngine
 from execution.broker import PaperBroker
 from strategy.optimization import grid_search, sma_grid_vectorized
-from strategy.quant_model import MovingAverageCrossover, StrategyParams, scale_exposure
+from strategy.quant_model import MovingAverageCrossover, StrategyParams, position_returns, scale_exposure
 from strategy.research import window_returns
 from strategy.rsi_macd import RsiMacdParams
 from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
@@ -225,3 +225,28 @@ def test_window_returns_scales_with_size():
     # Al 100% la finestra è quella di prima, al bit.
     again = window_returns(MovingAverageCrossover(replace(full_p, position_size_pct=100.0)), data, 100, 300)
     assert (again.returns.to_numpy() == full.returns.to_numpy()).all()
+
+
+def test_scale_exposure_keeps_precision_with_extreme_costs():
+    # Caso del QA: 20.000 barre, SMA 2/3, fee e slippage 500 bps, quota 1%. Il prodotto dei rendimenti al
+    # 100% su tutta la serie scende sotto 1e-308; il calcolo per tratto non deve perdere precisione.
+    data = generate_mock_ohlcv("UF", period="5y", interval="1h")
+    p = StrategyParams(short_window=2, long_window=3, fee_bps=500, slippage_bps=500, position_size_pct=1)
+    res = MovingAverageCrossover(p).backtest(data)
+    # Rendimenti al 100% dalla formula (non da `pct_change` della curva al 100%, che va sotto 1e-308).
+    t0 = len(data) - len(res.equity_curve)
+    held = res.signals["in_market"].astype(float).iloc[t0:]
+    r = position_returns(data["close"].iloc[t0:], data["open"].iloc[t0:], held, 500, "next_open", 500)[0].to_numpy()
+    entries = (held.diff().fillna(held) > 0).to_numpy()
+    assert np.sum(np.log10(1 + r)) < -308                    # al 100% il capitale va sotto il minimo dei float
+    # Riferimento con un ciclo: a ogni ingresso si investe l'1% della cassa, senza ribilanciare.
+    level, before, growth, started, out = 1.0, 1.0, 1.0, False, []
+    for ri, e in zip(r, entries):
+        if e:                                                # nuovo trade: si riparte dalla cassa attuale
+            before, growth, started = level, 1.0, True
+        if started:                                          # fuori posizione r = 0: il livello resta fermo
+            growth *= 1 + ri
+            level = before * (0.99 + 0.01 * growth)
+        out.append(level)
+    np.testing.assert_allclose(res.equity_curve.to_numpy() / p.initial_capital, out, rtol=1e-9)
+    assert res.round_trips["pnl"].sum() == pytest.approx(res.equity_curve.iloc[-1] - p.initial_capital, rel=1e-9)
