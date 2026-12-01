@@ -307,6 +307,154 @@ def walk_forward(
     }
 
 
+# ============================================ Validazione fuori campione
+# Intervalli di normalizzazione dei rapporti in Jesse (fitness.py, vedi jesse_score).
+_JESSE_RATIOS = {"sharpe": ("sharpe_ratio", 5.0), "sortino": ("sortino_ratio", 15.0),
+                 "calmar": ("calmar_ratio", 30.0)}
+_JESSE_FLOOR = 0.0001
+_HOLDOUT_KEYS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "calmar_ratio",
+                 "max_drawdown_pct", "round_trips", "num_trades", "buy_and_hold_return_pct")
+
+
+def jesse_score(metrics: dict, optimal_trades: int = 30, ratio: str = "sharpe") -> float:
+    """
+    Punteggio di ottimizzazione di Jesse, scritto da zero dalla sua definizione.
+
+    Fonte: Jesse (MIT, Copyright (c) 2020 Jesse.Trade), `jesse/modes/optimize_mode/
+    fitness.py`, funzione `get_fitness`, letta al commit 54f9922 (30/11/2026), e
+    `jesse.helpers.normalize`; https://github.com/jesse-ai/jesse. Codice non copiato.
+    Con T = trade chiusi del periodo (`round_trips`):
+
+    * T <= 5 → 0.0001 (combinazione non utilizzabile);
+    * rapporto < 0 (o mancante / non finito) → 0.0001;
+    * altrimenti min(log10(T) / log10(optimal_trades), 1) × (rapporto + 0.5) / (max + 0.5),
+      con max = 5 per lo Sharpe, 15 per il Sortino, 30 per il Calmar (come Jesse il
+      rapporto normalizzato non è tagliato a 1: oltre max il punteggio supera 1).
+
+    `optimal_trades` è il numero di trade atteso nel periodo di training (Jesse
+    consiglia di non tenerlo basso); deve essere > 1. Omega, Serenity e le
+    versioni «smart» di Jesse non ci sono perché QTS non calcola quei rapporti.
+    """
+    if ratio not in _JESSE_RATIOS:
+        raise ValueError(f"ratio deve essere uno di {sorted(_JESSE_RATIOS)}.")
+    if optimal_trades <= 1:
+        raise ValueError("optimal_trades deve essere > 1 (log10(1) = 0).")
+    trades = int(metrics.get("round_trips") or 0)
+    if trades <= 5:
+        return _JESSE_FLOOR
+    key, top = _JESSE_RATIOS[ratio]
+    value = metrics.get(key)
+    if value is None or not np.isfinite(value) or value < 0:
+        return _JESSE_FLOOR
+    trades_factor = min(np.log10(trades) / np.log10(optimal_trades), 1.0)
+    return float(trades_factor * (value + 0.5) / (top + 0.5))
+
+
+def _degradation(train_sharpe: float, test_sharpe: float, threshold: float) -> tuple[bool, str | None]:
+    """
+    Il test peggiora molto rispetto al training? Con Sharpe di training s > 0:
+    `sign_change` se quello di test è <= 0, `below_threshold` se è < soglia × s.
+    Con s <= 0 la scelta era già debole: `worse_than_training` se il test è ancora più basso.
+    """
+    if train_sharpe > 0:
+        if test_sharpe <= 0:
+            return True, "sign_change"
+        if test_sharpe < threshold * train_sharpe:
+            return True, "below_threshold"
+        return False, None
+    if test_sharpe < train_sharpe:
+        return True, "worse_than_training"
+    return False, None
+
+
+def holdout_validation(
+    strategy_cls: type[BaseStrategy],
+    data: pd.DataFrame,
+    candidates: Iterable[dict],
+    train_frac: float = 0.7,
+    objective: str = "jesse",
+    base_params: StrategyParams | None = None,
+    degrade_threshold: float = 0.5,
+    optimal_trades: int = 30,
+    jesse_ratio: str = "sharpe",
+    bars_per_year: int | None = None,
+) -> dict:
+    """
+    Scelta dei parametri sul training, verifica sul test con parametri congelati
+    (punto 16 del Piano, come l'ottimizzazione di Jesse: periodo di training e
+    periodo di testing).
+
+    Le prime `round(len(data) · train_frac)` barre sono il training, le altre il
+    test. Ogni candidato (modifiche a `base_params`) è valutato **solo** sul
+    training con `_window_metrics` (parte senza posizione e liquida alla fine,
+    come le finestre del walk-forward); vince il punteggio più alto
+    (`objective`: "jesse" con `jesse_score`, "sharpe" o "total_return"), a parità
+    il primo dell'elenco. Il test non partecipa alla scelta: gli indicatori del
+    test usano lo storico del training come riscaldamento, mai il contrario.
+
+    `degraded` segnala quando il test peggiora molto (vedi `_degradation`): Sharpe di
+    test sotto `degrade_threshold` × quello di training o cambio di segno da
+    positivo; `degrade_reason` dice quale. Un solo split non basta a fidarsi:
+    per più periodi usa `walk_forward`.
+    """
+    if objective not in ("jesse", *_OBJECTIVES):
+        raise ValueError(f"objective deve essere uno di {sorted(('jesse', *_OBJECTIVES))}")
+    if not 0 < train_frac < 1:
+        raise ValueError("train_frac deve essere tra 0 e 1 esclusi.")
+    if not 0 <= degrade_threshold <= 1:
+        raise ValueError("degrade_threshold deve essere tra 0 e 1.")
+    if objective == "jesse":
+        jesse_score({}, optimal_trades, jesse_ratio)          # valida optimal_trades e ratio
+    candidates = [dict(c) for c in candidates]
+    if not candidates:
+        raise ValueError("Serve almeno un candidato.")
+    base = base_params or StrategyParams()
+    for c in candidates:                                       # parametri non validi: errore subito
+        replace(base, **c)
+    n = len(data)
+    split = round(n * train_frac)
+    if split < 2 or n - split < 2:
+        raise ValueError("Training e test devono avere almeno 2 barre ciascuno.")
+
+    def subset(m: dict) -> dict:
+        return {k: m.get(k) for k in _HOLDOUT_KEYS}
+
+    def score(m: dict) -> float:
+        if objective == "jesse":
+            return jesse_score(m, optimal_trades, jesse_ratio)
+        value = m[_OBJECTIVES[objective]]
+        if value is None or not np.isfinite(value):
+            raise ValueError("Un candidato non ha un punteggio finito sul training.")
+        return float(value)
+
+    rows = []
+    for c in candidates:
+        m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, 0, split, bars_per_year)
+        rows.append({"parameters": c, "score": score(m), "training": subset(m)})
+    best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
+    chosen = candidates[best]
+    test_m, _ = _window_metrics(strategy_cls(replace(base, **chosen)), data, split, n, bars_per_year)
+    train, test = rows[best]["training"], subset(test_m)
+    degraded, reason = _degradation(train["sharpe_ratio"], test["sharpe_ratio"], degrade_threshold)
+    idx = data.index
+    return {
+        "objective": objective,
+        **({"optimal_trades": optimal_trades, "jesse_ratio": jesse_ratio} if objective == "jesse" else {}),
+        "split": {"train_start": str(idx[0]), "train_end": str(idx[split - 1]),
+                  "test_start": str(idx[split]), "test_end": str(idx[-1]),
+                  "train_bars": split, "test_bars": n - split},
+        "base_params": asdict(base),
+        "candidates": rows,
+        "chosen_index": best,
+        "chosen": chosen,
+        "training": train,
+        "test": test,
+        "degraded": degraded,
+        "degrade_reason": reason,
+        "degrade_threshold": degrade_threshold,
+    }
+
+
 # =================================================== Studio del segnale
 def _fragility(values: np.ndarray) -> float | None:
     """

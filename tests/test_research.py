@@ -6,7 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
-from strategy.research import cost_sensitivity, walk_forward, window_returns
+from strategy.research import (
+    _degradation,
+    cost_sensitivity,
+    holdout_validation,
+    jesse_score,
+    walk_forward,
+    window_returns,
+)
 from utils.data_fetcher import generate_mock_ohlcv
 
 
@@ -174,3 +181,89 @@ def test_window_buy_and_hold_by_hand(execution, entry):
     assert w.asset_returns.iloc[2] == pytest.approx(10 / 12.5 - 1)
     m, _ = _window_metrics(strat, df, 3, 8, 252)
     assert m["buy_and_hold_return_pct"] == pytest.approx((expected - 1) * 100, abs=0.006)
+
+
+# ------------------------------------------------- Validazione fuori campione (punto 16)
+def test_jesse_score_formula():
+    m = {"round_trips": 6, "sharpe_ratio": 1.0, "sortino_ratio": 3.0, "calmar_ratio": 2.0}
+    trades_factor = np.log10(6) / np.log10(30)
+    assert jesse_score(m, optimal_trades=30) == pytest.approx(trades_factor * (1.0 + 0.5) / 5.5)
+    assert jesse_score(m, 30, "sortino") == pytest.approx(trades_factor * 3.5 / 15.5)
+    assert jesse_score(m, 30, "calmar") == pytest.approx(trades_factor * 2.5 / 30.5)
+    # Oltre i trade ottimali il fattore resta 1; il rapporto normalizzato non è tagliato.
+    assert jesse_score({**m, "round_trips": 100, "sharpe_ratio": 6.0}, 30) == pytest.approx(6.5 / 5.5)
+
+
+@pytest.mark.parametrize("metrics", [
+    {"round_trips": 5, "sharpe_ratio": 2.0},           # 5 trade o meno: non utilizzabile
+    {"round_trips": 40, "sharpe_ratio": -0.1},         # rapporto negativo
+    {"round_trips": 40, "sharpe_ratio": None},
+    {"round_trips": 40, "sharpe_ratio": float("nan")},
+])
+def test_jesse_score_unusable_is_floor(metrics):
+    assert jesse_score(metrics, optimal_trades=30) == 0.0001
+
+
+def test_jesse_score_rejects_bad_arguments():
+    with pytest.raises(ValueError):
+        jesse_score({"round_trips": 10, "sharpe_ratio": 1.0}, optimal_trades=1)
+    with pytest.raises(ValueError):
+        jesse_score({"round_trips": 10, "sharpe_ratio": 1.0}, optimal_trades=30, ratio="omega")
+
+
+@pytest.mark.parametrize(("train", "test", "degraded", "reason"), [
+    (2.0, 1.1, False, None),
+    (2.0, 0.9, True, "below_threshold"),
+    (1.0, -0.1, True, "sign_change"),
+    (1.0, 0.0, True, "sign_change"),
+    (-1.0, -2.0, True, "worse_than_training"),
+    (-1.0, 0.5, False, None),
+])
+def test_degradation_rule(train, test, degraded, reason):
+    assert _degradation(train, test, 0.5) == (degraded, reason)
+
+
+@pytest.mark.parametrize("objective", ["jesse", "sharpe", "total_return"])
+def test_holdout_validation_structure(data, objective):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, train_frac=0.7, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    split = round(len(data) * 0.7)
+    assert out["split"]["train_bars"] == split and out["split"]["test_bars"] == len(data) - split
+    assert out["split"]["train_end"] == str(data.index[split - 1])
+    assert out["split"]["test_start"] == str(data.index[split])
+    scores = [c["score"] for c in out["candidates"]]
+    assert out["chosen_index"] == scores.index(max(scores))
+    assert out["chosen"] == CANDIDATES[out["chosen_index"]]
+    assert out["training"] == out["candidates"][out["chosen_index"]]["training"]
+    for key in ("sharpe_ratio", "total_return_pct", "round_trips", "buy_and_hold_return_pct"):
+        assert key in out["test"] and key in out["training"]
+    assert out["degraded"] == _degradation(out["training"]["sharpe_ratio"], out["test"]["sharpe_ratio"], 0.5)[0]
+
+
+def test_holdout_test_bars_do_not_change_choice_or_training(data):
+    kwargs = {"train_frac": 0.7, "objective": "jesse", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    a = holdout_validation(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    changed = data.copy()
+    split = a["split"]["train_bars"]
+    changed.iloc[split:, :] = changed.iloc[split:, :].to_numpy()[::-1] * 0.7    # solo il test cambia
+    b = holdout_validation(MovingAverageCrossover, changed, CANDIDATES, **kwargs)
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"]
+    assert a["test"] != b["test"]
+
+
+def test_holdout_tie_goes_to_first_candidate(data):
+    same = [{"short_window": 10, "long_window": 50}, {"short_window": 10, "long_window": 50}]
+    out = holdout_validation(MovingAverageCrossover, data, same, base_params=StrategyParams(), bars_per_year=252)
+    assert out["candidates"][0]["score"] == out["candidates"][1]["score"]
+    assert out["chosen_index"] == 0
+
+
+def test_holdout_rejects_bad_arguments(data):
+    for kwargs in ({"train_frac": 0.0}, {"train_frac": 1.0}, {"objective": "calmar"},
+                   {"degrade_threshold": -0.1}, {"degrade_threshold": 1.5}):
+        with pytest.raises(ValueError):
+            holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(), **kwargs)
+    with pytest.raises(ValueError):
+        holdout_validation(MovingAverageCrossover, data, [], base_params=StrategyParams())
+    with pytest.raises(ValueError):
+        holdout_validation(MovingAverageCrossover, data, [{"short_window": 60, "long_window": 50}])

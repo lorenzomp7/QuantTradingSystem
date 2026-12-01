@@ -522,6 +522,31 @@ walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 
              train_bars=400, test_bars=150, holdout_bars=150)
 ```
 
+Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e dashboard arrivano dopo):
+
+- `holdout_validation` (punto 16): un solo taglio training/test (70/30 di norma), scelta dei
+  parametri solo sul training e verifica sul test con parametri congelati. L'obiettivo
+  predefinito è il punteggio di ottimizzazione di [Jesse](https://github.com/jesse-ai/jesse) (MIT),
+  riscritto da zero (`jesse_score`): `min(log10(trade) / log10(optimal_trades), 1)` × rapporto
+  normalizzato, 0,0001 con 5 trade o meno o con rapporto negativo. `degraded` è vero se lo Sharpe di
+  test scende sotto `degrade_threshold` (0,5) × quello di training o passa da positivo a ≤ 0.
+- `monte_carlo` (punto 17): rimescola (`shuffle`) o ricampiona (`bootstrap`) i trade chiusi della
+  tabella `round_trips` e dà i percentili 5/25/50/75/95 di rendimento finale e drawdown. Con
+  `shuffle` il rendimento finale non cambia (cambia solo il drawdown). Il drawdown è sull'equity a
+  fine trade: sottostima quello per barra, quindi va confrontato con `actual`, non con
+  `max_drawdown_pct`. Con `position_size_pct` < 100 passa `exposure=position_size_pct / 100`.
+- `signal_study` (punto 34): rendimento a 1, 5 e 20 barre dopo ogni ingresso (segnale da 0 a 1),
+  dal close del segnale o dall'open successivo, confrontato con la stessa misura su tutte le barre
+  (baseline). Misura la qualità del segnale, non un rendimento ottenibile: niente costi né uscite.
+
+```python
+from strategy.research import holdout_validation, monte_carlo, signal_study
+holdout_validation(MovingAverageCrossover, data, candidati, train_frac=0.7, optimal_trades=30)
+res = MovingAverageCrossover(params).backtest(data)
+monte_carlo(res.round_trips, n=1000, seed=12345, method="shuffle", exposure=params.position_size_pct / 100)
+signal_study(MovingAverageCrossover(params), data, horizons=(1, 5, 20), entry="next_open")
+```
+
 ### App di riferimento analizzate con REA
 
 `tools/analyze_apps.sh` usa [REA](https://github.com/morluto/REA) (MIT) sul tuo computer, con il
