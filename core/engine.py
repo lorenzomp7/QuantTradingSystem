@@ -194,6 +194,10 @@ def _fixed_quantity(value) -> float:
     return qty if math.isfinite(qty) and qty > 0 else 0.0
 
 
+class CycleBusy(RuntimeError):
+    """Un ciclo è già in esecuzione: nessun effetto, si può riprovare (l'API risponde 409)."""
+
+
 class TradingEngine:
     def __init__(
         self,
@@ -232,6 +236,9 @@ class TradingEngine:
         # Ultima valutazione: {"key", "raw", "evaluator"}. Stessa chiave -> stesso segnale (punto 12).
         self._signal_cache: dict | None = None
         self._short_data: str | None = None      # «dati insufficienti» dell'ultimo ciclo, per /api/status
+        # Barre minime che generate_signals accetta (signal_min_bars del backtest a eventi), misurate
+        # una volta sui primi dati che bastano: (strategia e parametri, numero).
+        self._min_bars: tuple[str, int] | None = None
 
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -321,7 +328,7 @@ class TradingEngine:
         servizio (deploy e riavvii del container).
         """
         if not self._cycle_lock.acquire(blocking=False):
-            raise RuntimeError("Un ciclo è già in esecuzione.")
+            raise CycleBusy("Un ciclo è già in esecuzione.")
         try:
             data, info = self.fetcher.get_ohlcv_with_info(
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
@@ -339,6 +346,16 @@ class TradingEngine:
             # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
             # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
             closed, short = self._closed_bars(data, info)
+            if not short:
+                signal_key = self._signal_key(closed, info)
+                try:
+                    signal, reused = self._evaluate(closed, signal_key)
+                except ValueError:
+                    # La strategia vuole più barre del suo riscaldamento (RSI/MACD): si misura il
+                    # minimo, e se sono troppo poche è «dati insufficienti», come nel backtest.
+                    short = self._short_after_rejection(data, closed)
+                    if short is None:
+                        raise
             if short:
                 # Senza abbastanza candele chiuse niente segnale né ordini: il motivo va in
                 # `orders_blocked` (e quindi in blocked_cycles e in /api/status).
@@ -346,9 +363,6 @@ class TradingEngine:
                 signal = {"timestamp": closed.index[-1].isoformat() if len(closed) else None,
                           "close": round(float(closed["close"].iloc[-1]), 4) if len(closed) else None,
                           "signal": None, "action": "HOLD"}
-            else:
-                signal_key = self._signal_key(closed, info)
-                signal, reused = self._evaluate(closed, signal_key)
             signal["signal_bar_close"] = signal["close"]
             signal["close"] = round(price, 4)
 
@@ -424,6 +438,48 @@ class TradingEngine:
     def _block_reason(self, info) -> str | None:
         return _block_reason(info, self._now())
 
+    @property
+    def bars_needed(self) -> int:
+        """
+        Candele chiuse minime per valutare il segnale, le stesse con cui il backtest valuta la
+        prima barra: `warmup_bars() + 1` della strategia e, se `generate_signals` ne vuole di più
+        (RSI/MACD: riscaldamento 74, servono 76 barre), quelle (`signal_min_bars` del backtest a
+        eventi, misurato la prima volta che la strategia rifiuta le candele chiuse: con dati
+        abbondanti non serve e non costa nulla). Per l'incrocio di medie è
+        `long_window` (prima era `long_window + 1`: con un segnale già a 1 sulla prima barra il bot
+        comprava una barra dopo il backtest).
+        """
+        base = max(int(self.strategy.warmup_bars()) + 1, 1)
+        if self._min_bars is not None and self._min_bars[0] == self._strategy_id():
+            return max(base, self._min_bars[1])
+        return base
+
+    def _strategy_id(self) -> str:
+        params = self.strategy.params
+        params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        return json.dumps([_code_fingerprint(type(self.strategy)), params], sort_keys=True, default=str)
+
+    def _short_after_rejection(self, data, closed) -> str | None:
+        """
+        `generate_signals` ha rifiutato le candele chiuse (ValueError): misura una volta le barre
+        minime che accetta (`signal_min_bars` del backtest a eventi; conta solo il numero, quindi
+        si misura su tutti i dati scaricati) e restituisce il motivo «dati insufficienti» se le
+        chiuse sono meno di quelle, altrimenti None (l'errore è un altro e resta un errore del ciclo).
+        """
+        base = self.bars_needed
+        try:
+            self.strategy.generate_signals(data.copy())
+        except ValueError:
+            # Rifiuta anche tutti i dati scaricati: non si sa se sia il numero di barre o altro
+            # (colonne, valori), quindi resta l'errore della strategia.
+            return None
+        from backtest.event_driven import signal_min_bars   # locale: il backtest importa core.pipeline
+        need = max(base, int(signal_min_bars(self.strategy, data, guess=base)))
+        self._min_bars = (self._strategy_id(), need)
+        if len(closed) < need:
+            return f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
+        return None
+
     def _closed_bars(self, data, info) -> tuple:
         """
         (candele chiuse di `data`, motivo per non valutare o None). L'ultima candela è chiusa
@@ -434,13 +490,14 @@ class TradingEngine:
         ≤ 0) l'ultima candela resta aperta (regola prudente: al massimo una candela di ritardo);
         quella prima è chiusa perché ne esiste già una più nuova. Vale per ogni intervallo: con SPY giornaliero la
         candela di oggi si usa dalla mezzanotte UTC dopo. La candela in formazione non si usa
-        mai: se le chiuse sono meno di `long_window + 1`, niente segnale e niente ordini.
+        mai: se le chiuse sono meno di `bars_needed` (`warmup_bars() + 1` della strategia), niente
+        segnale e niente ordini.
         """
         duration = candle_duration(self.cfg.data_interval)
         fetched = _fetched_time(info)
         end = pd.Timestamp(data.index[-1]) + duration + _close_margin(self.cfg.data_interval)
         closed = data if fetched is not None and end <= min(self._now(), fetched) else data.iloc[:-1]
-        need = self.strategy.params.long_window + 1
+        need = self.bars_needed
         if len(closed) < need:
             return closed, f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
         return closed, None
@@ -452,7 +509,9 @@ class TradingEngine:
         status.json (bot senza VM) si confronta con quella nuova.
         """
         params = self.strategy.params
-        window = params.long_window
+        # Finestra dell'impronta: long_window per l'incrocio di medie (chiave di sempre), altrimenti le
+        # barre che la strategia usa.
+        window = getattr(params, "long_window", None) or self.bars_needed - 1
         params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
         # Impronta delle ultime long_window + 1 close: coglie le correzioni della fonte anche
         # sulle candele prima dell'ultima, che la strategia usa.

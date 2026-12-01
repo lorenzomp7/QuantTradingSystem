@@ -64,10 +64,14 @@ sudo docker compose -p <app> -f /opt/apps/<app>/deploy/compose.yml restart
 
 Dopo `/health` il workflow chiama `/api/data-health`. Se risponde 503 il deploy è
 rosso anche se il container gira: il bot non invia ordini perché usa la serie mock
-al posto di Yahoo (Yahoo non risponde dalla VM) o perché l'ultima candela è troppo
-vecchia. Il riepilogo del job mostra fonte richiesta, fonte usata, ultima candela e
-motivo. Dalla VM si ripete con `curl -s https://<API_HOST>/api/data-health` oppure,
-nel container, `docker exec quant-trading-system python -m utils.data_health`.
+al posto di Yahoo (Yahoo non risponde dalla VM), perché l'ultima candela è troppo
+vecchia o perché i **dati sono insufficienti** (meno candele chiuse di quelle che la
+strategia chiede: `closed_bars` < `bars_needed`). Il riepilogo del job mostra fonte
+richiesta, fonte usata, ultima candela e motivo. Dalla VM si ripete con
+`curl -s https://<API_HOST>/api/data-health`. Nel container
+`docker exec quant-trading-system python -m utils.data_health` dice solo se Yahoo risponde:
+prova i canarini BTC-USD e SPY, non la configurazione del bot (simbolo, candele, periodo),
+e non conta le candele chiuse.
 
 Con un'azione e candele intraday (per esempio `SYMBOL=SPY`, `DATA_INTERVAL=5m`) a mercato
 chiuso l'ultima candela è vecchia di ore: il controllo risponde 503 e il deploy è rosso

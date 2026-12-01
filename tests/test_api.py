@@ -225,7 +225,9 @@ def test_run_once_errors_are_repeated_not_rerun(counted_cycles):
 
 def test_run_once_409_frees_the_key(counted_cycles):
     # 409 «Un ciclo è già in esecuzione»: nessun effetto, chi riprova con la stessa chiave deve poter eseguire.
-    counted_cycles["error"] = RuntimeError("Un ciclo è già in esecuzione.")
+    from core.engine import CycleBusy
+
+    counted_cycles["error"] = CycleBusy("Un ciclo è già in esecuzione.")
     with TestClient(main.app) as client:
         a = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
         assert "k" not in main._idempotency
@@ -320,3 +322,16 @@ def test_cors_preflight_allows_the_idempotency_key():
     assert pre.status_code == 200
     allowed = pre.headers["access-control-allow-headers"].lower()
     assert "x-api-key" in allowed and "idempotency-key" in allowed
+
+
+@pytest.mark.parametrize("error", [NotImplementedError("broker non implementato"), RuntimeError("altro guasto")])
+def test_run_once_other_runtime_errors_are_502_and_kept(counted_cycles, error):
+    # Solo CycleBusy è un 409: NotImplementedError (broker segnaposto) e gli altri RuntimeError sono
+    # guasti del ciclo, 502, e con la stessa chiave si ripete la stessa risposta senza un altro ciclo.
+    counted_cycles["error"] = error
+    with TestClient(main.app) as client:
+        a = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "rt"})
+        b = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "rt"})
+        plain = client.post("/api/bot/run-once", headers=AUTH)
+    assert a.status_code == b.status_code == plain.status_code == 502 and a.json() == b.json()
+    assert "rt" in main._idempotency and counted_cycles["n"] == 2

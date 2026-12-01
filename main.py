@@ -44,7 +44,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
-from core.engine import TradingEngine
+from core.engine import CycleBusy, TradingEngine
 from strategy.quant_model import (
     MovingAverageCrossover,
     StrategyParams,
@@ -202,10 +202,10 @@ _idempotency: OrderedDict[str, _OnceEntry] = OrderedDict()
 
 
 async def _cycle() -> tuple[int, dict]:
-    """Un ciclo del bot come (status HTTP, corpo): 409 se un ciclo è già in corso, 502 se fallisce."""
+    """Un ciclo del bot come (status HTTP, corpo): 409 se un ciclo è già in corso (`CycleBusy`), 502 se fallisce."""
     try:
         return 200, await asyncio.to_thread(engine.run_cycle)
-    except RuntimeError as exc:
+    except CycleBusy as exc:   # solo «ciclo già in esecuzione»: NotImplementedError e altri RuntimeError sono 502
         return status.HTTP_409_CONFLICT, {"detail": str(exc)}
     except Exception as exc:
         return status.HTTP_502_BAD_GATEWAY, {"detail": f"Ciclo fallito: {exc}"}
@@ -384,8 +384,8 @@ async def data_health() -> JSONResponse:
 
     Risponde 503 quando il bot non invierebbe ordini: serie mock al posto di
     Yahoo, nessun dato, ultima candela troppo vecchia o dati insufficienti
-    (meno di `long_window + 1` candele chiuse, contate sugli stessi dati con la
-    regola del motore, `TradingEngine._closed_bars`). Il controllo dopo il
+    (meno di `engine.bars_needed` candele chiuse, contate sugli stessi dati con
+    la regola del motore, `TradingEngine._closed_bars`). Il controllo dopo il
     deploy può quindi usare `curl -f`, che in quei casi fallisce.
     """
     from core.engine import _check_index, _naive_info
@@ -408,7 +408,7 @@ async def data_health() -> JSONResponse:
             "age_seconds": round(age.total_seconds()) if age is not None else None,
             "max_age_seconds": round(max_bar_age(info.interval).total_seconds()),
             "closed_bars": int(len(closed)),
-            "bars_needed": int(engine.strategy.params.long_window + 1),
+            "bars_needed": engine.bars_needed,
             "orders_blocked": blocked,
             "ok": blocked is None,
         }

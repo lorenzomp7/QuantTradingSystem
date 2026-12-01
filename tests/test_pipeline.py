@@ -685,24 +685,84 @@ def test_intraday_candle_already_closed_is_used():
 
 
 def test_open_candle_is_dropped_and_too_few_closed_candles_block_the_orders(caplog):
-    # Mai la candela in formazione: se le chiuse non bastano (long_window + 1) niente segnale né ordini.
+    # Mai la candela in formazione: se le chiuse non bastano niente segnale né ordini. Il minimo è
+    # quello della strategia, warmup_bars() + 1 (per l'incrocio di medie long_window), lo stesso con
+    # cui il backtest valuta la prima barra.
     cfg = Settings()
-    data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(cfg.long_window + 1):]
+    need = cfg.long_window
+    data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-need:]
     eng, fetcher, _, calls = _clocked(data=data)
+    assert eng.bars_needed == eng.strategy.warmup_bars() + 1 == need
     eng.broker.place_order(cfg.symbol, "BUY", 0.01, float(data["close"].iloc[-1]))   # posizione aperta
     sig = eng.run_cycle()
-    need = cfg.long_window + 1
     reason = f"dati insufficienti: {need - 1} candele chiuse, ne servono {need}: nessun ordine"
     assert sig["orders_blocked"] == reason and sig["signal"] is None and calls["n"] == 0
     assert sig["order"] is None and sig["action"] == "HOLD" and sig["signal_key"] is None
     assert sig["timestamp"] == data.index[-2].isoformat()              # ultima candela chiusa
     assert eng.broker.get_position(cfg.symbol) == 0.01                 # nessuna vendita alla cieca
     assert eng.status()["data"]["orders_blocked"] == reason            # anche in /api/status
-    # Con una candela chiusa in più si valuta di nuovo.
-    fetcher.data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(cfg.long_window + 2):]
+    # Con una candela chiusa in più (esattamente need) si valuta di nuovo.
+    fetcher.data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(need + 1):]
     sig = eng.run_cycle()
     assert sig["orders_blocked"] is None and sig["signal"] in (0, 1) and calls["n"] == 1
     assert eng.status()["data"]["orders_blocked"] is None
+
+
+def test_bars_needed_follows_the_strategy_warmup():
+    eng, _, _, _ = _clocked()
+    assert eng.bars_needed == eng.strategy.warmup_bars() + 1 == eng.strategy.params.long_window
+
+
+@pytest.mark.parametrize("closed_bars", [75, 76])
+def test_strategy_that_needs_more_than_its_warmup_waits_like_the_event_backtest(closed_bars):
+    # RSI/MACD: riscaldamento 74, ma generate_signals vuole 76 barre (signal_min_bars del backtest a
+    # eventi). Il bot chiede lo stesso minimo: con 75 candele chiuse «dati insufficienti», non un errore.
+    from backtest.event_driven import signal_min_bars
+    from strategy.rsi_macd import RsiMacdFuzzy
+
+    strat = RsiMacdFuzzy()
+    full = generate_mock_ohlcv("BTC-USD", "60d", "1h")
+    assert strat.warmup_bars() == 74 and signal_min_bars(strat, full, guess=75) == 76
+    data = full.iloc[-(closed_bars + 1):]                     # l'ultima è in formazione
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    clock = {"now": data.index[-1] + pd.Timedelta(minutes=30)}
+    eng = TradingEngine(cfg, strategy=strat, fetcher=_FixedFetcher(data, "1h", clock=lambda: clock["now"]),
+                        broker=PaperBroker(initial_cash=10_000, fee_bps=0), clock=lambda: clock["now"])
+    assert eng.bars_needed == 75                              # prima di vedere dati: warmup_bars() + 1
+    sig = eng.run_cycle()
+    if closed_bars == 75:
+        # La strategia rifiuta le 75 chiuse: il motore misura il minimo (76) e lo ricorda.
+        assert sig["orders_blocked"] == "dati insufficienti: 75 candele chiuse, ne servono 76: nessun ordine"
+        assert sig["signal"] is None and eng.bars_needed == 76
+    else:
+        # Bastano: si valuta senza misurare nulla (nessun costo in più con dati abbondanti).
+        assert sig["orders_blocked"] is None and sig["signal"] in (0, 1) and eng.bars_needed == 75
+
+
+def test_other_strategy_errors_are_not_called_insufficient_data():
+    # Un ValueError che non dipende dal numero di barre (qui: sempre) resta un errore del ciclo.
+    eng, _, _, _ = _clocked()
+
+    def broken(data):
+        raise ValueError("colonna mancante")
+
+    eng.strategy.generate_signals = broken
+    with pytest.raises(ValueError, match="colonna mancante"):
+        eng.run_cycle()
+    assert eng.bars_needed == eng.strategy.params.long_window
+
+
+def test_busy_cycle_raises_cycle_busy():
+    from core.engine import CycleBusy
+
+    eng, _, _, _ = _clocked()
+    eng._cycle_lock.acquire()
+    try:
+        with pytest.raises(CycleBusy, match="già in esecuzione"):
+            eng.run_cycle()
+    finally:
+        eng._cycle_lock.release()
+    assert issubclass(CycleBusy, RuntimeError) and not issubclass(NotImplementedError, CycleBusy)
 
 
 def test_correction_of_a_closed_close_forces_a_new_evaluation():

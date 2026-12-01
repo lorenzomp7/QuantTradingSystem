@@ -151,7 +151,7 @@ QuantTradingSystem/
 │   ├── indicators.py        # RSI di Wilder, istogramma MACD, stocastico %K
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
 │   ├── metrics.py           # Barre/anno per mercato e intervallo, statistiche per trade
-│   └── research.py          # Costi × slippage, walk-forward con periodo finale riservato
+│   └── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali
 ├── utils/
 │   ├── __init__.py
 │   ├── data_fetcher.py      # Dati OHLCV: Yahoo Finance + fallback mock (GBM), provenienza
@@ -167,6 +167,7 @@ QuantTradingSystem/
 ├── templates/
 │   └── dashboard.html       # Dashboard web (stato, controlli, backtest, log); anche statica
 ├── web/
+│   ├── report.py            # Ipotesi del backtest, impronta dei dati, metriche del Buy & Hold
 │   └── static_api.py        # /api/backtest e /api/backtest/costs per Pyodide (sito senza server)
 ├── tools/                   # bot_once (un ciclo, stato su file), data_snapshot, build_static_site,
 │                            # prove nel browser, confronti esterni, benchmark
@@ -193,7 +194,7 @@ QuantTradingSystem/
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
 | `strategy/optimization.py` | `grid_search` e `genetic_search` (torneo, incrocio uniforme, mutazione, elitismo; obiettivo Sharpe, rendimento o 0,7·guadagno + 0,3·Sharpe come nella tesi). Risultati in campione: per la scelta vera usare `walk_forward` |
-| `strategy/research.py` | `cost_sensitivity` (commissioni ×1/×2/×3 e slippage 0/5 bps, `/api/backtest/costs` e tabella in dashboard) e `walk_forward` (parametri scelti solo sul training, test fuori campione, periodo finale riservato) |
+| `strategy/research.py` | `cost_sensitivity` (commissioni ×1/×2/×3 e slippage 0/5 bps, `/api/backtest/costs` e tabella in dashboard), `walk_forward` (parametri scelti solo sul training, test fuori campione, periodo finale riservato), `holdout_validation` (un taglio training/test), `monte_carlo` (trade rimescolati o ricampionati) e `signal_study` (rendimento a 1, 5 e 20 barre dopo ogni ingresso) |
 | `tools/compare_external.py` | Confronto con Vibe-Trading sugli stessi dati, commissioni e prezzi di esecuzione |
 | `utils/data_fetcher.py` | `MarketDataFetcher` con cache TTL; Yahoo Finance via `yfinance`, fallback su serie GBM deterministica, sempre dichiarato (`DataInfo`) |
 | `utils/data_health.py` | `python -m utils.data_health`: prova BTC-USD e SPY su Yahoo senza ripiego, esce con 1 se una fonte non risponde o è vecchia |
@@ -209,8 +210,8 @@ con dati di ripiego o vecchi; lo stesso controllo dà `data.orders_blocked` in `
 `Sizer` (`PercentOfCashSizer` con `POSITION_SIZE_PCT`, oppure `FixedQuantitySizer` se
 `TRADE_QUANTITY` > 0; un `TRADE_QUANTITY` o un `POSITION_SIZE_PCT` non finito (NaN, ±inf) ferma
 l'avvio con un errore di `Settings`, mentre zero o un valore negativo di `TRADE_QUANTITY` valgono
-come «non usata» e resta `POSITION_SIZE_PCT`) → `Executor`, che invia l'ordine con `broker.place_order` e non ripete un
-acquisto già rifiutato con la stessa quantità e la stessa liquidità. Un'ultima chiusura non finita o
+come «non usata» e resta `POSITION_SIZE_PCT`) → `Executor`, che invia l'ordine con `broker.place_order` e non ripete
+a ogni ciclo un acquisto già rifiutato: si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa. Un'ultima chiusura non finita o
 ≤ 0 è un errore del ciclo: nessun ordine e conto non toccato. Ogni ordine ha uno stato (`new`,
 `open`, `partially_filled`, `pending_cancel`, `filled`, `canceled`, `rejected`) con passaggi ammessi
 e controllati (`Order.transition`). Un rifiuto è un ordine `rejected` con il motivo, non
@@ -221,9 +222,9 @@ numeri finiti maggiori di zero. Su disco arrivano solo ordini `filled` (nel regi
 (tra i rifiutati), nel formato di sempre (`version: 1`), e il bot su GitHub Actions sovrascrive
 `broker.json` solo se lo stato nuovo si ricarica. `submit_order` resta per chi preferisce
 l'eccezione `OrderRejected`. Dimensionatore e controllo del rischio si possono sostituire passando
-`sizer=` e `risk=` a `TradingEngine`. Le stesse classi sono pensate anche per un backtest a eventi
-(`place_order` accetta già un `timestamp` per l'orologio simulato), ma quel backtest non è ancora
-collegato: il backtest della dashboard resta quello vettorizzato di `strategy/quant_model.py`.
+`sizer=` e `risk=` a `TradingEngine`. Le stesse classi servono al backtest a eventi
+(`backtest/event_driven.py`, vedi «Backtest a eventi»; `place_order` accetta un `timestamp` per
+l'orologio simulato); il backtest della dashboard resta quello vettorizzato di `strategy/quant_model.py`.
 
 Lo stato salvato resta compatibile in entrambe le direzioni con il codice di 8ce7446 (prima degli
 stati dell'ordine del punto 9): `broker.json` e `status.json` scritti da questo codice, anche con un
@@ -317,7 +318,7 @@ quantità a 6 decimali e lascia in cassa qualche centesimo. Ogni ordine riporta 
 (eseguito), `reference_price` (di mercato) e `fee_bps` (commissione applicata); il conto si
 valorizza al prezzo di mercato. Un BUY al 100% della liquidità tiene conto di slippage e
 commissione del broker, quindi non viene rifiutato. Se un BUY dovuto non parte (liquidità
-insufficiente, quantità non dimensionabile, ordine già rifiutato con la stessa cassa) il motivo
+insufficiente, quantità non dimensionabile, ordine già rifiutato e non ancora da riprovare: si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa) il motivo
 è in `last_signal.skipped` di `/api/status` e di `status.json` (`null` negli altri cicli).
 
 Lo stato salvato (`broker.json`) scrive `slippage_bps`; uno stato più vecchio, senza il campo,
@@ -473,14 +474,18 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
   Un segnale che cambia sull'ultima barra è `pending_order`. Stop non ancora modellati: `ValueError`.
 - Quale bot rappresenta: con `close`, dati giornalieri e `strict` coincide ordine per ordine con
-  `run_cycle` chiamato una volta per barra. Il bot intraday invece calcola il segnale sulle candele
-  chiuse ed esegue all'ultimo prezzo, con una decisione per ciclo e non per barra (su GitHub Actions
-  una ogni 12 barre a 5 minuti): quel ritmo qui non è modellato.
+  `run_cycle` chiamato una volta per barra, per qualunque coppia di finestre: bot e backtest
+  valutano dalla stessa barra (`TradingEngine.bars_needed` = `warmup_bars() + 1`, o di più se la
+  strategia lo chiede, come `signal_min_bars`). Il bot calcola il segnale sulle candele chiuse, per
+  ogni intervallo, ed esegue all'ultimo prezzo, con una decisione per ciclo e non per barra: su
+  GitHub Actions una per candela oraria (`pages.yml` usa `DATA_INTERVAL: 1h`); sulla VM, con
+  candele da 5 minuti e un ciclo di 60 s, si valuta circa 5 volte per candela, ma il segnale si
+  ricalcola solo a candela nuova. Quel ritmo qui non è modellato.
 - Dimensionamento come il bot: quantità fissa se `trade_quantity` > 0 (<= 0 vuol dire quota, come
   `TRADE_QUANTITY`), altrimenti `position_size_pct` della cassa (predefinito quello della strategia).
   La quota segue il vettorizzato e `/api/backtest`: 0 < quota <= 100, altrimenti `ValueError` (il bot
   limiterebbe 150 a 100; la sua quota effettiva è `resolve_position_size(None, POSITION_SIZE_PCT)`).
-  Un BUY rifiutato (cassa insufficiente) va in `rejected` e non si ripete con la stessa cassa.
+  Un BUY rifiutato (cassa insufficiente) va in `rejected`; come nel bot (stesso `Executor`) si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa.
 - `risk`: un `RiskManager` che riceve prezzo e conto (predefinito `NoRisk`); `DataGuard`, che
   controlla provenienza ed età dei dati, qui non ha senso ed è un `ValueError`.
 - Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità, commissione
@@ -509,7 +514,8 @@ ideali arrotondate (`max_quantity_gap` tra 0 e 2e-6). Senza correzioni lo scarto
 (BTC, 15 ingressi a 5 bps) e a 7e-4 e oltre con 100–500 bps; con le correzioni è al massimo 1,7e-14
 su 144 combinazioni, a qualunque prezzo (tolleranza dei test 1e-9, `tests/test_event_driven.py`). Con `execution="close"` e
 `strict=True` il backtest a eventi coincide, barra per barra e ordine per ordine, con
-`TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa).
+`TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa;
+SMA 10/30, 5/20 e 8/21, anche con il segnale già a 1 sulla prima barra valutata).
 
 ### Endpoint di controllo protetti
 
@@ -538,7 +544,7 @@ ultima candela ed età. Con dati mock di ripiego o troppo vecchi il bot calcola
 il segnale ma **non invia ordini** (`orders_blocked` nel segnale), nemmeno le vendite:
 con dati vecchi una posizione aperta resta aperta finché i dati tornano validi, perché
 un'uscita decisa su prezzi sbagliati non è più sicura di un'entrata. Un ordine rifiutato
-(liquidità insufficiente) non viene ripetuto finché la cassa non cambia.
+(liquidità insufficiente) non si ripete a ogni ciclo: si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa.
 
 **Solo candele chiuse (punto 12).** A ogni ciclo il bot scarta l'ultima candela se è ancora in
 formazione, per qualunque intervallo (prima solo per quelli intraday, e sempre l'ultima anche se
@@ -549,8 +555,12 @@ chiusura, non chiudono la candela; senza l'ora del download l'ultima candela res
 massimo una candela di ritardo). Se c'è già una candela più nuova, quella prima è chiusa. Una
 candela `5d` vale 7 giorni di calendario (5 giorni di borsa): regola prudente, per non usarla prima
 che finisca. La candela in formazione non si usa mai: se le candele chiuse sono meno di
-`long_window + 1`, il bot non calcola il segnale e non invia ordini (`orders_blocked`: «dati
-insufficienti: N candele chiuse, ne servono L+1», che conta anche in `blocked_cycles`).
+`TradingEngine.bars_needed` — le barre con cui il backtest valuta la prima barra, `warmup_bars() + 1`
+della strategia (per l'incrocio di medie `long_window`; prima erano `long_window + 1`, e con un
+segnale già a 1 il bot comprava una barra dopo il backtest), o di più se `generate_signals` le
+rifiuta (RSI/MACD: 76, misurate la prima volta che succede) — il bot non calcola il segnale e non
+invia ordini (`orders_blocked`: «dati insufficienti: N candele chiuse, ne servono M», che conta
+anche in `blocked_cycles`).
 `/api/data-health` lo dice con la stessa regola, sugli stessi dati che ha appena scaricato
 (`closed_bars`, `bars_needed`, motivo in `orders_blocked`, `ok: false`) e risponde **503**: il
 controllo `curl -f` dopo il deploy fallisce anche in questo caso, ed è voluto (il bot non
@@ -745,10 +755,6 @@ origine, non il solo progetto: un dominio dedicato per Pages la renderebbe separ
 npm i -g agent-browser && agent-browser install --with-deps
 bash tools/smoke_dashboard.sh          # 0 = tutto ok, 1 = primo controllo fallito
 ```
-
-Le metriche del backtest sono annualizzate con il numero di barre l'anno del
-mercato e dell'intervallo (`bars_per_year` nelle metriche): 365 per BTC
-giornaliero, 252 per SPY, 365 × 288 per BTC a 5 minuti.
 
 ---
 

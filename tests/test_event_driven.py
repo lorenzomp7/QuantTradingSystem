@@ -427,15 +427,23 @@ class _ReplayFetcher:
         return df, info
 
 
+# (10, 30): segnale 0 sulla prima barra valutata; (5, 20) e (8, 21): segnale 1 già sulla prima barra,
+# dove bot e backtest devono comprare insieme (stesso minimo di barre: warmup_bars() + 1).
+WINDOWS = {(10, 30): 0, (5, 20): 1, (8, 21): 1}
+
+
+@pytest.mark.parametrize("windows", list(WINDOWS))
 @pytest.mark.parametrize("sizing", [{"position_size_pct": 100.0, "trade_quantity": 0.0},
                                     {"position_size_pct": 60.0, "trade_quantity": 0.0},
                                     {"position_size_pct": 100.0, "trade_quantity": 30.0}])
-def test_matches_trading_engine_run_cycle(sizing):
+def test_matches_trading_engine_run_cycle(sizing, windows):
     # Il bot su dati giornalieri esegue al close dell'ultima barra con il segnale fino a lì:
     # è il backtest a eventi con execution="close" e strict=True, barra per barra.
     data = generate_mock_ohlcv("SPY", "1y", "1d")
-    params = StrategyParams(short_window=10, long_window=30, fee_bps=5, slippage_bps=5, execution="close")
+    short, long = windows
+    params = StrategyParams(short_window=short, long_window=long, fee_bps=5, slippage_bps=5, execution="close")
     strat = MovingAverageCrossover(params)
+    assert int(strat.generate_signals(data)["signal"].iloc[strat.warmup_bars()]) == WINDOWS[windows]
     cfg = replace(Settings(), symbol="SPY", data_source="mock", data_interval="1d", data_period="1y",
                   initial_capital=10_000.0, fee_bps=5.0, slippage_bps=5.0, **sizing)
     # Orologio del motore: il ciclo t gira subito dopo la chiusura della barra t (giornaliera: inizio
@@ -448,18 +456,20 @@ def test_matches_trading_engine_run_cycle(sizing):
     ev = run_event_backtest(strat, data, symbol="SPY", strict=True, position_size_pct=sizing["position_size_pct"],
                             trade_quantity=sizing["trade_quantity"])
     t0 = strat.warmup_bars()
-    bot_equity = []
+    assert engine.bars_needed == t0 + 1 == ev.metrics["signal_min_bars"]
+    bot_equity, bot_bars = [], []
     for t in range(t0, len(data)):
         # Equity prima del ciclo t: stato dopo il ciclo t−1, valorizzato al close di t.
         bot_equity.append(broker.cash + broker.get_position("SPY") * float(data["close"].iloc[t]))
         fetcher.t = t
         now["t"] = data.index[t] + pd.Timedelta(days=1, minutes=2)
+        sent = len(broker.orders)
         signal = engine.run_cycle()
-        # Il motore valuta la barra t (chiusa), non quella prima: nessuna barra di ritardo. Solo sulla
-        # prima barra valutata (t0) le candele chiuse sono long_window e non long_window + 1: niente
-        # segnale, come nel backtest, che su t0 non ha posizione.
-        assert signal["timestamp"] == data.index[t].isoformat(), signal
-        assert (signal["orders_blocked"] is not None) == (t == t0), signal
+        bot_bars += [data.index[t]] * (len(broker.orders) - sent)
+        # Il motore valuta la barra t (chiusa), non quella prima: nessuna barra di ritardo, e già sulla
+        # prima barra valutata (t0, con warmup_bars() + 1 candele chiuse) ha un segnale, come il backtest.
+        assert signal["timestamp"] == data.index[t].isoformat() and signal["orders_blocked"] is None, signal
+        assert signal["signal"] in (0, 1), signal
     np.testing.assert_allclose(ev.equity_curve.to_numpy(), bot_equity, rtol=0, atol=1e-9)
     last = data.index[-1].isoformat()
     bot = [o for o in broker.orders]
@@ -468,6 +478,10 @@ def test_matches_trading_engine_run_cycle(sizing):
     assert ev.metrics["pending_order"] == (bot[-1].side if executed_last else None)
     bot = bot[:len(ev.trades)]
     assert len(bot) >= 4
+    # Ordine per ordine, con la barra in cui il bot l'ha inviato: il primo BUY già su t0 quando il
+    # segnale parte da 1.
+    assert bot_bars[:len(bot)] == list(ev.trades.index), (bot_bars[:4], list(ev.trades.index[:4]))
+    assert (bot_bars[0] == data.index[t0]) == bool(WINDOWS[windows])
     assert [o.side for o in bot] == ev.trades["side"].tolist()
     assert [o.price for o in bot] == ev.trades["price"].tolist()
     assert [o.quantity for o in bot] == ev.trades["quantity"].tolist()
