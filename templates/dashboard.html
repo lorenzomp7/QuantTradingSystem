@@ -990,8 +990,12 @@ window.addEventListener("online", () => { showOffline(); clearFailedCommand(); r
 // un secondo tocco umano arriva dopo 150-300 ms. Gli altri pulsanti restano attivi: «Ferma» si può
 // premere anche mentre «Esegui un ciclo» aspetta un ciclo intero. «Esegui un ciclo» porta anche un
 // Idempotency-Key nuovo: se la stessa richiesta arrivasse due volte, l'API esegue un ciclo solo.
-// «Ferma» chiede conferma.
+// «Ferma» chiede conferma. Due comandi possono essere in corso insieme («Ferma» durante un ciclo):
+// la riga #msg dice il nome del comando («Ferma: Bot fermato») e mostra solo l'ultimo premuto, così
+// l'esito di un ciclo che arriva dopo non copre «Ferma: Bot fermato».
 const CONTROL_BUSY = { start: "Avvio…", stop: "Arresto…", "run-once": "Ciclo in corso…" };
+const CONTROL_NAMES = { start: "Avvia", stop: "Ferma", "run-once": "Esegui un ciclo" };
+let controlSeq = 0;   // numero dell'ultimo comando premuto
 const CONTROL_MIN_MS = 800;
 const controlBusy = {};   // azione → true mentre il suo comando è in corso
 function setControlBusy(action, busy) {
@@ -1005,12 +1009,13 @@ function setControlBusy(action, busy) {
 async function control(action) {
   if (controlBusy[action]) return;   // secondo tocco: lo stesso comando è ancora in corso
   if (action === "stop" && !window.confirm(stopConfirmText(lastStatus))) return;
-  const started = Date.now();
+  const started = Date.now(), seq = ++controlSeq;
   setControlBusy(action, true);
-  const msg = $("msg");
+  const latest = () => seq === controlSeq;
+  const say = (text) => { if (latest()) $("msg").textContent = `${CONTROL_NAMES[action]}: ${text}`; };
   let failed = false;
   commandFailed = false;
-  msg.textContent = "…";
+  say("…");
   try {
     const headers = { "X-API-Key": $("apikey").value };
     if (action === "run-once") headers["Idempotency-Key"] = newIdempotencyKey(window.crypto);
@@ -1020,14 +1025,14 @@ async function control(action) {
       return { r, body: (await readJson(r)) || {} };
     });
     const detail = typeof body.detail === "string" ? body.detail : body.detail ? JSON.stringify(body.detail) : "";
-    msg.textContent = r.ok ? (detail || `${body.action} @ ${body.close}`) : `Errore ${r.status}` + (detail ? `: ${detail}` : "");
+    say(r.ok ? (detail || `${body.action} @ ${body.close}`) : `Errore ${r.status}` + (detail ? `: ${detail}` : ""));
   } catch (e) {
     failed = true;
-    msg.textContent = `Comando non inviato (${errorText(e, navigator.onLine !== false)}). Controlla la connessione e riprova.`;
+    say(`Comando non inviato (${errorText(e, navigator.onLine !== false)}). Controlla la connessione e riprova.`);
   }
   try {
     await refresh(true);
-    commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
+    if (latest()) commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
     const left = CONTROL_MIN_MS - (Date.now() - started);
     if (left > 0) await new Promise(res => setTimeout(res, left));
   } finally { setControlBusy(action, false); }

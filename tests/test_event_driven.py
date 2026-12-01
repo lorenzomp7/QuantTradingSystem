@@ -181,8 +181,9 @@ def test_fixed_quantity_by_hand():
 
 @pytest.mark.parametrize("opens", [[10, 10, 10, 11, 11, 11, 11, 11], [10, 10, 10, 11, 12, 13, 14, 15]])
 def test_insufficient_cash_is_rejected_and_not_repeated(opens):
-    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Sulle barre dopo, a prezzo costante o
-    # crescente, lo stesso BUY con la stessa cassa non si ripete (un prezzo in discesa è un altro caso).
+    # 20 unità a 11 costano 220 con 100 di cassa: rifiutato. Come nel bot (Executor di core/pipeline),
+    # lo stesso BUY si ripete solo se prezzo o costi scendono, o cambiano lato, quantità o cassa: a
+    # prezzo costante o crescente non si ripete (il prezzo in discesa è il test qui sotto).
     data = _hand(open_=opens, close=opens, signal=[0, 0, 1, 1, 1, 1, 1, 1])
     ev = run_event_backtest(_fixed(initial_capital=100.0), data, trade_quantity=20, bars_per_year=252,
                             strict=False)
@@ -360,6 +361,31 @@ def test_start_is_like_vectorized():
     np.testing.assert_allclose(ev.equity_curve.to_numpy(), vec.equity_curve.to_numpy(), rtol=1e-7)
 
 
+def test_rejected_buy_is_retried_when_the_price_falls_like_the_bot():
+    # Cassa 100, quantità 10: a 11 il BUY costa 110 ed è rifiutato; a 8 costa 80 e parte, sia nel
+    # backtest a eventi sia con l'Executor del bot (stessa regola: prezzo sceso → si riprova).
+    from core.pipeline import Executor, OrderIntent
+
+    opens = [10, 10, 10, 11, 8, 8, 8, 8]
+    data = _hand(open_=opens, close=opens, signal=[0, 0, 1, 1, 1, 1, 1, 1])
+    ev = run_event_backtest(_fixed(initial_capital=100.0), data, trade_quantity=10, bars_per_year=252,
+                            strict=False)
+    idx = data.index
+    assert list(ev.rejected.index) == [idx[3]] and ev.rejected["price"].tolist() == [11.0]
+    assert ev.trades["side"].tolist() == ["BUY"] and list(ev.trades.index) == [idx[4]]
+    assert ev.trades["price"].tolist() == [8.0] and ev.trades["quantity"].tolist() == [10.0]
+    assert ev.skipped.empty and ev.metrics["skipped_buys"] == 0 and ev.metrics["rejected_orders"] == 1
+    assert ev.broker_state["positions"] == {"ASSET": 10.0}
+
+    broker = PaperBroker(initial_cash=100.0, fee_bps=0, slippage_bps=0)
+    bot = Executor(broker)
+    first = bot.execute(OrderIntent(symbol="ASSET", side="BUY", quantity=10.0, reference_price=11.0))
+    same = OrderIntent(symbol="ASSET", side="BUY", quantity=10.0, reference_price=11.0)
+    lower = OrderIntent(symbol="ASSET", side="BUY", quantity=10.0, reference_price=8.0)
+    assert first.status == "rejected" and bot.repeated(same) is not None and bot.repeated(lower) is None
+    assert bot.execute(lower).status == "filled"
+
+
 def test_fixed_quantity_has_no_vectorized_twin():
     with pytest.raises(ValueError, match="trade_quantity"):
         parity_report(_fixed(), _hand(), trade_quantity=2)
@@ -380,17 +406,23 @@ def test_metrics_and_benchmark_like_vectorized():
 
 # ------------------------------------------------------ Coerenza con il bot
 class _ReplayFetcher:
-    """Fetcher finto: dà al motore i dati fino alla barra `t` (dati giornalieri nel passato)."""
+    """
+    Fetcher finto: dà al motore i dati fino alla barra `t` (dati giornalieri nel passato),
+    scaricati «adesso» per l'orologio `clock` del motore (come `_FixedFetcher` di test_pipeline):
+    con l'ora del download nota e successiva alla chiusura, l'ultima candela conta come chiusa.
+    """
 
-    def __init__(self, data: pd.DataFrame) -> None:
+    def __init__(self, data: pd.DataFrame, clock) -> None:
         self.data = data
         self.t = 0
+        self.clock = clock
         self.last_source_used = None
 
     def get_ohlcv_with_info(self, symbol, period, interval):
         df = self.data.iloc[: self.t + 1].copy()
+        fetched_at = (self.clock() - pd.Timestamp(0)).total_seconds()
         info = DataInfo(symbol=symbol, interval=interval, requested_source="mock", source="mock",
-                        rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=0.0)
+                        rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=fetched_at)
         self.last_source_used = "mock"
         return df, info
 
@@ -406,9 +438,13 @@ def test_matches_trading_engine_run_cycle(sizing):
     strat = MovingAverageCrossover(params)
     cfg = replace(Settings(), symbol="SPY", data_source="mock", data_interval="1d", data_period="1y",
                   initial_capital=10_000.0, fee_bps=5.0, slippage_bps=5.0, **sizing)
-    fetcher = _ReplayFetcher(data)
+    # Orologio del motore: il ciclo t gira subito dopo la chiusura della barra t (giornaliera: inizio
+    # + 1 giorno + il margine di un minuto), e i dati sono scaricati in quel momento.
+    now = {"t": data.index[0]}
+    fetcher = _ReplayFetcher(data, clock=lambda: now["t"])
     broker = PaperBroker(initial_cash=10_000.0, fee_bps=5, slippage_bps=5)
-    engine = TradingEngine(cfg, strategy=strat, fetcher=fetcher, broker=broker, risk=NoRisk())
+    engine = TradingEngine(cfg, strategy=strat, fetcher=fetcher, broker=broker, risk=NoRisk(),
+                           clock=lambda: now["t"])
     ev = run_event_backtest(strat, data, symbol="SPY", strict=True, position_size_pct=sizing["position_size_pct"],
                             trade_quantity=sizing["trade_quantity"])
     t0 = strat.warmup_bars()
@@ -417,7 +453,13 @@ def test_matches_trading_engine_run_cycle(sizing):
         # Equity prima del ciclo t: stato dopo il ciclo t−1, valorizzato al close di t.
         bot_equity.append(broker.cash + broker.get_position("SPY") * float(data["close"].iloc[t]))
         fetcher.t = t
-        engine.run_cycle()
+        now["t"] = data.index[t] + pd.Timedelta(days=1, minutes=2)
+        signal = engine.run_cycle()
+        # Il motore valuta la barra t (chiusa), non quella prima: nessuna barra di ritardo. Solo sulla
+        # prima barra valutata (t0) le candele chiuse sono long_window e non long_window + 1: niente
+        # segnale, come nel backtest, che su t0 non ha posizione.
+        assert signal["timestamp"] == data.index[t].isoformat(), signal
+        assert (signal["orders_blocked"] is not None) == (t == t0), signal
     np.testing.assert_allclose(ev.equity_curve.to_numpy(), bot_equity, rtol=0, atol=1e-9)
     last = data.index[-1].isoformat()
     bot = [o for o in broker.orders]

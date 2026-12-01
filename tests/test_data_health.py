@@ -159,3 +159,52 @@ def test_status_keeps_bot_block_after_a_backtest(monkeypatch):
     eng.fetcher.get_ohlcv("SPY", "2y", "1d")          # come /api/backtest
     status = eng.status()["data"]
     assert status["symbol"] == "BTC-USD" and status["orders_blocked"]
+
+
+def test_api_data_health_says_when_the_data_are_not_enough(monkeypatch):
+    # Meno di long_window + 1 candele chiuse: il bot non valuta né invia ordini, e /api/data-health
+    # lo dice con la stessa regola del motore (503, così il controllo con curl -f dopo il deploy fallisce).
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+    need = main.engine.strategy.params.long_window + 1
+
+    def few(symbol, period, interval):
+        data, info = real(symbol, period, interval)
+        return data.iloc[-(need - 1):], info
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", few)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert r.status_code == 503 and body["ok"] is False
+    assert body["orders_blocked"].startswith("dati insufficienti: ") and f"ne servono {need}" in body["orders_blocked"]
+    assert body["closed_bars"] < need and body["bars_needed"] == need
+
+
+def test_api_data_health_with_enough_data_is_unchanged():
+    import main
+
+    with TestClient(main.app) as client:
+        body = client.get("/api/data-health").json()
+    need = main.engine.strategy.params.long_window + 1
+    assert body["ok"] is True and body["orders_blocked"] is None
+    assert body["closed_bars"] >= need and body["bars_needed"] == need
+
+
+@pytest.mark.parametrize("bad", ["empty", "duplicates"])
+def test_api_data_health_without_usable_data_is_503_not_an_error(monkeypatch, bad):
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def broken(symbol, period, interval):
+        data, info = real(symbol, period, interval)
+        if bad == "empty":
+            return data.iloc[0:0], replace(info, rows=0, last_bar=None)
+        return pd.concat([data, data.iloc[-1:]]), info
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", broken)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    assert r.status_code == 503 and r.json()["ok"] is False and r.json()["orders_blocked"], r.json()

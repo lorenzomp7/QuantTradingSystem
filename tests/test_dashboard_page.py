@@ -810,7 +810,7 @@ def test_page_failed_command_message_goes_away_when_data_comes_back(page):
       const online = q.look();
       return [failed, still, cleared, online];
     """)
-    assert "Comando non inviato (rete o server non raggiungibili)" in failed["msg"]
+    assert failed["msg"].startswith("Avvia: Comando non inviato (rete o server non raggiungibili)")
     assert "Comando non inviato" in still["msg"], "finché i dati non tornano il messaggio resta"
     assert cleared["msg"] == "" and cleared["state"] == ALL_OK
     assert online["msg"] == "" and online["offline"] == ""
@@ -827,7 +827,7 @@ def test_page_command_result_is_not_wiped_by_the_next_refresh(page):
       await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
       return p.look();
     """)
-    assert u["msg"] == "Errore 401: API key mancante o non valida"
+    assert u["msg"] == "Avvia: Errore 401: API key mancante o non valida"
 
 
 def test_page_offline_banner(page):
@@ -2967,7 +2967,7 @@ def test_page_run_once_double_tap_sends_one_request_with_a_key(page):
     assert d["busy"]["ctl-start"] == [None, "▶ Avvia"] and d["busy"]["ctl-stop"] == [None, "■ Ferma"]
     assert d["controls"] == "true"
     a = u["after"]
-    assert a["msg"] == "HOLD @ 101" and a["sent"] == 1, "un tocco a 300 ms dal primo non parte"
+    assert a["msg"] == "Esegui un ciclo: HOLD @ 101" and a["sent"] == 1, "un tocco a 300 ms dal primo non parte"
     assert a["busy"]["ctl-run-once"] == ["true", "Ciclo in corso…"] and a["timers"] == [650]
     assert u["released"] == {"ctl-start": [None, "▶ Avvia"], "ctl-stop": [None, "■ Ferma"], "ctl-run-once": [None, "⟳ Esegui un ciclo"]}
     # Ogni comando ha la sua chiave.
@@ -3024,3 +3024,35 @@ def test_control_buttons_have_ids_and_the_api_accepts_the_header():
     assert "CONTROL_MIN_MS" in body and re.search(r"const CONTROL_MIN_MS = 800;", SCRIPT)
     assert '"Idempotency-Key"' in body and "newIdempotencyKey(window.crypto)" in body
     assert "window.confirm(stopConfirmText(lastStatus))" in body
+
+
+def test_page_two_commands_at_once_show_the_last_one_pressed(page):
+    # «Ferma» premuto mentre «Esegui un ciclo» aspetta il suo ciclo: la riga dice il nome del comando, e
+    # l'esito del ciclo che arriva dopo non sovrascrive «Ferma: Bot fermato» (l'ultimo comando premuto).
+    u = page("""
+      const p = await loaded({}, STATUS({ running: true }));
+      p.run('control("run-once")'); await p.settle();
+      const waiting = p.el("msg").textContent;
+      p.run('control("stop")'); await p.settle();
+      const stopping = p.el("msg").textContent;
+      await p.respond("/api/bot/stop", 200, { stopped: true, running: false, detail: "Bot fermato" });
+      const stopped = p.el("msg").textContent;
+      await p.respond("/api/bot/run-once", 200, { action: "BUY", close: 101 });
+      const late = p.el("msg").textContent;
+      // Il ciclo che arriva dopo non riapre nemmeno un «Comando non inviato» vecchio.
+      return { waiting, stopping, stopped, late };
+    """)
+    assert u == {"waiting": "Esegui un ciclo: …", "stopping": "Ferma: …", "stopped": "Ferma: Bot fermato",
+                 "late": "Ferma: Bot fermato"}
+
+
+def test_page_a_failed_older_command_does_not_mark_the_newer_one(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ running: true }));
+      p.run('control("run-once")'); await p.settle();
+      p.run('control("stop")'); await p.settle();
+      await p.respond("/api/bot/stop", 200, { detail: "Bot fermato" });
+      await p.fail("/api/bot/run-once");                       // il ciclo, più vecchio, perde la rete
+      return p.el("msg").textContent;
+    """)
+    assert u == "Ferma: Bot fermato"

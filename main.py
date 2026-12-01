@@ -383,21 +383,32 @@ async def data_health() -> JSONResponse:
     Da dove arrivano i dati del bot e quanto sono recenti.
 
     Risponde 503 quando il bot non invierebbe ordini: serie mock al posto di
-    Yahoo, nessun dato o ultima candela troppo vecchia. Il controllo dopo il
-    deploy può quindi usare `curl -f`.
+    Yahoo, nessun dato, ultima candela troppo vecchia o dati insufficienti
+    (meno di `long_window + 1` candele chiuse, contate sugli stessi dati con la
+    regola del motore, `TradingEngine._closed_bars`). Il controllo dopo il
+    deploy può quindi usare `curl -f`, che in quei casi fallisce.
     """
+    from core.engine import _check_index, _naive_info
     from utils.data_fetcher import bar_age, max_bar_age, order_block_reason
 
     def _job() -> dict:
-        _, info = engine.fetcher.get_ohlcv_with_info(
+        data, info = engine.fetcher.get_ohlcv_with_info(
             settings.symbol, settings.data_period, settings.data_interval
         )
         age = bar_age(info.last_bar)
-        blocked = order_block_reason(info)
+        closed, short = data.iloc[0:0], None
+        if len(data):                     # senza dati il motivo lo dà già order_block_reason
+            try:
+                closed, short = engine._closed_bars(_check_index(data), _naive_info(info))
+            except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
+                short = str(exc)
+        blocked = "; ".join(r for r in (order_block_reason(info), short) if r) or None
         return {
             **info.to_dict(),
             "age_seconds": round(age.total_seconds()) if age is not None else None,
             "max_age_seconds": round(max_bar_age(info.interval).total_seconds()),
+            "closed_bars": int(len(closed)),
+            "bars_needed": int(engine.strategy.params.long_window + 1),
             "orders_blocked": blocked,
             "ok": blocked is None,
         }

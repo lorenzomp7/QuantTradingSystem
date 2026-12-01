@@ -103,7 +103,7 @@ msg_after_click() {  # testo di #msg dopo il clic su un pulsante (selettore: #ct
   ab click "$1" >/dev/null
   for _ in $(seq 1 120); do   # fino a 30 s: Avvia e Ferma aspettano un ciclo completo
     local m; m="$(ab get text '#msg' 2>/dev/null || true)"
-    [[ -n "$m" && "$m" != "…" ]] && { echo "$m"; return; }
+    [[ -n "$m" && "$m" != *"…" ]] && { echo "$m"; return; }   # «Avvia: …» = in corso
     sleep 0.25
   done
   echo ""
@@ -886,7 +886,7 @@ errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sy
 # ------------------------------------------------------------ Avvia / Ferma
 ab fill '#apikey' '' >/dev/null
 m="$(msg_after_click "#ctl-start")"
-[[ "$m" == *"401"* ]] || fail "Avvia senza chiave doveva dare 401, ha dato: '$m'"
+[[ "$m" == "Avvia: Errore 401"* ]] || fail "Avvia senza chiave doveva dare 401, ha dato: '$m'"
 ok "Avvia senza chiave: $m"
 
 bot_running() {
@@ -923,10 +923,10 @@ if [[ -n "$API_KEY" ]]; then
       m=""
       for _ in $(seq 1 120); do
         m="$(ab get text '#msg' 2>/dev/null || true)"
-        [[ -n "$m" && "$m" != "…" ]] && break
+        [[ -n "$m" && "$m" != *"…" ]] && break
         sleep 0.25
       done
-      [[ "$m" == *"fermato"* ]] || fail "Ferma con chiave: '$m'"
+      [[ "$m" == "Ferma: "*"fermato"* ]] || fail "Ferma con chiave: '$m'"
       ok "Ferma con chiave: $m (bot di nuovo fermo come all'inizio)"
     fi
   fi
@@ -950,7 +950,7 @@ if [[ -n "$API_KEY" && ( "$REMOTE" == 0 || "${ALLOW_CONTROL:-0}" == 1 ) ]]; then
     window.fetch = (u, o) => { if (String(u).includes("/api/bot/run-once")) window.__runOnce.push((o && o.headers && o.headers["Idempotency-Key"]) || null);
       return window.__ctlFetch(u, o); };
     document.getElementById("msg").textContent = ""; return true; })()' >/dev/null
-  released='(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()'
+  released='(() => { const m = document.getElementById("msg").textContent; return m && !m.endsWith("…") && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()'
   busy="$(js '(() => { const b = document.getElementById("ctl-run-once"); b.click(); b.click();
     return { sent: window.__runOnce.length, text: b.textContent,
              disabled: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => document.getElementById(id).getAttribute("aria-disabled")) }; })()')"
@@ -968,7 +968,7 @@ if [[ -n "$API_KEY" && ( "$REMOTE" == 0 || "${ALLOW_CONTROL:-0}" == 1 ) ]]; then
       const answered = document.getElementById("msg").textContent, disabled = b.getAttribute("aria-disabled");
       b.click();
       for (let i = 0; i < 100 && (b.getAttribute("aria-disabled") || !document.getElementById("msg").textContent); i++) await wait(50);
-      out.push({ gap, sent: window.__runOnce.length - before, answeredBeforeSecondTap: !!answered && answered !== "…", disabled });
+      out.push({ gap, sent: window.__runOnce.length - before, answeredBeforeSecondTap: !!answered && !answered.endsWith("…"), disabled });
     }
     return out; })()')"
   sent="$(js '(() => { window.fetch = window.__ctlFetch; return { keys: window.__runOnce, msg: document.getElementById("msg").textContent,
@@ -982,7 +982,8 @@ for h in human:
     assert h["sent"] == 1 and h["disabled"] == "true", "due tocchi a %d ms: %s" % (h["gap"], h)
 assert len(sent["keys"]) == 4, "quattro doppi tocchi dovevano mandare quattro richieste in tutto: %s" % sent["keys"]
 assert all(k and re.fullmatch(r"[A-Za-z0-9-]{1,64}", k) for k in sent["keys"]) and len(set(sent["keys"])) == 4, sent["keys"]
-assert re.match(r"(BUY|SELL|HOLD) @ ", first) and re.match(r"(BUY|SELL|HOLD) @ ", sent["msg"]), (first, sent["msg"])
+# La riga dice il nome del comando (due comandi possono essere in corso insieme).
+assert re.match(r"Esegui un ciclo: (BUY|SELL|HOLD) @ ", first) and re.match(r"Esegui un ciclo: (BUY|SELL|HOLD) @ ", sent["msg"]), (first, sent["msg"])
 assert sent["labels"] == ["▶ Avvia", "■ Ferma", "⟳ Esegui un ciclo"], sent["labels"]
 print("; ".join("tocchi a %d ms: 1 richiesta (risposta %s del secondo tocco)" % (h["gap"], "arrivata prima" if h["answeredBeforeSecondTap"] else "non ancora arrivata al momento")
                 for h in human))

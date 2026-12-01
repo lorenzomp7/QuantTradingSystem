@@ -550,7 +550,11 @@ massimo una candela di ritardo). Se c'è già una candela più nuova, quella pri
 candela `5d` vale 7 giorni di calendario (5 giorni di borsa): regola prudente, per non usarla prima
 che finisca. La candela in formazione non si usa mai: se le candele chiuse sono meno di
 `long_window + 1`, il bot non calcola il segnale e non invia ordini (`orders_blocked`: «dati
-insufficienti: N candele chiuse, ne servono L+1», che conta anche in `blocked_cycles`). Una
+insufficienti: N candele chiuse, ne servono L+1», che conta anche in `blocked_cycles`).
+`/api/data-health` lo dice con la stessa regola, sugli stessi dati che ha appena scaricato
+(`closed_bars`, `bars_needed`, motivo in `orders_blocked`, `ok: false`) e risponde **503**: il
+controllo `curl -f` dopo il deploy fallisce anche in questo caso, ed è voluto (il bot non
+opererebbe). Una
 candela chiusa già valutata non si ricalcola: il segnale si riusa (`signal_reused`; senza VM la
 chiave `signal_key` passa da un'esecuzione all'altra in `status.json`). La chiave contiene
 l'ultima candela chiusa e il suo close, un'impronta delle ultime `long_window + 1` close (una
