@@ -26,11 +26,11 @@ import pandas as pd
 
 from strategy.metrics import time_formatter
 from strategy.quant_model import (
+    EXIT_LIMITS,
     BaseStrategy,
     _reference_price,
     _returns_core,
     check_close,
-    EXIT_LIMITS,
     check_execution,
     exit_levels,
     start_position,
@@ -59,13 +59,13 @@ def _require_open(data: pd.DataFrame, executions) -> None:
         raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
 
 
-def _require_high_low(data: pd.DataFrame, base, stop_names) -> None:
+def _require_high_low(data: pd.DataFrame, stops_active: bool) -> None:
     """
-    Stop loss, take profit o trailing stop attivi (nella base o nello spazio dei parametri) su dati
-    senza `high` o `low`: errore subito. Il backtest solleverebbe `ValueError` per ogni candidato e
-    `_evaluate` li scarterebbe tutti in silenzio, restituendo un elenco vuoto.
+    Stop loss, take profit o trailing stop attivi in qualche candidato su dati senza `high` o `low`:
+    errore subito. Il backtest solleverebbe `ValueError` per quei candidati e `_evaluate` li
+    scarterebbe in silenzio (con tutti attivi, un elenco vuoto).
     """
-    if exit_levels(base) or any(stop_names):
+    if stops_active:
         missing = [c for c in ("high", "low") if c not in data.columns]
         if missing:
             raise ValueError(f"Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low' "
@@ -131,8 +131,10 @@ def grid_search(
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
     _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
-    _require_high_low(data, base_params, [k for k, values in grid.items()
-                                          if k in EXIT_LIMITS and any(v is not None for v in values)])
+    # Valori effettivi per chiave: quelli della griglia se c'è, altrimenti quello della base
+    # (una griglia `[None]` spegne lo stop della base).
+    _require_high_low(data, any(v is not None for k in EXIT_LIMITS
+                                for v in (grid[k] if k in grid else [getattr(base_params, k, None)])))
     names = list(grid)
     combos = [dict(zip(names, values)) for values in itertools.product(*(grid[n] for n in names))]
     common = _common_start(strategy_cls, base_params, data, combos, start)
@@ -176,7 +178,8 @@ def genetic_search(
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
     _require_open(data, [getattr(base_params, "execution", "next_open")])
-    _require_high_low(data, base_params, [k for k in space if k in EXIT_LIMITS])
+    # Chiavi dello spazio (sempre un numero) più quelle della base che lo spazio non sovrascrive.
+    _require_high_low(data, any(k in space or getattr(base_params, k, None) is not None for k in EXIT_LIMITS))
     names = list(space)
     types = {f.name: f.type for f in fields(base_params)}
     is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])

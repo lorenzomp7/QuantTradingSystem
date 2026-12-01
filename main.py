@@ -42,7 +42,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
 from core.engine import TradingEngine
-from strategy.quant_model import MovingAverageCrossover, StrategyParams, resolve_position_size
+from strategy.quant_model import (
+    MovingAverageCrossover,
+    StrategyParams,
+    resolve_position_size,
+)
 from utils.data_fetcher import (
     BACKTEST_INTERVALS,
     BACKTEST_PERIODS,

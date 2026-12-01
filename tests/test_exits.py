@@ -6,12 +6,22 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import utils.data_fetcher as df_mod
 from strategy.optimization import grid_search, sma_grid_vectorized
-from strategy.quant_model import MovingAverageCrossover, StrategyParams, position_path, position_returns
-from strategy.research import _window_metrics, _window_trades, cost_sensitivity, window_returns
+from strategy.quant_model import (
+    MovingAverageCrossover,
+    StrategyParams,
+    position_path,
+    position_returns,
+)
+from strategy.research import (
+    _window_metrics,
+    _window_trades,
+    cost_sensitivity,
+    window_returns,
+)
 from strategy.rsi_macd import RsiMacdFuzzy, RsiMacdParams
 from tests.conftest import FixedSignal
-import utils.data_fetcher as df_mod
 from utils.data_fetcher import generate_mock_ohlcv
 
 REASONS = ("signal", "stop_loss", "take_profit", "trailing_stop")
@@ -510,3 +520,45 @@ def test_search_with_stops_needs_high_and_low():
     # Senza stop i dati senza high/low vanno bene come prima.
     assert len(grid_search(MovingAverageCrossover, data, grid, StrategyParams())) == 4
     assert len(grid_search(MovingAverageCrossover, data, {**grid, "trailing_pct": [None]}, StrategyParams())) == 4
+
+
+# ----------------------------------------------- Secondo giro di revisione
+def test_entry_bar_take_profit_is_not_capped_at_the_open():
+    # Il limite all'open vale solo per stop e trailing: il target sulla barra d'ingresso resta al target.
+    res = _run(_with(2, (100.0, 105.0, 99.9, 104.0)), take_profit_pct=4)
+    assert _trades(res) == [(2, "BUY", 100.0, "signal"), (2, "SELL", 104.0, "take_profit")]
+
+
+def test_entry_bar_nan_low_uses_min_of_open_and_close():
+    # O=100, C=101, massimo e minimo mancanti -> minimo = 100. Slippage 20 bps, stop 0,1%: livello
+    # 100,0998 sopra l'open, toccato dal minimo 100 -> uscita all'open (non al livello).
+    res = _run(_with(2, (100.0, np.nan, np.nan, 101.0), _flat(4)), slippage_bps=20, stop_loss_pct=0.1)
+    rt = res.round_trips.iloc[0]
+    assert rt["exit_reason"] == "stop_loss" and rt["bars"] == 0
+    assert rt["exit_price"] == pytest.approx(100.0 * (1 - 0.002))
+
+
+def test_grid_that_turns_stops_off_does_not_need_high_and_low():
+    from strategy.optimization import genetic_search
+
+    data = _mock()[["open", "close"]]
+    base = StrategyParams(stop_loss_pct=3)
+    grid = {"short_window": [5, 10], "long_window": [20, 50]}
+    # La griglia spegne lo stop della base: nessun candidato ha stop, i dati senza high/low vanno bene.
+    off = grid_search(MovingAverageCrossover, data, {**grid, "stop_loss_pct": [None]}, base)
+    assert len(off) == 4
+    plain = grid_search(MovingAverageCrossover, data, grid, StrategyParams())
+    assert [(r["score"], r["metrics"]) for r in off] == [(r["score"], r["metrics"]) for r in plain]
+    assert all(r["parameters"]["stop_loss_pct"] is None for r in off)
+    # Basta un valore attivo nella griglia (o nella base, per le chiavi che la griglia non tocca) per l'errore.
+    with pytest.raises(ValueError, match="high"):
+        grid_search(MovingAverageCrossover, data, {**grid, "stop_loss_pct": [None, 2]}, base)
+    with pytest.raises(ValueError, match="high"):
+        grid_search(MovingAverageCrossover, data, {**grid, "stop_loss_pct": [None]},
+                    replace(base, trailing_pct=5))
+    # Genetico: chiavi dello spazio più quelle della base che lo spazio non sovrascrive.
+    with pytest.raises(ValueError, match="high"):
+        genetic_search(MovingAverageCrossover, data, {"short_window": (5, 10)}, base, population=4, generations=1)
+    ok = genetic_search(MovingAverageCrossover, data, {"short_window": (5, 10)}, StrategyParams(long_window=30),
+                        population=4, generations=1)
+    assert ok["best"]["parameters"]

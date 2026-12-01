@@ -6,15 +6,20 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import utils.data_fetcher as df_mod
 from config import Settings
 from core.engine import TradingEngine
 from execution.broker import PaperBroker
 from strategy.optimization import grid_search, sma_grid_vectorized
-from strategy.quant_model import MovingAverageCrossover, StrategyParams, position_returns, scale_exposure
+from strategy.quant_model import (
+    MovingAverageCrossover,
+    StrategyParams,
+    position_returns,
+    scale_exposure,
+)
 from strategy.research import window_returns
 from strategy.rsi_macd import RsiMacdParams
 from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
-import utils.data_fetcher as df_mod
 from utils.data_fetcher import MarketDataFetcher, generate_mock_ohlcv
 
 
