@@ -22,7 +22,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   (richiudibile) capitale iniziale, commissione e slippage in bps, regola d'esecuzione («al close
   del segnale» serve solo per confronto), **quota investita** (`position_size_pct`, 100 all'apertura)
   e **stop loss, take profit e trailing stop** in % (`stop_loss_pct`, `take_profit_pct`,
-  `trailing_pct`; vuoti = spenti, e allora non si mandano). La quota va sempre: il backtest
+  `trailing_pct`; vuoti = spenti, e allora non si mandano), **motore del backtest** (vettorizzato,
+  predefinito, o a eventi) e **quantità fissa** (`trade_quantity`, unità comprate a ogni acquisto come
+  `TRADE_QUANTITY` del bot; 0 o vuota = quota investita, > 0 solo con il motore a eventi). Motore e
+  quantità vanno solo nella richiesta di `/api/backtest` e solo col motore a eventi: col predefinito
+  la richiesta è quella di sempre, e **sensibilità ai costi e studi restano sempre vettorizzati**
+  (lo dice anche la pagina). La quota va sempre: il backtest
   dell'apertura è a quota 100 con gli stop spenti, qualunque sia la configurazione del bot; per la
   quota del bot c'è «Usa la configurazione del bot». Prima la pagina non mandava la quota e, con
   il server, l'API usava `POSITION_SIZE_PCT` del bot: con un bot a 50 il backtest dell'apertura
@@ -50,8 +55,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   (`params`, quota investita compresa; nel sito senza server da `state/status.json`) ed esegue il
   backtest. La quota è quella che il bot investe davvero (`POSITION_SIZE_PCT` limitata a 0–100);
   se il bot non investe (quota 0) resta quella del modulo e la riga lo dice; se compra una quantità
-  fissa (`trade_quantity` > 0) la riga dice «il bot compra una quantità fissa: il backtest usa la
-  quota 30% (POSITION_SIZE_PCT)». I numeri del bot entrano nel modulo con la virgola e tutte le cifre
+  fissa (`trade_quantity` > 0) il modulo passa al **motore a eventi** con quella quantità e la riga
+  dice «Il bot compra una quantità fissa (2,5): il backtest usa il motore a eventi, con gli ordini veri
+  del PaperBroker»; senza quantità fissa il motore torna vettorizzato e la quantità a 0. I numeri del bot entrano nel modulo con la virgola e tutte le cifre
   (`12,5`, `0,0000001`), mai in notazione esponenziale. Gli stop non sono del bot: il clic li svuota («Stop svuotati: il bot non li
   usa»). Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se il
   bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
@@ -73,8 +79,10 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   sito senza server il riquadro «Dati» riporta la data dello snapshot solo quando il calcolo l'ha usato.
 - **Ipotesi del backtest** (Piano 20 e 24; riquadro richiudibile, chiuso all'apertura): fonte dei
   dati, periodo valutato e barre, dati usati dal … con il riscaldamento, regola d'esecuzione,
-  commissione, slippage, quota investita (una quantità fissa, `TRADE_QUANTITY`, non è modellata), stop,
-  annualizzazione (dal mercato o misurata dalle date), capitale, motore (vettorizzato) e
+  commissione, slippage, quota investita (col vettorizzato una quantità fissa, `TRADE_QUANTITY`, non è
+  modellata; col motore a eventi «quantità fissa 3 a ogni acquisto»), stop, annualizzazione (dal mercato
+  o misurata dalle date), capitale, motore («backtest vettorizzato» o «backtest a eventi: ordini veri
+  del PaperBroker, barra per barra come il bot») e
   **impronta SHA-256 dei dati** con il numero di barre: due backtest con la stessa impronta sono
   fatti sugli stessi dati. Le note sopra le metriche restano.
 - **Comandi del bot** (Piano 54): il pulsante premuto si disattiva e dice cosa sta facendo («Ciclo in
@@ -126,6 +134,39 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   prima il più recente, il trade ancora aperto è segnato «aperto» e come uscita ha «— (ultimo
   close)»; oltre 10 righe c'è «Mostra tutti». Su schermi stretti scorrono le tabelle (trade e
   costi), non la pagina.
+- **Motore a eventi** (giro 4): con «A eventi» il backtest passa dal `PaperBroker` del bot
+  (`backtest/event_driven.py`, `strict=False`), anche nel sito senza server (Pyodide). Una nota sotto
+  le altre dice come compra («quantità fissa 3 a ogni acquisto» o «quota 40% della cassa») e quanti
+  ordini il broker ha rifiutato o non sono partiti (`rejected`, `skipped`). Gli stop non sono modellati
+  da quel motore: con uno stop attivo la risposta è l'errore 422 del server. Tempo misurato nel browser
+  (Pyodide 314.0.8, BTC-USD 5m su 60 giorni, 17.231 barre): 1,3 s contro 0,4 s del vettorizzato; il
+  limite di 20.000 barre di tutti i backtest basta, nessun limite in più.
+- **Grafico dei prezzi** (Piano 19 e 45), sotto quello dell'equity, con
+  [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/) 5.3.0
+  (Apache-2.0): candele del periodo valutato, SMA breve e lunga, un segno per ordine eseguito (▲ BUY
+  verde sotto la candela, ▼ SELL rosso sopra; sotto i 600 px senza scritte) e, in un riquadro sotto, il
+  **drawdown %** della strategia calcolato nella pagina dall'equity. Le barre arrivano dall'API
+  (`bars`), tempi in secondi UTC; il grafico segue la larghezza della scheda. Un clic, un tocco o
+  Invio su una riga della tabella dei trade porta il grafico su quel trade (con un margine; il trade
+  aperto fino all'ultima candela). Il logo di TradingView sul grafico e la riga sotto con il link e
+  «Copyright © TradingView, Inc.» sono la nota di attribuzione chiesta dalla licenza. Senza la
+  libreria (CDN non raggiungibile o file rifiutato dal controllo d'integrità) o con un'API più vecchia
+  senza `bars`, una riga dice perché manca. Chart.js resta per l'equity; il passaggio completo a
+  Lightweight Charts è nel giro 5.
+- **Studi** (Piano 16, 17 e 34): tre riquadri chiusi sotto i costi, calcolati solo quando si aprono e
+  sui parametri dell'ultimo backtest (motore vettorizzato). **Training e test**: candidati con il
+  punteggio sul training e lo scelto, training contro test per i parametri scelti, avvisi «non
+  utilizzabile» (`usable`) e «degradato» (`degraded`, con il motivo) e la nota «Non riscegliere dopo
+  aver visto il test». **Monte Carlo sui trade**: percentili 5–95 di rendimento finale e drawdown
+  contro il reale, scenari «rimescolati» o «bootstrap», e la banda p5–p95 sul grafico dell'equity agli
+  istanti d'uscita dei trade chiusi. **Studio del segnale**: per orizzonte eventi, positivi, media,
+  mediana, peggiore contro la baseline di tutte le barre, **senza costi**. Come per il backtest, una
+  risposta superata (nuovo backtest, nuovo calcolo) si scarta. Gli endpoint e `web/studies.py` sono del
+  branch degli studi: senza quel modulo il sito senza server lo dice nel riquadro.
+- **Librerie dal CDN** (Piano 66): Chart.js 4.4.1 e Lightweight Charts 5.3.0 da jsDelivr (`/npm/`, i
+  file dei pacchetti npm così come sono), con versione esatta, `integrity` sha384 e
+  `crossorigin="anonymous"`: un file diverso non viene eseguito. Come ricalcolare gli hash:
+  `.claude/references/librerie-cdn.md`. Pyodide è nel giro 5.
 - **Costi e log richiudibili** (Piano 57): sotto i 600 px di larghezza «Sensibilità ai costi» e
   «Log» partono chiusi, su schermi larghi aperti; l'ultima apertura o chiusura fatta a mano vale per
   la scheda del browser (`sessionStorage`). «Riprova» sui log li apre.
@@ -344,6 +385,9 @@ Backtrader, tenuto solo per confronto con i risultati precedenti.
 
 ### Parametri di `/api/backtest` e `/api/backtest/costs`
 
+`engine` e `trade_quantity` valgono **solo per `/api/backtest`**: `/api/backtest/costs` e gli studi
+restano col motore vettorizzato (li ignorano).
+
 Senza parametri il backtest è quello della **configurazione del bot**: ogni parametro che manca
 si prende da `settings` (variabili d'ambiente), quindi di base BTC-USD a 5 minuti sugli ultimi
 5 giorni. Il sito senza server (`web/static_api.py`) ha gli stessi parametri e limiti; i suoi
@@ -378,6 +422,8 @@ backtest funziona comunque.
 | `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (solo backtest, il bot non li usa) |
 | `take_profit_pct` | maggiore di 0, fino a 1000 | spento (solo backtest) |
 | `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
+| `engine` (solo `/api/backtest`) | `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`; stop non modellati: 422) | `vectorized` |
+| `trade_quantity` (solo `/api/backtest`) | numero finito ≥ 0 (0 = quota della cassa); > 0 solo con `engine=events`, altrimenti 422 | con `events` `TRADE_QUANTITY` del bot (≤ 0 = quota); nel sito senza server 0, come `Settings` |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
   BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
@@ -389,14 +435,24 @@ backtest funziona comunque.
   `assumptions` — `data_source`, `data_warning` (vero con dati mock, anche di ripiego),
   `period_start`, `period_end`, `data_start`, `warmup_bars`, `bars`, `execution` (`mode` e `rule`,
   una frase), `fee_bps`, `slippage_bps`, `sizing` (`position_size_pct`, `trade_quantity_modeled:
-  false`), `stops`, `annualization` (`bars_per_year`, `method`: `market` o `measured`),
-  `initial_capital`, `engine` (`vectorized`), `dataset_sha256` e `dataset_rows` — e
+  false`; con `engine=events` `position_size_pct` — None con la quantità fissa —, `trade_quantity` e
+  `trade_quantity_modeled: true`), `stops`, `annualization` (`bars_per_year`, `method`: `market` o
+  `measured`), `initial_capital`, `engine` (`vectorized` o `events`), `dataset_sha256` e `dataset_rows` — e
   `benchmark_metrics` (`total_return_pct`, `cagr_pct`, `annual_volatility_pct`, `sharpe_ratio`,
   `max_drawdown_pct` del Buy & Hold dello stesso periodo, con le stesse funzioni delle metriche
   della strategia). L'impronta è lo SHA-256 dei dati passati al backtest, riscaldamento compreso:
   indice in nanosecondi e OHLCV in float64, uguale con pandas 2 e 3; per i dati veri (snapshot,
   Yahoo) è la stessa nel browser e sul server, mentre la serie mock generata da Pyodide può
   differire all'ultima cifra (libm di WebAssembly) e avere un'altra impronta.
+- `bars` (giro 4, per il grafico dei prezzi): una voce per punto di `equity_curve`, con la stessa
+  data, `open`, `high`, `low`, `close`, `sma_short` e `sma_long` (8 cifre significative; None se
+  manca). Le medie vengono dai segnali del backtest (col motore a eventi da `generate_signals` sugli
+  stessi dati): API e sito senza server le calcolano con lo stesso codice (`web/report.py`).
+- Con `engine=events` la risposta ha le stesse chiavi (`metrics`, `equity_curve`, `trades`,
+  `round_trips`) più `rejected` e `skipped` (ordini rifiutati dal broker e ordini dovuti ma non
+  inviati); gli ordini portano `quantity`, `fee` e `reason`, **senza `order_id`** (uuid casuali, che
+  renderebbero diverse due risposte uguali). Le metriche dicono `engine`, `strict`, `sizing`
+  (`fixed` o `percent`), `trade_quantity`, `rejected_orders`, `skipped_buys` e `skipped_sells`.
 - La risposta riporta `symbol`, `interval`, `period` e `data_source` usati davvero. Con candele
   intraday le date della curva e dei trade hanno anche l'ora (`2026-11-27T13:35:00`), quindi
   sono tutte diverse.
@@ -409,8 +465,9 @@ backtest funziona comunque.
 - `/api/status` riporta in `params` la configurazione del bot con gli stessi nomi
   (`short_window`, `long_window`, `fee_bps`, `slippage_bps`, `initial_capital`, `interval`,
   `period`, `position_size_pct`) più `trade_quantity`: passati tali e quali a `/api/backtest` sono
-  una richiesta valida (`trade_quantity` viene ignorata), tranne quando il bot non investe
-  (`position_size_pct` 0: 422, la quota deve essere maggiore di 0). `position_size_pct` è la quota che il bot
+  una richiesta valida se `trade_quantity` è 0; con una quantità fissa (> 0) va aggiunto
+  `engine=events` (col vettorizzato è un 422, giro 4: prima veniva ignorata). Resta un 422 anche
+  quando il bot non investe (`position_size_pct` 0: la quota deve essere maggiore di 0). `position_size_pct` è la quota che il bot
   investe davvero, `POSITION_SIZE_PCT` limitata a 0–100 (prima era il valore grezzo, e 150 dava
   422); `trade_quantity` è `TRADE_QUANTITY` se il bot la usa (> 0), altrimenti 0.
 
@@ -737,6 +794,15 @@ metriche, grafico e assenza di errori nella pagina, un backtest con quota invest
 (motivi d'uscita, nota «solo nel backtest», BUY e SELL sulla stessa barra, «Opzioni avanzate»
 aperte a 390 px senza scorrimento laterale), «Usa la configurazione del bot» con il server a
 `POSITION_SIZE_PCT=50`, prova Avvia/Ferma senza chiave (401) e con chiave, salva gli screenshot.
+Dal giro 4 controlla anche il grafico dei prezzi (una candela per barra, tempi crescenti, un segno per
+ordine, drawdown, logo di TradingView, clic su una riga dei trade che porta il grafico su quel tratto),
+un backtest col motore a eventi uguale a `/api/backtest?…&engine=events&trade_quantity=3` (nel sito
+senza server uguale al Python locale) e Subresource Integrity: i due script del CDN hanno `integrity`
+e `crossorigin`, e una copia alterata di Lightweight Charts viene rifiutata dal browser. Senza rete
+verso il CDN: `CHARTJS_FILE=…/chart.umd.js` e `LWC_FILE=…/lightweight-charts.standalone.production.js`
+(da `npm pack chart.js@4.4.1` e `npm pack lightweight-charts@5.3.0`), che la pagina carica con lo
+stesso `integrity` dei suoi tag (il browser verifica l'hash), oppure `ALLOW_NO_CHARTJS=1` e
+`ALLOW_NO_LWC=1` per saltare quei controlli.
 `tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
