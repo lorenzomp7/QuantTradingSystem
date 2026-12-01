@@ -22,8 +22,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   (richiudibile) capitale iniziale, commissione e slippage in bps, regola d'esecuzione («al close
   del segnale» serve solo per confronto), **quota investita** (`position_size_pct`, 100 all'apertura)
   e **stop loss, take profit e trailing stop** in % (`stop_loss_pct`, `take_profit_pct`,
-  `trailing_pct`; vuoti = spenti, e allora non si mandano). La quota va sempre, così il backtest
-  dell'apertura è quello di sempre (quota 100, stop spenti). Scelte le candele, i periodi che l'API rifiuterebbe non
+  `trailing_pct`; vuoti = spenti, e allora non si mandano). La quota va sempre: il backtest
+  dell'apertura è a quota 100 con gli stop spenti, qualunque sia la configurazione del bot; per la
+  quota del bot c'è «Usa la configurazione del bot». Prima la pagina non mandava la quota e, con
+  il server, l'API usava `POSITION_SIZE_PCT` del bot: con un bot a 50 il backtest dell'apertura
+  investiva il 50%, pur avvisando «il backtest il 100%», e con un bot a 0 dava 422. Con un bot a 100,
+  e nel sito senza server (che usava sempre 100), l'apertura non cambia. Scelte le candele, i periodi che l'API rifiuterebbe non
   si possono scegliere (con `5m` oltre 60 giorni, con `1m` oltre 7, con `1h` oltre 2 anni) e il
   periodo passa al più lungo ammesso. La pagina manda sempre `interval` e `period` espliciti e gli
   altri parametri del modulo, uguali per `/api/backtest` e `/api/backtest/costs`. All'apertura
@@ -33,7 +37,10 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   con il server e nel sito senza server («Commissione (bps): scrivi un numero tra 0 e 500», «SMA
   breve deve essere minore di SMA lunga»): il campo sbagliato è segnato e la richiesta non parte.
   Nei numeri virgola e punto sono entrambi decimali (`5,5` parte come `5.5`); non c'è separatore
-  delle migliaia, e `10.000` è rifiutato come ambiguo (si scrive `10000`). Quota e stop hanno i
+  delle migliaia, e `10.000` è rifiutato come ambiguo (si scrive `10000`) solo dove diecimila sta nel
+  campo: nel capitale, o `1.000` nel take profit; nella quota o in uno stop `12.125` è dodici virgola
+  qualcosa. I limiti nei messaggi sono scritti senza punto delle migliaia (`1000`), così si possono
+  copiare nel campo. Quota e stop hanno i
   limiti dell'API: quota maggiore di 0 e al massimo 100, stop loss e trailing maggiori di 0 e minori
   di 100, take profit maggiore di 0 e al massimo 1000 («Stop loss (%): scrivi un numero maggiore di 0
   e minore di 100, oppure lascia il campo vuoto per spegnere lo stop loss»); con un errore in un campo
@@ -44,7 +51,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   backtest. La quota è quella che il bot investe davvero (`POSITION_SIZE_PCT` limitata a 0–100);
   se il bot non investe (quota 0) resta quella del modulo e la riga lo dice; se compra una quantità
   fissa (`trade_quantity` > 0) la riga dice «il bot compra una quantità fissa: il backtest usa la
-  quota in percentuale». Gli stop non sono del bot: il clic li svuota («Stop svuotati: il bot non li
+  quota 30% (POSITION_SIZE_PCT)». I numeri del bot entrano nel modulo con la virgola e tutte le cifre
+  (`12,5`, `0,0000001`), mai in notazione esponenziale. Gli stop non sono del bot: il clic li svuota («Stop svuotati: il bot non li
   usa»). Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se il
   bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
   backtest non parte da solo. La riga dice cosa è stato caricato (anche quando lo stato ha solo

@@ -608,7 +608,7 @@ u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 p, f = s["params"], u["form"]
 assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
 for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "position_size_pct"):
-    assert float(f[name]) == p[name], (name, f[name], p[name])
+    assert float(f[name].replace(",", ".")) == p[name], (name, f[name], p[name])   # nel modulo i decimali hanno la virgola
 assert f["execution"] == "next_open" and f["stops"] == ["", "", ""], f
 assert ("Risultati per %s · candele %s · periodo %s · SMA %d/%d" % (s["symbol"].upper(), p["interval"], p["period"], p["short_window"], p["long_window"])) in u["row"], u["row"]
 size = ", quota investita %s%%" % ("%g" % p["position_size_pct"]).replace(".", ",") if p["position_size_pct"] != 100 else ""

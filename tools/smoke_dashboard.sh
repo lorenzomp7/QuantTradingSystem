@@ -640,14 +640,16 @@ u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 p, f = s["params"], u["form"]
 assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
 for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "position_size_pct"):
-    assert float(f[name]) == p[name], (name, f[name], p[name])
+    assert float(f[name].replace(",", ".")) == p[name], (name, f[name], p[name])   # nel modulo i decimali hanno la virgola
 assert f["execution"] == "next_open", f
 # Gli stop non sono del bot: il clic li svuota (erano 2, 4 e 3), e non partono.
 assert [f["stop_loss_pct"], f["take_profit_pct"], f["trailing_pct"]] == ["", "", ""], f
 # Le due richieste partite dal clic (backtest e costi) portano i valori del modulo, quota del bot compresa.
 assert len(u["sent"]) == 2 and "/api/backtest/costs?" in u["sent"][1], u["sent"]
-want = {k: f[k] for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps",
-                          "execution", "position_size_pct")}
+# Nel modulo i decimali hanno la virgola (12,5), nella richiesta il punto (12.5).
+want = {k: f[k] if k in ("symbol", "interval", "period", "execution") else str(float(f[k].replace(",", "."))).removesuffix(".0")
+        for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps",
+                  "execution", "position_size_pct")}
 for url in u["sent"]:
     assert dict(up.parse_qsl(up.urlsplit(url).query, keep_blank_values=True)) == want, (url, want)
 size = ", quota investita %s%%" % ("%g" % p["position_size_pct"]).replace(".", ",") if p["position_size_pct"] != 100 else ""

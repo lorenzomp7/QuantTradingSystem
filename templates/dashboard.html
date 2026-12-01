@@ -148,7 +148,7 @@
       <div class="metrics" id="more-stats-body">—</div>
     </details>
     <div style="position:relative; height:300px;"><canvas id="chart" role="img" aria-label="Grafico dell'equity: nessun grafico disegnato"></canvas></div>
-    <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione · <span style="color:var(--green)">◆</span> BUY e SELL sulla stessa barra (uscita nella barra d'ingresso)</small>
+    <small style="color:var(--muted)">Blu = investito, fino alla barra d'uscita compresa · grigio tratteggiato = in liquidità (equity ferma) · arancio = Buy &amp; Hold sullo stesso periodo e capitale · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL sulla barra d'esecuzione · <span style="color:var(--green)">◆</span> BUY e SELL sulla stessa barra (con next_open: uscita nella barra d'ingresso)</small>
     <h2 style="margin-top:16px;">Trade</h2>
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
@@ -264,6 +264,20 @@ function shown(v, digits) {
 function signed(v, digits) {
   return shown(v, digits ?? 4) > 0 ? "+" + num(v, digits) : num(v, digits);
 }
+// Il numero con tutte le sue cifre, la virgola decimale e senza separatore delle migliaia né
+// notazione esponenziale («12,5», «0,0000001», «1000»): per scriverlo in un campo del modulo e per i
+// limiti nei messaggi, che si devono poter copiare. Nessun arrotondamento: una quota > 0 non diventa «0».
+function plain(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  let s = String(Math.abs(v));
+  const m = /^(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+  if (m) {
+    const digits = m[1] + (m[2] || ""), point = m[1].length + Number(m[3]);
+    s = point <= 0 ? "0." + "0".repeat(-point) + digits
+      : point >= digits.length ? digits + "0".repeat(point - digits.length) : digits.slice(0, point) + "." + digits.slice(point);
+  }
+  return (v < 0 && s !== "0" ? "-" : "") + s.replace(".", ",");
+}
 // Testo qualsiasi del server (date, stati): «—» se manca.
 function txt(v) { return v === null || v === undefined || v === "" ? "—" : String(v); }
 
@@ -368,15 +382,17 @@ function checkValues(raw) {
     const t = text(field);
     values[field] = t;
     if (off && t === "") continue;   // stop spento
-    if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t)) {
+    // «10.000» è ambiguo solo se diecimila sta nel campo: per quota, stop e trailing (al massimo 100)
+    // «12.125» può essere solo dodici virgola qualcosa.
+    if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t) && Number(t.replace(".", "")) <= max) {
       errors.push({ field, text: `${label}: «${t}» è ambiguo. Scrivi ${t.replace(".", "")} senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).` });
       continue;
     }
     const n = (whole ? /^\d+$/ : /^\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
     if (!Number.isFinite(n) || (minOut ? n <= min : n < min) || (maxOut ? n >= max : n > max)) {
       const range = minOut || maxOut
-        ? `${minOut ? "maggiore di" : "almeno"} ${num(min)} e ${maxOut ? "minore di" : "al massimo"} ${num(max)}`
-        : `tra ${num(min)} e ${num(max)}`;
+        ? `${minOut ? "maggiore di" : "almeno"} ${plain(min)} e ${maxOut ? "minore di" : "al massimo"} ${plain(max)}`
+        : `tra ${plain(min)} e ${plain(max)}`;
       errors.push({ field, text: `${label}: scrivi un numero ${whole ? "intero " : ""}${range}` +
         (off ? `, oppure lascia il campo vuoto per spegnere ${off}.` : ".") });
       continue;
@@ -989,7 +1005,8 @@ const BOT_FIELDS = { symbol: "simbolo", interval: "candele", period: "periodo", 
 function useBotConfig() {
   const cfg = botConfig(lastStatus), note = $("bt-bot-note");
   if (!cfg || btBusy) return;
-  const set = (id, v) => { if (v !== undefined) $(id).value = String(v); };
+  // Numeri con la virgola e tutte le cifre (12,5; 0,0000001), come li scrive chi usa il modulo.
+  const set = (id, v) => { if (v !== undefined) $(id).value = typeof v === "number" ? plain(v) : String(v); };
   set("bt-symbol", cfg.symbol); set("bt-short", cfg.short_window); set("bt-long", cfg.long_window);
   set("bt-capital", cfg.initial_capital); set("bt-fee", cfg.fee_bps); set("bt-slippage", cfg.slippage_bps);
   // Quota del bot (Piano 13): il backtest l'accetta tra 0 (escluso) e 100. Con 0 il bot non compra: resta quella del modulo.
@@ -999,19 +1016,25 @@ function useBotConfig() {
   const cleared = ["bt-stop", "bt-target", "bt-trailing"].some(id => $(id).value.trim() !== "");
   for (const id of ["bt-stop", "bt-target", "bt-trailing"]) { $(id).value = ""; $(id).removeAttribute("aria-invalid"); }
   note.dataset.kind = "loaded";
-  // Come il bot compra: quota investita (scritta solo se diversa da 100), quantità fissa che il
-  // backtest non modella, oppure nessun acquisto (quota 0). Poi gli stop svuotati.
-  const size = cfg.position_size_pct;
-  const sizeText = size > 0 && shown(size, 4) !== 100 ? `, quota investita ${num(size)}%` : "";
-  const sizing = (cfg.trade_quantity ? " Il bot compra una quantità fissa: il backtest usa la quota in percentuale." : "")
-    + (size === 0 && !cfg.trade_quantity ? ` Il bot non investe (quota 0%): il backtest usa la quota del modulo, ${$("bt-size").value.trim()}%.` : "")
+  // Come il bot compra. Quota del bot (> 0) senza quantità fissa: è la sua configurazione, detta se non è
+  // 100. Con la quantità fissa (che il backtest non modella) la quota è solo quella che usa il backtest.
+  // Quota 0: il bot non compra e resta la quota del modulo, detta solo se è valida (mai «abc%»).
+  const size = cfg.position_size_pct, fixed = cfg.trade_quantity !== undefined, loadedSize = size > 0;
+  const sizeText = loadedSize && !fixed && size !== 100 ? `, quota investita ${plain(size)}%` : "";
+  const mine = checkValues({ position_size_pct: $("bt-size").value });
+  const mineOk = !mine.errors.some(e => e.field === "position_size_pct");
+  const formSize = mineOk ? `la quota del modulo, ${plain(Number(mine.values.position_size_pct))}%`
+                          : "la quota del modulo, che ora non è valida: correggila";
+  const sizing = (fixed ? ` Il bot compra una quantità fissa: il backtest usa ${loadedSize ? `la quota ${plain(size)}% (POSITION_SIZE_PCT)` : formSize}.`
+                        : size === 0 ? ` Il bot non investe (quota 0%): il backtest usa ${formSize}.` : "")
     + (cleared ? " Stop svuotati: il bot non li usa." : "");
   // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
   // backtest non parte da solo, perché non sarebbe quello della configurazione del bot.
   const odd = cfg.interval !== undefined && !has(BT_INTERVALS, cfg.interval) ? `candele da ${cfg.interval}`
             : cfg.period !== undefined && !has(BT_PERIODS, cfg.period) ? `il periodo ${cfg.period}` : "";
   if (odd) {
-    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale, costi e quota sono caricati; scegli candele e periodo ed esegui il backtest.` + sizing;
+    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale${loadedSize ? ", costi e quota" : " e costi"} sono caricati; ` +
+      "scegli candele e periodo ed esegui il backtest." + sizing;
     return;
   }
   let reduced = "";
@@ -1148,13 +1171,13 @@ function drawNotes(body) {
     ? `${num(params.short_window)}/${num(params.long_window)}` : "—";
   $("bt-params").className = "bt-note";
   // Quota investita (Piano 13): detta solo se non è 100, così la riga di sempre non cambia.
-  const size = typeof params.position_size_pct === "number" && shown(params.position_size_pct, 4) !== 100
-    ? ` · quota investita ${num(params.position_size_pct)}%` : "";
+  const size = typeof params.position_size_pct === "number" && Number.isFinite(params.position_size_pct) && params.position_size_pct !== 100
+    ? ` · quota investita ${plain(params.position_size_pct)}%` : "";
   $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · candele ${txt(body.interval)} · periodo ${txt(body.period)} · SMA ${sma}` +
     ` · capitale ${num(params.initial_capital)} · commissione ${num(params.fee_bps)} bps · slippage ${num(params.slippage_bps)} bps${size}.`;
   // Stop attivi in questo backtest (Piano 37), dalla risposta: valgono solo qui, il bot non li applica.
   const stops = [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
-    .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${num(params[k])}%`);
+    .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${plain(params[k])}%`);
   $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. Gli stop valgono solo nel backtest: il bot non li applica.` : "";
   $("bt-stops").hidden = !stops.length;
   $("bt-mock").hidden = body.data_source !== "mock";

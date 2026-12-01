@@ -1764,7 +1764,8 @@ def test_use_bot_config_fills_the_form_and_runs_the_backtest(page):
     want = {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": "12", "long_window": "26",
             "initial_capital": "2500", "fee_bps": "7.5", "slippage_bps": "5", "execution": "next_open", "position_size_pct": "50"}
     assert after["query"] == want and after["sent"] == 1, "il backtest parte subito, con i valori dello stato"
-    assert {k: after["form"][k] for k in want} == want, "anche la quota investita del bot (Piano 13)"
+    assert {k: after["form"][k] for k in want} == {**want, "fee_bps": "7,5"}, \
+        "anche la quota investita del bot (Piano 13); i decimali con la virgola, come li scrive chi usa il modulo"
     assert after["form"]["disabled"] == ["3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"], "i periodi seguono le candele del bot"
     assert after["bt-run"]["busy"] and after["bt-bot"]["busy"], "durante il calcolo i due pulsanti sono occupati"
     assert after["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 50%."
@@ -2115,8 +2116,8 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
                                                  "SMA lunga, capitale, commissione e slippage (lo stato del bot non dice altro).")
     # Quantità fissa: il backtest non la modella e usa la quota in percentuale (quella del bot, se c'è).
     assert fixed["query"]["position_size_pct"] == "30"
-    assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 30%. "
-        "Il bot compra una quantità fissa: il backtest usa la quota in percentuale. Stop svuotati: il bot non li usa.")
+    assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
+        "Il bot compra una quantità fissa: il backtest usa la quota 30% (POSITION_SIZE_PCT). Stop svuotati: il bot non li usa.")
     # Il bot non investe (quota 0): il backtest non può usare 0, resta la quota del modulo.
     assert none["query"]["position_size_pct"] == "75"
     assert none["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
@@ -2274,7 +2275,7 @@ def test_form_values_are_checked_in_italian_before_sending():
     assert one(short_window="60") == [("short_window", "SMA breve deve essere minore di SMA lunga (ora 60 e 50).")]
     assert one(short_window="50") == [("short_window", "SMA breve deve essere minore di SMA lunga (ora 50 e 50).")]
     for bad in ("", "abc", "0", "0,5", "1000000000001", "-1", "1e3", "1.000,50", "1,2,3", "12 000"):
-        assert one(initial_capital=bad) == [("initial_capital", "Capitale iniziale: scrivi un numero tra 1 e 1.000.000.000.000.")], bad
+        assert one(initial_capital=bad) == [("initial_capital", "Capitale iniziale: scrivi un numero tra 1 e 1000000000000.")], bad
     for bad in ("", "x", "500,01", "-1", "501"):
         assert one(fee_bps=bad) == [("fee_bps", "Commissione (bps): scrivi un numero tra 0 e 500.")], bad
         assert one(slippage_bps=bad) == [("slippage_bps", "Slippage (bps): scrivi un numero tra 0 e 500.")], bad
@@ -2301,7 +2302,7 @@ def test_position_size_and_stops_are_checked_with_the_api_limits():
             assert one(**{field: bad}) == [(field, f"{label}: scrivi un numero maggiore di 0 e minore di 100, "
                                                    f"oppure lascia il campo vuoto per spegnere {what}.")], (field, bad)
     for bad in ("0", "1000,5", "1001", "-2"):
-        assert one(take_profit_pct=bad) == [("take_profit_pct", "Take profit (%): scrivi un numero maggiore di 0 e al massimo 1.000, "
+        assert one(take_profit_pct=bad) == [("take_profit_pct", "Take profit (%): scrivi un numero maggiore di 0 e al massimo 1000, "
                                                                 "oppure lascia il campo vuoto per spegnere il take profit.")], bad
     # Ordine dei campi: quelli di «Opzioni avanzate» dopo gli altri, nell'ordine in cui compaiono.
     assert [f for f, _ in one(symbol="", trailing_pct="0", position_size_pct="0", stop_loss_pct="x")] == \
@@ -2319,7 +2320,8 @@ def test_decimal_comma_is_accepted_and_a_thousands_separator_is_refused():
     got = check_form(initial_capital="10.000")
     assert [(e["field"], e["text"]) for e in got["errors"]] == [("initial_capital",
         "Capitale iniziale: «10.000» è ambiguo. Scrivi 10000 senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).")]
-    assert check_form(fee_bps="1.250")["errors"][0]["field"] == "fee_bps"
+    assert check_form(fee_bps="1.250")["errors"] == [] and check_form(fee_bps="1.250")["values"]["fee_bps"] == "1.25", \
+        "1250 bps è fuori dal campo: «1.250» non è ambiguo"
     # Non ambigui: decimali con la virgola, meno o più di tre cifre dopo il punto, parte intera 0 o di quattro cifre.
     for text, value in (("10,000", "10"), ("10.5", "10.5"), ("10.0005", "10.0005"), ("0.125", "0.125"), ("1234.567", "1234.567")):
         got = check_form(initial_capital=text) if float(value) >= 1 else check_form(fee_bps=text)
@@ -2559,3 +2561,105 @@ def test_buy_and_sell_on_the_same_bar_both_show_on_the_chart(page):
 def test_chart_legend_explains_the_combined_marker():
     legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
     assert "BUY e SELL sulla stessa barra" in legend
+
+
+
+# ------------------------------------------------ Correzioni dopo QA e revisione della fase 2
+@needs_node
+def test_a_dot_is_ambiguous_only_when_the_thousands_reading_fits_the_field():
+    # Quota, stop loss e trailing non arrivano a mille: «12.125» è solo dodici virgola qualcosa.
+    got = check_form(position_size_pct="12.125", stop_loss_pct="33.333", trailing_pct="2.125", take_profit_pct="12.125")
+    assert got["errors"] == [], got["errors"]
+    assert [got["values"][k] for k in ("position_size_pct", "stop_loss_pct", "trailing_pct", "take_profit_pct")] == \
+        ["12.125", "33.333", "2.125", "12.125"]
+    # Il take profit arriva a 1000: «1.000» resta ambiguo, e il messaggio dice come scriverlo (1000, come il limite).
+    got = check_form(take_profit_pct="1.000")
+    assert [(e["field"], e["text"]) for e in got["errors"]] == [("take_profit_pct",
+        "Take profit (%): «1.000» è ambiguo. Scrivi 1000 senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).")]
+    assert check_form(take_profit_pct="1000")["errors"] == [], "il limite scritto nel messaggio si può copiare nel campo"
+    assert check_form(initial_capital="10.000")["errors"][0]["field"] == "initial_capital"
+
+
+@needs_node
+def test_plain_writes_every_digit_with_the_decimal_comma_and_no_exponent():
+    assert run_js("""[plain(12.5), plain(33.333), plain(1e-7), plain(0.00001), plain(1e21), plain(1000), plain(1e12), plain(-0),
+      plain(-2.5), plain(0.1 + 0.2), plain(5e-324 * 0), plain(NaN), plain(null), plain("3")]""") == \
+        ["12,5", "33,333", "0,0000001", "0,00001", "1000000000000000000000", "1000", "1000000000000", "0",
+         "-2,5", "0,30000000000000004", "0", "—", "—", "—"]
+    # Ciò che plain() scrive è accettato da checkValues e torna allo stesso numero.
+    got = check_form(position_size_pct=run_js("plain(1e-7)"), fee_bps=run_js("plain(12.5)"))
+    assert got["errors"] == [] and float(got["values"]["position_size_pct"]) == 1e-7 and got["values"]["fee_bps"] == "12.5"
+
+
+def test_use_bot_config_writes_the_bot_numbers_as_a_person_would(page):
+    third, tiny = page("""
+      const out = [];
+      for (const extra of [{ position_size_pct: 33.333, fee_bps: 12.5, slippage_bps: 0.25 }, { position_size_pct: 1e-7 }]) {
+        const p = await loaded({}, STATUS({ symbol: "SPY", params: { short_window: 20, long_window: 50, fee_bps: 5, slippage_bps: 0,
+          initial_capital: 10000, interval: "1d", period: "2y", ...extra } }));
+        await p.backtested(BT());
+        p.el("bt-bot").click(); await p.settle();
+        out.push({ ...p.bt(), query: p.query("/api/backtest?"), form: p.form(), invalid: p.invalid() });
+      }
+      return out;
+    """)
+    assert third["form"]["position_size_pct"] == "33,333" and third["form"]["fee_bps"] == "12,5" and third["form"]["slippage_bps"] == "0,25"
+    assert third["query"]["position_size_pct"] == "33.333" and third["query"]["fee_bps"] == "12.5" and third["invalid"] == []
+    assert third["bt-bot-note"]["text"] == "Configurazione del bot caricata: SPY, candele 1d, periodo 2y, quota investita 33,333%."
+    # Una quota minuscola non diventa «1e-7» (rifiutato dal modulo) né «0%»: tutte le cifre.
+    assert tiny["form"]["position_size_pct"] == "0,0000001" and tiny["invalid"] == []
+    assert float(tiny["query"]["position_size_pct"]) == 1e-7
+    assert tiny["bt-bot-note"]["text"] == "Configurazione del bot caricata: SPY, candele 1d, periodo 2y, quota investita 0,0000001%."
+
+
+def test_tiny_position_size_is_never_shown_as_zero_next_to_the_results(page):
+    u = page("""
+      const p = await loaded();
+      return p.backtested(BT({ params: { ...BT().metrics.params, position_size_pct: 0.00001, take_profit_pct: 1000 } }));
+    """)
+    assert u["bt-params"]["text"].endswith(" · quota investita 0,00001%."), u["bt-params"]["text"]
+    assert "take profit 1000%" in u["bt-stops"]["text"], "il limite si legge come si scrive nel campo, senza punto delle migliaia"
+
+
+def test_bot_note_with_candles_the_backtest_lacks_and_a_bot_that_does_not_invest(page):
+    zero, bad, sized = page("""
+      const out = [];
+      for (const [pct, mine] of [[0, "75"], [0, "abc"], [40, "75"]]) {
+        const p = await loaded({}, STATUS({ symbol: "QQQ", params: { short_window: 10, long_window: 30, fee_bps: 5, slippage_bps: 0,
+          initial_capital: 10000, position_size_pct: pct, interval: "90m", period: "60d" } }));
+        await p.backtested(BT());
+        p.el("bt-size").value = mine;
+        p.el("bt-bot").click(); await p.settle();
+        out.push({ ...p.bt(), form: p.form(), sent: p.open("/api/backtest?").length });
+      }
+      return out;
+    """)
+    for view in (zero, bad, sized):
+        assert view["sent"] == 0 and "scegli candele e periodo" in view["bt-bot-note"]["text"]
+    # Quota 0: la quota non è tra le cose caricate, e la riga non si contraddice.
+    assert zero["bt-bot-note"]["text"] == ("Il bot usa candele da 90m, che il backtest non ha: simbolo, SMA, capitale e costi sono caricati; "
+        "scegli candele e periodo ed esegui il backtest. Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%.")
+    # Una quota del modulo non valida non si riporta com'è.
+    assert "abc" not in bad["bt-bot-note"]["text"] and bad["form"]["position_size_pct"] == "abc"
+    assert bad["bt-bot-note"]["text"].endswith("Il bot non investe (quota 0%): il backtest usa la quota del modulo, che ora non è valida: correggila.")
+    assert sized["form"]["position_size_pct"] == "40"
+    assert sized["bt-bot-note"]["text"].startswith("Il bot usa candele da 90m, che il backtest non ha: simbolo, SMA, capitale, costi e quota sono caricati;")
+
+
+def test_fixed_quantity_with_a_bot_that_has_no_share_uses_the_form_share(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ symbol: "SPY", params: { short_window: 20, long_window: 50, fee_bps: 5, slippage_bps: 0,
+        initial_capital: 10000, position_size_pct: 0, trade_quantity: 3, interval: "1d", period: "2y" } }));
+      await p.backtested(BT());
+      p.el("bt-size").value = "60";
+      p.el("bt-bot").click(); await p.settle();
+      return { ...p.bt(), query: p.query("/api/backtest?") };
+    """)
+    assert u["query"]["position_size_pct"] == "60"
+    assert u["bt-bot-note"]["text"] == ("Configurazione del bot caricata: SPY, candele 1d, periodo 2y. "
+        "Il bot compra una quantità fissa: il backtest usa la quota del modulo, 60%.")
+
+
+def test_chart_legend_says_the_combined_marker_is_for_next_open():
+    legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
+    assert "BUY e SELL sulla stessa barra (con next_open" in legend, legend
