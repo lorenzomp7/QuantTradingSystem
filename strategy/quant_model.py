@@ -362,7 +362,10 @@ class BaseStrategy(ABC):
         w·E·c sulla cassa E; il bot la paga sul controvalore w·E/(1 + c), cioè
         w·E·c/(1 + c): la differenza è dell'ordine di c² (5 bps -> 0,000025%).
         Il Buy & Hold resta al 100% del capitale. La quantità fissa del bot
-        (`TRADE_QUANTITY`) qui non è modellata.
+        (`TRADE_QUANTITY`) qui non è modellata: la fa il backtest a eventi
+        (`backtest/event_driven.py`), che usa lo stesso PaperBroker del bot e la
+        cui parità con questo backtest, tolto il fattore delle commissioni, è
+        verificata in `tests/test_event_driven.py`.
 
         `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (None = spenti)
         aggiungono uscite protettive, calcolate da `position_path`: livelli in %

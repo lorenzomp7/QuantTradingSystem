@@ -130,6 +130,9 @@ QuantTradingSystem/
 │   ├── data_fetcher.py      # Dati OHLCV: Yahoo Finance + fallback mock (GBM), provenienza
 │   ├── data_health.py       # Controllo della fonte dati con simboli canarino
 │   └── logger.py            # Logging su stdout + buffer in memoria per /api/logs
+├── backtest/
+│   ├── __init__.py
+│   └── event_driven.py      # Backtest a eventi con il PaperBroker, parità con il vettorizzato
 ├── execution/
 │   ├── __init__.py
 │   ├── broker.py            # PaperBroker + placeholder Alpaca / ccxt, stati dell'ordine
@@ -402,6 +405,46 @@ da 0,13 a 0,16, sul mock BTC-USD da 1,897 a 1,899).
 Nel JSON (`to_dict`, API e sito senza server) le date sono `YYYY-MM-DD` con dati giornalieri e
 data e ora in formato ISO con dati intraday, dove la sola data sarebbe uguale per tutte le barre
 di un giorno.
+
+### Backtest a eventi (punto 8)
+
+`backtest/event_driven.py` rifà il backtest barra per barra con lo **stesso `PaperBroker` del
+bot** e gli stessi passi di `TradingEngine.run_cycle` (segnale -> `Target` -> `RiskManager` ->
+`Sizer` -> `Executor`), come Zipline Reloaded e Backtrader: serve a verificare il vettorizzato.
+Solo lato server (il broker importa `config`), non è nel sito senza server.
+
+```python
+from backtest.event_driven import parity_report, run_event_backtest
+res = run_event_backtest(strategia, dati)                    # quota della cassa dei parametri
+res = run_event_backtest(strategia, dati, trade_quantity=2)  # quantità fissa, come TRADE_QUANTITY
+parity_report(strategia, dati, strict=False)                 # confronto con BaseStrategy.backtest
+```
+
+- `strict=True` (predefinito): a ogni barra la strategia riceve solo `dati[:t+1]`; è O(n²).
+  `strict=False` calcola i segnali una volta: stesso risultato per le strategie senza look-ahead.
+- `next_open`: la decisione del close di t−1 si esegue sulla barra t al prezzo di riferimento
+  (open, o close precedente se manca), con la data di t; la quantità si calcola lì, al prezzo
+  d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
+  Un segnale che cambia sull'ultima barra è `pending_order`. Stop non ancora modellati: `ValueError`.
+- Dimensionamento come il bot: quantità fissa se `trade_quantity` > 0, altrimenti
+  `position_size_pct` della cassa (predefinito quello della strategia). Un BUY rifiutato
+  (cassa insufficiente) va in `rejected` e non si ripete con la stessa cassa (`skipped`).
+- Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità e
+  commissione), `round_trips` dagli ordini (somma dei `pnl` = equity finale − capitale), Buy & Hold
+  e metriche come il vettorizzato, con `engine = "events"`, `sizing`, `rejected_orders`, `skipped_buys`.
+
+**Parità.** Sui mock SPY 2y giornaliero e BTC-USD 5d a 5 minuti, con `next_open` e `close`,
+commissione 0/5 bps, slippage 0/5 bps e quota 100% o 50%: stessi trade (date e lati), prezzi uguali
+al bit, stesso ordine in attesa. L'equity differisce solo per una regola nota, dimostrata in
+`expected_event_equity`: il vettorizzato toglie all'ingresso w·E·c, il broker paga la commissione sul
+controvalore, w·E·c/(1 + c). Dentro ogni trade il broker vale quindi (1 − w) + w·G/(1 − c²) invece di
+(1 − w) + w·G (G = crescita della quota investita): con w = 1 il fattore è esattamente
+(1 − c²)^−ingressi, con w < 1 sta tra 1 e quello (circa w·c² per ingresso). Senza correzione lo scarto
+arriva a 3,75e-6 (BTC, 15 ingressi a 5 bps); tolto il fattore resta al massimo 7e-10, l'arrotondamento
+della quantità a 6 decimali (tolleranza dei test 1e-7, `tests/test_event_driven.py`). Con
+`execution="close"` e `strict=True` il backtest a eventi coincide, barra per barra e ordine per
+ordine, con `TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%,
+quantità fissa).
 
 ### Endpoint di controllo protetti
 
