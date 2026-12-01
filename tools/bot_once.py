@@ -144,6 +144,7 @@ def run(state_dir: Path, enabled: bool) -> int:
         else:
             broker = PaperBroker(initial_cash=cfg.initial_capital, fee_bps=cfg.fee_bps,
                                  slippage_bps=cfg.slippage_bps)
+        loaded_state = broker.to_state()   # il conto com'è su disco (o nuovo), prima del ciclo
         # Per i prossimi ordini valgono commissione e slippage della configurazione, anche se
         # lo stato è nato con altri valori: gli ordini salvati non cambiano (vedi set_costs).
         for name, (old, new) in broker.set_costs(fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps).items():
@@ -182,8 +183,9 @@ def run(state_dir: Path, enabled: bool) -> int:
         logger.error("Ciclo non riuscito: %s", error)
     # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
     # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
-    broker_state = broker.to_state()
+    broker_state = None
     try:
+        broker_state = broker.to_state()
         PaperBroker.from_state(json.loads(json.dumps(broker_state)))
     except Exception as exc:
         broker_state = None
@@ -205,6 +207,10 @@ def run(state_dir: Path, enabled: bool) -> int:
     })
     if status["data"] is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
+    status["broker_saved"] = broker_state is not None
+    if broker_state is None:
+        # La pagina mostra il conto rimasto su disco, non quello in memoria mai salvato.
+        status["account"] = PaperBroker.from_state(loaded_state).get_account()
     if broker_state is not None:
         _write_json(state_dir / "broker.json", broker_state)
     _write_json(state_dir / "status.json", status)
