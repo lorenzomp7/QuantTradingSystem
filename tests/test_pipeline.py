@@ -216,7 +216,7 @@ def test_executor_does_not_repeat_a_rejected_order_with_same_cash():
     big = OrderIntent("X", "BUY", 10.0, 50.0, "signal")
     assert ex.repeated(big) is None
     first = ex.execute(big)
-    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 50.0)
+    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 50.0, 0.0, 0.0)
     assert ex.repeated(big) == "BUY non ripetuto: 10.0 X già rifiutato dal broker con la stessa liquidità"
     assert b.rejected_count == 1
     # Un altro importo o un'altra cassa: si riprova.
@@ -225,9 +225,9 @@ def test_executor_does_not_repeat_a_rejected_order_with_same_cash():
     assert ok.status == STATUS_FILLED and ex.last_rejection is None
     assert ex.repeated(big) is None
     # Le vendite non toccano la memoria del rifiuto, come prima.
-    ex.last_rejection = ("BUY", 10.0, 50.0, 50.0)
+    ex.last_rejection = ("BUY", 10.0, 50.0, 50.0, 0.0, 0.0)
     ex.execute(OrderIntent("X", "SELL", 1.0, 50.0, "signal"))
-    assert ex.last_rejection == ("BUY", 10.0, 50.0, 50.0)
+    assert ex.last_rejection == ("BUY", 10.0, 50.0, 50.0, 0.0, 0.0)
 
 
 def test_rejected_buy_is_tried_again_when_the_price_falls():
@@ -236,7 +236,7 @@ def test_rejected_buy_is_tried_again_when_the_price_falls():
     b = PaperBroker(initial_cash=100, fee_bps=0)
     ex = Executor(b)
     first = ex.execute(OrderIntent("X", "BUY", 10.0, 11.0))
-    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0)
+    assert first.status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0, 0.0, 0.0)
     assert ex.repeated(OrderIntent("X", "BUY", 10.0, 11.0)) is not None          # stesso prezzo
     assert ex.repeated(OrderIntent("X", "BUY", 10.0, 12.0)) is not None          # prezzo salito
     cheaper = OrderIntent("X", "BUY", 10.0, 8.0)
@@ -252,10 +252,27 @@ def test_rejection_saved_without_price_is_tried_once_more():
     ex.last_rejection = ("BUY", 10.0, 100.0)
     big = OrderIntent("X", "BUY", 10.0, 11.0)
     assert ex.repeated(big) is None
-    assert ex.execute(big).status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0)
+    assert ex.execute(big).status == STATUS_REJECTED and ex.last_rejection == ("BUY", 10.0, 100.0, 11.0, 0.0, 0.0)
     assert ex.repeated(big) is not None
-    ex.last_rejection = ("BUY", 10.0, 100.0, "11")                 # prezzo non numerico: si riprova
+    ex.last_rejection = ("BUY", 10.0, 100.0, "11", 0.0, 0.0)       # prezzo non numerico: si riprova
     assert ex.repeated(big) is None
+    ex.last_rejection = ("BUY", 10.0, 100.0, 11.0)                 # stato senza costi: si riprova
+    assert ex.repeated(big) is None
+
+
+def test_rejected_buy_is_tried_again_when_the_costs_fall():
+    b = PaperBroker(initial_cash=100, fee_bps=50, slippage_bps=20)
+    ex = Executor(b)
+    intent = OrderIntent("X", "BUY", 10.0, 10.0)                   # 100 + costi > 100: rifiutato
+    assert ex.execute(intent).status == STATUS_REJECTED
+    assert ex.last_rejection == ("BUY", 10.0, 100.0, 10.0, 50.0, 20.0)
+    assert ex.repeated(intent) is not None
+    b.set_costs(fee_bps=60)                                        # costi saliti: resta saltato
+    assert ex.repeated(intent) is not None
+    b.set_costs(fee_bps=10)                                        # commissione scesa: si riprova
+    assert ex.repeated(intent) is None
+    b.set_costs(fee_bps=50, slippage_bps=0)                        # slippage sceso: si riprova
+    assert ex.repeated(intent) is None
 
 
 def test_pipeline_rejected_status_matches_the_broker():
@@ -322,8 +339,9 @@ def test_engine_rejection_memory_survives_like_before(monkeypatch):
     eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
     _always(eng, monkeypatch)
     eng.run_cycle()
-    side, qty, cash, price = eng._last_rejection
+    side, qty, cash, price, fee, slippage = eng._last_rejection
     assert (side, qty, cash) == ("BUY", 1e9, 100.0) and price > 0
+    assert (fee, slippage) == (eng.broker.fee_bps, eng.broker.slippage_bps)
     restored = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=PaperBroker(initial_cash=100))
     _always(restored, monkeypatch)
     restored._last_rejection = tuple(json.loads(json.dumps(list(eng._last_rejection))))
@@ -585,9 +603,13 @@ class _FixedFetcher:
 
     last_source_used = "mock"
 
-    def __init__(self, data, interval):
-        # fetched_at 0 = ora del download sconosciuta: conta solo l'orologio del motore.
-        self.data, self.interval, self.fetched_at = data, interval, 0.0
+    def __init__(self, data, interval, clock=None):
+        # Dati scaricati «adesso» per l'orologio `clock` (quello del motore); senza, ora sconosciuta (0).
+        self.data, self.interval, self.clock = data, interval, clock
+
+    @property
+    def fetched_at(self) -> float:
+        return (self.clock() - pd.Timestamp(0)).total_seconds() if self.clock else 0.0
 
     def pin(self, *a):
         pass
@@ -604,8 +626,8 @@ def _clocked(interval="1h", symbol="BTC-USD", after=pd.Timedelta(minutes=30), da
                   data_period="60d" if interval == "1h" else "1y", **cfg_changes)
     if data is None:
         data = generate_mock_ohlcv(symbol, cfg.data_period, interval)
-    fetcher = _FixedFetcher(data, interval)
     clock = {"now": data.index[-1] + after}
+    fetcher = _FixedFetcher(data, interval, clock=lambda: clock["now"])
     eng = TradingEngine(cfg, fetcher=fetcher, broker=PaperBroker(initial_cash=10_000, fee_bps=0),
                         clock=lambda: clock["now"])
     calls = {"n": 0}
@@ -754,6 +776,7 @@ def test_engine_clock_defaults_to_utc_now_of_the_data_module(monkeypatch):
     eng, fetcher, _, _ = _clocked()
     eng.clock = TradingEngine(replace(Settings(), data_source="mock"),
                               fetcher=MarketDataFetcher(source="mock")).clock
+    fetcher.clock = eng.clock                                        # dati scaricati adesso
     monkeypatch.setattr(df_mod, "utc_now", lambda: fetcher.data.index[-1] + pd.Timedelta(hours=2))
     assert eng.run_cycle()["timestamp"] == fetcher.data.index[-1].isoformat()
 
@@ -881,3 +904,24 @@ def test_reused_signal_message_is_debug(caplog):
         eng.run_cycle()
     hits = [r for r in caplog.records if "riusato" in r.getMessage()]
     assert len(hits) == 1 and hits[0].levelname == "DEBUG"
+
+
+class _OwnCacheFetcher(_FixedFetcher):
+    """Fetcher con una cache sua che non dice quando ha scaricato i dati (fetched_at = 0)."""
+
+    def __init__(self, data, interval):
+        super().__init__(data, interval, clock=None)
+
+
+def test_unknown_download_time_keeps_the_last_candle_open():
+    # Regola prudente: senza l'ora del download l'ultima candela non è mai chiusa, nemmeno se per
+    # l'orologio lo sarebbe (i dati potrebbero essere vecchi di una cache): al massimo una candela
+    # di ritardo. Quando arriva una candela più nuova, la precedente si usa.
+    full = generate_mock_ohlcv("BTC-USD", "60d", "1h")
+    eng, _, clock, calls = _clocked(data=full.iloc[:-1], after=pd.Timedelta(hours=3))
+    eng.fetcher = _OwnCacheFetcher(full.iloc[:-1], "1h")
+    first = eng.run_cycle()
+    assert first["timestamp"] == full.index[-3].isoformat() and calls["n"] == 1
+    eng.fetcher.data = full                                       # la cache si aggiorna
+    second = eng.run_cycle()
+    assert second["timestamp"] == full.index[-2].isoformat() and calls["n"] == 2

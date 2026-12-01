@@ -341,6 +341,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"::stop-commands::{token}", flush=True)
     try:
         code = run(args.state_dir, enabled, annotations)
+    except Exception:
+        # Traceback nei log ora, con i comandi ancora spenti: dopo «::<token>::» sarebbe attivo.
+        logger.exception("Errore inatteso di bot_once: stato forse non scritto.")
+        code = 1
     finally:
         sys.stderr.flush()
         print(f"::{token}::", flush=True)

@@ -272,14 +272,23 @@ class DataGuard:
 
 
 # --------------------------------------------------------------- Esecuzione
+def _not_lower(now, before) -> bool:
+    """`now` >= `before` per numeri; due None (broker senza costi) contano come uguali."""
+    if now is None and before is None:
+        return True
+    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (now, before))
+    return numbers and now >= before
+
+
 class Executor:
     """
     Invia gli `OrderIntent` al broker con `place_order` (un rifiuto è un ordine
     `rejected`, non un'eccezione) e ricorda l'ultimo BUY rifiutato come
-    (lato, quantità, cassa del conto, prezzo di mercato): lo stesso ordine con la
-    stessa cassa non si ripete a ogni ciclo, a meno che il prezzo sia sceso (allora
-    potrebbe diventare pagabile). Una memoria senza prezzo (stato salvato prima)
-    fa riprovare il BUY una volta. Le vendite non toccano questa memoria.
+    (lato, quantità, cassa del conto, prezzo di mercato, fee_bps, slippage_bps del
+    broker): lo stesso ordine con la stessa cassa non si ripete a ogni ciclo, a meno
+    che il prezzo o un costo siano scesi (allora potrebbe diventare pagabile). Una
+    memoria senza prezzo o senza costi (stato salvato prima) fa riprovare il BUY una
+    volta. Le vendite non toccano questa memoria.
     """
 
     def __init__(self, broker: "BaseBroker") -> None:
@@ -295,23 +304,24 @@ class Executor:
 
     def rejection_key(self, intent: OrderIntent) -> tuple:
         """
-        (lato, quantità, cassa del conto, prezzo di mercato): una lettura del conto, da
-        riusare in `repeated` ed `execute`.
+        (lato, quantità, cassa del conto, prezzo di mercato, fee_bps, slippage_bps): una
+        lettura del conto, da riusare in `repeated` ed `execute`. I costi sono quelli del
+        broker (None se non li espone).
         """
-        return (intent.side, intent.quantity, self.cash(), intent.reference_price)
+        return (intent.side, intent.quantity, self.cash(), intent.reference_price,
+                getattr(self.broker, "fee_bps", None), getattr(self.broker, "slippage_bps", None))
 
     def repeated(self, intent: OrderIntent, key: tuple | None = None) -> str | None:
         """
-        Motivo per non inviare `intent` (stesso BUY già rifiutato con la stessa cassa e a un
-        prezzo non più alto di adesso), o None.
+        Motivo per non inviare `intent` (stesso BUY già rifiutato con la stessa cassa, a un
+        prezzo e con costi non più alti di adesso), o None.
         """
         if intent.side == "BUY" and intent.quantity > 0:
             key = tuple(key if key is not None else self.rejection_key(intent))
             last = tuple(self.last_rejection or ())
-            # Senza prezzo (memoria di uno stato vecchio) non si sa se ora è pagabile: si riprova.
-            priced = len(key) >= 4 and len(last) >= 4 and all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) for v in (key[3], last[3]))
-            if priced and key[:3] == last[:3] and key[3] >= last[3]:
+            # Senza prezzo o costi (memoria di uno stato vecchio) non si sa se ora è pagabile: si riprova.
+            if len(key) >= 6 and len(last) >= 6 and key[:3] == last[:3] and all(
+                    _not_lower(now, before) for now, before in zip(key[3:6], last[3:6])):
                 return (f"BUY non ripetuto: {intent.quantity} {intent.symbol} già rifiutato dal broker "
                         "con la stessa liquidità")
         return None

@@ -8,7 +8,10 @@ fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
 
 # --- Calcolo numerico e dati ---------------------------------
-numpy>=1.26,<3.0
+# numpy<2.5 finché resta pandas<3: con numpy 2.5 e pandas 2.x ogni pd.Timedelta(...) dà
+# l'avviso «generic unit» (DeprecationWarning). Toglierlo al passaggio a pandas 3
+# (il sito statico usa già pandas 3 in Pyodide e non legge questo file).
+numpy>=1.26,<2.5
 pandas>=2.1,<3.0
 
 # --- Dati di mercato (Yahoo Finance, nessuna API key) --------

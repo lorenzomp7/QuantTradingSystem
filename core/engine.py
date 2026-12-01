@@ -430,17 +430,16 @@ class TradingEngine:
         solo se inizio + durata + un margine (un minuto, al massimo un quinto della durata) è
         passato sia per `clock()` sia per l'ora del download (`info.fetched_at`): dati presi
         dalla cache o da un feed in ritardo non chiudono una candela che, quando sono stati
-        scaricati, era ancora in formazione. Vale per ogni intervallo: con SPY giornaliero la
+        scaricati, era ancora in formazione. Senza l'ora del download (`fetched_at` mancante o
+        ≤ 0) l'ultima candela resta aperta (regola prudente: al massimo una candela di ritardo);
+        quella prima è chiusa perché ne esiste già una più nuova. Vale per ogni intervallo: con SPY giornaliero la
         candela di oggi si usa dalla mezzanotte UTC dopo. La candela in formazione non si usa
         mai: se le chiuse sono meno di `long_window + 1`, niente segnale e niente ordini.
         """
         duration = candle_duration(self.cfg.data_interval)
-        seen = self._now()
         fetched = _fetched_time(info)
-        if fetched is not None:
-            seen = min(seen, fetched)
         end = pd.Timestamp(data.index[-1]) + duration + _close_margin(self.cfg.data_interval)
-        closed = data if end <= seen else data.iloc[:-1]
+        closed = data if fetched is not None and end <= min(self._now(), fetched) else data.iloc[:-1]
         need = self.strategy.params.long_window + 1
         if len(closed) < need:
             return closed, f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
