@@ -14,6 +14,9 @@ Avvia un server FastAPI che espone:
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
+    GET  /api/backtest/holdout       -> parametri scelti sul training, verifica sul test (503 se occupato)
+    GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, percentili e bande
+    GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso del segnale
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
@@ -375,6 +378,75 @@ async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
         return out
 
     return await run_job(_job, "Backtest dei costi")
+
+
+# ------------------------------------------- Studi fuori campione (punti 16, 17 e 34 del Piano)
+# Stessi parametri del backtest (BacktestRequest) più le opzioni dello studio, lette dalla query
+# con le funzioni di web/studies.py, le stesse del sito senza server: un'opzione non valida dà 422
+# con lo stesso testo. Endpoint pubblici e pesanti su una VM da 1 GB: oltre ai limiti di
+# web/studies.py (40 candidati, n ≤ 2000, bande solo se n·(trade+1) ≤ 2 000 000, 5 orizzonti ≤ 250)
+# gira uno studio alla volta nel processo; mentre uno è in corso gli altri ricevono 503 «occupato»
+# con Retry-After. Il blocco si prende e si rilascia nel thread del calcolo: una richiesta annullata
+# non lo libera prima che il calcolo finisca. Import qui per tenere il blocco separato dal resto.
+import threading  # noqa: E402
+
+from fastapi import Request  # noqa: E402
+
+from web import studies  # noqa: E402
+
+_STUDY_GATE = threading.Lock()
+STUDY_BUSY_DETAIL = "Studio occupato: ne è già in corso un altro, riprova tra qualche secondo."
+
+
+async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+    try:
+        options = parse(dict(request.query_params))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _job() -> dict:
+        if not _STUDY_GATE.acquire(blocking=False):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STUDY_BUSY_DETAIL,
+                                headers={"Retry-After": "5"})
+        try:
+            data, bpy, tail = req.load()
+            out = study(req.params, data, bpy, options)
+            out.update(tail)
+            return out
+        finally:
+            _STUDY_GATE.release()
+
+    return await run_job(_job, what)
+
+
+@app.get("/api/backtest/holdout", tags=["strategy"])
+async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Un taglio training/test (punto 16): candidati `short_windows` × `long_windows` (corta < lunga, max 40)
+    scelti solo sul training, verifica sul test. Opzioni: train_frac (0,5–0,9; 0,7), objective
+    (jesse|sharpe|total_return), degrade_threshold (0,5). Rilanciarlo dopo aver visto il test equivale a
+    scegliere sul test.
+    """
+    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout")
+
+
+@app.get("/api/backtest/monte-carlo", tags=["strategy"])
+async def backtest_monte_carlo(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Monte Carlo sui trade chiusi del backtest (punto 17): n (1–2000; 1000), seed (12345), method
+    (shuffle|bootstrap), bands (true): percentili dell'equity dopo ogni trade, al massimo 200 punti.
+    """
+    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo")
+
+
+@app.get("/api/backtest/signal-study", tags=["strategy"])
+async def backtest_signal_study(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Rendimento a orizzonte fisso dopo ogni ingresso del segnale (punto 34): horizons (max 5, ≤ 250;
+    1,5,20), entry (close|next_open; predefinito: execution). Qualità del segnale, non un rendimento.
+    """
+    return await _run_study(req, request, studies.parse_signal_options, studies.run_signal_study,
+                            "Studio del segnale")
 
 
 @app.get("/api/data-health", tags=["system"])

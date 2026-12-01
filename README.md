@@ -675,13 +675,24 @@ Nel walk-forward il Buy & Hold di ogni finestra segue le regole del backtest: co
 seconda barra della finestra con la stessa esecuzione, commissione e slippage, e non vende
 (prima era close su close senza costi).
 
+In ogni fold del walk-forward (e nel periodo finale) tutti i candidati si valutano sullo stesso
+tratto del training, da `training_evaluated_from` = max(inizio del training, barra in cui è pronto
+il candidato con il riscaldamento più lungo), come in `holdout_validation`: le medie lunghe non
+pagano più le barre piatte del riscaldamento (conta nel primo fold e, con `training="expanding"`, in
+tutti). `training_start` resta l'inizio dei dati del training; con meno di 2 barre da valutare è un
+errore. Sui mock di 5 anni (griglia corte 5–50 × lunghe 50–200, 400/150 barre, finale di 150,
+5 bps) cambiano le scelte dei primi fold e lo Sharpe fuori campione: SPY «rolling» 1,04 → 0,90,
+BTC-USD 0,52 → 0,09, RESEARCH 0,17 → 0,57; il periodo finale, che parte dopo il riscaldamento, non
+cambia.
+
 ```python
 from strategy.research import walk_forward
-walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 50}, …],
-             train_bars=400, test_bars=150, holdout_bars=150)
+out = walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 50}, …],
+                   train_bars=400, test_bars=150, holdout_bars=150)
+out["folds"][0]["training_start"], out["folds"][0]["training_evaluated_from"], out["folds"][0]["chosen"]
 ```
 
-Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e dashboard arrivano dopo):
+Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
 
 - `holdout_validation` (punto 16): un solo taglio training/test (70/30 di norma), scelta dei
   parametri solo sul training e verifica sul test con parametri congelati. L'obiettivo
@@ -693,8 +704,7 @@ Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e das
   così le medie lunghe non pagano barre piatte. Ogni candidato ha `usable`: con "jesse" punteggio
   sopra il minimo, con "sharpe" Sharpe di training > 0, con "total_return" rendimento > 0 con almeno
   un trade chiuso. Se nessuno lo è, `usable` del risultato è falso: la scelta c'è ma non va usata
-  (a parità vince il primo per ordine, `chosen_reason = "first_by_order"`). `walk_forward` invece
-  valuta ancora ogni fold dall'inizio del training, riscaldamento compreso. `degraded` è vero, con il
+  (a parità vince il primo per ordine, `chosen_reason = "first_by_order"`). `degraded` è vero, con il
   motivo in `degrade_reason`, in quattro casi: Sharpe di training ≤ 0 (`training_not_positive`: la
   scelta era già debole), Sharpe di test non disponibile (`test_not_available`), test ≤ 0 con
   training positivo (`sign_change`), test sotto `degrade_threshold` (0,5) × training
@@ -706,7 +716,12 @@ Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e das
   `shuffle` il rendimento finale non cambia (cambia solo il drawdown). Il drawdown è sull'equity a
   fine trade: sottostima quello per barra, quindi va confrontato con `actual`, non con
   `max_drawdown_pct`. Con `position_size_pct` < 100 passa `exposure=position_size_pct / 100`.
-  Al massimo 10 000 scenari e n · trade ≤ 20 milioni; seme in [0, 2³²).
+  Al massimo 10 000 scenari e n · trade ≤ 20 milioni; seme in [0, 2³²). Con `bands=True` dà anche
+  le bande per il grafico a ventaglio: `{"step": [0…K], "p5", "p25", "p50", "p75", "p95", "actual"}`
+  in % dal capitale, con lo step j = equity dopo il j-esimo trade chiuso (0 = capitale iniziale) e
+  `actual` il percorso reale; al massimo 200 step (primo e ultimo compresi), solo se
+  n · (K + 1) ≤ 2 000 000, altrimenti `bands` è `null` e `bands_note` dice perché. Le bande non
+  cambiano gli altri numeri (stesso seme, stessi percentili).
 - `signal_study` (punto 34): rendimento a 1, 5 e 20 barre dopo ogni ingresso (segnale da 0 a 1
   tra due barre dopo il riscaldamento: un segnale già a 1 sulla prima barra valida non conta),
   dal close del segnale o dall'open successivo, confrontato con la stessa misura su tutte le barre
@@ -717,9 +732,36 @@ Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e das
 from strategy.research import holdout_validation, monte_carlo, signal_study
 holdout_validation(MovingAverageCrossover, data, candidati, train_frac=0.7, optimal_trades=30)
 res = MovingAverageCrossover(params).backtest(data)
-monte_carlo(res.round_trips, n=1000, seed=12345, method="shuffle", exposure=params.position_size_pct / 100)
+monte_carlo(res.round_trips, n=1000, seed=12345, method="shuffle", exposure=params.position_size_pct / 100,
+            bands=True)
 signal_study(MovingAverageCrossover(params), data, horizons=(1, 5, 20), entry="next_open")
 ```
+
+Gli stessi studi sono endpoint, con i parametri del backtest (`symbol`, `period`, `interval`,
+finestre, costi, `execution`, `position_size_pct`, stop…; predefiniti del bot) più le opzioni dello
+studio, e solo con il motore vettorizzato:
+
+| Endpoint | Opzioni (predefinito) | Limiti |
+|---|---|---|
+| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200) | `train_frac` 0,5–0,9; candidati = coppie con corta < lunga, da 1 a 40 |
+| `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
+| `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
+
+```bash
+curl "http://localhost:10000/api/backtest/holdout?symbol=SPY&period=5y&objective=sharpe&short_windows=5,20&long_windows=50,100"
+curl "http://localhost:10000/api/backtest/monte-carlo?symbol=SPY&period=5y&n=500&method=bootstrap"
+curl "http://localhost:10000/api/backtest/signal-study?symbol=SPY&period=5y&horizons=1,5,20"
+```
+
+La risposta è il risultato della funzione di `research.py` (solo tipi JSON: valori non finiti come
+`null`) più `symbol`, `interval`, `period` e `data_source`; l'holdout ha anche `candidates_count` e la
+nota «rilanciarlo dopo aver visto il test equivale a scegliere sul test». Un'opzione non valida dà
+422 con lo stesso messaggio del sito senza server. Sono endpoint pubblici e pesanti per la VM da 1 GB:
+oltre ai limiti gira **uno studio alla volta**; mentre uno è in corso gli altri ricevono **503
+«Studio occupato»** con `Retry-After: 5` (il backtest normale non aspetta). Nel sito su GitHub Pages
+gli stessi studi girano nel browser con `web/studies.py` (`holdout`, `monte_carlo`, `signal_study`,
+stessi argomenti di `static_api.backtest`): stesso JSON byte per byte dell'API sui dati mock
+(`tests/test_studies_api.py`), controllato anche in Pyodide 314.0.8 (numpy 2.4.6, pandas 3.0.2).
 
 ### App di riferimento analizzate con REA
 
