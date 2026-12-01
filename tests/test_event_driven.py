@@ -301,9 +301,10 @@ def test_pending_order_on_last_bar():
         assert ev.metrics["pending_order"] == expected == strat.backtest(data, 252).metrics["pending_order"]
 
 
-def test_active_stops_raise():
-    with pytest.raises(ValueError, match="stop non ancora modellati nel backtest a eventi"):
-        run_event_backtest(_ma(stop_loss_pct=5.0), _data("spy_2y_1d"))
+def test_active_stops_are_modelled():
+    # Gli stop ora sono nel backtest a eventi (tests/test_event_stops.py): nessun ValueError.
+    ev = run_event_backtest(_ma(stop_loss_pct=2.0), _data("spy_2y_1d"), strict=False)
+    assert ev.metrics["exit_reasons"]["stop_loss"] >= 1
 
 
 def test_next_open_requires_open_column():

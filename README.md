@@ -489,7 +489,15 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
 - `next_open`: la decisione del close di t−1 si esegue sulla barra t al prezzo di riferimento
   (open, o close precedente se manca), con la data di t; la quantità si calcola lì, al prezzo
   d'esecuzione (ordine a controvalore). `close`: equity di t registrata, poi ordine al close di t.
-  Un segnale che cambia sull'ultima barra è `pending_order`. Stop non ancora modellati: `ValueError`.
+  Un segnale che cambia sull'ultima barra è `pending_order`.
+- Stop loss, take profit e trailing stop (voce 37) con la stessa regola per barra del vettorizzato
+  (`_bar_exit`): con `next_open` si esegue all'open la decisione di t−1, poi, in posizione, si
+  controlla la barra (sulla barra d'ingresso niente gap e stop a min(livello, open)), poi l'equity al
+  close, poi la decisione di t; con `close` il controllo parte dalla barra dopo l'ordine, gap compreso.
+  L'uscita è un SELL al livello X inviato al broker (eseguito a X·(1 − s), con commissione e motivo
+  `stop_loss`, `take_profit` o `trailing_stop`), che non passa dal controllo del rischio; nessun
+  rientro finché il segnale non torna a 0 (e niente BUY in attesa). Metriche `exit_reasons` e, con
+  `lens=`, `lens`, come il vettorizzato. Servono `high` e `low`. Il bot continua a non applicare stop.
 - Quale bot rappresenta: con `close`, dati giornalieri e `strict` coincide ordine per ordine con
   `run_cycle` chiamato una volta per barra, per qualunque coppia di finestre: bot e backtest
   valutano dalla stessa barra (`TradingEngine.bars_needed` = `warmup_bars() + 1`, o di più se la
@@ -533,6 +541,14 @@ su 144 combinazioni, a qualunque prezzo (tolleranza dei test 1e-9, `tests/test_e
 `strict=True` il backtest a eventi coincide, barra per barra e ordine per ordine, con
 `TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa;
 SMA 10/30, 5/20 e 8/21, anche con il segnale già a 1 sulla prima barra valutata).
+
+Con gli stop (`tests/test_event_stops.py`): stop loss, take profit, trailing e tutti e tre insieme ×
+`next_open`/`close` × commissione 0–500 × slippage 0–20 × quota 100/50/30 su SPY (griglia ridotta su
+BTC a 5 minuti), più RSI/MACD e dati con barre ambigue e lente: stessi trade, stessi motivi, prezzi
+uguali al bit, stesso ordine in attesa; equity con le stesse due correzioni al massimo 3,5e-13 su 256
+combinazioni (tolleranza 1e-9). Un'uscita nella barra d'ingresso (2892 trade nella griglia) è un
+ingresso e un'uscita nella stessa barra: `in_market` resta 0 e `expected_event_equity(...,
+same_bar=...)` la conta con la stessa formula.
 
 ### Endpoint di controllo protetti
 

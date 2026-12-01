@@ -736,6 +736,23 @@ def _lens_reader(index: pd.Index, lens: pd.DataFrame, hi: np.ndarray, lo: np.nda
     return bar
 
 
+def exit_bars(c: np.ndarray, o: np.ndarray | None, high: np.ndarray, low: np.ndarray):
+    """
+    Open, massimo e minimo usati dalle uscite protettive (anche dal backtest a eventi):
+    open mancante (NaN, infinito o <= 0) o assente = close precedente (sulla prima barra il
+    close stesso), massimo e minimo mancanti (NaN) = max(O, C) e min(O, C).
+    """
+    prev_close = np.concatenate((c[:1], c[:-1]))
+    if o is None:
+        opens = prev_close
+    else:
+        with np.errstate(invalid="ignore"):
+            opens = np.where(np.isfinite(o) & (o > 0), o, prev_close)
+    hi = np.where(np.isnan(high), np.maximum(opens, c), high)
+    lo = np.where(np.isnan(low), np.minimum(opens, c), low)
+    return opens, hi, lo
+
+
 def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr, lens_bar=None):
     """
     Uscite protettive: ({barra: (prezzo di riferimento X, motivo)}, conteggi della
@@ -859,16 +876,7 @@ def position_path(
 
     if high is None or low is None:
         raise ValueError("Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low'.")
-    prev_close = np.concatenate((c[:1], c[:-1]))
-    if o is None:
-        opens = prev_close
-    else:
-        with np.errstate(invalid="ignore"):
-            opens = np.where(np.isfinite(o) & (o > 0), o, prev_close)
-    hi = high.to_numpy(dtype=float)
-    lo = low.to_numpy(dtype=float)
-    hi = np.where(np.isnan(hi), np.maximum(opens, c), hi)
-    lo = np.where(np.isnan(lo), np.minimum(opens, c), lo)
+    opens, hi, lo = exit_bars(c, o, high.to_numpy(dtype=float), low.to_numpy(dtype=float))
     h_bin = (h_req > 0).astype(float)
     frac = [None if v is None else v / 100 for v in (sl, tp, tr)]      # da percentuali a frazioni
     lens_bar = _lens_reader(idx, lens, hi, lo) if lens is not None else None
