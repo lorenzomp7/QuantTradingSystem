@@ -256,6 +256,7 @@ def test_unloadable_broker_state_is_not_written(env, monkeypatch):
     from core.engine import TradingEngine
 
     def corrupt(self):
+        self.broker.place_order("BTC-USD", "BUY", 0.001, 50_000.0)   # ordine vero, poi stato rotto
         self.broker.last_prices["BTC-USD"] = 0.0
         return {}
 
@@ -264,6 +265,17 @@ def test_unloadable_broker_state_is_not_written(env, monkeypatch):
     assert (env / "broker.json").read_text() == before
     status = json.loads((env / "status.json").read_text())
     assert "Stato del broker non salvato" in status["last_error"]
+    # Il conto mostrato è quello rimasto su disco, non quello in memoria mai salvato.
+    assert status["account"] == PaperBroker.from_state(json.loads(before)).get_account()
+    assert status["broker_saved"] is False
     assert "last_prices" in status["last_error"]
     logs = json.loads((env / "logs.json").read_text())
     assert any("Stato del broker non salvato" in l["message"] and l["level"] == "ERROR" for l in logs)
+
+
+def test_status_says_broker_saved_on_a_normal_run(env):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    assert status["broker_saved"] is True
+    saved = PaperBroker.from_state(json.loads((env / "broker.json").read_text())).get_account()
+    assert status["account"] == saved

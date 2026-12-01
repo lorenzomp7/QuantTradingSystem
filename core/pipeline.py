@@ -237,7 +237,14 @@ class RiskDecision:
 
 
 class RiskManager(Protocol):
-    def review(self, target: Target | None, context: RiskContext) -> RiskDecision: ...
+    def review(self, target: Target | None, context: RiskContext) -> RiskDecision:
+        """
+        Target corretto e motivo del blocco. Deve accettare `target` None (segnale
+        senza target) e un `context` con `price` e `account` None: `/api/status`
+        lo chiama così per dire se gli ordini sono sospesi (se solleva, lo stato
+        riporta «controllo non disponibile»).
+        """
+        ...
 
 
 class NoRisk:

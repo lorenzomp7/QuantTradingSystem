@@ -263,8 +263,12 @@ class TradingEngine:
         out = info.to_dict()
         age = bar_age(info.last_bar)
         out["age_seconds"] = round(age.total_seconds()) if age is not None else None
-        # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso).
-        out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
+        # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso),
+        # senza target né prezzo. Un RiskManager che non ci riesce non deve far fallire /api/status.
+        try:
+            out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
+        except Exception as exc:
+            out["orders_blocked"] = f"controllo non disponibile: {type(exc).__name__}: {exc}"
         return out
 
     def _cash(self) -> float | None:

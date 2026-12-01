@@ -490,3 +490,57 @@ def test_status_orders_blocked_comes_from_the_risk_manager(monkeypatch):
     guard = TradingEngine(replace(cfg, data_source="yahoo"), fetcher=MarketDataFetcher(source="yahoo"))
     sig = guard.run_cycle()
     assert sig["orders_blocked"] and guard.status()["data"]["orders_blocked"] == sig["orders_blocked"]
+
+
+
+def test_fixed_quantity_does_not_read_the_cash_of_a_broker_without_cash_attribute(monkeypatch):
+    # Broker senza `.cash` (come uno vero): la cassa costa una get_account. Con la quantità fissa
+    # il ciclo legge il conto una volta sola (chiave del rifiuto), il dimensionamento mai.
+    from execution.broker import BaseBroker, Order
+
+    class NoCash(BaseBroker):
+        name = "senza-cassa"
+
+        def __init__(self, initial_cash):
+            self._cash, self._positions = initial_cash, {}
+
+        def submit_order(self, symbol, side, quantity, price):
+            sign = 1 if side == "BUY" else -1
+            self._cash -= sign * quantity * price
+            self._positions[symbol] = self._positions.get(symbol, 0.0) + sign * quantity
+            return Order(symbol=symbol, side=side, quantity=quantity, price=price, reference_price=price)
+
+        def get_position(self, symbol):
+            return self._positions.get(symbol, 0.0)
+
+        def get_account(self):
+            return {"cash": round(self._cash, 2)}
+
+    cfg = replace(Settings(), data_source="mock", trade_quantity=0.5, position_size_pct=50.0)
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), broker=NoCash(initial_cash=10_000))
+    calls = _count_calls(eng.broker)
+    assert eng._buy_quantity(100.0) == 0.5
+    assert calls == {"get_account": 0, "get_position": 0}
+    _always(eng, monkeypatch, signal=1)
+    assert eng.run_cycle()["order"]["quantity"] == 0.5
+    assert calls == {"get_account": 1, "get_position": 1}
+    # Con la percentuale invece la cassa serve: una lettura per dimensionare, una per la chiave.
+    pct = TradingEngine(replace(cfg, trade_quantity=0.0), fetcher=MarketDataFetcher(source="mock"),
+                        broker=NoCash(initial_cash=10_000))
+    calls = _count_calls(pct.broker)
+    assert pct._buy_quantity(100.0) > 0 and calls == {"get_account": 1, "get_position": 0}
+
+
+def test_status_survives_a_risk_manager_that_cannot_review_without_a_price():
+    class NeedsPrice:
+        def review(self, target, context):
+            if context.price is None:
+                raise TypeError("serve il prezzo")
+            return RiskDecision(target, None)
+
+    cfg = replace(Settings(), data_source="mock")
+    eng = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock"), risk=NeedsPrice())
+    sig = eng.run_cycle()
+    assert sig["orders_blocked"] is None
+    data = eng.status()["data"]                              # non solleva
+    assert data["orders_blocked"] == "controllo non disponibile: TypeError: serve il prezzo"
