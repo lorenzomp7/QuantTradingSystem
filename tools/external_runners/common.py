@@ -109,17 +109,30 @@ def run(job: Job, work) -> int:
         fail(job, "runner_error", repr(exc))
 
 
+def exact_float(value) -> float:
+    """Testo del CSV -> float esatto (NaN per celle vuote o testo non numerico)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def load_frame(job: Job):
     """
     Il CSV come DataFrame con indice di date; l'ora originale resta nella colonna `time`.
 
-    I prezzi devono tornare identici, bit per bit, a quelli di QTS: con pandas 2 serve
-    `float_precision="round_trip"` (il parser predefinito può sbagliare l'ultima cifra), pandas 3
-    legge già esatto e quell'opzione è deprecata.
+    I prezzi devono tornare identici, bit per bit, a quelli di QTS. Il parser dei numeri di
+    pandas non lo garantisce in ogni versione (pandas 2 senza `float_precision="round_trip"` e
+    pandas 3.0 sbagliano l'ultima cifra; in 3.1 quell'opzione è deprecata): open, high, low e
+    close si leggono come testo e si convertono con `float()` di Python, che è esatto ovunque.
+    Una cella vuota diventa NaN e la rifiuta il controllo degli OHLC qui sotto.
     """
     pd = require(job, "pandas")
-    exact = {"float_precision": "round_trip"} if int(pd.__version__.split(".")[0]) < 3 else {}
-    frame = pd.read_csv(job.csv, dtype={"time": str}, **exact)
+    as_text = {"time": str, **{c: str for c in ("open", "high", "low", "close")}}
+    frame = pd.read_csv(job.csv, dtype=as_text)
+    for column in ("open", "high", "low", "close"):
+        if column in frame.columns:
+            frame[column] = [exact_float(v) for v in frame[column]]
     missing = [c for c in ("time", *PRICE_COLUMNS) if c not in frame.columns]
     if job.mode == "signal_column" and job.config.get("signal_column") not in frame.columns:
         missing.append(str(job.config.get("signal_column")))
