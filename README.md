@@ -19,8 +19,11 @@ Il grafico del backtest mostra l’intero periodo simulato, confronta la strateg
 La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul sito senza server):
 
 - **Modulo**: simbolo, candele (`interval`), periodo, SMA breve e lunga; in «Opzioni avanzate»
-  (richiudibile) capitale iniziale, commissione e slippage in bps e regola d'esecuzione («al close
-  del segnale» serve solo per confronto). Scelte le candele, i periodi che l'API rifiuterebbe non
+  (richiudibile) capitale iniziale, commissione e slippage in bps, regola d'esecuzione («al close
+  del segnale» serve solo per confronto), **quota investita** (`position_size_pct`, 100 all'apertura)
+  e **stop loss, take profit e trailing stop** in % (`stop_loss_pct`, `take_profit_pct`,
+  `trailing_pct`; vuoti = spenti, e allora non si mandano). La quota va sempre, così il backtest
+  dell'apertura è quello di sempre (quota 100, stop spenti). Scelte le candele, i periodi che l'API rifiuterebbe non
   si possono scegliere (con `5m` oltre 60 giorni, con `1m` oltre 7, con `1h` oltre 2 anni) e il
   periodo passa al più lungo ammesso. La pagina manda sempre `interval` e `period` espliciti e gli
   altri parametri del modulo, uguali per `/api/backtest` e `/api/backtest/costs`. All'apertura
@@ -30,20 +33,28 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   con il server e nel sito senza server («Commissione (bps): scrivi un numero tra 0 e 500», «SMA
   breve deve essere minore di SMA lunga»): il campo sbagliato è segnato e la richiesta non parte.
   Nei numeri virgola e punto sono entrambi decimali (`5,5` parte come `5.5`); non c'è separatore
-  delle migliaia, e `10.000` è rifiutato come ambiguo (si scrive `10000`). Ciò che solo il calcolo
-  può rifiutare (dati insufficienti, troppe barre) arriva dal server con il suo testo.
+  delle migliaia, e `10.000` è rifiutato come ambiguo (si scrive `10000`). Quota e stop hanno i
+  limiti dell'API: quota maggiore di 0 e al massimo 100, stop loss e trailing maggiori di 0 e minori
+  di 100, take profit maggiore di 0 e al massimo 1000 («Stop loss (%): scrivi un numero maggiore di 0
+  e minore di 100, oppure lascia il campo vuoto per spegnere lo stop loss»); con un errore in un campo
+  di «Opzioni avanzate» il blocco si apre. Ciò che solo il calcolo può rifiutare (dati insufficienti,
+  troppe barre) arriva dal server con il suo testo.
 - **«Usa la configurazione del bot»**: porta nel modulo simbolo e parametri di `/api/status`
-  (`params`, senza `position_size_pct`; nel sito senza server da `state/status.json`) ed esegue il
-  backtest. Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se
-  il bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
+  (`params`, quota investita compresa; nel sito senza server da `state/status.json`) ed esegue il
+  backtest. La quota è quella che il bot investe davvero (`POSITION_SIZE_PCT` limitata a 0–100);
+  se il bot non investe (quota 0) resta quella del modulo e la riga lo dice; se compra una quantità
+  fissa (`trade_quantity` > 0) la riga dice «il bot compra una quantità fissa: il backtest usa la
+  quota in percentuale». Gli stop non sono del bot: il clic li svuota («Stop svuotati: il bot non li
+  usa»). Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se il
+  bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
   backtest non parte da solo. La riga dice cosa è stato caricato (anche quando lo stato ha solo
-  alcuni parametri) e avverte se il bot investe meno del 100% della cassa (`position_size_pct`),
-  che il backtest non considera; torna neutra appena si tocca il modulo. Nel sito senza server lo
+  alcuni parametri) e la quota se non è 100; torna neutra appena si tocca il modulo. Nel sito senza server lo
   snapshot dei prezzi è solo giornaliero: con le candele intraday del bot questo backtest gira su
   **dati simulati**, e la pagina lo dichiara.
 - **A cosa si riferiscono i numeri**: «Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 ·
   capitale 10.000 · commissione 5 bps · slippage 0 bps», con simbolo, candele e periodo presi dalla
-  risposta. È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
+  risposta e, se non è 100, « · quota investita 50%». Con almeno uno stop attivo una nota li elenca
+  e dice «Gli stop valgono solo nel backtest: il bot non li applica». È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
   testo del server così com'è (per esempio il motivo di un 422). Durante il calcolo il pulsante dice
   «Calcolo…» e non ne avvia un altro; se arrivano due risposte fuori ordine resta quella dell'ultimo
   backtest chiesto. Una richiesta senza risposta diventa un errore dopo 120 secondi (300 nel sito
@@ -64,7 +75,10 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   `warmup_bars`, `data_start`); il Buy & Hold del grafico è quello dell'API, sullo stesso periodo e capitale.
 - **Regola d'esecuzione** usata (`params.execution`): i marker ▲ BUY e ▼ SELL sono sulla barra
   d'esecuzione. La barra d'uscita resta blu e nel tooltip è «uscita», non «liquidità»: lì l'equity
-  si muove ancora. Se il segnale cambia sull'ultima barra compare «Ordine in attesa» (`pending_order`).
+  si muove ancora. Con uno stop che scatta nella barra d'ingresso (`next_open`) BUY e SELL hanno la
+  stessa data: un rombo ◆ verde bordato di rosso, e il tooltip elenca i due ordini. Un'uscita di
+  stop, target o trailing dice il suo motivo («Posizione: uscita per stop loss», «Trade: SELL (stop
+  loss)»), non «uscita all'apertura». Se il segnale cambia sull'ultima barra compare «Ordine in attesa» (`pending_order`).
 - **Otto riquadri principali**: Rendimento %, Buy&Hold %, CAGR %, Sharpe, Max DD %, Trade, Win rate %
   (con il suo intervallo al 95%), Dati. «Trade» conta i trade completi, chiusi e aperti
   («5» con sotto «4 chiusi, 1 aperto»), come la tabella dei trade.
@@ -72,9 +86,11 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   medio per trade (rossa e «negativa» se < 0) con intervallo al 95%, profit factor (verde e «buono»
   se ≥ 1,5; «nessuna perdita» quando l'API non può calcolarlo), accuracy per entità e per frequenza,
   fragility ratio, trade migliore e peggiore, vincite e perdite consecutive, esposizione, Calmar,
-  durata del drawdown, ordini eseguiti (BUY e SELL).
+  durata del drawdown, ordini eseguiti (BUY e SELL) e, con gli stop attivi, le uscite per motivo
+  (`exit_reasons`: «stop loss 4 · trailing stop 1»).
 - **Campione piccolo**: badge quando i trade chiusi sono meno di 30 (`sample_warning`).
-- **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, commissioni, stato;
+- **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, commissioni, stato,
+  motivo dell'uscita (`exit_reason`: segnale, stop loss, take profit, trailing stop; «—» per il trade aperto);
   prima il più recente, il trade ancora aperto è segnato «aperto» e come uscita ha «— (ultimo
   close)»; oltre 10 righe c'è «Mostra tutti». Su schermi stretti scorrono le tabelle (trade e
   costi), non la pagina.
@@ -91,7 +107,8 @@ QuantTradingSystem/
 ├── config.py                # Configurazione da variabili d'ambiente
 ├── core/
 │   ├── __init__.py
-│   └── engine.py            # Loop del bot: dati -> strategia -> broker
+│   ├── engine.py            # Loop del bot: dati -> strategia -> broker
+│   └── pipeline.py          # Passi del ciclo: Target, RiskManager, Sizer, Executor
 ├── strategy/
 │   ├── __init__.py
 │   ├── quant_model.py       # Moving Average Crossover, backtest e metriche
@@ -143,8 +160,37 @@ QuantTradingSystem/
 | `utils/data_fetcher.py` | `MarketDataFetcher` con cache TTL; Yahoo Finance via `yfinance`, fallback su serie GBM deterministica, sempre dichiarato (`DataInfo`) |
 | `utils/data_health.py` | `python -m utils.data_health`: prova BTC-USD e SPY su Yahoo senza ripiego, esce con 1 se una fonte non risponde o è vecchia |
 | `core/engine.py` | `TradingEngine`: ciclo periodico asincrono che allinea la posizione al segnale |
-| `execution/broker.py` | `PaperBroker` in memoria; `AlpacaBroker` e `CcxtBroker` pronti da completare. Stati dell'ordine (`new`, `open`, `partially_filled`, `filled`, `canceled`, `rejected`, `pending_cancel`); un ordine senza liquidità resta nel registro come `rejected` |
+| `execution/broker.py` | `PaperBroker` in memoria; `AlpacaBroker` e `CcxtBroker` pronti da completare. Stati dell'ordine (`new`, `open`, `partially_filled`, `filled`, `canceled`, `rejected`, `pending_cancel`); un ordine senza liquidità è `rejected`, fuori dal registro: resta tra gli ultimi rifiutati (`rejected_orders`) |
 | `execution/reconcile.py` | `reconcile_broker(broker)`: rifà cassa, posizioni, costo medio e NAV in `Decimal` dagli ordini e segnala ogni campo del conto che non torna |
+
+**Struttura del ciclo del bot.** `TradingEngine.run_cycle` (`core/engine.py`) resta l'unico punto
+d'ingresso e mette in fila passi separati, come l'Algorithm Framework di QuantConnect LEAN, definiti
+in `core/pipeline.py`, un modulo puro senza configurazione, rete né orologio: dati → segnale della
+strategia → `Target` (peso 0 = fuori, 1 = dentro) → `RiskManager` (oggi `DataGuard`: niente ordini
+con dati di ripiego o vecchi; lo stesso controllo dà `data.orders_blocked` in `/api/status`) →
+`Sizer` (`PercentOfCashSizer` con `POSITION_SIZE_PCT`, oppure `FixedQuantitySizer` se
+`TRADE_QUANTITY` > 0; un `TRADE_QUANTITY` infinito ferma l'avvio, perché il motore non si crea
+(«Quantità fissa non valida»), mentre NaN, zero o un valore negativo valgono come «non usata» e
+resta `POSITION_SIZE_PCT`) → `Executor`, che invia l'ordine con `broker.place_order` e non ripete un
+acquisto già rifiutato con la stessa quantità e la stessa liquidità. Un'ultima chiusura non finita o
+≤ 0 è un errore del ciclo: nessun ordine e conto non toccato. Ogni ordine ha uno stato (`new`,
+`open`, `partially_filled`, `pending_cancel`, `filled`, `canceled`, `rejected`) con passaggi ammessi
+e controllati (`Order.transition`). Un rifiuto è un ordine `rejected` con il motivo, non
+un'eccezione: il PaperBroker non tocca cassa né posizioni, lo conta in `rejected_count` e lo tiene
+tra gli ultimi rifiutati, tranne gli ordini con quantità o prezzo non validi (zero, negativi, NaN,
+infiniti), che sono contati e scritti nei log ma non salvati, perché lo stato su disco accetta solo
+numeri finiti maggiori di zero. Su disco arrivano solo ordini `filled` (nel registro) e `rejected`
+(tra i rifiutati), nel formato di sempre (`version: 1`), e il bot su GitHub Actions sovrascrive
+`broker.json` solo se lo stato nuovo si ricarica. `submit_order` resta per chi preferisce
+l'eccezione `OrderRejected`. Dimensionatore e controllo del rischio si possono sostituire passando
+`sizer=` e `risk=` a `TradingEngine`. Le stesse classi sono pensate anche per un backtest a eventi
+(`place_order` accetta già un `timestamp` per l'orologio simulato), ma quel backtest non è ancora
+collegato: il backtest della dashboard resta quello vettorizzato di `strategy/quant_model.py`.
+
+Lo stato salvato resta compatibile in entrambe le direzioni con il codice di 8ce7446 (prima degli
+stati dell'ordine del punto 9): `broker.json` e `status.json` scritti da questo codice, anche con un
+ordine rifiutato, si caricano con quel codice e viceversa (provato con `tools/bot_once.py` su dati
+mock, cicli alternati tra i due codici sulla stessa cartella di stato).
 
 ### La strategia in breve
 
@@ -307,7 +353,11 @@ backtest funziona comunque.
   gli altri intervalli il calcolo usa la serie mock e lo dichiara in `data_source`.
 - `/api/status` riporta in `params` la configurazione del bot con gli stessi nomi
   (`short_window`, `long_window`, `fee_bps`, `slippage_bps`, `initial_capital`, `interval`,
-  `period`, `position_size_pct`): passati tali e quali a `/api/backtest` sono una richiesta valida.
+  `period`, `position_size_pct`) più `trade_quantity`: passati tali e quali a `/api/backtest` sono
+  una richiesta valida (`trade_quantity` viene ignorata), tranne quando il bot non investe
+  (`position_size_pct` 0: 422, la quota deve essere maggiore di 0). `position_size_pct` è la quota che il bot
+  investe davvero, `POSITION_SIZE_PCT` limitata a 0–100 (prima era il valore grezzo, e 150 dava
+  422); `trade_quantity` è `TRADE_QUANTITY` se il bot la usa (> 0), altrimenti 0.
 
 ### Trade e metriche
 
@@ -472,8 +522,11 @@ e replay → 26 e 27). Nelle schede solo dichiarazioni e conteggi, niente codice
 
 `tools/smoke_dashboard.sh` usa [agent-browser](https://github.com/vercel-labs/agent-browser)
 (Apache-2.0): avvia l'app con dati mock, apre la dashboard a 1280×800 e 390×844, controlla
-metriche, grafico e assenza di errori nella pagina, prova Avvia/Ferma senza chiave (401) e
-con chiave, salva gli screenshot. Con `PAGES=1` serve la pagina come la pubblica
+metriche, grafico e assenza di errori nella pagina, un backtest con quota investita 50% e stop
+(motivi d'uscita, nota «solo nel backtest», BUY e SELL sulla stessa barra, «Opzioni avanzate»
+aperte a 390 px senza scorrimento laterale), «Usa la configurazione del bot» con il server a
+`POSITION_SIZE_PCT=50`, prova Avvia/Ferma senza chiave (401) e con chiave, salva gli screenshot.
+`tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
 `BASE_URL=https://lorenzomp7.github.io/QuantTradingSystem/ API_KEY=…` prova la dashboard
