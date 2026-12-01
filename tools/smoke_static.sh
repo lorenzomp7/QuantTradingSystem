@@ -11,7 +11,10 @@
 # GitHub Actions, il backtest calcolato nel browser dia gli stessi numeri del Python
 # locale, il grafico e la tabella dei costi compaiano, la scheda del backtest (periodo
 # valutato, regola d'esecuzione, altre statistiche, campione piccolo, tabella dei trade)
-# mostri gli stessi dati del Python locale senza far scorrere la pagina di lato, un
+# mostri gli stessi dati del Python locale senza far scorrere la pagina di lato (anche le
+# ipotesi del backtest con l'impronta dei dati calcolata da pandas 3 in Pyodide, il confronto
+# con il Buy & Hold e «Mostra altre metriche»: Piano 20, 24, 51 e 57; costi e log aperti a
+# 1280 e chiusi a 390 px), un
 # parametro sbagliato mostri l'errore e la pagina non abbia errori. Due backtest chiesti
 # mentre Python si carica lasciano in pagina solo l'ultimo. Il modulo del backtest (punto 7):
 # un backtest settimanale (1wk, che con il pandas 3 di Pyodide prima falliva) uguale al Python
@@ -53,7 +56,7 @@ js() { ab --json eval "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin)
 
 command -v agent-browser >/dev/null || fail "agent-browser non trovato: npm i -g agent-browser"
 
-# Scheda del backtest (punti 2, 4, 6, 7, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Scheda del backtest (punti 2, 4, 6, 7, 20, 33, 35, 51 e 57 del Piano): cosa mostra la pagina, come JSON.
 # Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
 # Questo blocco, fino alla fine di check_backtest_card, è uguale in tools/smoke_dashboard.sh e
 # in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
@@ -66,8 +69,15 @@ BT_LOOK="$(cat <<'EOF'
   details.open = true;
   const stats = Object.fromEntries([...document.querySelectorAll("#more-stats-body .stat")].map(e =>
     [e.dataset.field, { value: e.querySelector("b").textContent, cls: e.className, text: e.textContent }]));
-  const tiles = Object.fromEntries([...document.querySelectorAll("#metrics .metric")].map(e =>
-    [e.querySelector("small").textContent, { value: e.querySelector("b").textContent, text: e.textContent }]));
+  // Metriche (anche quelle dietro «Mostra altre N metriche», Piano 57) con il confronto con il Buy & Hold (Piano 51).
+  const tiles = Object.fromEntries([...document.querySelectorAll("#metrics .metric")].map(e => {
+    const vs = e.querySelector(".vs");
+    return [e.querySelector("small").textContent, { value: e.querySelector("b").textContent, text: e.textContent,
+      folded: e.dataset.more === "1", hidden: e.hidden, visible: e.offsetParent !== null,
+      badge: vs ? { kind: [...vs.classList].filter(c => c !== "vs").join(" "), text: vs.textContent, color: getComputedStyle(vs).color } : null }]; }));
+  // Ipotesi del backtest (Piano 20 e 24): lette senza aprire il riquadro, che resta chiuso.
+  const assumptions = { shown: !$("bt-assumptions").hidden, open: $("bt-assumptions").open,
+    fields: Object.fromEntries([...document.querySelectorAll("#bt-assumptions-body [data-field]")].map(e => [e.dataset.field, e.textContent])) };
   const rows = [...document.querySelectorAll("#trades tbody tr")].map(r =>
     ({ open: r.classList.contains("open"), cells: [...r.cells].map(c => c.textContent), tones: [...r.cells].map(c => c.className) }));
   const c = window.Chart && Chart.getChart("chart");
@@ -92,6 +102,8 @@ BT_LOOK="$(cat <<'EOF'
   }
   const root = document.documentElement, box = $("trades");
   return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+    mockClass: $("bt-mock").className, assumptions, staticSite: !!window.QTS_STATIC, benchNote: shown("bt-bench-note") ? text("bt-bench-note") : "",
+    metricsMore: shown("metrics-more") ? { text: text("metrics-more"), expanded: $("metrics-more").getAttribute("aria-expanded") } : null,
     live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
     cardBusy: $("metrics").closest("section").getAttribute("aria-busy"), advancedOpen: $("bt-advanced").open,
     period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
@@ -145,10 +157,52 @@ if active:
         assert re.search(r"%s ([\d.,]+)%%" % label, g["stops"]) and it(re.search(r"%s ([\d.,]+)%%" % label, g["stops"]).group(1)) == p[k], (k, g["stops"])
 # Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
 assert g["live"] == ["polite", None] and g["cardBusy"] == "false", (g["live"], g["cardBusy"])
-# Dati simulati: l'avviso c'è se e solo se la fonte è la serie mock.
-assert bool(g["mock"]) == (body["data_source"] == "mock"), (g["mock"], body["data_source"])
+# Dati simulati: l'avviso rosso c'è se e solo se la fonte è la serie mock (anche di ripiego: data_warning).
+a = body.get("assumptions")
+assert bool(g["mock"]) == (body["data_source"] == "mock" or bool(a and a["data_warning"])), (g["mock"], body["data_source"])
+assert "danger" in g["mockClass"].split(), g["mockClass"]
 if g["mock"]:
     assert "Dati simulati, non di mercato" in g["mock"], g["mock"]
+# Ipotesi del backtest (Piano 20 e 24): riquadro chiuso, una riga per ipotesi, impronta intera.
+assert g["assumptions"]["shown"] == bool(a) and not g["assumptions"]["open"], g["assumptions"]
+if a:
+    f = g["assumptions"]["fields"]
+    # (l'ordine delle righe lo provano i test della pagina: qui il JSON arriva con le chiavi in ordine alfabetico)
+    assert set(f) == {"data_source", "period", "data_start", "execution", "fee_bps", "slippage_bps", "sizing", "stops",
+                      "annualization", "initial_capital", "engine", "dataset_sha256"}, sorted(f)
+    assert re.fullmatch(r"[0-9a-f]{64}", a["dataset_sha256"]) and re.match(r"[0-9a-f]{64} · [\d.]+ barre$", f["dataset_sha256"]), f
+    # L'impronta è dei byte dei dati: con dati veri (snapshot, Yahoo) è la stessa nel browser e nel Python
+    # locale; la serie mock generata da Pyodide può differire all'ultima cifra (libm di WebAssembly).
+    if not (g["staticSite"] and a["data_source"] == "mock"):
+        assert f["dataset_sha256"].startswith(a["dataset_sha256"]), (f["dataset_sha256"], a["dataset_sha256"])
+    assert (a["period_start"], a["period_end"], a["data_start"], a["bars"]) == (m["start"], m["end"], m["data_start"], m["bars"]), a
+    assert f["period"].startswith("dal %s al %s" % (when(a["period_start"]), when(a["period_end"]))), f["period"]
+    assert a["execution"]["mode"] == p["execution"] and a["execution"]["rule"] in f["execution"], f["execution"]
+    assert (": dati simulati" in f["data_source"]) == a["data_warning"] == (body["data_source"] == "mock"), f["data_source"]
+    assert a["annualization"]["bars_per_year"] == m["bars_per_year"] and ("dal mercato" in f["annualization"]) == (a["annualization"]["method"] == "market"), f
+    assert (a["fee_bps"], a["slippage_bps"], a["initial_capital"]) == (p["fee_bps"], p["slippage_bps"], p["initial_capital"]), a
+# Confronto con il Buy & Hold sotto ogni metrica (Piano 51): parola e colore secondo il numero mostrato.
+bm = body.get("benchmark_metrics")
+assert bool(g["benchNote"]) == bool(bm) and (not bm or "sul periodo testato" in g["benchNote"]), g["benchNote"]
+vs = {"Rendimento %": ("total_return_pct", 2, "higher"), "CAGR %": ("cagr_pct", 2, "higher"), "Sharpe": ("sharpe_ratio", 3, "higher"),
+      "Volatilità annua %": ("annual_volatility_pct", 2, "lower"), "Max DD %": ("max_drawdown_pct", 2, "drawdown")}
+if bm:
+    assert bm["total_return_pct"] == m["buy_and_hold_return_pct"], (bm, m["buy_and_hold_return_pct"])
+for label, tile in g["tiles"].items():
+    if not bm or label not in vs:
+        assert tile["badge"] is None, (label, tile)
+        continue
+    field, digits, mode = vs[label]
+    mine, ref, b = m[field], bm[field], tile["badge"]
+    assert b and "Buy & Hold" in b["text"] and near(re.search(r"\(([-+\d.,]+)\)$", b["text"]).group(1), ref, digits), (label, b, ref)
+    if abs(mine - ref) > 10 ** -digits:   # sul filo dell'arrotondamento il «pari» dipende da come si arrotonda: non si giudica
+        better = abs(mine) < abs(ref) if mode == "drawdown" else mine < ref if mode == "lower" else mine > ref
+        assert b["kind"] == ("better" if better else "worse"), (label, b, mine, ref)
+    elif round(mine, digits) == round(ref, digits) and mine == ref:
+        assert b["kind"] == "equal" and b["text"].startswith("pari al Buy & Hold"), (label, b)
+    words = {"better": ("sopra", "meno profondo", "più bassa"), "worse": ("sotto", "più profondo", "più alta"), "equal": ("pari",)}[b["kind"]]
+    assert b["text"].startswith(words), (label, b)
+    assert b["color"] == {"better": "rgb(34, 197, 94)", "worse": "rgb(248, 113, 113)", "equal": "rgb(139, 149, 161)"}[b["kind"]], (label, b)
 assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
 assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
@@ -165,7 +219,16 @@ assert rule in g["execution"], g["execution"]
 assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
 # Metriche principali: «Trade» conta i trade completi (chiusi e aperti), come la tabella.
 t = g["tiles"]
-assert len(t) == 8, sorted(t)
+assert len(t) == 9, sorted(t)
+# Prima l'essenziale (Piano 57): quattro metriche, le altre cinque dietro «Mostra altre 5 metriche».
+folded = sorted(k for k, v in t.items() if v["folded"])
+assert folded == ["CAGR %", "Dati", "Sharpe", "Volatilità annua %", "Win rate %"], folded
+mm = g["metricsMore"]
+assert mm and mm["expanded"] in ("true", "false"), mm
+opened = mm["expanded"] == "true"
+assert mm["text"] == ("Mostra solo le metriche principali" if opened else "Mostra altre 5 metriche"), mm
+assert all(t[k]["visible"] == opened and t[k]["hidden"] == (not opened) for k in folded), t
+assert all(v["visible"] for k, v in t.items() if k not in folded), t
 for label, field, digits in (("Rendimento %", "total_return_pct", 2), ("Buy&Hold %", "buy_and_hold_return_pct", 2),
                              ("CAGR %", "cagr_pct", 2), ("Sharpe", "sharpe_ratio", 3), ("Max DD %", "max_drawdown_pct", 2)):
     assert near(t[label]["value"], m[field], digits), (label, t[label], m[field])
@@ -323,7 +386,7 @@ EOF
   AGENT_BROWSER_DEFAULT_TIMEOUT=180000 ab wait --fn \
     'document.querySelectorAll("#metrics .metric").length > 0 || /Errore|non riuscito/.test(document.getElementById("bt-params").textContent)' >/dev/null \
     || fail "[$W×$H] il backtest nel browser non mostra le metriche: $(ab get text '#metrics' 2>/dev/null)"
-  [[ "$(js 'document.querySelectorAll("#metrics .metric").length')" -ge 8 ]] \
+  [[ "$(js 'document.querySelectorAll("#metrics .metric").length')" -ge 9 ]] \
     || fail "[$W×$H] il backtest nel browser è finito in errore: $(ab get text '#bt-params' 2>/dev/null)"
   if [[ -n "${CHARTJS_FILE:-}" ]] && [[ "$(js '!!window.Chart')" == false ]]; then
     js "new Promise((res, rej) => { const s = document.createElement('script');
@@ -331,7 +394,8 @@ EOF
          document.head.appendChild(s); })" >/dev/null
     js 'backtest().then(() => true)' >/dev/null
   fi
-  AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait "#costs table" >/dev/null || fail "[$W×$H] la tabella dei costi non compare: $(ab get text '#costs' 2>/dev/null)"
+  # La tabella dei costi può stare nel riquadro chiuso (a 390 px): si aspetta che esista, non che si veda.
+  AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '!!document.querySelector("#costs table")' >/dev/null || fail "[$W×$H] la tabella dei costi non compare: $(ab get text '#costs' 2>/dev/null)"
 
   got="$(js '(() => { const m = Object.fromEntries([...document.querySelectorAll("#metrics .metric")]
       .map(e => [e.querySelector("small").textContent, e.querySelector("b").textContent]));
@@ -343,7 +407,7 @@ EOF
 import json, sys
 g, e, allow = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3] == "1"
 m = g["m"]
-assert len(m) >= 8, m
+assert len(m) >= 9, m
 it = lambda s: float(s.replace(".", "").replace(",", "."))   # i numeri della pagina sono scritti all'italiana
 assert it(m["Rendimento %"]) == e["ret"], (m["Rendimento %"], e["ret"])
 assert int(m["Trade"]) == e["trades"], (m["Trade"], e["trades"])
@@ -363,6 +427,11 @@ EOF
   python3 -c 'import json,sys; assert not json.loads(sys.argv[1])["advancedOpen"]' "$card" \
     || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
   ok "[$W×$H] scheda del backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "La pagina non scorre di lato.")' "$card")"
+  # Costi e log (Piano 57): aperti su schermi larghi, chiusi sotto i 600 px.
+  folds="$(js '[document.getElementById("costs-box").open, document.getElementById("logs-box").open]')"
+  if [[ "$W" -ge 600 ]]; then want="[true,true]"; else want="[false,false]"; fi
+  [[ "$(tr -d ' \n' <<<"$folds")" == "$want" ]] || fail "[$W×$H] riquadri di costi e log: $folds (attesi $want)"
+  ok "[$W×$H] costi e log $([[ "$want" == "[true,true]" ]] && echo aperti || echo chiusi), impronta dei dati uguale al Python locale"
 
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
   [[ "$errors" == 0 ]] || { ab errors; fail "[$W×$H] errori JavaScript nella pagina: $errors"; }
@@ -471,7 +540,7 @@ both="$(AGENT_BROWSER_DEFAULT_TIMEOUT=180000 js '(async () => {
            tiles: document.querySelectorAll("#metrics .metric").length, again: $("bt-run").getAttribute("aria-disabled") }; })()')"
 expect "due backtest durante il caricamento di Python" "$both" '
 assert u["busy"] == "true" and u["again"] is None, u
-assert "periodo 1y" in u["params"] and u["tiles"] == 8, u
+assert "periodo 1y" in u["params"] and u["tiles"] == 9, u
 '
 ok "due backtest durante il caricamento di Python: resta l'ultimo chiesto ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["params"])' "$both"))"
 

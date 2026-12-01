@@ -68,8 +68,22 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   backtest chiesto. Una richiesta senza risposta diventa un errore dopo 120 secondi (300 nel sito
   senza server mentre si carica Python) e il pulsante torna a funzionare. Dopo un errore non restano
   numeri, grafico o costi del backtest precedente.
-- **Dati simulati**: se `data_source` è `mock` compare l'avviso «Dati simulati, non di mercato». Nel
+- **Dati simulati**: se `data_source` è `mock` (chiesto o di ripiego perché Yahoo non risponde:
+  `assumptions.data_warning`) compare un avviso **rosso** «Dati simulati, non di mercato». Nel
   sito senza server il riquadro «Dati» riporta la data dello snapshot solo quando il calcolo l'ha usato.
+- **Ipotesi del backtest** (Piano 20 e 24; riquadro richiudibile, chiuso all'apertura): fonte dei
+  dati, periodo valutato e barre, dati usati dal … con il riscaldamento, regola d'esecuzione,
+  commissione, slippage, quota investita (la quantità fissa del bot non è modellata), stop,
+  annualizzazione (dal mercato o misurata dalle date), capitale, motore (vettorizzato) e
+  **impronta SHA-256 dei dati** con il numero di barre: due backtest con la stessa impronta sono
+  fatti sugli stessi dati. Le note sopra le metriche restano.
+- **Comandi del bot** (Piano 54): mentre un comando è in corso Avvia, Ferma ed «Esegui un ciclo»
+  sono disattivati e quello premuto dice cosa sta facendo («Ciclo in corso…»): un doppio tocco manda
+  una richiesta sola. «Esegui un ciclo» manda anche un header `Idempotency-Key` nuovo (un UUID, o 32
+  cifre esadecimali fuori da https/localhost): la stessa chiave entro 30 secondi non esegue un
+  secondo ciclo e riceve la risposta del primo, anche se il primo è ancora in corso. «Ferma» chiede
+  conferma e dice le posizioni aperte dell'ultimo stato («Posizioni aperte nell'ultimo stato: SPY 10.
+  Restano aperte…»): fermare il bot non le chiude. Nel sito senza server i comandi non ci sono.
 - **Candele intraday**: note, asse e tooltip del grafico e tabella dei trade mostrano data e ora
   in **UTC**, come le dà l'API (`2026-11-27 13:35`; per SPY la seduta va dalle 14:30 alle 21:00
   UTC, 13:30–20:00 con l'ora legale di New York). La pagina lo scrive: «(ora UTC)» nella nota del periodo, «Ingresso (UTC)» e «Uscita (UTC)» nella
@@ -87,9 +101,15 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   stessa data: un rombo ◆ verde bordato di rosso, e il tooltip elenca i due ordini. Un'uscita di
   stop, target o trailing dice il suo motivo («Posizione: uscita per stop loss», «Trade: SELL (stop
   loss)»), non «uscita all'apertura». Se il segnale cambia sull'ultima barra compare «Ordine in attesa» (`pending_order`).
-- **Otto riquadri principali**: Rendimento %, Buy&Hold %, CAGR %, Sharpe, Max DD %, Trade, Win rate %
-  (con il suo intervallo al 95%), Dati. «Trade» conta i trade completi, chiusi e aperti
-  («5» con sotto «4 chiusi, 1 aperto»), come la tabella dei trade.
+- **Metriche, prima l'essenziale** (Piano 57): si vedono Rendimento %, Buy&Hold %, Max DD % e Trade;
+  «Mostra altre 5 metriche» apre CAGR %, Sharpe, Volatilità annua %, Win rate % (con il suo
+  intervallo al 95%) e Dati, e la scelta resta per i backtest dopo. «Trade» conta i trade completi,
+  chiusi e aperti («5» con sotto «4 chiusi, 1 aperto»), come la tabella dei trade.
+- **Confronto con il Buy & Hold** (Piano 51) sotto rendimento, CAGR, Sharpe, volatilità e max
+  drawdown, da `benchmark_metrics`: «sopra il Buy & Hold (13,96)» in verde, «sotto…» in rosso, «pari
+  al Buy & Hold» in grigio, deciso sui numeri come sono mostrati. Per il drawdown il confronto è
+  invertito («meno profondo del Buy & Hold» è verde), per la volatilità più bassa è meglio. Una
+  nota ricorda che il confronto è sul periodo testato.
 - **Altre statistiche** (richiudibili), sui trade netti di commissioni: expectancy, cioè il netto
   medio per trade (rossa e «negativa» se < 0) con intervallo al 95%, profit factor (verde e «buono»
   se ≥ 1,5; «nessuna perdita» quando l'API non può calcolarlo), accuracy per entità e per frequenza,
@@ -102,6 +122,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   prima il più recente, il trade ancora aperto è segnato «aperto» e come uscita ha «— (ultimo
   close)»; oltre 10 righe c'è «Mostra tutti». Su schermi stretti scorrono le tabelle (trade e
   costi), non la pagina.
+- **Costi e log richiudibili** (Piano 57): sotto i 600 px di larghezza «Sensibilità ai costi» e
+  «Log» partono chiusi, su schermi larghi aperti; l'ultima apertura o chiusura fatta a mano vale per
+  la scheda del browser (`sessionStorage`). «Riprova» sui log li apre.
 
 I numeri sono scritti all'italiana, con il punto delle migliaia e la virgola dei decimali
 (`9.589,57`, `+5,38`, `-14,48`); un valore mancante è «—». Colore, segno e parole seguono il numero
@@ -354,6 +377,18 @@ backtest funziona comunque.
   misura dalle date della serie (`bars_per_year=None`) invece che dalla seduta di borsa.
 - La serie mock copre il periodo chiesto: una barra ogni 5 giorni di borsa per `1wk` (venerdì)
   e ogni 21 per `1mo` (fine mese).
+- `/api/backtest` (e il sito senza server, con lo stesso modulo `web/report.py`) riporta anche
+  `assumptions` — `data_source`, `data_warning` (vero con dati mock, anche di ripiego),
+  `period_start`, `period_end`, `data_start`, `warmup_bars`, `bars`, `execution` (`mode` e `rule`,
+  una frase), `fee_bps`, `slippage_bps`, `sizing` (`position_size_pct`, `trade_quantity_modeled:
+  false`), `stops`, `annualization` (`bars_per_year`, `method`: `market` o `measured`),
+  `initial_capital`, `engine` (`vectorized`), `dataset_sha256` e `dataset_rows` — e
+  `benchmark_metrics` (`total_return_pct`, `cagr_pct`, `annual_volatility_pct`, `sharpe_ratio`,
+  `max_drawdown_pct` del Buy & Hold dello stesso periodo, con le stesse funzioni delle metriche
+  della strategia). L'impronta è lo SHA-256 dei dati passati al backtest, riscaldamento compreso:
+  indice in nanosecondi e OHLCV in float64, uguale con pandas 2 e 3; per i dati veri (snapshot,
+  Yahoo) è la stessa nel browser e sul server, mentre la serie mock generata da Pyodide può
+  differire all'ultima cifra (libm di WebAssembly) e avere un'altra impronta.
 - La risposta riporta `symbol`, `interval`, `period` e `data_source` usati davvero. Con candele
   intraday le date della curva e dei trade hanno anche l'ora (`2026-11-27T13:35:00`), quindi
   sono tutte diverse.

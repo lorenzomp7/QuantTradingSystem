@@ -44,6 +44,20 @@
   .bt-actions { margin-top:10px; align-items:center; }
   .bt-alert { font-size:13px; margin-top:8px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; color:#fde68a; }
   .badge.warn { background:rgba(245,158,11,.15); color:#fcd34d; }
+  /* Dati simulati (Piano 20): avviso rosso, con la parola oltre al colore. */
+  .bt-alert.danger { color:#fca5a5; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.45); border-radius:6px; padding:6px 10px; }
+  .badge.danger { background:rgba(239,68,68,.2); color:#fecaca; }
+  /* Confronto con il Buy & Hold sotto ogni metrica (Piano 51): colore e parola. */
+  .metric .vs { display:block; font-size:12px; margin-top:2px; }
+  .metric .vs.better { color:#22c55e; } .metric .vs.worse { color:#f87171; } .metric .vs.equal { color:var(--muted); }
+  /* Ipotesi del backtest (Piano 20): l'impronta lunga va a capo invece di allargare la pagina. */
+  #bt-assumptions-body { margin-top:8px; } #bt-assumptions-body code { word-break:break-all; font-size:12px; }
+  /* Sul telefono l'etichetta sta sopra il valore: due colonne lascerebbero al valore una striscia stretta. */
+  @media (max-width:480px) { #bt-assumptions-body { grid-template-columns:1fr; gap:2px; } #bt-assumptions-body span:nth-child(odd):not(:first-child) { margin-top:8px; } }
+  /* Riquadri richiudibili (Piano 57): costi e log, chiusi sul telefono e aperti su schermi larghi. */
+  details.fold > summary { cursor:pointer; } details.fold > summary h2 { display:inline; margin:0; }
+  details.fold[open] > summary { margin-bottom:12px; }
+  details.fold > summary:focus-visible, #metrics-more:focus-visible, #bt-assumptions > summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   details.more { margin:0 0 12px; } details.more summary { cursor:pointer; font-size:13px; color:var(--muted); padding:4px 0; }
   details.more .metrics { margin:8px 0 0; }
   .stat { background:#0b0f14; border-radius:6px; padding:8px; } .stat b { display:block; font-size:15px; } .stat small { color:var(--muted); display:block; }
@@ -88,9 +102,9 @@
     <div class="kv" id="status" tabindex="-1"><span>Caricamento…</span></div>
     <div class="note" id="status-note" hidden></div>
     <div class="row" id="controls" style="margin-top:14px;">
-      <button onclick="control('start')">▶ Avvia</button>
-      <button class="danger" onclick="control('stop')">■ Ferma</button>
-      <button class="secondary" onclick="control('run-once')">⟳ Esegui un ciclo</button>
+      <button id="ctl-start" type="button" onclick="control('start')">▶ Avvia</button>
+      <button id="ctl-stop" type="button" class="danger" onclick="control('stop')">■ Ferma</button>
+      <button id="ctl-run-once" type="button" class="secondary" onclick="control('run-once')">⟳ Esegui un ciclo</button>
     </div>
     <div id="static-controls" hidden style="margin-top:14px; font-size:13px; color:var(--muted);"></div>
     <div id="msg" role="status" aria-live="polite"></div>
@@ -136,13 +150,19 @@
     </div>
     <div class="bt-note" id="bt-bot-note">Configurazione del bot: in caricamento…</div>
     <div class="bt-note" id="bt-params" role="status" aria-live="polite"></div>
-    <div class="bt-alert" id="bt-mock" hidden><span class="badge warn">dati simulati</span><span>Dati simulati, non di mercato: serie di prova generata dal programma.</span></div>
+    <div class="bt-alert danger" id="bt-mock" hidden><span class="badge danger">dati simulati</span><span>Dati simulati, non di mercato: serie di prova generata dal programma.</span></div>
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
     <div class="bt-note" id="bt-stops" hidden></div>
     <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
+    <button id="metrics-more" type="button" class="secondary" aria-controls="metrics" aria-expanded="false" hidden></button>
+    <div class="bt-note" id="bt-bench-note" hidden>Confronti con il Buy &amp; Hold sul periodo testato.</div>
     <div class="bt-alert" id="bt-sample" hidden></div>
+    <details id="bt-assumptions" class="more" hidden>
+      <summary>Ipotesi del backtest</summary>
+      <div class="kv" id="bt-assumptions-body">—</div>
+    </details>
     <details id="more-stats" class="more">
       <summary>Altre statistiche</summary>
       <div class="metrics" id="more-stats-body">—</div>
@@ -153,13 +173,17 @@
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
     <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" aria-controls="trades" aria-expanded="false" hidden></button>
-    <h2 style="margin-top:16px;">Sensibilità ai costi (rendimento %)</h2>
-    <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
+    <details id="costs-box" class="fold" style="margin-top:16px;">
+      <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
+      <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
+    </details>
   </section>
 
   <section class="card wide">
-    <h2>Log</h2>
-    <pre id="logs" tabindex="-1">Caricamento…</pre>
+    <details id="logs-box" class="fold">
+      <summary id="logs-summary"><h2>Log</h2></summary>
+      <pre id="logs" tabindex="-1">Caricamento…</pre>
+    </details>
     <div class="note" id="logs-note" hidden></div>
   </section>
 </main>
@@ -458,6 +482,85 @@ function botConfig(s) {
   if (typeof period === "string" && period) out.period = period;
   return Object.keys(out).length ? out : null;
 }
+// Confronto di una metrica della strategia con la stessa del Buy & Hold (Piano 51), sui numeri come
+// vengono mostrati con `digits` decimali: due valori che si leggono uguali sono «pari». `mode`:
+// "higher" (più alto è meglio: rendimento, CAGR, Sharpe), "lower" (più basso è meglio: volatilità),
+// "drawdown" (più piccolo in valore assoluto è meglio: il drawdown è negativo). null se manca un numero.
+// `kind` è "better", "worse" o "equal"; il testo dice sopra/sotto (o più/meno) a parole, oltre al colore.
+function benchCompare(value, bench, digits, mode = "higher") {
+  const v = shown(value, digits), b = shown(bench, digits);
+  if (v === null || b === null) return null;
+  const ref = num(bench, digits);
+  if (v === b) return { kind: "equal", text: `pari al Buy & Hold (${ref})` };
+  if (mode === "drawdown") {
+    const better = Math.abs(v) < Math.abs(b);
+    return { kind: better ? "better" : "worse", text: `${better ? "meno profondo" : "più profondo"} del Buy & Hold (${ref})` };
+  }
+  const above = v > b, better = mode === "lower" ? !above : above;
+  if (mode === "lower") return { kind: better ? "better" : "worse", text: `${above ? "più alta" : "più bassa"} del Buy & Hold (${ref})` };
+  return { kind: better ? "better" : "worse", text: `${above ? "sopra" : "sotto"} il Buy & Hold (${ref})` };
+}
+
+// Ipotesi del backtest (`assumptions` della risposta, Piano 20 e 24) come righe [campo, etichetta, testo].
+// Solo testo: chi le mostra lo passa da esc(). Un campo mancante si scrive «—».
+function assumptionRows(a, asOf) {
+  if (!a || typeof a !== "object") return [];
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const utc = timeKind(a.period_end) === "utc" ? " (ora UTC)" : "";
+  const source = txt(a.data_source) + (a.data_source === "snapshot" && typeof asOf === "string" && asOf ? ` al ${asOf.slice(0, 10)}` : "")
+    + (a.data_warning === true ? ": dati simulati, non di mercato" : "");
+  const warmup = isNum(a.warmup_bars) && a.warmup_bars > 0 ? `, dopo ${num(a.warmup_bars)} ${a.warmup_bars === 1 ? "barra" : "barre"} di riscaldamento` : "";
+  const stops = a.stops && typeof a.stops === "object" ? [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
+    .filter(([k]) => isNum(a.stops[k])).map(([k, label]) => `${label} ${plain(a.stops[k])}%`) : [];
+  const sizing = a.sizing && typeof a.sizing === "object" ? a.sizing : {};
+  const ann = a.annualization && typeof a.annualization === "object" ? a.annualization : {};
+  const execution = a.execution && typeof a.execution === "object" ? a.execution : {};
+  return [
+    ["data_source", "Fonte dei dati", source],
+    ["period", "Periodo valutato", `dal ${when(a.period_start)} al ${when(a.period_end)}${utc}: ${num(a.bars)} barre`],
+    ["data_start", "Dati usati dal", `${when(a.data_start)}${warmup}`],
+    ["execution", "Esecuzione", txt(execution.rule)],
+    ["fee_bps", "Commissione", `${num(a.fee_bps)} bps a ogni cambio di posizione`],
+    ["slippage_bps", "Slippage", `${num(a.slippage_bps)} bps sul prezzo eseguito, a sfavore`],
+    ["sizing", "Dimensionamento", `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
+      (sizing.trade_quantity_modeled === false ? "; la quantità fissa del bot non è modellata" : "")],
+    ["stops", "Stop", stops.length ? `${stops.join(" · ")} (solo nel backtest: il bot non li applica)` : "spenti"],
+    ["annualization", "Annualizzazione", `${num(ann.bars_per_year)} barre l'anno` +
+      (ann.method === "market" ? " (dal mercato e dalle candele)" : ann.method === "measured" ? " (misurate dalle date dei dati)" : "")],
+    ["initial_capital", "Capitale iniziale", num(a.initial_capital)],
+    ["engine", "Motore", a.engine === "vectorized" ? "backtest vettorizzato" : txt(a.engine)],
+    ["dataset_sha256", "Impronta dei dati (SHA-256)", `${txt(a.dataset_sha256)}` + (isNum(a.dataset_rows) ? ` · ${num(a.dataset_rows)} barre` : "")],
+  ];
+}
+
+// Chiave per l'header Idempotency-Key di «Esegui un ciclo» (Piano 54): un UUID dove il browser lo
+// sa fare (solo nei contesti sicuri, https o localhost), altrimenti 32 cifre esadecimali da
+// getRandomValues o, in mancanza, da `rnd`. Sempre caratteri che l'API accetta ([A-Za-z0-9-], ≤ 64).
+function newIdempotencyKey(c, rnd = Math.random) {
+  try { if (c && typeof c.randomUUID === "function") return c.randomUUID(); } catch (e) {}
+  let bytes = null;
+  try { if (c && typeof c.getRandomValues === "function") bytes = c.getRandomValues(new Uint8Array(16)); } catch (e) {}
+  if (!bytes) bytes = Array.from({ length: 16 }, () => Math.floor(rnd() * 256) & 255);
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Domanda di conferma per «Ferma», con le posizioni aperte dell'ultimo stato ricevuto. Fermare il
+// bot non chiude le posizioni: restano aperte e nessuno le gestisce finché non si riavvia.
+function stopConfirmText(s) {
+  const pos = s && s.account && s.account.positions;
+  if (!pos || typeof pos !== "object" || Array.isArray(pos))
+    return "Fermare il bot? Le posizioni aperte non sono note: lo stato del bot non è disponibile. Fermare il bot non chiude le posizioni.";
+  const open = Object.entries(pos).filter(([, q]) => typeof q === "number" && Number.isFinite(q) && q !== 0);
+  if (!open.length) return "Fermare il bot? Nell'ultimo stato non ci sono posizioni aperte.";
+  return `Fermare il bot? Posizioni aperte nell'ultimo stato: ${open.map(([sym, q]) => `${sym} ${num(q)}`).join(", ")}. ` +
+    "Restano aperte e nessuno le gestisce finché non riavvii il bot.";
+}
+
+// Riquadri richiudibili (costi e log, Piano 57): l'ultima scelta della persona in questa scheda
+// ("open" o "closed" in sessionStorage); senza, aperti su schermi larghi e chiusi sul telefono.
+function foldOpen(saved, wide) {
+  return saved === "open" ? true : saved === "closed" ? false : !!wide;
+}
 // --- funzioni pure: fine ---
 
 // Data relativa con la data completa nel tooltip; tickTimes() la tiene aggiornata.
@@ -649,6 +752,10 @@ if (STATIC) {
     "Per un ciclo subito usa «Run workflow»; per fermarlo imposta la variabile del repository BOT_ENABLED a false." + link;
 }
 
+// Riquadri richiudibili (Piano 57, vedi setupFold in fondo): il riquadro, il suo titolo e ciò che contiene.
+const FOLD_WIDE = "(min-width: 600px)";
+const FOLDS = [{ box: "costs-box", summary: "costs-summary", content: "costs" }, { box: "logs-box", summary: "logs-summary", content: "logs" }];
+
 // Ogni sezione ha il suo stato: idle → loading → ok | stale | error. Un errore resta nella
 // sezione che l'ha avuto (messaggio e «Riprova»), le altre continuano ad aggiornarsi.
 const sections = {};
@@ -704,7 +811,13 @@ async function retry(id) {
   await RETRY[id]();
   const active = document.activeElement;
   const mine = !active || active === button || active === document.body;   // body: il pulsante non c'è più
-  if (sections[id].state !== "error") { if (mine) $(id).focus(); return; }
+  if (sections[id].state !== "error") {
+    // I log possono stare in un riquadro chiuso (Piano 57): chi ha chiesto di ricaricarli li vuole vedere.
+    const fold = FOLDS.find(f => $(f.content) === $(id));
+    if (fold && mine) $(fold.box).open = true;
+    if (mine) $(id).focus();
+    return;
+  }
   const now = $(id + "-note").querySelector("button");   // lo stesso, o quello nuovo se il motivo è cambiato
   if (!now) return;
   now.removeAttribute("aria-disabled"); now.textContent = "Riprova";
@@ -868,15 +981,36 @@ function showOffline() {
 window.addEventListener("offline", showOffline);
 window.addEventListener("online", () => { showOffline(); clearFailedCommand(); refresh(true); });
 
+// Comandi a prova di doppio tocco (Piano 54): mentre un comando è in corso i tre pulsanti sono
+// disattivati (aria-disabled, così restano raggiungibili da tastiera) e quello premuto dice cosa sta
+// facendo; un secondo tocco non parte. «Esegui un ciclo» porta anche un Idempotency-Key nuovo: se la
+// stessa richiesta arrivasse due volte, l'API esegue un ciclo solo. «Ferma» chiede conferma.
+const CONTROL_BUSY = { start: "Avvio…", stop: "Arresto…", "run-once": "Ciclo in corso…" };
+let controlBusy = null;
+function setControlBusy(action) {
+  controlBusy = action;
+  for (const a of Object.keys(CONTROL_BUSY)) {
+    const b = $("ctl-" + a);
+    if (b.dataset.label === undefined) b.dataset.label = b.textContent;
+    if (action) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
+    b.textContent = action === a ? CONTROL_BUSY[a] : b.dataset.label;
+  }
+  $("controls").setAttribute("aria-busy", String(!!action));
+}
 async function control(action) {
+  if (controlBusy) return;   // doppio tocco: il primo comando è ancora in corso
+  if (action === "stop" && !window.confirm(stopConfirmText(lastStatus))) return;
+  setControlBusy(action);
   const msg = $("msg");
   let failed = false;
   commandFailed = false;
   msg.textContent = "…";
   try {
+    const headers = { "X-API-Key": $("apikey").value };
+    if (action === "run-once") headers["Idempotency-Key"] = newIdempotencyKey(window.crypto);
     // Senza tempo massimo: Avvia e «Esegui un ciclo» aspettano un ciclo intero.
     const { r, body } = await request(async (signal) => {
-      const r = await fetch(`${API_BASE}/api/bot/${action}`, { method: "POST", headers: { "X-API-Key": $("apikey").value }, signal });
+      const r = await fetch(`${API_BASE}/api/bot/${action}`, { method: "POST", headers, signal });
       return { r, body: (await readJson(r)) || {} };
     });
     const detail = typeof body.detail === "string" ? body.detail : body.detail ? JSON.stringify(body.detail) : "";
@@ -885,6 +1019,7 @@ async function control(action) {
     failed = true;
     msg.textContent = `Comando non inviato (${errorText(e, navigator.onLine !== false)}). Controlla la connessione e riprova.`;
   }
+  setControlBusy(null);   // la risposta è arrivata: i pulsanti tornano attivi, poi si aggiornano i dati
   await refresh(true);
   commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
 }
@@ -961,8 +1096,10 @@ const TRADE_ROWS = 10;
 const CHART_LABEL = $("chart").getAttribute("aria-label");
 let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
-  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "trades-more"]) $(id).hidden = true;
-  for (const id of ["more-stats-body", "trades", "costs"]) $(id).textContent = "—";
+  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "trades-more",
+                    "metrics-more", "bt-bench-note", "bt-assumptions"]) $(id).hidden = true;
+  for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
+  lastMetricsBody = null;
   $("trades-summary").textContent = "";
   $("bt-params").textContent = ""; $("bt-params").className = "bt-note";
   $("chart").setAttribute("aria-label", CHART_LABEL);
@@ -1148,6 +1285,7 @@ async function backtest(byUser = false) {
     lastTrips = Array.isArray(body.round_trips) ? body.round_trips : null;
     drawMetrics(body);
     drawNotes(body);
+    drawAssumptions(body);
     drawMoreStats(body.metrics);
     drawTrades();
     drawChart(body);
@@ -1164,21 +1302,58 @@ function tradeCounts(body) {
   return { closed: isNum(m.round_trips) ? m.round_trips : count("closed"), open: isNum(m.open_trades) ? m.open_trades : count("open") };
 }
 
-// Le otto metriche principali. «Trade» conta i trade completi (round trip) chiusi e aperti,
+// Le metriche principali. «Trade» conta i trade completi (round trip) chiusi e aperti,
 // come la tabella sotto; gli ordini eseguiti (BUY e SELL) sono tra le altre statistiche.
-// Accanto al win rate il suo intervallo di confidenza, se c'è.
+// Accanto al win rate il suo intervallo di confidenza, se c'è. Sotto rendimento, CAGR, Sharpe,
+// volatilità e max drawdown il confronto con il Buy & Hold dello stesso periodo (Piano 51), se
+// la risposta ha `benchmark_metrics`. Sul telefono si vedono prima le quattro principali
+// (rendimento, Buy & Hold, max DD, trade); le altre dietro «Mostra altre N metriche» (Piano 57).
+let lastMetricsBody = null, showAllMetrics = false;
 function drawMetrics(body) {
   const m = body.metrics, counts = tradeCounts(body);
   const closed = counts.closed, open = counts.open ?? 0;
   const split = closed === null ? [] : [closed ? `${num(closed)} ${closed === 1 ? "chiuso" : "chiusi"}` : "", open ? `${num(open)} ${open === 1 ? "aperto" : "aperti"}` : ""];
-  const show = [["Rendimento %", num(m.total_return_pct, 2)], ["Buy&Hold %", num(m.buy_and_hold_return_pct, 2)],
-    ["CAGR %", num(m.cagr_pct, 2)], ["Sharpe", num(m.sharpe_ratio, 3)], ["Max DD %", num(m.max_drawdown_pct, 2)],
-    ["Trade", closed === null ? "—" : num(closed + open), split.filter(Boolean).join(", ")],
-    ["Win rate %", num(m.win_rate_pct, 2), ciText(m.win_rate_ci95_pct)],
+  const bm = body.benchmark_metrics && typeof body.benchmark_metrics === "object" ? body.benchmark_metrics : null;
+  const vs = (field, digits, mode) => bm ? benchCompare(m[field], bm[field], digits, mode) : null;
+  // [etichetta, valore, testo sotto, confronto, principale]
+  const show = [["Rendimento %", num(m.total_return_pct, 2), "", vs("total_return_pct", 2), true],
+    ["Buy&Hold %", num(m.buy_and_hold_return_pct, 2), "", null, true],
+    ["Max DD %", num(m.max_drawdown_pct, 2), "", vs("max_drawdown_pct", 2, "drawdown"), true],
+    ["Trade", closed === null ? "—" : num(closed + open), split.filter(Boolean).join(", "), null, true],
+    ["CAGR %", num(m.cagr_pct, 2), "", vs("cagr_pct", 2), false],
+    ["Sharpe", num(m.sharpe_ratio, 3), "", vs("sharpe_ratio", 3), false],
+    ["Volatilità annua %", num(m.annual_volatility_pct, 2), "", vs("annual_volatility_pct", 2, "lower"), false],
+    ["Win rate %", num(m.win_rate_pct, 2), ciText(m.win_rate_ci95_pct), null, false],
     // La data dello snapshot si mostra solo se i dati vengono davvero dallo snapshot.
-    ["Dati", txt(body.data_source) + (body.data_source === "snapshot" && body.data_as_of ? ` al ${String(body.data_as_of).slice(0, 10)}` : "")]];
-  $("metrics").innerHTML = show.map(([k, v, extra]) =>
-    `<div class="metric"><small>${esc(k)}</small><b>${esc(v)}</b>${extra ? `<small>${esc(extra)}</small>` : ""}</div>`).join("");
+    ["Dati", txt(body.data_source) + (body.data_source === "snapshot" && body.data_as_of ? ` al ${String(body.data_as_of).slice(0, 10)}` : ""), "", null, false]];
+  lastMetricsBody = body;
+  $("metrics").innerHTML = show.map(([k, v, extra, cmp, main]) =>
+    `<div class="metric"${main ? "" : ` data-more="1"${showAllMetrics ? "" : " hidden"}`}><small>${esc(k)}</small><b>${esc(v)}</b>` +
+    (extra ? `<small>${esc(extra)}</small>` : "") + (cmp ? `<span class="vs ${cmp.kind}">${esc(cmp.text)}</span>` : "") + "</div>").join("");
+  const more = $("metrics-more"), others = show.filter(x => !x[4]).length;
+  more.textContent = showAllMetrics ? "Mostra solo le metriche principali" : `Mostra altre ${others} metriche`;
+  more.setAttribute("aria-expanded", String(showAllMetrics));
+  more.hidden = false;
+  $("bt-bench-note").hidden = !bm;
+}
+$("metrics-more").addEventListener("click", () => {
+  showAllMetrics = !showAllMetrics;
+  if (lastMetricsBody) drawMetrics(lastMetricsBody);
+});
+
+// Riquadro «Ipotesi del backtest» (Piano 20 e 24), chiuso all'apertura: con che dati e regole è
+// stato calcolato il risultato, e l'impronta dei dati. Una risposta senza `assumptions` (API più
+// vecchia) non lo mostra.
+function drawAssumptions(body) {
+  const rows = assumptionRows(body.assumptions, body.data_as_of);
+  $("bt-assumptions").hidden = !rows.length;
+  $("bt-assumptions-body").innerHTML = rows.map(([field, label, value]) =>
+    `<span>${esc(label)}</span><span data-field="${esc(field)}">${field === "dataset_sha256" ? hashMarkup(value) : esc(value)}</span>`).join("");
+}
+// L'impronta in <code> (va a capo dove serve), il numero di barre accanto come testo normale.
+function hashMarkup(value) {
+  const [hash, ...rest] = String(value).split(" · ");
+  return `<code>${esc(hash)}</code>` + (rest.length ? ` · ${esc(rest.join(" · "))}` : "");
 }
 
 // A quali parametri si riferiscono i numeri: simbolo, candele e periodo sono quelli della
@@ -1200,7 +1375,8 @@ function drawNotes(body) {
     .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${plain(params[k])}%`);
   $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. Gli stop valgono solo nel backtest: il bot non li applica.` : "";
   $("bt-stops").hidden = !stops.length;
-  $("bt-mock").hidden = body.data_source !== "mock";
+  // Avviso rosso (Piano 20): dati simulati, chiesti o di ripiego (`assumptions.data_warning`).
+  $("bt-mock").hidden = !(body.data_source === "mock" || (body.assumptions && body.assumptions.data_warning === true));
 
   const warmup = typeof m.warmup_bars === "number" && m.warmup_bars > 0 ? m.warmup_bars : 0;
   // Con candele intraday le ore sono UTC (l'API le dà senza offset): la nota lo dice.
@@ -1385,6 +1561,24 @@ async function costs(q, seq) {
     $("costs").innerHTML = `<table class="costs">${head}${rows}</table>${be}`;
   } catch (e) { $("costs").textContent = "Errore: risposta non valida."; }
 }
+
+// Riquadri richiudibili (Piano 57): costi e log chiusi sotto i 600 px e aperti su schermi larghi;
+// un'apertura o chiusura fatta dalla persona (clic o tastiera sul titolo) vale per tutta la scheda
+// del browser (sessionStorage). I cambi fatti dalla pagina non si ricordano.
+function setupFold({ box, summary }) {
+  let saved = null;
+  try { saved = sessionStorage.getItem("qts_fold_" + box); } catch (e) {}
+  const wide = typeof window.matchMedia === "function" ? window.matchMedia(FOLD_WIDE).matches : true;
+  $(box).open = foldOpen(saved, wide);
+  let byUser = false;
+  $(summary).addEventListener("click", () => { byUser = true; });
+  $(box).addEventListener("toggle", () => {
+    if (!byUser) return;
+    byUser = false;
+    try { sessionStorage.setItem("qts_fold_" + box, $(box).open ? "open" : "closed"); } catch (e) {}
+  });
+}
+FOLDS.forEach(setupFold);
 
 // Senza server lo stato cambia al massimo a ogni esecuzione pianificata: basta un controllo al minuto.
 showOffline(); refresh(); backtest(); setInterval(refresh, STATIC ? 60000 : 10000);

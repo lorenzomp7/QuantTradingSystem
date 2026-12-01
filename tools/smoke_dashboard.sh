@@ -21,7 +21,11 @@
 # backtest», BUY e SELL sulla stessa barra con un marcatore combinato, «Opzioni avanzate» aperte a
 # 390 px senza scorrimento laterale; il server locale gira con POSITION_SIZE_PCT=50, così «Usa la
 # configurazione del bot» porta nel modulo una quota diversa da 100 e svuota gli stop),
-# poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave. Salva gli screenshot.
+# poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave («Ferma» chiede conferma con le
+# posizioni aperte: Annulla non ferma nulla) e il doppio clic su «Esegui un ciclo» (Piano 54: una sola
+# richiesta, con Idempotency-Key). Per finestra controlla anche ipotesi del backtest, confronto con il
+# Buy & Hold e «Mostra altre metriche» (Piano 20, 51 e 57), costi e log aperti a 1280 e chiusi a
+# 390 px, e a 390 px quanto si scorre dall'inizio della scheda alla fine del grafico. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
 # (solo i Log in errore, «Riprova» li ricarica dal clic), browser offline (avviso in alto, comando
 # non inviato, ricarica al ritorno della rete) e bot in ritardo (badge IN RITARDO).
@@ -36,7 +40,7 @@
 # Ferma. ALLOW_CONTROL=1 dà il consenso ad avviarlo e fermarlo (esegue un ciclo vero sul
 # registro paper). Senza API_URL l'indirizzo dell'API si legge da BASE_URL/config.js.
 # Quando pagina e API sono su origini diverse (PAGES=1 o API_URL) controlla anche
-# config.js, gli header CORS, il preflight di X-API-Key e il rifiuto di un'altra origine.
+# config.js, gli header CORS, il preflight di X-API-Key e Idempotency-Key e il rifiuto di un'altra origine.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -144,12 +148,15 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   got="$(header access-control-allow-headers -X OPTIONS -H "Origin: $PAGE_ORIGIN" \
     -H "Access-Control-Request-Method: POST" -H "Access-Control-Request-Headers: x-api-key" "$API_URL/api/bot/start")"
   [[ "${got,,}" == *x-api-key* ]] || fail "CORS: il preflight di POST con X-API-Key non è autorizzato ('$got')"
+  got="$(header access-control-allow-headers -X OPTIONS -H "Origin: $PAGE_ORIGIN" -H "Access-Control-Request-Method: POST" \
+    -H "Access-Control-Request-Headers: x-api-key, idempotency-key" "$API_URL/api/bot/run-once")"
+  [[ "${got,,}" == *idempotency-key* ]] || fail "CORS: il preflight di «Esegui un ciclo» con Idempotency-Key non è autorizzato ('$got')"
   got="$(header access-control-allow-origin -H "Origin: https://example.com" "$API_URL/api/status")"
   [[ -z "$got" ]] || fail "CORS: anche un'origine estranea è autorizzata ('$got')"
-  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key), https://example.com no"
+  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key), https://example.com no"
 fi
 
-# Scheda del backtest (punti 2, 4, 6, 7, 33 e 35 del Piano): cosa mostra la pagina, come JSON.
+# Scheda del backtest (punti 2, 4, 6, 7, 20, 33, 35, 51 e 57 del Piano): cosa mostra la pagina, come JSON.
 # Apre «Altre statistiche» (chiusa all'apertura della pagina) per leggerla e fotografarla.
 # Questo blocco, fino alla fine di check_backtest_card, è uguale in tools/smoke_dashboard.sh e
 # in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
@@ -162,8 +169,15 @@ BT_LOOK="$(cat <<'EOF'
   details.open = true;
   const stats = Object.fromEntries([...document.querySelectorAll("#more-stats-body .stat")].map(e =>
     [e.dataset.field, { value: e.querySelector("b").textContent, cls: e.className, text: e.textContent }]));
-  const tiles = Object.fromEntries([...document.querySelectorAll("#metrics .metric")].map(e =>
-    [e.querySelector("small").textContent, { value: e.querySelector("b").textContent, text: e.textContent }]));
+  // Metriche (anche quelle dietro «Mostra altre N metriche», Piano 57) con il confronto con il Buy & Hold (Piano 51).
+  const tiles = Object.fromEntries([...document.querySelectorAll("#metrics .metric")].map(e => {
+    const vs = e.querySelector(".vs");
+    return [e.querySelector("small").textContent, { value: e.querySelector("b").textContent, text: e.textContent,
+      folded: e.dataset.more === "1", hidden: e.hidden, visible: e.offsetParent !== null,
+      badge: vs ? { kind: [...vs.classList].filter(c => c !== "vs").join(" "), text: vs.textContent, color: getComputedStyle(vs).color } : null }]; }));
+  // Ipotesi del backtest (Piano 20 e 24): lette senza aprire il riquadro, che resta chiuso.
+  const assumptions = { shown: !$("bt-assumptions").hidden, open: $("bt-assumptions").open,
+    fields: Object.fromEntries([...document.querySelectorAll("#bt-assumptions-body [data-field]")].map(e => [e.dataset.field, e.textContent])) };
   const rows = [...document.querySelectorAll("#trades tbody tr")].map(r =>
     ({ open: r.classList.contains("open"), cells: [...r.cells].map(c => c.textContent), tones: [...r.cells].map(c => c.className) }));
   const c = window.Chart && Chart.getChart("chart");
@@ -188,6 +202,8 @@ BT_LOOK="$(cat <<'EOF'
   }
   const root = document.documentElement, box = $("trades");
   return { params: shown("bt-params") ? text("bt-params") : "", mock: shown("bt-mock") ? text("bt-mock") : "",
+    mockClass: $("bt-mock").className, assumptions, staticSite: !!window.QTS_STATIC, benchNote: shown("bt-bench-note") ? text("bt-bench-note") : "",
+    metricsMore: shown("metrics-more") ? { text: text("metrics-more"), expanded: $("metrics-more").getAttribute("aria-expanded") } : null,
     live: [$("bt-params").getAttribute("aria-live"), $("metrics").getAttribute("aria-live")],
     cardBusy: $("metrics").closest("section").getAttribute("aria-busy"), advancedOpen: $("bt-advanced").open,
     period: shown("bt-period-note") ? text("bt-period-note") : "", execution: shown("bt-execution") ? text("bt-execution") : "",
@@ -241,10 +257,52 @@ if active:
         assert re.search(r"%s ([\d.,]+)%%" % label, g["stops"]) and it(re.search(r"%s ([\d.,]+)%%" % label, g["stops"]).group(1)) == p[k], (k, g["stops"])
 # Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
 assert g["live"] == ["polite", None] and g["cardBusy"] == "false", (g["live"], g["cardBusy"])
-# Dati simulati: l'avviso c'è se e solo se la fonte è la serie mock.
-assert bool(g["mock"]) == (body["data_source"] == "mock"), (g["mock"], body["data_source"])
+# Dati simulati: l'avviso rosso c'è se e solo se la fonte è la serie mock (anche di ripiego: data_warning).
+a = body.get("assumptions")
+assert bool(g["mock"]) == (body["data_source"] == "mock" or bool(a and a["data_warning"])), (g["mock"], body["data_source"])
+assert "danger" in g["mockClass"].split(), g["mockClass"]
 if g["mock"]:
     assert "Dati simulati, non di mercato" in g["mock"], g["mock"]
+# Ipotesi del backtest (Piano 20 e 24): riquadro chiuso, una riga per ipotesi, impronta intera.
+assert g["assumptions"]["shown"] == bool(a) and not g["assumptions"]["open"], g["assumptions"]
+if a:
+    f = g["assumptions"]["fields"]
+    # (l'ordine delle righe lo provano i test della pagina: qui il JSON arriva con le chiavi in ordine alfabetico)
+    assert set(f) == {"data_source", "period", "data_start", "execution", "fee_bps", "slippage_bps", "sizing", "stops",
+                      "annualization", "initial_capital", "engine", "dataset_sha256"}, sorted(f)
+    assert re.fullmatch(r"[0-9a-f]{64}", a["dataset_sha256"]) and re.match(r"[0-9a-f]{64} · [\d.]+ barre$", f["dataset_sha256"]), f
+    # L'impronta è dei byte dei dati: con dati veri (snapshot, Yahoo) è la stessa nel browser e nel Python
+    # locale; la serie mock generata da Pyodide può differire all'ultima cifra (libm di WebAssembly).
+    if not (g["staticSite"] and a["data_source"] == "mock"):
+        assert f["dataset_sha256"].startswith(a["dataset_sha256"]), (f["dataset_sha256"], a["dataset_sha256"])
+    assert (a["period_start"], a["period_end"], a["data_start"], a["bars"]) == (m["start"], m["end"], m["data_start"], m["bars"]), a
+    assert f["period"].startswith("dal %s al %s" % (when(a["period_start"]), when(a["period_end"]))), f["period"]
+    assert a["execution"]["mode"] == p["execution"] and a["execution"]["rule"] in f["execution"], f["execution"]
+    assert (": dati simulati" in f["data_source"]) == a["data_warning"] == (body["data_source"] == "mock"), f["data_source"]
+    assert a["annualization"]["bars_per_year"] == m["bars_per_year"] and ("dal mercato" in f["annualization"]) == (a["annualization"]["method"] == "market"), f
+    assert (a["fee_bps"], a["slippage_bps"], a["initial_capital"]) == (p["fee_bps"], p["slippage_bps"], p["initial_capital"]), a
+# Confronto con il Buy & Hold sotto ogni metrica (Piano 51): parola e colore secondo il numero mostrato.
+bm = body.get("benchmark_metrics")
+assert bool(g["benchNote"]) == bool(bm) and (not bm or "sul periodo testato" in g["benchNote"]), g["benchNote"]
+vs = {"Rendimento %": ("total_return_pct", 2, "higher"), "CAGR %": ("cagr_pct", 2, "higher"), "Sharpe": ("sharpe_ratio", 3, "higher"),
+      "Volatilità annua %": ("annual_volatility_pct", 2, "lower"), "Max DD %": ("max_drawdown_pct", 2, "drawdown")}
+if bm:
+    assert bm["total_return_pct"] == m["buy_and_hold_return_pct"], (bm, m["buy_and_hold_return_pct"])
+for label, tile in g["tiles"].items():
+    if not bm or label not in vs:
+        assert tile["badge"] is None, (label, tile)
+        continue
+    field, digits, mode = vs[label]
+    mine, ref, b = m[field], bm[field], tile["badge"]
+    assert b and "Buy & Hold" in b["text"] and near(re.search(r"\(([-+\d.,]+)\)$", b["text"]).group(1), ref, digits), (label, b, ref)
+    if abs(mine - ref) > 10 ** -digits:   # sul filo dell'arrotondamento il «pari» dipende da come si arrotonda: non si giudica
+        better = abs(mine) < abs(ref) if mode == "drawdown" else mine < ref if mode == "lower" else mine > ref
+        assert b["kind"] == ("better" if better else "worse"), (label, b, mine, ref)
+    elif round(mine, digits) == round(ref, digits) and mine == ref:
+        assert b["kind"] == "equal" and b["text"].startswith("pari al Buy & Hold"), (label, b)
+    words = {"better": ("sopra", "meno profondo", "più bassa"), "worse": ("sotto", "più profondo", "più alta"), "equal": ("pari",)}[b["kind"]]
+    assert b["text"].startswith(words), (label, b)
+    assert b["color"] == {"better": "rgb(34, 197, 94)", "worse": "rgb(248, 113, 113)", "equal": "rgb(139, 149, 161)"}[b["kind"]], (label, b)
 assert g["tiles"]["Dati"]["value"].startswith(body["data_source"]), g["tiles"]["Dati"]
 assert (" al " in g["tiles"]["Dati"]["value"]) == (body["data_source"] == "snapshot"), g["tiles"]["Dati"]
 # Periodo valutato e riscaldamento (punto 4), regola d'esecuzione e ordine in attesa (punto 2).
@@ -261,7 +319,16 @@ assert rule in g["execution"], g["execution"]
 assert (m["pending_order"] or "") in g["pending"] and bool(g["pending"]) == bool(m["pending_order"]), g["pending"]
 # Metriche principali: «Trade» conta i trade completi (chiusi e aperti), come la tabella.
 t = g["tiles"]
-assert len(t) == 8, sorted(t)
+assert len(t) == 9, sorted(t)
+# Prima l'essenziale (Piano 57): quattro metriche, le altre cinque dietro «Mostra altre 5 metriche».
+folded = sorted(k for k, v in t.items() if v["folded"])
+assert folded == ["CAGR %", "Dati", "Sharpe", "Volatilità annua %", "Win rate %"], folded
+mm = g["metricsMore"]
+assert mm and mm["expanded"] in ("true", "false"), mm
+opened = mm["expanded"] == "true"
+assert mm["text"] == ("Mostra solo le metriche principali" if opened else "Mostra altre 5 metriche"), mm
+assert all(t[k]["visible"] == opened and t[k]["hidden"] == (not opened) for k in folded), t
+assert all(v["visible"] for k, v in t.items() if k not in folded), t
 for label, field, digits in (("Rendimento %", "total_return_pct", 2), ("Buy&Hold %", "buy_and_hold_return_pct", 2),
                              ("CAGR %", "cagr_pct", 2), ("Sharpe", "sharpe_ratio", 3), ("Max DD %", "max_drawdown_pct", 2)):
     assert near(t[label]["value"], m[field], digits), (label, t[label], m[field])
@@ -361,12 +428,13 @@ for vp in "1280 800" "390 844"; do
   fi
 
   metrics="$(js 'document.querySelectorAll("#metrics .metric").length')"
-  ab wait "#costs table" >/dev/null || fail "[$W×$H] la tabella dei costi non compare: $(ab get text '#costs' 2>/dev/null)"
+  # La tabella dei costi può stare nel riquadro chiuso (a 390 px): si aspetta che esista, non che si veda.
+  ab wait --fn '!!document.querySelector("#costs table")' >/dev/null || fail "[$W×$H] la tabella dei costi non compare: $(ab get text '#costs' 2>/dev/null)"
   api="$(js '(window.QTS_API || "").replace(/\/$/, "")')"
   if [[ "$CROSS_ORIGIN" == 1 || "$api" != '""' ]]; then
     [[ "$api" == "\"$API_URL\"" ]] || fail "[$W×$H] config.js: window.QTS_API = $api, atteso \"$API_URL\""
   fi
-  [[ "$metrics" -ge 8 ]] || fail "[$W×$H] metriche mostrate: $metrics (attese 8)"
+  [[ "$metrics" -ge 9 ]] || fail "[$W×$H] metriche mostrate: $metrics (attese 9)"
 
   chart="$(js '(() => { const c = window.Chart && Chart.getChart("chart");
     return { lib: !!window.Chart, points: c ? c.data.datasets[0].data.length : 0,
@@ -394,6 +462,22 @@ for vp in "1280 800" "390 844"; do
     || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
   ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
 
+  # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
+  # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.
+  # «Altre statistiche» (aperta da BT_LOOK) si chiude per la misura, come all'apertura della pagina.
+  folds="$(js '(() => { const r = (id) => document.getElementById(id).getBoundingClientRect();
+    const stats = document.getElementById("more-stats"), was = stats.open; stats.open = false;
+    try { return { costs: document.getElementById("costs-box").open, logs: document.getElementById("logs-box").open,
+             toChart: Math.round(r("chart").bottom - document.getElementById("metrics").closest("section").getBoundingClientRect().top), screen: innerHeight }; } finally { stats.open = was; } })()')"
+  python3 - "$folds" "$W" <<'PYEOF' || fail "[$W×$H] riquadri di costi e log o posizione del grafico: $folds"
+import json, sys
+u, wide = json.loads(sys.argv[1]), int(sys.argv[2]) >= 600
+assert u["costs"] == wide and u["logs"] == wide, u
+if not wide:
+    assert u["toChart"] <= 2 * u["screen"], "dall'inizio della scheda alla fine del grafico più di due schermate: %s" % u
+print("costi e log %s; fine del grafico a %d px dall'inizio della scheda (schermata %d px)"
+      % ("aperti" if wide else "chiusi", u["toChart"], u["screen"]))
+PYEOF
   errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["errors"]))')"
   [[ "$errors" == 0 ]] || { ab errors; fail "[$W×$H] errori JavaScript nella pagina: $errors"; }
   console_err="$(ab --json console | python3 -c '
@@ -823,13 +907,66 @@ if [[ -n "$API_KEY" ]]; then
     if [[ "$was_running" == True ]]; then
       echo "! il bot era già acceso: Ferma non provato, per non fermarlo"
     else
-      m="$(msg_after_click "Ferma")"
+      # «Ferma» chiede conferma (Piano 54) con le posizioni aperte dell'ultimo stato: Annulla non manda nulla.
+      ab eval 'document.getElementById("msg").textContent = ""' >/dev/null
+      ab find text "Ferma" click >/dev/null
+      dialog="$(ab --json dialog status | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d.get("type", ""), d.get("message", ""), sep="|")')"
+      [[ "$dialog" == "confirm|Fermare il bot?"* ]] || fail "«Ferma» doveva chiedere conferma, dialogo: '$dialog'"
+      ab dialog dismiss >/dev/null
+      sleep 1
+      [[ "$(bot_running)" == True && -z "$(ab get text '#msg' 2>/dev/null)" ]] || fail "dopo Annulla il bot doveva restare acceso, senza comando inviato"
+      ok "«Ferma» chiede conferma: ${dialog#confirm|} — Annulla: il bot resta acceso"
+      ab find text "Ferma" click >/dev/null
+      ab dialog accept >/dev/null
+      m=""
+      for _ in $(seq 1 120); do
+        m="$(ab get text '#msg' 2>/dev/null || true)"
+        [[ -n "$m" && "$m" != "…" ]] && break
+        sleep 0.25
+      done
       [[ "$m" == *"fermato"* ]] || fail "Ferma con chiave: '$m'"
       ok "Ferma con chiave: $m (bot di nuovo fermo come all'inizio)"
     fi
   fi
 else
   echo "! API_KEY non impostata: Avvia/Ferma con chiave non provati"
+fi
+
+# ------------------------------------------------ «Esegui un ciclo»: doppio tocco (Piano 54)
+# Due clic subito uno dopo l'altro (prima dallo script della pagina, per leggere lo stato dei pulsanti
+# nello stesso istante, poi un doppio clic vero): ogni volta una sola richiesta, con un Idempotency-Key
+# che l'API accetta; durante la richiesta i tre pulsanti sono disattivati. Esegue un ciclo vero: solo
+# sul server locale o con ALLOW_CONTROL=1.
+if [[ -n "$API_KEY" && ( "$REMOTE" == 0 || "${ALLOW_CONTROL:-0}" == 1 ) ]]; then
+  ab fill '#apikey' "$API_KEY" >/dev/null
+  js '(() => { window.__runOnce = []; window.__ctlFetch = window.fetch;
+    window.fetch = (u, o) => { if (String(u).includes("/api/bot/run-once")) window.__runOnce.push((o && o.headers && o.headers["Idempotency-Key"]) || null);
+      return window.__ctlFetch(u, o); };
+    document.getElementById("msg").textContent = ""; return true; })()' >/dev/null
+  busy="$(js '(() => { const b = document.getElementById("ctl-run-once"); b.click(); b.click();
+    return { sent: window.__runOnce.length, text: b.textContent,
+             disabled: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => document.getElementById(id).getAttribute("aria-disabled")) }; })()')"
+  ab wait --fn '(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()' >/dev/null \
+    || fail "«Esegui un ciclo» non ha risposto: $(ab get text '#msg' 2>/dev/null)"
+  first="$(ab get text '#msg')"
+  js 'document.getElementById("msg").textContent = ""; true' >/dev/null
+  ab dblclick '#ctl-run-once' >/dev/null
+  ab wait --fn '(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()' >/dev/null \
+    || fail "doppio clic su «Esegui un ciclo»: nessuna risposta ($(ab get text '#msg' 2>/dev/null))"
+  sent="$(js '(() => { window.fetch = window.__ctlFetch; return { keys: window.__runOnce, msg: document.getElementById("msg").textContent,
+    labels: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => document.getElementById(id).textContent) }; })()')"
+  python3 - "$busy" "$sent" "$first" <<'PYEOF' || fail "doppio tocco su «Esegui un ciclo»: $busy $sent"
+import json, re, sys
+busy, sent, first = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
+assert busy["sent"] == 1 and busy["text"] == "Ciclo in corso…" and busy["disabled"] == ["true"] * 3, busy
+assert len(sent["keys"]) == 2, "due doppi clic dovevano mandare due richieste in tutto: %s" % sent["keys"]
+assert all(k and re.fullmatch(r"[A-Za-z0-9-]{1,64}", k) for k in sent["keys"]) and sent["keys"][0] != sent["keys"][1], sent["keys"]
+assert re.match(r"(BUY|SELL|HOLD) @ ", first) and re.match(r"(BUY|SELL|HOLD) @ ", sent["msg"]), (first, sent["msg"])
+assert sent["labels"] == ["▶ Avvia", "■ Ferma", "⟳ Esegui un ciclo"], sent["labels"]
+PYEOF
+  ok "doppio tocco su «Esegui un ciclo»: una richiesta per doppio clic, con Idempotency-Key ($first; poi: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["msg"])' "$sent"))"
+else
+  echo "! «Esegui un ciclo» non provato (dashboard remota: ALLOW_CONTROL=1 per eseguire un ciclo vero)"
 fi
 
 echo "Smoke test della dashboard superato."

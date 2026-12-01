@@ -11,6 +11,7 @@ con l'ora in intraday, avviso dei dati simulati, tempo massimo. Il browser vero 
 tools/smoke_dashboard.sh e tools/smoke_static.sh.
 """
 
+import html
 import json
 import re
 import shutil
@@ -231,10 +232,10 @@ const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
 // Valori e attributi scritti nell'HTML della pagina (value dei campi, aria-label del canvas).
 const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
-function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
+function makePage({ online = true, staticSite = false, chartLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
-  const net = { online };
+  const net = { online, confirm: confirmAnswer };
   class El {
     constructor(tag, id = "") { Object.assign(this, { tagName: tag.toUpperCase(), id, children: [], _text: "", _html: "",
       attrs: {}, dataset: {}, hidden: false, className: "", value: "", style: {}, listeners: {}, type: "", disabled: false }); }
@@ -266,13 +267,20 @@ function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
   const doc = { baseURI: "http://pagina.test/", activeElement: null, head: new El("head"),
     getElementById: (id) => els[id] || (els[id] = new El("div", id)),
     querySelectorAll: () => [], createElement: (tag) => new El(tag) };
-  const store = { getItem: () => null, setItem() {}, removeItem() {} };
+  // sessionStorage vero (una mappa), con dentro `saved`; localStorage resta vuoto. window.confirm()
+  // risponde `confirmAnswer` e ricorda le domande; matchMedia dice se lo schermo è largo (≥ 600 px).
+  const memory = new Map(Object.entries(saved));
+  const store = { getItem: (k) => (memory.has(k) ? memory.get(k) : null), setItem: (k, v) => memory.set(k, String(v)), removeItem: (k) => memory.delete(k) };
+  const empty = { getItem: () => null, setItem() {}, removeItem() {} };
+  const asked = [];
   // Finto Chart.js: conserva la configurazione ricevuta, così le prove leggono marker,
   // colori dei segmenti e testi del tooltip che il grafico vero disegnerebbe.
   const charts = [];
   class FakeChart { constructor(canvas, config) { this.config = config; this.destroyed = false; charts.push(this); }
     destroy() { this.destroyed = true; } }
-  const ctx = { ...(chartLib ? { Chart: FakeChart } : {}), document: doc, navigator: { get onLine() { return net.online; } }, localStorage: store, sessionStorage: store,
+  const ctx = { ...(chartLib ? { Chart: FakeChart } : {}), document: doc, navigator: { get onLine() { return net.online; } }, localStorage: empty, sessionStorage: store,
+    confirm: (text) => { asked.push(text); return net.confirm; }, crypto,
+    matchMedia: (q) => ({ matches: q === "(min-width: 600px)" ? wide : false }),
     console, URL, URLSearchParams, AbortController,
     addEventListener: (type, f) => { (winListeners[type] = winListeners[type] || []).push(f); },
     setInterval: (f, ms) => { interval = { f, ms }; return 1; },
@@ -332,7 +340,8 @@ function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
   });
   // La scheda del backtest: testo, markup e visibilità di ogni suo pezzo.
   const BT_IDS = ["metrics", "bt-params", "bt-period-note", "bt-execution", "bt-stops", "bt-pending", "bt-sample", "more-stats-body",
-                  "trades", "trades-summary", "trades-more", "costs", "bt-run", "bt-mock", "bt-bot", "bt-bot-note", "bt-period-auto"];
+                  "trades", "trades-summary", "trades-more", "costs", "bt-run", "bt-mock", "bt-bot", "bt-bot-note", "bt-period-auto",
+                  "metrics-more", "bt-bench-note", "bt-assumptions", "bt-assumptions-body"];
   const bt = () => ({ ...Object.fromEntries(BT_IDS.map(id => [id, { text: el(id).textContent, html: el(id).innerHTML, hidden: !!el(id).hidden,
     busy: el(id).getAttribute("aria-disabled") === "true", expanded: el(id).getAttribute("aria-expanded"), cls: el(id).className }])),
     cardBusy: el("metrics").closest().getAttribute("aria-busy") });
@@ -372,7 +381,7 @@ function makePage({ online = true, staticSite = false, chartLib = true } = {}) {
     if (status === 200 && open("/api/backtest/costs").length) await respond("/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
     return bt();
   };
-  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, form, query, change, input, invalid,
+  return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, form, query, change, input, invalid, memory, asked, calls,
     sentTo: (part) => calls.filter(c => c.url.includes(part)).length,
     timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
@@ -918,11 +927,25 @@ def text_of(markup: str) -> str:
     return re.sub(r"<[^>]*>", " ", markup)
 
 
+TILE = re.compile(r'<div class="metric"( data-more="1")?( hidden)?><small>(.*?)</small><b>(.*?)</b>(?:<small>(.*?)</small>)?'
+                  r'(?:<span class="vs (\w+)">(.*?)</span>)?</div>')
+
+
 def tiles(view: dict) -> dict:
-    """Le metriche principali: etichetta → [valore, testo sotto il valore]."""
-    found = re.findall(r'<div class="metric"><small>(.*?)</small><b>(.*?)</b>(?:<small>(.*?)</small>)?</div>', view["metrics"]["html"])
+    """Le metriche (anche quelle dietro «Mostra altre»): etichetta → [valore, testo sotto il valore]."""
+    found = TILE.findall(view["metrics"]["html"])
     assert len(found) == view["metrics"]["html"].count('class="metric"')
-    return {label: [value, extra] for label, value, extra in found}
+    return {label: [value, extra] for _, _, label, value, extra, _, _ in found}
+
+
+def badges(view: dict) -> dict:
+    """Confronto con il Buy & Hold sotto le metriche (Piano 51): etichetta → [tipo, testo]; solo quelle che lo hanno."""
+    return {label: [kind, text] for _, _, label, _, _, kind, text in TILE.findall(view["metrics"]["html"]) if kind}
+
+
+def folded_tiles(view: dict) -> list:
+    """Etichette delle metriche dietro «Mostra altre N metriche» (data-more), e se sono nascoste."""
+    return [(label, bool(hidden)) for more, hidden, label, *_ in TILE.findall(view["metrics"]["html"]) if more]
 
 
 def trade_rows(view: dict) -> list[list[str]]:
@@ -1063,7 +1086,7 @@ def test_backtest_main_tiles_show_each_metric_under_its_own_label(page):
     """)
     assert tiles(u) == {
         "Rendimento %": ["1,06", ""], "Buy&amp;Hold %": ["13,96", ""], "CAGR %": ["0,59", ""], "Sharpe": ["0,112", ""],
-        "Max DD %": ["-14,48", ""],
+        "Max DD %": ["-14,48", ""], "Volatilità annua %": ["13,87", ""],
         # «Trade» conta i trade completi (round trip), come la tabella: gli ordini eseguiti sono altrove.
         "Trade": ["5", "4 chiusi, 1 aperto"],
         "Win rate %": ["25,00", "IC 95%: da 0,00 a 75,00"], "Dati": ["mock", ""]}
@@ -1090,7 +1113,7 @@ def test_backtest_shows_the_evaluated_period_and_the_execution_rule(page):
     assert "close della barra del segnale" in close["bt-execution"]["text"]
     assert "boh" in odd["bt-execution"]["text"] and "apertura" not in odd["bt-execution"]["text"]
     assert no_warmup["bt-period-note"]["text"] == "Valutato dal 2025-03-03 al 2026-11-27: 455 barre."
-    assert u["metrics"]["html"].count('class="metric"') == 8
+    assert u["metrics"]["html"].count('class="metric"') == 9
 
 
 def test_backtest_says_which_parameters_the_numbers_belong_to(page):
@@ -1441,7 +1464,7 @@ def test_backtest_missing_values_are_dashes(page):
     # confonde con un periodo senza trade.
     assert empty["trades"]["text"] == "Tabella dei trade non disponibile." and empty["trades-more"]["hidden"]
     assert empty["trades-summary"]["text"] == ""
-    assert empty["bt-execution"]["hidden"] and empty["metrics"]["html"].count('class="metric"') == 8
+    assert empty["bt-execution"]["hidden"] and empty["metrics"]["html"].count('class="metric"') == 9
     assert empty["bt-params"]["text"] == "Risultati per — · candele 1d · periodo 2y · SMA — · capitale — · commissione — bps · slippage — bps."
     assert none["trades"]["text"] == "Nessun trade nel periodo." and tiles(none)["Trade"] == ["0", ""]
 
@@ -2044,7 +2067,7 @@ def test_canvas_name_describes_a_chart_only_when_one_is_drawn(page):
     default = re.search(r'<canvas id="chart"[^>]*aria-label="([^"]*)"', HTML).group(1)
     assert "SPY" in drawn and "2025-03-03" in drawn
     assert cleared == default and "nessun grafico" in default
-    assert without["label"] == default and without["tiles"] == 8, "senza Chart.js il resto della scheda c'è, e il canvas non descrive un grafico"
+    assert without["label"] == default and without["tiles"] == 9, "senza Chart.js il resto della scheda c'è, e il canvas non descrive un grafico"
 
 
 def test_answer_that_is_not_json_is_not_called_unreachable(page):
@@ -2717,3 +2740,249 @@ def test_bot_share_of_zero_is_not_listed_as_loaded(page):
     # Tutto il resto c'è: la configurazione è caricata, e la riga dice che il bot non investe.
     assert full["bt-bot-note"]["text"] == ("Configurazione del bot caricata: QQQ, candele 1d, periodo 2y. "
         "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 100%.")
+
+
+# ------------------------------------------- Confronto con il Buy & Hold (Piano 51)
+BENCH = {"total_return_pct": 13.96, "cagr_pct": 7.62, "annual_volatility_pct": 18.4, "sharpe_ratio": 0.481, "max_drawdown_pct": -20.5}
+
+
+@needs_node
+def test_bench_compare_says_above_below_or_equal_on_the_number_as_shown():
+    assert run_js("""[benchCompare(1.06, 1.06, 2), benchCompare(1.064, 1.061, 2), benchCompare(5, 3, 2), benchCompare(2, 3, 2),
+      benchCompare(0.112, 0.481, 3)]""") == [
+        {"kind": "equal", "text": "pari al Buy & Hold (1,06)"}, {"kind": "equal", "text": "pari al Buy & Hold (1,06)"},
+        {"kind": "better", "text": "sopra il Buy & Hold (3,00)"}, {"kind": "worse", "text": "sotto il Buy & Hold (3,00)"},
+        {"kind": "worse", "text": "sotto il Buy & Hold (0,481)"}]
+    # Drawdown: il confronto è invertito, più piccolo in valore assoluto è meglio.
+    assert run_js("""[benchCompare(-10, -20.5, 2, "drawdown"), benchCompare(-25, -20.5, 2, "drawdown"),
+      benchCompare(-14.48, -14.48, 2, "drawdown"), benchCompare(0, -3, 2, "drawdown")]""") == [
+        {"kind": "better", "text": "meno profondo del Buy & Hold (-20,50)"},
+        {"kind": "worse", "text": "più profondo del Buy & Hold (-20,50)"},
+        {"kind": "equal", "text": "pari al Buy & Hold (-14,48)"},
+        {"kind": "better", "text": "meno profondo del Buy & Hold (-3,00)"}]
+    assert run_js('[benchCompare(10, 15, 2, "lower"), benchCompare(20, 15, 2, "lower")]') == [
+        {"kind": "better", "text": "più bassa del Buy & Hold (15,00)"}, {"kind": "worse", "text": "più alta del Buy & Hold (15,00)"}]
+    assert run_js('[benchCompare(null, 1, 2), benchCompare(1, undefined, 2), benchCompare("1", 1, 2), benchCompare(1, NaN, 2)]') == [None] * 4
+
+
+def test_page_badges_under_each_metric(page):
+    same, better, old = page("""
+      const p = await loaded();
+      // Strategia sempre investita: stesse metriche del Buy & Hold, «pari» su rendimento e drawdown.
+      const m = { total_return_pct: 13.96, cagr_pct: 7.62, annual_volatility_pct: 18.4, sharpe_ratio: 0.481, max_drawdown_pct: -20.5 };
+      const out = [await p.backtested(BT(m, { benchmark_metrics: m }))];
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({ max_drawdown_pct: -14.48 }, { benchmark_metrics: m })));
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT()));                      // API più vecchia: niente benchmark_metrics
+      return out;
+    """)
+    assert badges(same) == {
+        "Rendimento %": ["equal", "pari al Buy &amp; Hold (13,96)"], "Max DD %": ["equal", "pari al Buy &amp; Hold (-20,50)"],
+        "CAGR %": ["equal", "pari al Buy &amp; Hold (7,62)"], "Sharpe": ["equal", "pari al Buy &amp; Hold (0,481)"],
+        "Volatilità annua %": ["equal", "pari al Buy &amp; Hold (18,40)"]}
+    b = badges(better)
+    assert b["Max DD %"] == ["better", "meno profondo del Buy &amp; Hold (-20,50)"]
+    assert b["Rendimento %"] == ["worse", "sotto il Buy &amp; Hold (13,96)"]
+    assert b["Volatilità annua %"] == ["better", "più bassa del Buy &amp; Hold (18,40)"]
+    assert not set(b) & {"Buy&amp;Hold %", "Trade", "Win rate %", "Dati"}, "solo le metriche che il Buy & Hold ha"
+    assert not same["bt-bench-note"]["hidden"]
+    assert "sul periodo testato" in re.search(r'<div class="bt-note" id="bt-bench-note" hidden>(.*?)</div>', HTML).group(1)
+    assert badges(old) == {} and old["bt-bench-note"]["hidden"]
+
+
+def test_badge_colours_have_enough_contrast():
+    tile = re.search(r"\.metric \{ background:(#[0-9a-f]{6})", HTML).group(1)
+    for kind in ("better", "worse"):
+        colour = re.search(rf"\.metric \.vs\.{kind} \{{ color:(#[0-9a-f]{{6}})", HTML).group(1)
+        assert _contrast(colour, tile) >= 4.5, (kind, colour)
+
+
+# ------------------------------------------- Prima l'essenziale (Piano 57)
+def test_page_shows_four_metrics_first_and_the_rest_on_request(page):
+    first, opened, kept, failed = page("""
+      const p = await loaded();
+      const first = await p.backtested(BT({}, { benchmark_metrics: { total_return_pct: 1, cagr_pct: 1, annual_volatility_pct: 1, sharpe_ratio: 1, max_drawdown_pct: -1 } }));
+      p.el("metrics-more").click(); await p.settle();
+      const opened = p.bt();
+      p.run("backtest()"); await p.settle();
+      const kept = await p.backtested(BT());
+      p.run("backtest()"); await p.settle();
+      const failed = await p.backtested({ detail: "no" }, 422);
+      return [first, opened, kept, failed];
+    """)
+    assert [t for t, _ in folded_tiles(first)] == ["CAGR %", "Sharpe", "Volatilità annua %", "Win rate %", "Dati"]
+    assert all(hidden for _, hidden in folded_tiles(first)), "dietro «Mostra altre» le metriche sono nascoste"
+    assert set(tiles(first)) - {t for t, _ in folded_tiles(first)} == {"Rendimento %", "Buy&amp;Hold %", "Max DD %", "Trade"}
+    more = first["metrics-more"]
+    assert not more["hidden"] and more["text"] == "Mostra altre 5 metriche" and more["expanded"] == "false"
+    assert not any(hidden for _, hidden in folded_tiles(opened))
+    assert opened["metrics-more"]["text"] == "Mostra solo le metriche principali" and opened["metrics-more"]["expanded"] == "true"
+    assert not any(hidden for _, hidden in folded_tiles(kept)), "la scelta resta per il backtest dopo"
+    assert failed["metrics-more"]["hidden"] and failed["bt-assumptions"]["hidden"]
+    assert re.search(r'<button id="metrics-more"[^>]*aria-controls="metrics"[^>]*aria-expanded="false"[^>]*hidden', HTML)
+
+
+@needs_node
+def test_folds_are_open_on_wide_screens_and_closed_on_phones():
+    assert run_js("[foldOpen(null, true), foldOpen(null, false), foldOpen('open', false), foldOpen('closed', true), foldOpen('boh', false)]") == \
+        [True, False, True, False, False]
+
+
+def test_page_costs_and_logs_fold_and_remember_the_choice(page):
+    wide, phone, saved, choice, auto = page("""
+      const open = (p) => ({ costs: p.el("costs-box").open, logs: p.el("logs-box").open });
+      const out = [open(makePage({ wide: true })), open(makePage({ wide: false })),
+                   open(makePage({ wide: true, saved: { "qts_fold_costs-box": "closed", "qts_fold_logs-box": "open" } }))];
+      // Clic sul titolo (anche Invio o Spazio da tastiera fanno un click): l'apertura si ricorda.
+      const p = makePage({ wide: false });
+      const toggle = (id) => (p.el(id).listeners.toggle || []).forEach(f => f({}));
+      p.el("costs-summary").click(); p.el("costs-box").open = true; toggle("costs-box");
+      out.push(Object.fromEntries(p.memory));
+      // Un cambio fatto dalla pagina, senza clic, non si ricorda.
+      p.el("logs-box").open = true; toggle("logs-box");
+      out.push(Object.fromEntries(p.memory));
+      return out;
+    """)
+    assert wide == {"costs": True, "logs": True} and phone == {"costs": False, "logs": False}
+    assert saved == {"costs": False, "logs": True}
+    assert choice == {"qts_fold_costs-box": "open"} and auto == choice
+    for box, summary, content in (("costs-box", "costs-summary", "costs"), ("logs-box", "logs-summary", "logs")):
+        assert re.search(rf'<details id="{box}" class="fold"[^>]*>\s*<summary id="{summary}"><h2>', HTML), box
+        inner = re.search(rf'<details id="{box}".*?</details>', HTML, re.S).group(0)
+        assert f'id="{content}"' in inner
+    # L'avviso dei log (con «Riprova») resta fuori dal riquadro: si vede anche a log chiusi.
+    assert 'id="logs-note"' not in re.search(r'<details id="logs-box".*?</details>', HTML, re.S).group(0)
+
+
+def test_page_retry_of_closed_logs_opens_them(page):
+    u = page("""
+      const p = await loaded({ wide: false });
+      const closed = p.el("logs-box").open;
+      await p.tick();
+      await p.respond("/api/status", 200, STATUS());
+      await p.respond("/api/logs", 500, {});
+      await p.click("logs");
+      await p.respond("/api/logs", 200, LOGS("secondo"));
+      return { closed, open: p.el("logs-box").open, focus: p.look().focus, saved: Object.fromEntries(p.memory) };
+    """)
+    assert u["closed"] is False and u["open"] is True and u["focus"] == "logs"
+    assert u["saved"] == {}, "l'apertura fatta dalla pagina non è una scelta da ricordare"
+
+
+# ------------------------------------------- Ipotesi del backtest (Piano 20 e 24)
+ASSUMPTIONS = {"data_source": "mock", "data_warning": True, "period_start": "2025-03-03", "period_end": "2026-11-27",
+               "data_start": "2024-12-24", "warmup_bars": 49, "bars": 455,
+               "execution": {"mode": "next_open", "rule": "Segnale calcolato al close della barra; ordine eseguito all'apertura della barra successiva."},
+               "fee_bps": 5.0, "slippage_bps": 0.0, "sizing": {"position_size_pct": 40.0, "trade_quantity_modeled": False},
+               "stops": {"stop_loss_pct": 3.0, "take_profit_pct": None, "trailing_pct": None},
+               "annualization": {"bars_per_year": 252, "method": "market"}, "initial_capital": 10000.0, "engine": "vectorized",
+               "dataset_sha256": "f42741c8714810ccf7d6fab085c7c0b4d14962abe7dde40203be9c44483fdda5", "dataset_rows": 504}
+
+
+def test_page_shows_the_assumptions_next_to_the_results(page):
+    shown, missing, hostile, warned = page(f"""
+      const p = await loaded();
+      const a = {json.dumps(ASSUMPTIONS)};
+      const out = [await p.backtested(BT({{}}, {{ assumptions: a }}))];
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT()));
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({{}}, {{ assumptions: {{ ...a, data_source: "<img src=x>", dataset_sha256: "<b>x</b>", engine: "<i>" }} }})));
+      // Dati di ripiego segnalati solo da data_warning: l'avviso rosso c'è lo stesso.
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({{}}, {{ data_source: "yahoo", assumptions: {{ ...a, data_source: "yahoo" }} }})));
+      return out;
+    """)
+    assert not shown["bt-assumptions"]["hidden"]
+    body = shown["bt-assumptions-body"]["html"]
+    rows = dict(re.findall(r'<span>(.*?)</span><span data-field="([\w_]+)">', body))
+    assert list(rows.values()) == ["data_source", "period", "data_start", "execution", "fee_bps", "slippage_bps", "sizing", "stops",
+                                   "annualization", "initial_capital", "engine", "dataset_sha256"]
+    text = html.unescape(text_of(body))
+    for needle in ("mock: dati simulati, non di mercato", "dal 2025-03-03 al 2026-11-27: 455 barre",
+                   "2024-12-24, dopo 49 barre di riscaldamento", "apertura della barra successiva", "5 bps a ogni cambio di posizione",
+                   "40% della cassa a ogni acquisto; la quantità fissa del bot non è modellata", "stop loss 3%",
+                   "252 barre l'anno (dal mercato e dalle candele)", "10.000", "backtest vettorizzato",
+                   ASSUMPTIONS["dataset_sha256"]):
+        assert needle in text, (needle, text)
+    assert f"<code>{ASSUMPTIONS['dataset_sha256']}</code> · 504 barre" in body
+    assert missing["bt-assumptions"]["hidden"], "un'API più vecchia non ha le ipotesi: niente riquadro vuoto"
+    assert "<img" not in hostile["bt-assumptions-body"]["html"] and "&lt;img src=x&gt;" in hostile["bt-assumptions-body"]["html"]
+    assert "<b>" not in hostile["bt-assumptions-body"]["html"] and "<i>" not in hostile["bt-assumptions-body"]["html"]
+    assert not warned["bt-mock"]["hidden"], "data_warning accende l'avviso rosso anche se la fonte non si chiama mock"
+    assert re.search(r'<details id="bt-assumptions" class="more" hidden>\s*<summary>Ipotesi del backtest</summary>', HTML)
+    assert 'class="bt-alert danger" id="bt-mock"' in HTML
+
+
+# ------------------------------------------- Comandi a prova di doppio tocco (Piano 54)
+@needs_node
+def test_idempotency_key_is_always_one_the_api_accepts():
+    keys = run_js("""[newIdempotencyKey({ randomUUID: () => "3f2b8c1e-6a0d-4c7e-9b1a-2d4e6f8a0b1c" }),
+      newIdempotencyKey({ getRandomValues: (a) => a.fill(171) }),
+      newIdempotencyKey({ randomUUID() { throw new Error("contesto non sicuro"); }, getRandomValues: (a) => a.fill(1) }),
+      newIdempotencyKey(undefined, () => 0.5), newIdempotencyKey(null, () => 0.999999)]""")
+    assert keys == ["3f2b8c1e-6a0d-4c7e-9b1a-2d4e6f8a0b1c", "ab" * 16, "01" * 16, "80" * 16, "ff" * 16]
+    assert all(re.fullmatch(r"[A-Za-z0-9-]{1,64}", k) for k in keys)
+    assert run_js("newIdempotencyKey(undefined) !== newIdempotencyKey(undefined)") is True
+
+
+@needs_node
+def test_stop_confirmation_lists_the_open_positions():
+    one, none, unknown = run_js("""[stopConfirmText({ account: { positions: { SPY: 12.5, QQQ: 0, "BTC-USD": 0.0123 } } }),
+      stopConfirmText({ account: { positions: {} } }), stopConfirmText(null)]""")
+    assert one.startswith("Fermare il bot?") and "SPY 12,5" in one and "BTC-USD 0,0123" in one and "QQQ" not in one
+    assert "Restano aperte" in one
+    assert "non ci sono posizioni aperte" in none
+    assert "non sono note" in unknown and "non chiude le posizioni" in unknown
+
+
+def test_page_run_once_double_click_sends_one_request_with_a_key(page):
+    u = page("""
+      const p = await loaded({ crypto: { randomUUID: (() => { let n = 0; return () => `chiave-${++n}`; })() } });
+      // Il finto DOM non legge l'HTML: i testi dei pulsanti si scrivono qui, come nella pagina.
+      for (const [id, label] of [["ctl-start", "▶ Avvia"], ["ctl-stop", "■ Ferma"], ["ctl-run-once", "⟳ Esegui un ciclo"]]) p.el(id).textContent = label;
+      const sent = () => p.calls.filter(c => c.url.includes("/api/bot/")).map(c => ({ url: c.url, key: c.opts.headers["Idempotency-Key"] ?? null }));
+      const busy = () => Object.fromEntries(["ctl-start", "ctl-stop", "ctl-run-once"].map(id => [id, [p.el(id).getAttribute("aria-disabled"), p.el(id).textContent]]));
+      p.run('control("run-once")'); p.run('control("run-once")'); p.run('control("start")'); await p.settle();
+      const during = { sent: sent(), busy: busy(), controls: p.el("controls").getAttribute("aria-busy") };
+      await p.respond("/api/bot/run-once", 200, { action: "HOLD", close: 101 });
+      const after = { busy: busy(), msg: p.el("msg").textContent };
+      await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      p.run('control("run-once")'); await p.settle();
+      p.run('control("start")');
+      return { during, after, sent: sent() };
+    """)
+    d = u["during"]
+    assert d["sent"] == [{"url": "/api/bot/run-once", "key": "chiave-1"}], "doppio clic: una sola richiesta"
+    assert d["busy"]["ctl-run-once"] == ["true", "Ciclo in corso…"] and d["busy"]["ctl-start"] == ["true", "▶ Avvia"]
+    assert d["controls"] == "true"
+    assert u["after"]["busy"] == {"ctl-start": [None, "▶ Avvia"], "ctl-stop": [None, "■ Ferma"], "ctl-run-once": [None, "⟳ Esegui un ciclo"]}
+    assert u["after"]["msg"] == "HOLD @ 101"
+    # Ogni comando ha la sua chiave; Avvia e Ferma non la portano.
+    assert u["sent"] == [{"url": "/api/bot/run-once", "key": "chiave-1"}, {"url": "/api/bot/run-once", "key": "chiave-2"}]
+
+
+def test_page_stop_asks_first_and_does_nothing_if_cancelled(page):
+    cancelled, confirmed = page("""
+      const status = STATUS({ running: true, account: { broker: "paper", cash: 5000, equity: 10000, positions: { SPY: 10 }, orders: [] } });
+      const p = await loaded({ confirmAnswer: false }, status);
+      p.run('control("stop")'); await p.settle();
+      const cancelled = { asked: [...p.asked], sent: p.sentTo("/api/bot/stop"), busy: p.el("ctl-stop").getAttribute("aria-disabled"), msg: p.el("msg").textContent };
+      p.net.confirm = true;
+      p.run('control("stop")'); await p.settle();
+      const confirmed = { asked: p.asked.length, sent: p.sentTo("/api/bot/stop"), busy: p.el("ctl-stop").textContent };
+      return [cancelled, confirmed];
+    """)
+    assert len(cancelled["asked"]) == 1 and "SPY 10" in cancelled["asked"][0]
+    assert cancelled["sent"] == 0 and cancelled["busy"] is None and cancelled["msg"] == ""
+    assert confirmed == {"asked": 2, "sent": 1, "busy": "Arresto…"}
+
+
+def test_control_buttons_have_ids_and_the_api_accepts_the_header():
+    for action in ("start", "stop", "run-once"):
+        assert re.search(rf'<button id="ctl-{action}" type="button"[^>]*onclick="control\(\'{action}\'\)"', HTML), action
+    body = function_body("control")
+    assert body.index("if (controlBusy) return;") < body.index("fetch("), "il secondo tocco si ferma prima della richiesta"
+    assert '"Idempotency-Key"' in body and "newIdempotencyKey(window.crypto)" in body
+    assert "window.confirm(stopConfirmText(lastStatus))" in body
