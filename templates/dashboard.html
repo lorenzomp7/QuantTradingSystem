@@ -166,7 +166,7 @@
         <label>Motore del backtest<select id="bt-engine" aria-describedby="bt-engine-help"></select></label>
         <label>Quantità fissa<input id="bt-qty" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-engine-help" value="0"></label>
       </div>
-      <div class="bt-note" id="bt-engine-help">Motore a eventi: ordini veri del PaperBroker, barra per barra come il bot (gli stop non sono modellati). Quantità fissa: unità comprate a ogni acquisto, come TRADE_QUANTITY del bot; solo con il motore a eventi, 0 = quota investita. Sensibilità ai costi e studi usano sempre il motore vettorizzato.</div>
+      <div class="bt-note" id="bt-engine-help">Motore a eventi: ordini veri del PaperBroker, barra per barra come il bot, stop compresi. Quantità fissa: unità comprate a ogni acquisto, come TRADE_QUANTITY del bot; solo con il motore a eventi, 0 = quota investita. Sensibilità ai costi e studi usano sempre il motore vettorizzato.</div>
       <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Gli stop valgono solo nel backtest: il bot non li applica.</div>
       <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
       <div class="bt-note" id="bt-exec-note">«Al close del segnale» compra e vende al prezzo che ha generato il segnale: nella realtà non si può, serve solo per confronto con i risultati di prima.</div>
@@ -391,7 +391,9 @@ function positionText(kind, execution, reason) {
        : execution === "close" ? "Posizione: uscita (commissione di vendita)" : "Posizione: uscita";
 }
 // Motivo d'uscita di un trade (`exit_reason` di round_trips, `exit_reasons` delle metriche), in parole.
-const EXIT_REASONS = { signal: "segnale", stop_loss: "stop loss", take_profit: "take profit", trailing_stop: "trailing stop" };
+// risk_stop_loss (I7): lo stop delle protezioni del bot, al ciclo e al prezzo di mercato, nel backtest a eventi.
+const EXIT_REASONS = { signal: "segnale", stop_loss: "stop loss", take_profit: "take profit", trailing_stop: "trailing stop",
+                       risk_stop_loss: "stop delle protezioni" };
 function reasonText(r) {
   return typeof r === "string" && Object.prototype.hasOwnProperty.call(EXIT_REASONS, r) ? EXIT_REASONS[r] : txt(r);
 }
@@ -465,8 +467,9 @@ const FORM_NUMBERS = [
   ["trade_quantity", "Quantità fissa", 0, 1e12, false, false, false, "la quantità fissa (resta la quota investita)"]];
 // n rispetta i limiti del campo? Estremi esclusi con minOut / maxOut. Lo usano sia il controllo
 // dell'intervallo sia quello dell'«ambiguo».
-// Il motore a eventi modella gli stop? Non ancora (giro 4): con stop compilati il modulo ferma la richiesta.
-const EVENTS_MODEL_STOPS = false;
+// Il motore a eventi modella gli stop? Sì dall'integrazione del giro 4 (stop, target e trailing come il
+// vettorizzato): il controllo del modulo resta, spento, per un motore che non li avesse.
+const EVENTS_MODEL_STOPS = true;
 function withinLimits(n, min, max, minOut = false, maxOut = false) {
   return Number.isFinite(n) && (minOut ? n > min : n >= min) && (maxOut ? n < max : n <= max);
 }
@@ -807,6 +810,33 @@ function mcBandPoints(bands, curve, trips, capital, execution = "next_open") {
   });
   return lo.some(v => v !== null) ? { lo, hi } : null;
 }
+// Protezioni del bot (/api/status["risk"], contratto I3) in una riga: «spente» se null o assenti, altrimenti
+// attive o in pausa (perché e per quante candele), con drawdown attuale, soglia, pausa dopo una perdita e stop.
+function riskText(r) {
+  if (!r || typeof r !== "object") return "spente";
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const bars = (n) => `${num(n)} ${n === 1 ? "candela" : "candele"}`;
+  const parts = [];
+  if (isNum(r.drawdown_pct)) parts.push(`drawdown attuale ${num(r.drawdown_pct, 2)}%` + (isNum(r.max_drawdown_pct) ? ` (pausa oltre -${plain(r.max_drawdown_pct)}%)` : ""));
+  else if (isNum(r.max_drawdown_pct)) parts.push(`pausa oltre -${plain(r.max_drawdown_pct)}% di drawdown`);
+  if (isNum(r.cooldown_bars) && r.cooldown_bars > 0) parts.push(`pausa ${bars(r.cooldown_bars)} dopo una perdita`);
+  if (isNum(r.stop_loss_pct)) parts.push(`stop ${plain(r.stop_loss_pct)}% dal prezzo d'ingresso`);
+  const why = r.pause_reason === "drawdown" ? "per drawdown" : r.pause_reason === "loss" ? "dopo una chiusura in perdita" : "";
+  const head = r.paused === true ? `in pausa${why ? " " + why : ""}` + (isNum(r.pause_bars_left) && r.pause_bars_left > 0 ? ` (ancora ${bars(r.pause_bars_left)})` : "") : "attive";
+  return head + (parts.length ? ": " + parts.join(", ") : "") +
+    (r.stopped_out === true ? "; posizione chiusa dallo stop, nessun rientro finché il segnale non torna a 0" : "");
+}
+// Archivio dello stato (/api/status["state_db"]): spento con il motivo, oppure file, caricamento, scritture e problemi.
+function archiveText(db) {
+  if (!db || typeof db !== "object") return null;
+  if (db.enabled === false) return `spento${typeof db.reason === "string" && db.reason ? ": " + db.reason : ""}`;
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const parts = [db.suspended === true ? "sospeso" : db.loaded === true ? `caricato${isNum(db.loaded_cycles) ? ` (${num(db.loaded_cycles)} cicli)` : ""}` : "nuovo"];
+  if (isNum(db.writes)) parts.push(`${num(db.writes)} scritture`);
+  if (isNum(db.failed_writes) && db.failed_writes > 0) parts.push(`${num(db.failed_writes)} non riuscite` +
+    (typeof db.last_error === "string" && db.last_error ? ` (ultimo errore: ${db.last_error})` : ""));
+  return `${txt(db.path)}: ${parts.join(", ")}` + (typeof db.warning === "string" && db.warning ? `; ${db.warning}` : "");
+}
 // --- funzioni pure: fine ---
 
 // Data relativa con la data completa nel tooltip; tickTimes() la tiene aggiornata.
@@ -884,6 +914,12 @@ async function readJson(r) {
 // Librerie dei grafici (script con `defer`): eseguite, o fallite, prima di DOMContentLoaded. Chi disegna aspetta questo.
 const libsReady = document.readyState === "loading"
   ? new Promise(res => document.addEventListener("DOMContentLoaded", res, { once: true })) : Promise.resolve();
+// CDN lento: dopo LIBS_WAIT_MS si disegna senza le librerie che mancano, e le note lo dicono.
+const LIBS_WAIT_MS = 10000;
+function waitLibs() {
+  let timer;
+  return Promise.race([libsReady, new Promise(res => { timer = setTimeout(res, LIBS_WAIT_MS); })]).finally(() => clearTimeout(timer));
+}
 
 // Pyodide: caricato una volta sola, alla prima richiesta di backtest. pyReady è il carico in
 // corso (o riuscito); pyLoaded diventa vero solo quando un carico è arrivato in fondo.
@@ -981,7 +1017,8 @@ async function staticGet(path, q, ms = 0) {
     return { ok: true, status: 200, body: out };
   } catch (e) {
     const msg = String(e.message || e).trim().split("\n").filter(Boolean).pop() || "";
-    return { ok: false, status: 422, body: { detail: msg.replace(/^ValueError:\s*/, "") } };
+    // Come l'API (str(exc)): via il nome della classe, anche qualificato (strategy.quant_model.InsufficientDataError).
+    return { ok: false, status: 422, body: { detail: msg.replace(/^[\w.]*(?:Error|Exception):\s*/, "") } };
   }
 }
 
@@ -1164,6 +1201,9 @@ function drawStatus(s) {
     // Un BUY dovuto ma non inviato, con il motivo; la riga non c'è se non è successo (o lo stato è di una versione precedente).
     ...(typeof sig.skipped === "string" && sig.skipped ? { "Ultimo ordine saltato": sig.skipped } : {}),
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
+    // Protezioni (voce 23, I3): una riga sempre; la nota dell'ultimo ciclo solo se c'è (risk_note assente = null).
+    Protezioni: riskText(s.risk),
+    ...(typeof sig.risk_note === "string" && sig.risk_note ? { "Nota delle protezioni": sig.risk_note } : {}),
     Errore: s.last_error,
   });
   lastStatus = s;
@@ -1174,11 +1214,15 @@ function drawStatus(s) {
 }
 
 function drawAccount(s) {
-  const a = (s && s.account) || null;
-  setHtml("account", a ? kv({ Broker: a.broker, Cash: a.cash, "Valore posizioni": a.market_value,
+  const a = (s && s.account) || null, archive = archiveText(s && s.state_db);
+  setHtml("account", a ? kv({ Broker: a.broker,
+    // Conto non disponibile (archivio illeggibile, broker segnaposto): il motivo prima dei numeri.
+    ...(typeof a.detail === "string" && a.detail ? { Avviso: a.detail } : {}),
+    Cash: a.cash, "Valore posizioni": a.market_value,
     Equity: a.equity, "P&L": a.pnl, Posizioni: a.positions,
     Ordini: (a.order_counts || {}).filled ?? (a.orders || []).length,
-    Rifiutati: (a.order_counts || {}).rejected || null }) : "");
+    Rifiutati: (a.order_counts || {}).rejected || null,
+    ...(archive ? { Archivio: archive } : {}) }) : "");
   return null;
 }
 
@@ -1556,7 +1600,7 @@ async function backtest(byUser = false) {
   let r, why = null;
   try { r = await backtestGet("/api/backtest", bq); }
   catch (e) { why = failureText(e); }
-  await libsReady;             // i grafici servono le librerie (defer): di solito sono già pronte
+  await waitLibs();            // i grafici servono le librerie (defer): di solito già pronte, al massimo 10 s
   if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest: questa risposta non conta più
   setBusy(false);
   if (why !== null) return fail(why);

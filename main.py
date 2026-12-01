@@ -363,7 +363,7 @@ async def run_backtest(
     engine: str = Query("auto", max_length=20,
                         description="Motore: auto (predefinito: events se c'è una trade_quantity > 0, altrimenti "
                                     "vectorized), vectorized o events (ordini veri del PaperBroker, come il bot; "
-                                    "stop non modellati)"),
+                                    "stop, target e trailing compresi)"),
     trade_quantity: float | None = Query(None, description="Quantità fissa per ogni BUY (0 = quota della cassa; "
                                                            "> 0 non con engine=vectorized). Predefinito con "
                                                            "engine=events: TRADE_QUANTITY del bot, se simbolo e "

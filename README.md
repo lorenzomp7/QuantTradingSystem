@@ -102,7 +102,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   tabella, «Ora UTC» sotto l'asse e nel tooltip. Non converte il fuso; un'ora con un offset diverso
   da zero lo mostra accanto (`09:30 -05:00`). Con candele giornaliere o più lunghe resta la sola data.
 - **Stato del bot**: se l'ultimo BUY dovuto non è stato inviato compare «Ultimo ordine saltato» con
-  il motivo (`last_signal.skipped`).
+  il motivo (`last_signal.skipped`). La riga «Protezioni» riassume `risk` di `/api/status`: «spente»
+  (null), oppure «attive» o «in pausa per drawdown (ancora 3 candele)» con drawdown attuale, soglia,
+  pausa dopo una perdita e stop; «Nota delle protezioni» compare solo quando l'ultimo ciclo ha una
+  `risk_note` (assente vale null). Nel riquadro Account «Avviso» dice perché il conto non è disponibile
+  (`account.detail`, per esempio archivio illeggibile) e «Archivio» riassume `state_db`: spento con il
+  motivo, oppure file, caricato o nuovo, scritture, scritture non riuscite con l'ultimo errore, sospeso.
 - **Sito senza server**: se Python non si carica entro 300 secondi il tentativo dopo ne avvia un
   altro senza buttare il primo: si usa quello che arriva in fondo per primo, una volta sola.
 - **Periodo valutato**: «Valutato dal … al …» con le barre di riscaldamento escluse (`start`, `end`,
@@ -137,9 +142,10 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
 - **Motore a eventi** (giro 4): con «A eventi» il backtest passa dal `PaperBroker` del bot
   (`backtest/event_driven.py`, `strict=False`), anche nel sito senza server (Pyodide). Una nota sotto
   le altre dice come compra («quantità fissa 3 a ogni acquisto» o «quota 40% della cassa») e quanti
-  ordini il broker ha rifiutato o non sono partiti (`rejected_total`, `skipped_total`). Gli stop non sono
-  ancora modellati da quel motore: con uno stop compilato il modulo ferma la richiesta («Stop: il motore a
-  eventi non li modella ancora…», `EVENTS_MODEL_STOPS` nella pagina). Con la quantità fissa la riga
+  ordini il broker ha rifiutato o non sono partiti (`rejected_total`, `skipped_total`). Dall'integrazione
+  del giro 4 quel motore ha anche stop loss, take profit e trailing stop (`EVENTS_MODEL_STOPS` nella
+  pagina): le uscite per motivo arrivano in «Altre statistiche» e nella tabella dei trade, compreso
+  «stop delle protezioni» (`risk_stop_loss`) quando lo usa il backtest. Con la quantità fissa la riga
   «Risultati per…» non parla di quota investita. Gli ordini del backtest non finiscono nel registro del
   bot (`/api/logs`): il broker del backtest gira dentro `quiet_orders()`. Tempo misurato nel browser
   (Pyodide 314.0.8, BTC-USD 5m su 60 giorni, 17.231 barre): 1,3 s contro 0,4 s del vettorizzato; il
@@ -434,7 +440,7 @@ backtest funziona comunque.
 | `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (solo backtest, il bot non li usa) |
 | `take_profit_pct` | maggiore di 0, fino a 1000 | spento (solo backtest) |
 | `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
-| `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`; stop non modellati: 422) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0, altrimenti `vectorized` (senza parametri, tutto come prima) |
+| `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`, stop compresi) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0, altrimenti `vectorized` (senza parametri, tutto come prima) |
 | `trade_quantity` (solo `/api/backtest`) | numero finito ≥ 0 (0 = quota della cassa); > 0 con `engine=vectorized` è un 422 | 0; con `engine=events` `TRADE_QUANTITY` del bot (≤ 0 = quota) **solo se simbolo e candele sono quelli del bot** (2 BTC non sono 2 azioni SPY), altrimenti 0; nel sito senza server 0, come `Settings` |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
@@ -525,7 +531,9 @@ a 5 minuti per barre giornaliere) **solo per quelle barre**.
 
 - Finestra della barra t: [inizio di t, min(inizio di t+1, inizio di t + durata)), con la durata da
   `lens_interval` (`"5m"`, `"1h"`, `"1d"`, `"1wk"`, `"1mo"`… o un `pd.Timedelta`; da un giorno in su è
-  di calendario, quindi il giorno da 23 ore dell'ora legale resta un giorno). Mai le sottocandele della
+  di calendario, quindi il giorno da 23 ore dell'ora legale resta un giorno: questo vale per un indice
+  con fuso; con l'indice UTC senza fuso, quello che produce il fetcher, `"1d"` sono 24 ore fisse, perché in
+  UTC l'ora legale non c'è). Mai le sottocandele della
   barra dopo; con la durata l'esito di una barra non dipende né dalle barre successive né
   dall'inizio della valutazione. Senza `lens_interval` l'ultima barra non usa la lente (`unresolved`).
 - Controllo: almeno una sottocandela, nessun valore mancante, massimo >= minimo, e la lente deve
@@ -605,7 +613,10 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   `bar` (data ISO della barra su cui si decide), `equity` (cassa + posizione × close, valori esatti
   del broker: la stessa della curva) ed `entry_price` (prezzo eseguito dell'ultimo BUY se la posizione
   è aperta, altrimenti None). Una decisione con `target` None e `note` (protezione voluta, non un
-  blocco) quando era dovuto un BUY dà una voce in `skipped` con la nota come motivo. `DataGuard`, che
+  blocco) quando era dovuto un BUY dà una voce in `skipped` con la nota come motivo. Dopo uno stop delle
+  protezioni (`risk_stop_loss`) il bot non rientra finché il segnale non torna a 0: nel backtest **ogni
+  barra con segnale a 1** di quell'attesa è un BUY dovuto e non inviato, quindi una voce in `skipped` con
+  la nota e una in più in `skipped_buys` (non sono ordini persi, è l'attesa voluta). `DataGuard`, che
   controlla provenienza ed età dei dati, qui non ha senso ed è un `ValueError`.
 - Risultato: equity da cassa e posizione del broker, ordini veri (`trades` con quantità, commissione
   e la data della barra d'esecuzione, la stessa del registro del broker), Buy & Hold e metriche come il

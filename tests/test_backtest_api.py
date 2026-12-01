@@ -833,7 +833,6 @@ def test_event_engine_with_a_fixed_quantity():
     {"engine": "events", "trade_quantity": "inf"},
     {"engine": "events", "trade_quantity": "x"},
     {"engine": "Events"}, {"engine": " events"}, {"engine": ""},
-    {"engine": "events", "stop_loss_pct": "5"},            # stop non modellati dal motore a eventi
 ])
 def test_api_and_static_reject_the_same_engine_requests(q):
     params = {**EVENT_Q, **q}
@@ -960,3 +959,31 @@ def test_backtest_answer_has_the_bars_for_the_price_chart(engine):
     assert all(b["sma_short"] is not None and b["sma_long"] is not None for b in bars)
     sma10 = generate_mock_ohlcv("SPY", "2y", "1d")["close"].rolling(10).mean().iloc[-len(bars):]
     assert [b["sma_short"] for b in bars] == pytest.approx(sma10.tolist(), rel=1e-7)
+
+
+
+# ------------------------------------------- Integrazione del giro 4: stop col motore a eventi
+@pytest.mark.parametrize("stops", [{"stop_loss_pct": "5"}, {"take_profit_pct": "8"}, {"trailing_pct": "4"},
+                                   {"stop_loss_pct": "3", "take_profit_pct": "6", "trailing_pct": "5"},
+                                   {"stop_loss_pct": "2", "execution": "close"},
+                                   {"stop_loss_pct": "2", "trade_quantity": "3"}])
+def test_event_engine_with_stops_matches_api_and_static(stops):
+    params = {**EVENT_Q, "engine": "events", **stops}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=params)
+    assert r.status_code == 200, r.text
+    api = r.json()
+    assert static_api.backtest(params, None) == api
+    m, a = api["metrics"], api["assumptions"]
+    assert a["engine"] == "events" and "exit_reasons" in m
+    asked = {k: float(v) for k, v in stops.items() if k.endswith("_pct")}
+    assert {k: v for k, v in a["stops"].items() if v is not None} == asked
+    assert sum(m["exit_reasons"].values()) == sum(t["status"] == "closed" for t in api["round_trips"])
+    assert {t["exit_reason"] for t in api["round_trips"] if t["status"] == "closed"} <= set(m["exit_reasons"])
+
+
+def test_risk_stop_reason_is_the_same_in_pipeline_and_strategy():
+    from core.pipeline import RISK_STOP_REASON as pipeline_reason
+    from strategy.quant_model import EVENT_EXIT_REASONS, RISK_STOP_REASON as strategy_reason
+
+    assert pipeline_reason == strategy_reason == "risk_stop_loss" and strategy_reason in EVENT_EXIT_REASONS

@@ -475,6 +475,12 @@ EOF
   for _ in $(seq 1 20); do curl -fs -o /dev/null "$LIB_BASE/" && break; sleep 0.25; done
   ok "librerie servite in locale da $LIB_BASE (Chart.js: ${CHARTJS_URL:-no}, Lightweight Charts: ${LWC_URL:-no})"
 fi
+STUDY_LOOK='(() => { const look = (id) => { const b = document.getElementById(id + "-body");
+    return { table: !!b.querySelector("table"), busy: document.getElementById(id).getAttribute("aria-busy") === "true", text: b.textContent,
+             rows: b.querySelectorAll("tbody tr").length }; };
+  return { q: studyQuery ? studyQuery.toString() : "", ho: look("study-holdout"), mc: look("study-mc"), sig: look("study-signal"),
+           s503: window.__s503 || 0, method: document.getElementById("mc-method").value,
+           horizons: document.getElementById("sig-horizons").value }; })()'
 # Carica le copie locali delle librerie che il CDN non ha dato, con l'integrity del tag della pagina, e rifà il backtest.
 load_local_libs() {
   js "(async () => {
@@ -622,6 +628,8 @@ ab set viewport 1280 800 >/dev/null
 js '(() => { document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
 ab select "#bt-engine" "events" >/dev/null
 ab fill "#bt-qty" "3" >/dev/null
+ab fill "#bt-stop" "1" >/dev/null      # stop col motore a eventi (integrazione del giro 4): motivi d'uscita in pagina
+ab fill "#bt-target" "5" >/dev/null
 ab click "#bt-run" >/dev/null
 ab wait --fn '!document.getElementById("bt-engine-used").hidden && !!document.querySelector("#costs table")' >/dev/null \
   || fail "motore a eventi: la scheda non arriva: $(ab get text '#bt-params' 2>/dev/null)"
@@ -642,15 +650,63 @@ u, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 assert body["assumptions"]["engine"] == "events" and body["metrics"]["trade_quantity"] == 3.0, body["assumptions"]
 assert {t["quantity"] for t in body["trades"]} == {3.0} and all("order_id" not in t for t in body["trades"])
 assert u["note"].startswith("Motore a eventi: ordini veri del PaperBroker, quantità fissa 3 a ogni acquisto; ordini rifiutati %d, saltati %d."
-                            % (len(body["rejected"]), len(body["skipped"]))), u["note"]
+                            % (body["rejected_total"], body["skipped_total"])), u["note"]
+m = body["metrics"]
+assert (m["params"]["stop_loss_pct"], m["params"]["take_profit_pct"]) == (1, 5) and sum(m["exit_reasons"].values()) > 0, m.get("exit_reasons")
 assert u["engine"].startswith("backtest a eventi") and u["sizing"] == "quantità fissa 3 a ogni acquisto (TRADE_QUANTITY)", u
 EOF
 ab screenshot "$OUT_DIR/eventi-1280x800.png" >/dev/null
-ok "motore a eventi: scheda uguale a /api/backtest?…&engine=events&trade_quantity=3 ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["note"])' "$events")); costi senza motore"
+ok "motore a eventi con stop 1% e target 5%: scheda uguale a /api/backtest?…&engine=events&trade_quantity=3, motivi d'uscita $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metrics"]["exit_reasons"])' "$OUT_DIR/backtest-events.json") ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["note"])' "$events")); costi senza motore"
 # Si torna al motore predefinito per le prove dopo.
 ab select "#bt-engine" "vectorized" >/dev/null
 ab fill "#bt-qty" "0" >/dev/null
+ab fill "#bt-stop" "" >/dev/null
+ab fill "#bt-target" "" >/dev/null
 js '(() => { document.getElementById("bt-advanced").open = false; return backtest().then(() => true); })()' >/dev/null
+
+# ------------------------------------------- Studi via API (Piano 16, 17 e 34), con il 503 vero
+# Uno studio pesante chiesto direttamente all'API tiene occupato il server; intanto si aprono i tre riquadri e si
+# lancia un nuovo backtest: il primo studio della pagina riceve 503 («Server occupato…») e riprova da solo dopo 5 s,
+# gli altri seguono uno alla volta. Alla fine ogni riquadro ha la sua tabella, uguale all'API agli stessi parametri.
+js '(() => { window.__s503 = 0; const real = window.fetch;
+  window.fetch = async (u, o) => { const r = await real(u, o); if (/\/api\/backtest\/(holdout|monte-carlo|signal-study)/.test(String(u)) && r.status === 503) window.__s503++; return r; };
+  return true; })()' >/dev/null
+# Due cicli sfalsati di studi pesanti (Monte Carlo con 2000 scenari su ~3000 trade) per circa 3 s: il server è sempre
+# occupato in quella finestra; il nuovo tentativo della pagina, 5 s dopo, lo trova libero.
+HEAVY="$API_URL/api/backtest/monte-carlo?symbol=BTC-USD&interval=5m&period=60d&n=2000&method=bootstrap&short_window=2&long_window=3"
+busy_loop() { local end=$((SECONDS + 3)); while (( SECONDS < end )); do curl -s -o /dev/null --max-time 60 "$HEAVY"; done; }
+busy_loop & HEAVY_PID=$!
+sleep 0.1; busy_loop & HEAVY_PID2=$!
+sleep 0.4
+js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = true; return backtest().then(() => true); })()' >/dev/null
+AGENT_BROWSER_DEFAULT_TIMEOUT=240000 ab wait --fn '["study-holdout","study-mc","study-signal"].every(id => { const b = document.getElementById(id + "-body"); return document.getElementById(id).getAttribute("aria-busy") !== "true" && (!!b.querySelector("table") || /Errore/.test(b.textContent)); })' >/dev/null || fail "studi: i riquadri non finiscono: $(js "$STUDY_LOOK")"
+wait "$HEAVY_PID" "$HEAVY_PID2" 2>/dev/null || true
+study="$(js "$STUDY_LOOK")"
+sq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["q"])' "$study")"
+# Stesse opzioni della pagina: metodo «shuffle» e orizzonti 1,5,20 (i predefiniti del modulo).
+curl -fs --max-time 120 "$API_URL/api/backtest/holdout?$sq" -o "$OUT_DIR/study-holdout.json" || fail "holdout dall'API non risponde"
+curl -fs --max-time 120 "$API_URL/api/backtest/monte-carlo?$sq&method=shuffle" -o "$OUT_DIR/study-monte-carlo.json" || fail "Monte Carlo dall'API non risponde"
+curl -fs --max-time 120 "$API_URL/api/backtest/signal-study?$sq&horizons=1,5,20" -o "$OUT_DIR/study-signal-study.json" || fail "studio del segnale dall'API non risponde"
+summary="$(python3 - "$study" "$OUT_DIR/study-holdout.json" "$OUT_DIR/study-monte-carlo.json" "$OUT_DIR/study-signal-study.json" <<'PYEOF'
+import json, sys
+u, ho, mc, sig = (json.loads(sys.argv[1]), *(json.load(open(f)) for f in sys.argv[2:5]))
+for name in ("ho", "mc", "sig"):
+    assert u[name]["table"] and not u[name]["busy"] and "Errore" not in u[name]["text"], (name, u[name])
+assert ("scelto SMA %d/%d" % (ho["chosen"]["short_window"], ho["chosen"]["long_window"])) in u["ho"]["text"], (u["ho"]["text"][:300], ho["chosen"])
+assert ("Candidati: %d;" % ho["candidates_count"]) in u["ho"]["text"]
+assert ("%s scenari" % format(mc["simulations"], ",").replace(",", ".")) in u["mc"]["text"] and ("su %d trade chiusi" % mc["trades"]) in u["mc"]["text"]
+total = sig.get("events_total", len(sig["events"]))
+assert ("%d passaggi del segnale da 0 a 1" % total) in u["sig"]["text"] and u["sig"]["rows"] == len(sig["horizons"]), (u["sig"], total)
+print("holdout: scelto SMA %d/%d su %d candidati; Monte Carlo: %d scenari su %d trade; segnale: %d passaggi, %d orizzonti" % (
+    ho["chosen"]["short_window"], ho["chosen"]["long_window"], ho["candidates_count"], mc["simulations"], mc["trades"], total, len(sig["horizons"])))
+PYEOF
+)" || fail "studi diversi dall'API: $study"
+s503="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["s503"])' "$study")"
+[[ "$s503" -ge 1 ]] || fail "studi: il server occupato doveva rispondere 503 almeno una volta (ricevuti $s503)"
+ab scrollintoview "#study-holdout" >/dev/null
+ab screenshot --full "$OUT_DIR/studi-1280x800-full.png" >/dev/null
+ok "studi via API: $s503 risposte 503 con nuovo tentativo automatico, poi $summary"
+js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = false; return true; })()' >/dev/null
 
 # ------------------------------------------- Backtest: risposte fuori ordine
 # Due backtest uno dopo l'altro, con la risposta del primo (periodo 2y) trattenuta 4 secondi:
@@ -960,8 +1016,13 @@ all_ok='["status","account","logs"].every(id => document.getElementById(id).clos
 # 1) /api/logs risponde 500: solo i Log in errore, stato e account aggiornati.
 # refresh(true): un caricamento nuovo anche se quello del giro periodico è ancora in corso
 # (refresh() senza argomenti restituirebbe quello, partito prima del guasto).
-before="$(js '__look()')"
-look="$(js '(async () => { window.__fault = "logs500"; await new Promise(r => setTimeout(r, 20)); await refresh(true); return __look(); })()')"
+# Prima si aspetta un eventuale caricamento dei log del giro periodico, poi, nello stesso passo, la foto di
+# prima e il guasto: un giro che finisse dopo la foto cambierebbe i log «di prima» (prova instabile).
+both="$(js '(async () => { if (sections.logs.pending) await sections.logs.pending;
+  const before = __look(); window.__fault = "logs500";
+  await new Promise(r => setTimeout(r, 20)); await refresh(true); return { before, look: __look() }; })()')"
+before="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["before"]))' "$both")"
+look="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["look"]))' "$both")"
 expect "/api/logs in errore 500" "$look" '
 assert u["state"] == {"status": "ok", "account": "ok", "logs": "error"}, u["state"]
 n = u["note"]["logs"]

@@ -3649,13 +3649,29 @@ def test_static_studies_module_that_fails_to_import_leaves_the_backtest_working(
 
 # ------------------------------------------------- Giro 4, dopo QA: modulo, grafici, CDN, tastiera
 @needs_node
-def test_stops_with_the_event_engine_are_stopped_in_the_browser():
-    errors = check_form(stop_loss_pct="2", engine="events")["errors"]
-    assert errors == [{"field": "stop_loss_pct", "text": "Stop: il motore a eventi non li modella ancora. Svuota stop loss, "
-                       "take profit e trailing stop, oppure scegli il motore vettorizzato."}]
-    assert check_form(trailing_pct="3", engine="events")["errors"][0]["field"] == "trailing_pct"
-    assert check_form(stop_loss_pct="2")["errors"] == [] and check_form(engine="events")["errors"] == []
-    assert "const EVENTS_MODEL_STOPS = false;" in SCRIPT, "una riga sola da cambiare quando gli stop a eventi arrivano"
+def test_stops_with_the_event_engine_are_sent_now_that_the_engine_models_them():
+    # Integrazione del giro 4: il motore a eventi ha gli stop (branch del backtest), il modulo non li ferma più.
+    assert check_form(stop_loss_pct="2", engine="events")["errors"] == []
+    assert check_form(stop_loss_pct="2", take_profit_pct="5", trailing_pct="3", engine="events")["errors"] == []
+    assert "const EVENTS_MODEL_STOPS = true;" in SCRIPT
+
+
+def test_event_engine_with_stops_shows_the_exit_reasons(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("bt-advanced").open = true; p.change("bt-engine", "events"); p.el("bt-stop").value = "2"; p.el("bt-trailing").value = "4";
+      p.el("bt-run").click(); await p.settle();
+      const sent = p.query("/api/backtest?");
+      const view = await p.backtested(BT({ engine: "events", exit_reasons: { signal: 1, stop_loss: 2, take_profit: 0, trailing_stop: 1, risk_stop_loss: 1 },
+        params: { ...BT().metrics.params, stop_loss_pct: 2, trailing_pct: 4 } },
+        { round_trips: [TRIP({ exit_reason: "risk_stop_loss" }), TRIP({ exit_reason: "stop_loss" })], assumptions: { engine: "events" } }));
+      return { sent, view, rows: p.el("trades").innerHTML };
+    """)
+    assert u["sent"]["engine"] == "events" and u["sent"]["stop_loss_pct"] == "2" and u["sent"]["trailing_pct"] == "4"
+    stats = text_of(u["view"]["more-stats-body"]["html"])
+    assert "segnale 1 · stop loss 2 · trailing stop 1 · stop delle protezioni 1" in stats
+    assert "stop delle protezioni" in text_of(u["rows"]) and u["view"]["bt-stops"]["text"].startswith("Stop attivi: stop loss 2% · trailing stop 4%.")
 
 
 def test_fixed_quantity_answer_does_not_talk_about_the_share(page):
@@ -3728,7 +3744,7 @@ def test_cdn_scripts_are_deferred_and_the_page_waits_for_them():
     for tag in re.findall(r'<script\b[^>]*src="https://[^"]*"[^>]*>', HTML):
         assert re.match(r"<script defer ", tag), tag
     body = function_body("backtest")
-    assert body.index("await libsReady") < body.index("drawChart(body)")
+    assert body.index("await waitLibs()") < body.index("drawChart(body)")
     assert 'addEventListener("DOMContentLoaded"' in SCRIPT
 
 
@@ -3758,3 +3774,88 @@ def test_trade_rows_answer_to_enter_and_space(page):
 def test_chart_legend_explains_the_monte_carlo_band():
     legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
     assert "banda p5–p95 del Monte Carlo" in legend and "motore vettorizzato" in legend and "istanti d'uscita" in legend
+
+
+# ------------------------------------------- Integrazione del giro 4: protezioni e archivio (I3)
+RISK = {"max_drawdown_pct": 10.0, "cooldown_bars": 12, "stop_loss_pct": 5.0, "peak_equity": 10500.0, "drawdown_pct": -3.25,
+        "paused": False, "pause_reason": None, "pause_bars_left": 0, "stopped_out": False, "last_note": None}
+
+
+@needs_node
+def test_risk_text_says_off_on_or_paused_and_why():
+    out = run_js("""[riskText(null), riskText(undefined), riskText(%s),
+      riskText({ ...%s, paused: true, pause_reason: "drawdown", pause_bars_left: 7, drawdown_pct: -11.2 }),
+      riskText({ ...%s, paused: true, pause_reason: "loss", pause_bars_left: 1 }),
+      riskText({ ...%s, stopped_out: true, drawdown_pct: null, max_drawdown_pct: null })]""" % ((json.dumps(RISK),) * 4))
+    assert out[0] == out[1] == "spente"
+    assert out[2] == "attive: drawdown attuale -3,25% (pausa oltre -10%), pausa 12 candele dopo una perdita, stop 5% dal prezzo d'ingresso"
+    assert out[3].startswith("in pausa per drawdown (ancora 7 candele): drawdown attuale -11,20%")
+    assert out[4].startswith("in pausa dopo una chiusura in perdita (ancora 1 candela)")
+    assert out[5] == ("attive: pausa 12 candele dopo una perdita, stop 5% dal prezzo d'ingresso; posizione chiusa dallo stop, "
+                      "nessun rientro finché il segnale non torna a 0")
+
+
+def test_status_shows_protections_and_the_last_risk_note(page):
+    u = page(f"""
+      const out = {{}};
+      for (const [name, extra] of [["off", {{ risk: null }}], ["missing", {{}}],
+                                   ["on", {{ risk: {{ ...{json.dumps(RISK)}, paused: true, pause_reason: "drawdown", pause_bars_left: 3 }},
+                                            last_signal: {{ action: "HOLD", close: 100, risk_note: "BUY non inviato: pausa per drawdown" }} }}],
+                                   ["no_note", {{ risk: {json.dumps(RISK)}, last_signal: {{ action: "HOLD", close: 100 }} }}]]) {{
+        const p = await loaded({{}}, STATUS(extra));
+        out[name] = p.look().status;
+      }}
+      return out;
+    """)
+    assert "Protezionispente" in u["off"] and "Protezionispente" in u["missing"]
+    assert "Protezioniin pausa per drawdown (ancora 3 candele)" in u["on"]
+    assert "Nota delle protezioniBUY non inviato: pausa per drawdown" in u["on"]
+    assert "Nota delle protezioni" not in u["no_note"] and "Nota delle protezioni" not in u["off"], "risk_note assente = null"
+
+
+def test_account_shows_the_archive_and_why_it_is_suspended(page):
+    u = page("""
+      const out = {};
+      const cases = {
+        suspended: { account: { broker: "paper", detail: "conto non disponibile: archivio illeggibile", archive_suspended: true },
+                     state_db: { enabled: true, path: "state.db", loaded: false, writes: 0, failed_writes: 2, last_error: "disco pieno",
+                                 suspended: true, warning: null } },
+        off: { state_db: { enabled: false, path: "state.db", reason: "STATE_DB_PATH in una cartella che non esiste" } },
+        ok: { state_db: { enabled: true, path: "state.db", loaded: true, loaded_cycles: 40, writes: 12, failed_writes: 0,
+                          last_write_at: "2026-11-28T10:00:00+00:00", last_error: null, suspended: false, warning: null } },
+        none: {} };
+      for (const [name, extra] of Object.entries(cases)) { const p = await loaded({}, STATUS(extra)); out[name] = p.look().account; }
+      return out;
+    """)
+    assert "Avvisoconto non disponibile: archivio illeggibile" in u["suspended"]
+    assert "Archiviostate.db: sospeso, 0 scritture, 2 non riuscite (ultimo errore: disco pieno)" in u["suspended"]
+    assert "Archiviospento: STATE_DB_PATH in una cartella che non esiste" in u["off"]
+    assert "Archiviostate.db: caricato (40 cicli), 12 scritture" in u["ok"]
+    assert "Archivio" not in u["none"] and "Avviso" not in u["none"]
+
+
+def test_slow_cdn_draws_without_charts_after_ten_seconds():
+    body = function_body("waitLibs")
+    assert "LIBS_WAIT_MS" in body and "Promise.race" in body and "clearTimeout" in body
+    assert re.search(r"const LIBS_WAIT_MS = 10000;", SCRIPT)
+    assert "await waitLibs()" in function_body("backtest")
+
+
+def test_static_python_errors_lose_their_class_name_like_the_api(page):
+    # Dopo il merge: InsufficientDataError (sottoclasse di ValueError) arriva da Pyodide con il nome del modulo;
+    # l'API dice solo il messaggio (str(exc)), e così deve fare il sito senza server.
+    u = page("""
+      const out = [];
+      for (const msg of ["Traceback\\nstrategy.quant_model.InsufficientDataError: Dati insufficienti: servono almeno 50 barre, ricevute 1.",
+                         "Traceback\\nValueError: fee_bps deve essere tra 0 e 500", "PythonError: boh",
+                         "Traceback\\nValueError: Stop: livello: 3"]) {
+        const s = makePage({ staticSite: true }); await s.settle();
+        s.ctx.__msg = msg;
+        s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+          api: { snapshot_name: () => { throw new Error("no"); }, backtest: () => { throw new Error(__msg); } }, index: { symbols: {} } })`);
+        out.push((await s.run(`staticGet("/api/backtest", new URLSearchParams({ symbol: "SPY" }))`)).body.detail);
+      }
+      return out;
+    """)
+    assert u == ["Dati insufficienti: servono almeno 50 barre, ricevute 1.", "fee_bps deve essere tra 0 e 500", "boh",
+                 "Stop: livello: 3"]

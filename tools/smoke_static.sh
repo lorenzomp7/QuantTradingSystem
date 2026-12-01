@@ -372,6 +372,12 @@ if [[ -n "${LWC_FILE:-}" ]]; then
   cp "$LWC_FILE" "$SITE/lwc.js"
   { cat "$LWC_FILE"; echo "/* copia alterata */"; } > "$SITE/lwc-alterato.js"
 fi
+STUDY_LOOK='(() => { const look = (id) => { const b = document.getElementById(id + "-body");
+    return { table: !!b.querySelector("table"), busy: document.getElementById(id).getAttribute("aria-busy") === "true", text: b.textContent,
+             rows: b.querySelectorAll("tbody tr").length }; };
+  return { q: studyQuery ? studyQuery.toString() : "", ho: look("study-holdout"), mc: look("study-mc"), sig: look("study-signal"),
+           s503: window.__s503 || 0, method: document.getElementById("mc-method").value,
+           horizons: document.getElementById("sig-horizons").value }; })()'
 # Copie locali delle librerie che il CDN non ha dato (rete chiusa), con l'integrity del tag della pagina.
 # load_local_libs [rifai]: con «rifai» ridisegna anche il backtest.
 load_local_libs() {
@@ -728,7 +734,7 @@ fi
 
 # Motore a eventi (giro 4) nel browser: SPY giornaliero, quantità fissa 3, contro static_api nel Python locale.
 js '(() => { document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
-set_advanced 10000 5 0 next_open
+set_advanced 10000 5 0 next_open 100 1 5      # stop 1% e target 5% col motore a eventi (integrazione del giro 4)
 ab select '#bt-engine' --by value events >/dev/null
 ab fill '#bt-qty' '3' >/dev/null
 ab click '#bt-run' >/dev/null
@@ -756,12 +762,48 @@ assert body["assumptions"]["engine"] == "events" and {t["quantity"] for t in bod
 assert float(u["ret"].replace(".", "").replace(",", ".")) == body["metrics"]["total_return_pct"], (u["ret"], body["metrics"]["total_return_pct"])
 assert u["note"].startswith("Motore a eventi: ordini veri del PaperBroker, quantità fissa 3 a ogni acquisto"), u["note"]
 assert u["sizing"] == "quantità fissa 3 a ogni acquisto (TRADE_QUANTITY)", u["sizing"]
+m = body["metrics"]
+assert (m["params"]["stop_loss_pct"], m["params"]["take_profit_pct"]) == (1, 5) and sum(m["exit_reasons"].values()) > 0, m.get("exit_reasons")
 PYEOF
 ab screenshot "$OUT_DIR/static-eventi.png" >/dev/null
 ok "motore a eventi nel browser uguale al Python locale ($(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print("rendimento", u["ret"], "-", u["note"])' "$events"))"
 ab select '#bt-engine' --by value vectorized >/dev/null
 ab fill '#bt-qty' '0' >/dev/null
+set_advanced 10000 5 0 next_open
 js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
+
+# Studi nel browser (Piano 16, 17 e 34): web/studies.py in Pyodide, contro lo stesso modulo nel Python locale.
+js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = true; return backtest().then(() => true); })()' >/dev/null
+AGENT_BROWSER_DEFAULT_TIMEOUT=240000 ab wait --fn '["study-holdout","study-mc","study-signal"].every(id => { const b = document.getElementById(id + "-body"); return document.getElementById(id).getAttribute("aria-busy") !== "true" && (!!b.querySelector("table") || /Errore/.test(b.textContent)); })' >/dev/null || fail "studi: i riquadri non finiscono: $(js "$STUDY_LOOK")"
+study="$(js "$STUDY_LOOK")"
+python - "$study" "$OUT_DIR/state/data/SPY.csv" "$OUT_DIR" <<'PYEOF'
+import json, sys, urllib.parse as up
+from pathlib import Path
+from web import studies
+u, csv, out = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8"), Path(sys.argv[3])
+q = dict(up.parse_qsl(u["q"], keep_blank_values=True))
+for name, fn, extra in (("holdout", studies.holdout, {}), ("monte-carlo", studies.monte_carlo, {"method": u["method"]}),
+                        ("signal-study", studies.signal_study, {"horizons": u["horizons"]})):
+    (out / f"study-{name}.json").write_text(json.dumps(fn({**q, **extra}, csv)), encoding="utf-8")
+PYEOF
+summary="$(python3 - "$study" "$OUT_DIR/study-holdout.json" "$OUT_DIR/study-monte-carlo.json" "$OUT_DIR/study-signal-study.json" <<'PYEOF'
+import json, sys
+u, ho, mc, sig = (json.loads(sys.argv[1]), *(json.load(open(f)) for f in sys.argv[2:5]))
+for name in ("ho", "mc", "sig"):
+    assert u[name]["table"] and not u[name]["busy"] and "Errore" not in u[name]["text"], (name, u[name])
+assert ("scelto SMA %d/%d" % (ho["chosen"]["short_window"], ho["chosen"]["long_window"])) in u["ho"]["text"], (u["ho"]["text"][:300], ho["chosen"])
+assert ("Candidati: %d;" % ho["candidates_count"]) in u["ho"]["text"]
+assert ("%s scenari" % format(mc["simulations"], ",").replace(",", ".")) in u["mc"]["text"] and ("su %d trade chiusi" % mc["trades"]) in u["mc"]["text"]
+total = sig.get("events_total", len(sig["events"]))
+assert ("%d passaggi del segnale da 0 a 1" % total) in u["sig"]["text"] and u["sig"]["rows"] == len(sig["horizons"]), (u["sig"], total)
+print("holdout: scelto SMA %d/%d su %d candidati; Monte Carlo: %d scenari su %d trade; segnale: %d passaggi, %d orizzonti" % (
+    ho["chosen"]["short_window"], ho["chosen"]["long_window"], ho["candidates_count"], mc["simulations"], mc["trades"], total, len(sig["horizons"])))
+PYEOF
+)" || fail "studi nel browser diversi dal Python locale: $study"
+ab scrollintoview "#study-holdout" >/dev/null
+ab screenshot "$OUT_DIR/static-studi.png" >/dev/null
+ok "studi nel browser uguali al Python locale: $summary"
+js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = false; return true; })()' >/dev/null
 
 # «Usa la configurazione del bot»: il modulo prende simbolo e parametri di state/status.json
 # e il backtest parte con quelli (candele intraday: serie mock, dichiarata).
