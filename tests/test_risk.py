@@ -174,7 +174,8 @@ def test_protections_are_off_by_default_and_validate_their_values():
     assert ProtectionRisk(cooldown_bars=2).enabled and ProtectionRisk(stop_loss_pct=5).enabled
     for bad in (dict(max_drawdown_pct=-1), dict(max_drawdown_pct=100), dict(max_drawdown_pct=float("nan")),
                 dict(stop_loss_pct=100), dict(stop_loss_pct=float("inf")), dict(cooldown_bars=-1),
-                dict(cooldown_bars=1.5), dict(cooldown_bars=True), dict(max_drawdown_pct=10, cooldown_bars=0)):
+                dict(cooldown_bars=1.5), dict(cooldown_bars=True), dict(max_drawdown_pct=10, cooldown_bars=0),
+                dict(cooldown_bars=10_001)):
         with pytest.raises(ValueError):
             ProtectionRisk(**bad)
 
@@ -230,7 +231,8 @@ def test_stop_loss_sells_at_market_and_waits_for_the_signal_to_return_to_zero():
     risk = ProtectionRisk(stop_loss_pct=5)
     assert risk.review(BUY, _ctx(price=95.01, position=1, entry=100.0)).target == BUY       # sopra lo stop
     d = risk.review(BUY, _ctx(price=95.0, position=1, entry=100.0))                         # = livello
-    assert d.target == Target("X", 0.0, "stop_loss") and d.blocked is None and "stop" in d.note
+    # I7: motivo distinto da "stop_loss" degli stop della strategia (dentro la candela, al livello).
+    assert d.target == Target("X", 0.0, "risk_stop_loss") and d.blocked is None and "stop" in d.note
     assert risk.status()["stopped_out"] is True
     # Venduto: niente rientro finché il segnale resta a 1, anche su candele nuove.
     for bar in ("b1", "b2"):
@@ -323,6 +325,7 @@ def test_settings_read_the_protections(monkeypatch):
     dict(RISK_MAX_DRAWDOWN_PCT="100", RISK_COOLDOWN_BARS="2"),
     dict(RISK_COOLDOWN_BARS="1.5"),
     dict(RISK_COOLDOWN_BARS="-3"),
+    dict(RISK_COOLDOWN_BARS="10001"),
     dict(RISK_MAX_DRAWDOWN_PCT="10"),                          # drawdown senza pausa: non avrebbe effetto
     dict(RISK_MAX_DRAWDOWN_PCT="10", RISK_COOLDOWN_BARS="0"),
 ])
@@ -368,7 +371,8 @@ class _Reveal:
     last_source_used = "mock"
 
     def __init__(self, full, k):
-        self.full, self.k, self.close = full, k, None
+        # `close`: prezzo del ciclo (candela in formazione); `closed_close`: close dell'ultima chiusa.
+        self.full, self.k, self.close, self.closed_close = full, k, None, None
 
     def pin(self, *a):
         pass
@@ -380,6 +384,8 @@ class _Reveal:
         df = self.full.iloc[: self.k].copy()
         if self.close is not None:
             df.iloc[-1, df.columns.get_loc("close")] = self.close
+        if self.closed_close is not None:
+            df.iloc[-2, df.columns.get_loc("close")] = self.closed_close
         fetched = (self.now() - pd.Timestamp(0)).total_seconds()
         return df, DataInfo(symbol=symbol, interval=interval, requested_source="mock", source="mock",
                             rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=fetched)
@@ -432,7 +438,11 @@ def test_engine_fills_the_risk_context(monkeypatch):
     ctx = seen[-1]
     qty = eng.broker.get_position("X")
     assert ctx.entry_price == eng.broker.orders[-1].price == 100.0
-    assert ctx.equity == pytest.approx(eng.broker.cash + qty * 110.0, rel=0, abs=0)
+    # Equity (picco e drawdown) sul close dell'ultima candela chiusa, come close[t] del backtest;
+    # il prezzo del ciclo (candela in formazione) resta per lo stop.
+    closed_close = float(fetcher.full["close"].iloc[fetcher.k - 2])
+    assert ctx.price == 110.0
+    assert ctx.equity == eng.broker.cash + qty * closed_close
 
 
 def test_engine_stop_loss_sells_with_fee_and_waits_for_a_flat_signal(monkeypatch):
@@ -446,6 +456,11 @@ def test_engine_stop_loss_sells_with_fee_and_waits_for_a_flat_signal(monkeypatch
     assert stop["action"] == "SELL" and stop["orders_blocked"] is None and "stop" in stop["risk_note"]
     sell = eng.broker.orders[-1]
     assert sell.side == "SELL" and sell.quantity == qty and sell.price == 94.0 and sell.fee_bps == 5.0
+    # I7: il motivo resta sull'ordine (broker.json, tabella orders), lo storico distingue lo stop.
+    assert sell.reason == "risk_stop_loss" and stop["order"]["reason"] == "risk_stop_loss"
+    assert eng.broker.to_state()["orders"][-1]["reason"] == "risk_stop_loss"
+    assert eng.broker.orders[0].reason is None                   # BUY del segnale: come sempre
+    assert PaperBroker.from_state(json.loads(json.dumps(eng.broker.to_state()))).orders[-1].reason == "risk_stop_loss"
     assert eng.broker.cash == pytest.approx(qty * 94.0 * (1 - 5 / 10_000) + (10_000 - qty * 100.0 * 1.0005))
     st = eng.status()["risk"]
     assert st["stopped_out"] is True and "stop" in st["last_note"]
@@ -465,7 +480,8 @@ def test_engine_drawdown_pause_counts_candles_not_cycles(monkeypatch):
                                      risk_cooldown_bars=2)
     fetcher.close = 100.0
     assert eng.run_cycle()["action"] == "BUY"
-    fetcher.close = 85.0                                           # −15% sull'equity: pausa
+    # −15% sull'equity, misurata sul close dell'ultima candela chiusa (come close[t] del backtest).
+    fetcher.close = fetcher.closed_close = 85.0
     sig(0)
     out = eng.run_cycle()
     assert out["action"] == "SELL" and "drawdown" in out["risk_note"]    # le vendite non si fermano
@@ -568,3 +584,202 @@ def test_bot_once_bad_protection_values_fail_before_the_cycle(bot_env, monkeypat
     status = _status(bot_env)
     assert "Configurazione non valida" in status["last_error"] and "RISK_STOP_LOSS_PCT" in status["last_error"]
     assert not (bot_env / "broker.json").exists()
+
+
+
+# ------------------------------------------------- Correzioni dopo QA e revisione
+def test_loss_pause_with_a_drawdown_becomes_a_drawdown_pause_and_ends():
+    # Riproduzione del QA (perma_pause.py): SELL di segnale con dd 4,985%, la commissione lo porta
+    # oltre il 5% e la chiusura è in perdita. Prima la pausa restava «loss» e si riallungava a ogni
+    # candela per sempre (equity ferma, picco mai ripartito).
+    risk = ProtectionRisk(max_drawdown_pct=5, cooldown_bars=2)
+    fee = 5.0
+    cash, pos = 10_000.0, 0.0
+
+    def step(bar, price, target, entry=None):
+        return risk.review(target, _ctx(price=price, equity=cash + pos * price, position=pos, bar=f"b{bar}",
+                                        entry=entry, cash=cash))
+
+    assert step(1, 100.0, BUY).target == BUY
+    qty = 99.9
+    cash -= qty * 100 * (1 + fee / 1e4)
+    pos = qty
+    step(2, 104.0, BUY, 100.0)
+    peak = cash + pos * 104.0
+    p3 = (peak * (1 - 0.04985) - cash) / pos
+    step(3, p3, FLAT, 100.0)
+    cash += pos * p3 * (1 - fee / 1e4)
+    pos = 0.0
+    blocked = [step(b, 120.0 + b, BUY).target is None for b in range(4, 40)]
+    st = risk.status()
+    assert blocked[:3] == [True, True, True] and not any(blocked[3:])       # candela dell'evento + 2
+    assert st["paused"] is False and st["peak_equity"] == round(cash, 2) and st["drawdown_pct"] == 0.0
+
+
+def test_drawdown_while_paused_for_loss_turns_the_pause_into_drawdown():
+    risk = ProtectionRisk(max_drawdown_pct=10, cooldown_bars=2)
+    risk.review(BUY, _ctx(equity=10_000, bar="b0"))
+    risk.review(BUY, _ctx(equity=9_995, position=1, bar="b1"))
+    # SELL a 9.002 (dd 9,98%) che diventa 8.997,5 con la commissione: perdita e drawdown insieme.
+    d = risk.review(BUY, _ctx(equity=8_997.5, position=0, bar="b2"))
+    assert d.target is None and risk.status()["pause_reason"] == "drawdown"
+    assert risk.status()["pause_bars_left"] == 2
+    assert [risk.review(BUY, _ctx(equity=8_997.5, bar=f"b{b}")).target for b in (3, 4, 5)] == [None, None, BUY]
+    assert risk.status()["peak_equity"] == 8_997.5
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_with_constant_equity_no_pause_lasts_more_than_cooldown_plus_one_bars(seed):
+    # Proprietà: dopo una storia qualsiasi (acquisti, vendite, stop, drawdown), con il conto piatto e
+    # l'equity ferma nessuna pausa dura più di cooldown_bars + 1 candele.
+    import random
+
+    rnd = random.Random(seed)
+    cooldown = rnd.randint(1, 6)
+    risk = ProtectionRisk(max_drawdown_pct=rnd.choice([0, 1, 2.5, 5, 10]), cooldown_bars=cooldown,
+                          stop_loss_pct=rnd.choice([0, 1, 1.5, 5]))
+    equity, pos, entry, bar = 10_000.0, 0.0, None, 0
+    for _ in range(rnd.randint(5, 80)):
+        bar += 1
+        price = 100 * (1 + rnd.uniform(-0.2, 0.2))
+        equity *= 1 + rnd.uniform(-0.06, 0.05)
+        target = rnd.choice([BUY, FLAT, None])
+        d = risk.review(target, _ctx(price=price, equity=equity, position=pos, bar=f"b{bar}", entry=entry))
+        if d.target is not None and d.target.weight > 0 and pos == 0:
+            pos, entry = 1.0, price
+        elif d.target is not None and d.target.weight == 0 and pos > 0:
+            pos, entry = 0.0, None
+            equity *= 1 - rnd.uniform(0, 0.01)
+    if pos > 0:                                  # chiusura, poi conto piatto ed equity ferma
+        bar += 1
+        risk.review(FLAT, _ctx(equity=equity, position=pos, bar=f"b{bar}", entry=entry))
+    paused = []
+    for _ in range(cooldown + 6):
+        bar += 1
+        risk.review(BUY, _ctx(equity=equity, position=0.0, bar=f"b{bar}"))
+        # La pausa, non lo stop scattato (che aspetta il segnale a 0 per regola, non per candele).
+        paused.append(risk.status()["paused"])
+    assert sum(paused) <= cooldown + 1 and not any(paused[cooldown + 1:]), (seed, paused, risk.status())
+
+
+def test_the_loss_is_measured_before_the_buy_commission():
+    # Mutazione M9: l'equity d'ingresso dopo la commissione del BUY non vedrebbe questa perdita.
+    risk = ProtectionRisk(cooldown_bars=2)
+    risk.review(BUY, _ctx(equity=10_000, bar="b0"))                  # piatto: prima del BUY
+    risk.review(BUY, _ctx(equity=9_995, position=1, bar="b1"))       # dopo il BUY (commissione 5)
+    d = risk.review(BUY, _ctx(equity=9_998, position=0, bar="b2"))   # sopra 9 995, sotto 10 000
+    assert d.target is None and risk.status()["pause_reason"] == "loss"
+
+
+def test_engine_pause_after_a_stop_lets_the_bot_buy_again_on_a_long_gbm_run(monkeypatch):
+    # Scenario del QA: drawdown 2,5%, pausa 3, stop 1,5%, GBM con seme 0. Prima: dopo uno stop
+    # nessun BUY per centinaia di cicli. Ogni pausa finisce entro 2·cooldown + 1 candele (una pausa
+    # «loss» si trasforma al massimo una volta in «drawdown», che riparte dal picco a fine pausa).
+    import numpy as np
+
+    from core.engine import TradingEngine
+
+    rng = np.random.default_rng(0)
+    n, dt, sigma = 24 * 40, 1 / (252 * 24), 1.5
+    c = 60_000 * np.exp(np.cumsum(-0.5 * sigma**2 * dt + sigma * np.sqrt(dt) * rng.standard_normal(n)))
+    o = np.r_[c[0], c[:-1]]
+    full = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.001, "low": np.minimum(o, c) * 0.999,
+                         "close": c, "volume": 1e6},
+                        index=pd.date_range("2026-08-01", periods=n, freq="h", name="date"))
+    cfg = replace(Settings(), data_source="mock", symbol="X", data_interval="1h", data_period="60d",
+                  short_window=2, long_window=5, risk_max_drawdown_pct=2.5, risk_cooldown_bars=3,
+                  risk_stop_loss_pct=1.5)
+    fetcher = _Reveal(full, 10)
+    eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    episodes, run, stops, buys_after_stop = [], 0, 0, 0
+    for _ in range(n - 11):
+        sig = eng.run_cycle()
+        fetcher.k += 1
+        st = eng.status()["risk"]
+        assert sig["orders_blocked"] is None
+        if st["paused"]:
+            run += 1
+        elif run:
+            episodes.append(run)
+            run = 0
+        if sig["order"] and sig["order"]["reason"] == "risk_stop_loss":
+            stops += 1
+        elif stops and sig["action"] == "BUY":
+            buys_after_stop += 1
+    assert stops and buys_after_stop and episodes
+    assert max(episodes + [run]) <= 2 * cfg.risk_cooldown_bars + 1
+
+
+def test_note_is_a_warning_only_when_it_changes(monkeypatch, caplog):
+    import logging
+
+    eng, fetcher, sig = _risk_engine(monkeypatch, fee_bps=0.0, risk_max_drawdown_pct=10.0, risk_cooldown_bars=5)
+    fetcher.close = 100.0
+    eng.run_cycle()
+    fetcher.close = fetcher.closed_close = 85.0
+    sig(0)
+    eng.run_cycle()
+    sig(1)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="core.engine"):
+        for _ in range(4):
+            eng.run_cycle()
+    notes = [r for r in caplog.records if r.getMessage().startswith("Protezioni")]
+    # Il primo ciclo aggiunge la chiusura in perdita (nota diversa), poi la stessa nota si ripete.
+    assert [r.levelname for r in notes] == ["WARNING", "WARNING", "INFO", "INFO"]
+    assert notes[1].getMessage() == notes[2].getMessage() == notes[3].getMessage() != notes[0].getMessage()
+
+
+def test_bot_once_risk_state_follows_the_saved_broker(bot_env, monkeypatch):
+    # Mutazione M11: se broker.json non si salva, risk_state resta quello di prima (come last_rejection).
+    from core.engine import TradingEngine
+    from tools import bot_once
+
+    monkeypatch.setenv("RISK_MAX_DRAWDOWN_PCT", "1")
+    monkeypatch.setenv("RISK_COOLDOWN_BARS", "100")
+    assert bot_once.main(["--state-dir", str(bot_env)]) == 0
+    status = _status(bot_env)
+    state = {**status["risk_state"], "peak_equity": 1e9}          # questo ciclo farà partire una pausa
+    (bot_env / "status.json").write_text(json.dumps({**status, "risk_state": state}))
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        out = original(self)
+        assert self.protection.paused
+        self.broker.last_prices["BTC-USD"] = 0.0                    # stato del broker non ricaricabile
+        return out
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(bot_env)]) == 1
+    after = _status(bot_env)
+    assert after["broker_saved"] is False and after["risk_state"] == state
+
+
+def test_bot_once_equity_csv_keeps_its_columns_and_records_the_stop(bot_env, monkeypatch):
+    # I7 in equity.csv: con le protezioni spente il file resta com'era (stesse colonne); il motivo
+    # dell'ordine si aggiunge in fondo (order_reason) solo quando serve, riscrivendo l'intestazione.
+    import csv
+
+    from tools import bot_once
+
+    assert bot_once.main(["--state-dir", str(bot_env)]) == 0
+    header = (bot_env / "equity.csv").read_text().splitlines()[0]
+    assert header.split(",") == bot_once.EQUITY_FIELDS
+    rows = [{"timestamp": "t", "action": "SELL", "order_reason": "risk_stop_loss"}]
+    bot_once._append_equity(bot_env / "equity.csv", rows[0])
+    with (bot_env / "equity.csv").open(encoding="utf-8") as fh:
+        table = list(csv.DictReader(fh))
+    assert list(table[0]) == bot_once.EQUITY_FIELDS + ["order_reason"]
+    assert table[0]["order_reason"] == "" and table[-1]["order_reason"] == "risk_stop_loss"
+    assert len(table) == 2
+
+
+def test_drawdown_uses_the_closed_candle_not_the_live_price(monkeypatch):
+    # Punto 12: un crollo della sola candela in formazione non fa partire la pausa (lo stop invece
+    # guarda il prezzo del ciclo).
+    eng, fetcher, sig = _risk_engine(monkeypatch, fee_bps=0.0, risk_max_drawdown_pct=10.0, risk_cooldown_bars=2)
+    fetcher.close = 100.0
+    eng.run_cycle()
+    fetcher.close = 50.0
+    eng.run_cycle()
+    assert eng.status()["risk"]["paused"] is False

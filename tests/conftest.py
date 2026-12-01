@@ -8,6 +8,9 @@ os.environ.setdefault("DATA_SOURCE", "mock")
 os.environ.setdefault("CONTROL_API_KEY", "test-key")
 os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
+# Protezioni e archivio del bot (giro 4): spenti nei test, qualunque sia l'ambiente di chi li lancia.
+for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH"):
+    os.environ.pop(_name, None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

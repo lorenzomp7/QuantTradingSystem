@@ -334,6 +334,11 @@ def _percent(name: str, value) -> float:
 
 
 _PAUSE_REASONS = ("drawdown", "loss")
+# Pausa massima (RISK_COOLDOWN_BARS): oltre, è quasi certamente un refuso (10 000 candele orarie ≈ 14 mesi).
+MAX_COOLDOWN_BARS = 10_000
+# Motivo dello stop delle protezioni del bot (I7): diverso da "stop_loss" degli stop della strategia
+# (dentro la candela, al livello), finisce sull'ordine e nello storico.
+RISK_STOP_REASON = "risk_stop_loss"
 
 
 class ProtectionRisk:
@@ -348,12 +353,14 @@ class ProtectionRisk:
       BUY (una posizione aperta non si vende, un segnale a 0 vende come sempre). Le candele si
       contano su `context.bar` distinte, non sui cicli: la pausa vale per la candela dell'evento
       e per le `cooldown_bars` candele dopo. Durante la pausa per drawdown il picco non si
-      aggiorna; finita la pausa riparte dall'equity di quel momento.
+      aggiorna; finita la pausa riparte dall'equity di quel momento. Un drawdown durante una pausa
+      per perdita la trasforma in pausa per drawdown (vedi `_start_pause`): ogni pausa finisce.
     * **Chiusura in perdita** (`cooldown_bars` > 0): posizione passata da > 0 a 0 con equity
       sotto quella prima dell'acquisto (commissioni comprese) → stessa pausa (motivo "loss").
     * **Stop del bot** (`stop_loss_pct` > 0): con una posizione aperta e un segnale valutato, se il
       prezzo del ciclo è ≤ `entry_price`·(1 − stop_loss_pct/100) → target a peso 0 con reason
-      "stop_loss": l'uscita è un SELL normale, al prezzo di mercato del ciclo e con la commissione.
+      "risk_stop_loss" (I7): l'uscita è un SELL normale, al prezzo di mercato del ciclo e con la
+      commissione, e il motivo resta sull'ordine.
       Poi nessun rientro finché il segnale non torna a 0. (Lo stop del backtest a eventi è
       un'altra regola: dentro la candela, al livello.)
 
@@ -364,8 +371,9 @@ class ProtectionRisk:
     def __init__(self, max_drawdown_pct: float = 0.0, cooldown_bars: int = 0, stop_loss_pct: float = 0.0) -> None:
         self.max_drawdown_pct = _percent("max_drawdown_pct", max_drawdown_pct)
         self.stop_loss_pct = _percent("stop_loss_pct", stop_loss_pct)
-        if isinstance(cooldown_bars, bool) or not isinstance(cooldown_bars, int) or cooldown_bars < 0:
-            raise ValueError(f"cooldown_bars deve essere un intero ≥ 0, ricevuto {cooldown_bars!r}")
+        if isinstance(cooldown_bars, bool) or not isinstance(cooldown_bars, int) or \
+                not 0 <= cooldown_bars <= MAX_COOLDOWN_BARS:
+            raise ValueError(f"cooldown_bars deve essere un intero tra 0 e {MAX_COOLDOWN_BARS}, ricevuto {cooldown_bars!r}")
         if self.max_drawdown_pct > 0 and cooldown_bars < 1:
             raise ValueError("con max_drawdown_pct > 0 serve cooldown_bars ≥ 1 (la pausa dopo il drawdown)")
         self.cooldown_bars = cooldown_bars
@@ -400,8 +408,17 @@ class ProtectionRisk:
 
     # ------------------------------------------------------------ Decisione
     def _start_pause(self, reason: str) -> None:
-        if self.paused:                       # già in pausa: si allunga, il motivo resta
+        """
+        Pausa di `cooldown_bars` candele. Già in pausa: si allunga a `cooldown_bars`, e un drawdown
+        trasforma una pausa «loss» in «drawdown» (picco fermo, poi riparte a fine pausa). Senza
+        questo una pausa «loss» con l'equity sotto il picco si riallungava a ogni candela per sempre:
+        il drawdown si ricontrollava, ma il picco non ripartiva mai. Così ogni pausa finisce: una
+        «loss» diventa «drawdown» al massimo una volta, e la «drawdown» azzera il picco quando finisce.
+        """
+        if self.paused:
             self.pause_bars_left = max(self.pause_bars_left, self.cooldown_bars)
+            if reason == "drawdown":
+                self.pause_reason = "drawdown"
         else:
             self.pause_reason, self.pause_bars_left = reason, self.cooldown_bars
 
@@ -462,8 +479,8 @@ class ProtectionRisk:
                     self.stopped_out = True
                     notes.append(f"stop loss: prezzo {price!r} ≤ {level!r} (ingresso {entry!r} − "
                                  f"{self.stop_loss_pct:g}%): vendita al prezzo di mercato")
-                    target = Target(target.symbol, 0.0, "stop_loss")
-            if target.weight == 0 and target.reason != "stop_loss":
+                    target = Target(target.symbol, 0.0, RISK_STOP_REASON)
+            if target.weight == 0 and target.reason != RISK_STOP_REASON:
                 self.stopped_out = False           # il segnale è tornato a 0: rientro possibile
             elif target.weight > 0 and not long_now:
                 if self.stopped_out:
@@ -618,6 +635,12 @@ class Executor:
             key = None
         order = self.broker.place_order(intent.symbol, intent.side, intent.quantity, intent.reference_price,
                                         timestamp=timestamp)
+        if order.status != _REJECTED and intent.reason not in (None, "", "signal") \
+                and getattr(order, "reason", None) is None:
+            # Un'uscita che non viene dal segnale (stop delle protezioni, I7): il motivo resta
+            # sull'ordine eseguito (broker.json, archivio, equity.csv). Quelli del segnale restano
+            # come sempre, senza motivo; quello di un rifiuto non si tocca.
+            order.reason = intent.reason
         if key is not None:
             self.last_rejection = key if order.status == _REJECTED else None
         return order

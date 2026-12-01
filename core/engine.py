@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -296,6 +297,7 @@ class TradingEngine:
         self.last_signal: dict | None = None
         self.last_data_info = None   # DataInfo dell'ultimo ciclo (non dei backtest)
         self._buy_skip_reason: str | None = None    # perché l'ultimo `_buy_quantity` ha dato 0
+        self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
         # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
         if hasattr(self.fetcher, "pin"):
             self.fetcher.pin(self.symbol, cfg.data_period, cfg.data_interval)
@@ -315,7 +317,7 @@ class TradingEngine:
         """
         if not isinstance(self.broker, PaperBroker):
             reason = f"STATE_DB_PATH vale solo con il broker paper (BROKER={self.cfg.broker!r}): archivio spento"
-            self._state_db_off = {"enabled": False, "path": path, "reason": reason}
+            self._state_db_off = {"enabled": False, "path": os.path.basename(path), "reason": reason}
             logger.warning("%s", reason)
             return
         from core.state_store import StateStore, StateStoreError   # sqlite3 solo con l'archivio acceso
@@ -326,14 +328,15 @@ class TradingEngine:
             store.open()
             snap = store.load()
             if snap is None:
-                logger.info("Archivio %s vuoto: si parte dal conto iniziale e lo si scrive a ogni ciclo.", path)
+                logger.info("Archivio %s nuovo: si parte dal conto iniziale e lo si scrive a ogni ciclo.", store.name)
                 return
             broker = PaperBroker.from_state(snap["broker_state"])
             broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
             rejection = snap["last_rejection"]
         except (StateStoreError, ValueError, TypeError, KeyError) as exc:
-            store.suspended = (f"archivio {path} illeggibile, ordini sospesi (il file resta com'è e non si "
-                               f"riparte da un conto nuovo): {type(exc).__name__}: {exc}")
+            # Illeggibile, vuoto senza essere nuovo, in uso da un altro processo, cartella mancante.
+            store.suspended = (f"archivio {store.name} non utilizzabile, ordini sospesi (il file resta com'è e "
+                               f"non si riparte da un conto nuovo): {type(exc).__name__}: {store.public(exc)}")
             store.close()
             logger.error("%s", store.suspended)
             return
@@ -346,15 +349,23 @@ class TradingEngine:
             try:
                 self.protection.load_state(snap["risk_state"])
             except ValueError as exc:      # come in bot_once: le protezioni ripartono da zero
-                logger.warning("Archivio %s: risk_state illeggibile (%s): le protezioni ripartono da zero.",
-                               path, exc)
+                note = f"risk_state dell'archivio illeggibile ({exc}): le protezioni ripartono da zero"
+                self.protection.last_note = note        # visibile in /api/status["risk"]
+                logger.warning("Archivio %s: %s.", store.name, note)
         store.loaded, store.loaded_cycles = True, snap["cycles"]
-        logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", path, self.cycles, len(broker.orders))
+        logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    @property
+    def store_block(self) -> str | None:
+        """
+        Motivo per sospendere gli ordini dato dall'archivio (illeggibile, cancellato, in uso da un
+        altro processo), o None. Lo usano il ciclo, /api/status e /api/data-health.
+        """
+        return self.state_store.suspended if self.state_store is not None else None
 
     @property
     def _store_block(self) -> str | None:
-        """Motivo per sospendere gli ordini dato dall'archivio (illeggibile), o None."""
-        return self.state_store.suspended if self.state_store is not None else None
+        return self.store_block
 
     def _archive(self, signal: dict, info) -> None:
         """
@@ -375,8 +386,10 @@ class TradingEngine:
                 account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
         except Exception as exc:
             store.failed(exc)
-            logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s: %s",
-                         store.path, type(exc).__name__, exc)
+            logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
+                         store.name, store.last_error)
+            if store.suspended:
+                logger.error("%s", store.suspended)
 
     # ------------------------------------------------------------ Stato
     @property
@@ -397,6 +410,12 @@ class TradingEngine:
             account = self.broker.get_account()
         except NotImplementedError:
             account = {"broker": self.broker.name, "detail": "account non disponibile (placeholder)"}
+        if self.store_block and self.state_store is not None and not self.state_store.loaded \
+                and self.state_store.writes == 0:
+            # Archivio illeggibile all'avvio: il conto in memoria è nuovo e non quello vero; meglio
+            # dirlo che mostrare 10 000 come se fosse il saldo.
+            account = {"broker": self.broker.name,
+                       "detail": f"conto non disponibile: {self.store_block}", "archive_suspended": True}
         params = self.strategy.params
         strategy_params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
         return {
@@ -449,7 +468,9 @@ class TradingEngine:
         Esegue un singolo ciclo (sincrono):
             1. scarica i dati più recenti
             2. calcola il segnale e ne fa un `Target` (1 -> long, 0 -> flat)
-            3. il `RiskManager` può fermare gli ordini (dati di ripiego o vecchi)
+            3. il `RiskManager` può fermare gli ordini (dati di ripiego o vecchi; anche l'archivio
+               illeggibile li sospende) e, con le protezioni accese, togliere un BUY o chiedere
+               l'uscita con una nota (pausa, stop del bot), senza sospendere gli ordini
             4. il `Sizer` dimensiona l'acquisto, l'`Executor` invia l'ordine
             5. registra l'esito nel dizionario del segnale
 
@@ -510,7 +531,10 @@ class TradingEngine:
             blocked = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             target = None if short else decision.target
             if decision.note:
-                logger.warning("Protezioni su %s: %s", self.symbol, decision.note)
+                # WARNING quando la nota cambia (pausa iniziata, stop), INFO quando si ripete a ogni ciclo.
+                level = logger.warning if decision.note != self._last_risk_note else logger.info
+                level("Protezioni su %s: %s", self.symbol, decision.note)
+            self._last_risk_note = decision.note
             # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
             self.last_data_info = info
             self._short_data = short
@@ -571,12 +595,18 @@ class TradingEngine:
     def _risk_context(self, info, price: float, position, closed) -> RiskContext:
         """
         Contesto del controllo del rischio: candela chiusa su cui si decide, equity con i valori
-        esatti del broker (cassa + posizione × prezzo) e prezzo d'ingresso della posizione aperta.
+        esatti del broker (cassa + posizione × close dell'ultima candela chiusa) e prezzo d'ingresso
+        della posizione aperta.
         Nessuna richiesta in più al broker: si leggono solo attributi (None se mancano).
         """
         cash = _real(getattr(self.broker, "cash", None))
         pos = _real(position)
-        equity = cash + pos * price if cash is not None and pos is not None else None
+        # Picco e drawdown sul close dell'ultima candela chiusa, come close[t] nel backtest a eventi;
+        # il prezzo del ciclo (`price`, candela in formazione) resta per lo stop. Senza candele
+        # chiuse si usa il prezzo del ciclo.
+        mark = _real(float(closed["close"].iloc[-1])) if len(closed) else None
+        mark = mark if mark is not None and mark > 0 else price
+        equity = cash + pos * mark if cash is not None and pos is not None else None
         account = AccountView(cash=cash, position=pos,
                               fee_bps=getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
                               slippage_bps=getattr(self.broker, "slippage_bps", self.cfg.slippage_bps))
@@ -610,10 +640,10 @@ class TradingEngine:
     def bars_needed(self) -> int:
         """
         Candele chiuse minime per valutare il segnale, le stesse con cui il backtest valuta la
-        prima barra: `warmup_bars() + 1` della strategia e, se `generate_signals` ne vuole di più
-        (RSI/MACD: riscaldamento 74, servono 76 barre), quelle (`signal_min_bars` del backtest a
-        eventi, misurato la prima volta che la strategia rifiuta le candele chiuse: con dati
-        abbondanti non serve e non costa nulla). Per l'incrocio di medie è
+        prima barra: `warmup_bars() + 1` della strategia e, se `generate_signals` ne vuole di più,
+        quelle: `signal_min_bars` del backtest a eventi, misurato la prima volta che la strategia
+        rifiuta le candele chiuse, oppure il minimo che dichiara con `InsufficientDataError` (con
+        dati abbondanti non serve e non costa nulla). Per l'incrocio di medie è
         `long_window` (prima era `long_window + 1`: con un segnale già a 1 sulla prima barra il bot
         comprava una barra dopo il backtest).
         """
@@ -642,6 +672,8 @@ class TradingEngine:
             # insufficienti» con il minimo della strategia, non un errore del ciclo (contratto I1).
             found = _INSUFFICIENT.search(str(exc))
             need = max(base, int(found.group(1))) if found else max(base, len(data) + 1)
+            # Si ricorda come il minimo misurato: bars_needed e data_readiness (/api/data-health) lo usano.
+            self._min_bars = (self._strategy_id(), need)
             return f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
         except ValueError:
             # Rifiuta anche tutti i dati scaricati per un altro motivo (colonne, valori): resta

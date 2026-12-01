@@ -111,7 +111,8 @@ def test_cycles_are_archived_one_transaction_each(tmp_path, monkeypatch):
     signals = _rows(db, "SELECT action, orders_blocked FROM signals ORDER BY id")
     assert [a for a, _ in signals] == ["BUY", "HOLD", "SELL", "HOLD", "BUY"]
     st = eng.status()["state_db"]
-    assert st["path"] == str(db) and st["writes"] == 5 and st["last_error"] is None
+    # /api/status è pubblico: solo il nome del file, non il percorso.
+    assert st["path"] == "bot.db" and st["writes"] == 5 and st["last_error"] is None
     assert st["suspended"] is None and st["loaded"] is False
 
 
@@ -120,6 +121,7 @@ def test_restart_reloads_the_reconciled_account(tmp_path, monkeypatch):
     eng, fetcher = _engine(db, monkeypatch, risk_stop_loss_pct=50.0)
     _cycles(eng, fetcher, 4)
     before = eng.broker.to_state()
+    eng.state_store.close()                       # un solo proprietario per volta (lock)
     again, fetcher2 = _engine(db, monkeypatch, k=fetcher.k, risk_stop_loss_pct=50.0)
     assert again.broker.to_state() == json.loads(json.dumps(before))
     assert again.cycles == 4 and again.last_signal == json.loads(json.dumps(eng.last_signal, default=str))
@@ -135,6 +137,7 @@ def test_restart_uses_the_configured_costs_for_new_orders(tmp_path, monkeypatch)
     db = tmp_path / "bot.db"
     eng, fetcher = _engine(db, monkeypatch)
     _cycles(eng, fetcher, 2)
+    eng.state_store.close()
     again, _ = _engine(db, monkeypatch, k=fetcher.k, fee_bps=9.0)
     assert again.broker.fee_bps == 9.0 and again.broker.orders[0].fee_bps == 5.0
 
@@ -168,6 +171,9 @@ def test_a_write_error_does_not_stop_the_cycle(tmp_path, monkeypatch, caplog):
 def _suspended(eng, fetcher, db_bytes, db):
     st = eng.status()["state_db"]
     assert st["suspended"] and "archivio" in st["suspended"]
+    assert str(db.parent) not in st["suspended"]          # niente percorsi nei testi pubblici
+    account = eng.status()["account"]
+    assert "cash" not in account and "archivio" in account["detail"]   # non un conto nuovo da 10 000
     sig = eng.run_cycle()
     fetcher.k += 1
     assert sig["order"] is None and sig["action"] == "HOLD"
@@ -208,7 +214,7 @@ def test_unreadable_archive_suspends_orders_and_is_never_replaced(tmp_path, monk
 def test_missing_directory_suspends_orders(tmp_path, monkeypatch):
     eng, fetcher = _engine(tmp_path / "manca" / "bot.db", monkeypatch)
     st = eng.status()["state_db"]
-    assert st["suspended"] and "archivio" in st["suspended"]
+    assert st["suspended"] and "archivio" in st["suspended"] and str(tmp_path) not in st["suspended"]
     sig = eng.run_cycle()
     assert sig["order"] is None and st["suspended"] in sig["orders_blocked"]
     assert not (tmp_path / "manca").exists()
@@ -237,3 +243,198 @@ def test_signals_table_keeps_the_risk_note(tmp_path, monkeypatch):
     notes = [n for (n,) in _rows(db, "SELECT risk_note FROM signals ORDER BY id")]
     assert len(notes) == 3 and all(n is None or isinstance(n, str) for n in notes)
     assert _rows(db, "SELECT risk_state FROM snapshots")[0][0] is not None
+
+
+
+# ------------------------------------------------- Correzioni dopo QA e revisione
+class _FailingCommit:
+    """Connessione finta: COMMIT fallisce come con il disco pieno (SQLite annulla da sé la transazione)."""
+
+    def __init__(self, con):
+        self.con = con
+
+    @property
+    def in_transaction(self):
+        return self.con.in_transaction
+
+    def execute(self, sql, *args):
+        if sql == "COMMIT":
+            self.con.execute("ROLLBACK")
+            raise sqlite3.OperationalError("database or disk is full")
+        return self.con.execute(sql, *args)
+
+    def close(self):
+        self.con.close()
+
+
+def test_a_failed_commit_reports_the_real_error(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch)
+    _cycles(eng, fetcher, 1)
+    store = eng.state_store
+    store._con = _FailingCommit(store._con)
+    _cycles(eng, fetcher, 1)
+    st = eng.status()["state_db"]
+    assert st["failed_writes"] == 1 and "disk is full" in st["last_error"], st
+    store._con = store._con.con
+    _cycles(eng, fetcher, 1)
+    assert eng.status()["state_db"]["last_error"] is None
+
+
+def test_orders_of_a_failed_write_are_archived_with_the_next_one(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch, signals=[1, 1, 0, 0, 1])
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as m:
+        m.setattr(eng.state_store, "_insert_signal", broken)
+        assert _cycles(eng, fetcher, 1)[0]["action"] == "BUY"         # il BUY non arriva nel file
+    assert _rows(db, "SELECT COUNT(*) FROM orders") == [(0,)]
+    _cycles(eng, fetcher, 2)                                          # HOLD, poi SELL: scritture riuscite
+    ids = [i for (i,) in _rows(db, "SELECT id FROM orders ORDER BY rowid")]
+    assert ids == [o.id for o in eng.broker.orders] and len(ids) == 2
+
+
+def test_archive_deleted_while_running_suspends_the_orders(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch, signals=[1, 1, 0, 0, 1, 1])
+    _cycles(eng, fetcher, 2)
+    for f in tmp_path.glob("bot.db*"):
+        f.unlink()
+    sig = _cycles(eng, fetcher, 1)[0]                     # il SELL parte; la scrittura no
+    st = eng.status()["state_db"]
+    assert st["failed_writes"] == 1 and st["writes"] == 2 and "archivio" in st["suspended"]
+    assert "manca" in st["last_error"] or "cambiato" in st["last_error"]
+    assert not db.exists()
+    sig = _cycles(eng, fetcher, 2)[-1]
+    assert sig["order"] is None and st["suspended"] in sig["orders_blocked"]
+    assert eng.status()["data"]["orders_blocked"]
+
+
+def test_archive_replaced_while_running_suspends_the_orders(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch)
+    _cycles(eng, fetcher, 2)
+    other = tmp_path / "altro.db"
+    sqlite3.connect(other).close()
+    other.replace(db)                                     # stesso nome, file diverso
+    _cycles(eng, fetcher, 1)
+    st = eng.status()["state_db"]
+    assert st["suspended"] and st["failed_writes"] == 1
+
+
+def test_empty_file_or_snapshot_missing_with_history_suspends(tmp_path, monkeypatch):
+    empty = tmp_path / "vuoto.db"
+    empty.write_bytes(b"")
+    eng, fetcher = _engine(empty, monkeypatch)
+    st = eng.status()["state_db"]
+    assert st["suspended"] and "vuoto" in st["suspended"] and empty.read_bytes() == b""
+    assert eng.run_cycle()["order"] is None
+    eng.state_store.close()
+    # Istantanea cancellata ma ordini ed equity presenti: non è un archivio nuovo.
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch)
+    _cycles(eng, fetcher, 3)
+    eng.state_store.close()
+    con = sqlite3.connect(db)
+    with con:
+        con.execute("DELETE FROM snapshots")
+    con.close()
+    again, _ = _engine(db, monkeypatch, k=fetcher.k)
+    st = again.status()["state_db"]
+    assert st["suspended"] and "istantanea" in st["suspended"]
+    again.state_store.close()
+
+
+def test_archive_created_by_the_bot_and_never_written_is_a_fresh_start(tmp_path, monkeypatch):
+    from core.state_store import StateStore
+
+    db = tmp_path / "bot.db"
+    store = StateStore(str(db))
+    store.open()                                           # tabelle create, nessun ciclo scritto
+    store.close()
+    eng, fetcher = _engine(db, monkeypatch)
+    st = eng.status()["state_db"]
+    assert st["suspended"] is None and st["loaded"] is False
+    assert _cycles(eng, fetcher, 1)[0]["action"] == "BUY"
+
+
+def test_a_second_process_on_the_same_archive_suspends_its_orders(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    first, f1 = _engine(db, monkeypatch)
+    _cycles(first, f1, 2)
+    second, f2 = _engine(db, monkeypatch, k=f1.k)
+    st = second.status()["state_db"]
+    assert st["suspended"] and "altro processo" in st["suspended"]
+    sig = second.run_cycle()
+    assert sig["order"] is None and st["suspended"] in sig["orders_blocked"]
+    _cycles(first, f1, 1)
+    assert first.status()["state_db"]["writes"] == 3 and _rows(db, "SELECT cycles FROM snapshots") == [(3,)]
+    first.state_store.close()
+    third, _ = _engine(db, monkeypatch, k=f1.k)
+    assert third.status()["state_db"]["suspended"] is None and third.cycles == 3
+
+
+def test_a_second_process_really_in_another_process(tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    from core.state_store import StateStore
+
+    db = tmp_path / "bot.db"
+    store = StateStore(str(db))
+    store.open()
+    code = textwrap.dedent(f"""
+        import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})
+        from core.state_store import StateStore, StateStoreError
+        s = StateStore({str(db)!r})
+        try:
+            s.open(); print("aperto")
+        except StateStoreError as exc:
+            print("rifiutato:", exc)
+    """)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.startswith("rifiutato:") and "altro processo" in out
+    store.close()
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.startswith("aperto")
+
+
+def test_archive_growth_is_bounded(tmp_path, monkeypatch):
+    # Una riga in `signals` solo quando cambiano chiave, azione, ordini sospesi o nota; il conto si
+    # riscrive solo se è cambiato; equity_snapshots si pulisce oltre un anno.
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch, signals=[1, 1, 1, 1, 1, 1])
+    eng.run_cycle()                                        # BUY
+    for _ in range(4):
+        eng.run_cycle()                                    # stessa candela, segnale riusato
+    assert eng.status()["state_db"]["writes"] == 5
+    assert _rows(db, "SELECT action FROM signals") == [("BUY",), ("HOLD",)]
+    assert _rows(db, "SELECT cycles FROM snapshots") == [(5,)]
+    store = eng.state_store
+    assert store.broker_writes == 1                        # dopo il BUY il conto non è cambiato
+    con = sqlite3.connect(db)
+    with con:
+        con.executemany("INSERT INTO equity_snapshots (timestamp, equity) VALUES (?, ?)",
+                        [("2020-01-01T00:00:00+00:00", 1.0), ("2020-06-01T00:00:00+00:00", 2.0)])
+    con.close()
+    assert store.prune_equity(now="2026-12-01T00:00:00+00:00") == 2
+    assert _rows(db, "SELECT COUNT(*) FROM equity_snapshots WHERE timestamp < '2025'") == [(0,)]
+
+
+def test_unreadable_risk_state_in_the_archive_is_visible(tmp_path, monkeypatch):
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(db, monkeypatch, risk_stop_loss_pct=5.0)
+    _cycles(eng, fetcher, 2)
+    eng.state_store.close()
+    con = sqlite3.connect(db)
+    with con:
+        con.execute("""UPDATE snapshots SET risk_state = '{"version": 9}'""")
+    con.close()
+    again, _ = _engine(db, monkeypatch, k=fetcher.k, risk_stop_loss_pct=5.0)
+    assert again.status()["state_db"]["suspended"] is None
+    assert "risk_state" in again.status()["risk"]["last_note"]

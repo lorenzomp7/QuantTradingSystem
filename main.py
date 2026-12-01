@@ -383,12 +383,12 @@ async def data_health() -> JSONResponse:
     Da dove arrivano i dati del bot e quanto sono recenti.
 
     Risponde 503 quando il bot non invierebbe ordini: serie mock al posto di
-    Yahoo, nessun dato, ultima candela troppo vecchia o dati insufficienti
+    Yahoo, nessun dato, ultima candela troppo vecchia, dati insufficienti
     (meno di `engine.bars_needed` candele chiuse, contate sugli stessi dati con
-    la regola del motore, `TradingEngine._closed_bars`). Il controllo dopo il
-    deploy può quindi usare `curl -f`, che in quei casi fallisce.
+    la regola del motore, `TradingEngine.data_readiness`) o archivio del bot
+    illeggibile (`engine.store_block`). Il controllo dopo il deploy può quindi
+    usare `curl -f`, che in quei casi fallisce.
     """
-    from core.engine import _check_index, _naive_info
     from utils.data_fetcher import bar_age, max_bar_age, order_block_reason
 
     def _job() -> dict:
@@ -403,7 +403,8 @@ async def data_health() -> JSONResponse:
                 closed, short = engine.data_readiness(data, info)
             except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
                 short = str(exc)
-        blocked = "; ".join(r for r in (order_block_reason(info), short) if r) or None
+        # Anche l'archivio illeggibile (STATE_DB_PATH) sospende gli ordini: stesso motivo del ciclo.
+        blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block) if r) or None
         return {
             **info.to_dict(),
             "age_seconds": round(age.total_seconds()) if age is not None else None,

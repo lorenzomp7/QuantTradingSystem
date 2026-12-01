@@ -75,6 +75,42 @@ BLOCKED_CYCLES_LIMIT = 6      # 6 cicli orari di fila con ordini sospesi = 6 ore
 BLOCKED_EXIT_CODE = 3
 BLOCKED_REPEAT_EVERY = 24     # dopo la prima, una run rossa (e un'e-mail) al giorno finché dura
 EQUITY_FIELDS = ["timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked"]
+# Motivo dell'ordine eseguito quando non è il segnale (stop delle protezioni, "risk_stop_loss", I7):
+# colonna in fondo, aggiunta al file solo la prima volta che serve (con le protezioni spente il file
+# resta quello di sempre).
+EQUITY_REASON = "order_reason"
+
+
+def _append_equity(path: Path, row: dict) -> None:
+    """
+    Aggiunge una riga a equity.csv. Le colonne sono quelle del file (o `EQUITY_FIELDS` per un file
+    nuovo); se la riga ha un `order_reason` e il file non ha ancora la colonna, il file si riscrive
+    una volta con la colonna in fondo (vuota nelle righe di prima).
+    """
+    reason = row.get(EQUITY_REASON) or ""
+    fields = list(EQUITY_FIELDS)
+    rows: list[dict] | None = None
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            fields = list(reader.fieldnames or EQUITY_FIELDS)
+            if reason and EQUITY_REASON not in fields:
+                rows = list(reader)
+    if reason and EQUITY_REASON not in fields:
+        fields.append(EQUITY_REASON)
+    if rows is not None:                                   # migrazione: una volta sola
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=fields, restval="")
+            w.writeheader()
+            w.writerows(rows)
+        tmp.replace(path)
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow({**row, EQUITY_REASON: reason})
 
 
 def _read_json(path: Path, default):
@@ -329,18 +365,15 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     fallback = bool(engine.last_data_info and engine.last_data_info.fallback)
     if enabled and not error and not fallback:
         acct, sig = status["account"], status["last_signal"] or {}
-        equity_csv = state_dir / "equity.csv"
-        new = not equity_csv.exists()
-        with equity_csv.open("a", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=EQUITY_FIELDS)
-            if new:
-                w.writeheader()
-            w.writerow({
-                "timestamp": status["last_run_at"], "price": sig.get("close"), "cash": acct.get("cash"),
-                "equity": acct.get("equity"), "position": acct.get("positions", {}).get(cfg.symbol, 0),
-                "action": sig.get("action"), "data_source": sig.get("data_source"),
-                "orders_blocked": sig.get("orders_blocked") or "",
-            })
+        order = sig.get("order") or {}
+        _append_equity(state_dir / "equity.csv", {
+            "timestamp": status["last_run_at"], "price": sig.get("close"), "cash": acct.get("cash"),
+            "equity": acct.get("equity"), "position": acct.get("positions", {}).get(cfg.symbol, 0),
+            "action": sig.get("action"), "data_source": sig.get("data_source"),
+            "orders_blocked": sig.get("orders_blocked") or "",
+            # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore).
+            EQUITY_REASON: order.get("reason") if order.get("status") == "filled" else "",
+        })
     notes = [("warning", text) for text in warnings]
     if code == 0 and blocked_alert:
         # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.

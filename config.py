@@ -195,8 +195,8 @@ class Settings:
                 raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e 100 (escluso), "
                                  f"ricevuto {value!r}")
         bars = self.risk_cooldown_bars
-        if isinstance(bars, bool) or not isinstance(bars, int) or bars < 0:
-            raise ValueError(f"RISK_COOLDOWN_BARS deve essere un intero ≥ 0, ricevuto {bars!r}")
+        if isinstance(bars, bool) or not isinstance(bars, int) or not 0 <= bars <= 10_000:
+            raise ValueError(f"RISK_COOLDOWN_BARS deve essere un intero tra 0 e 10000, ricevuto {bars!r}")
         if self.risk_max_drawdown_pct > 0 and bars < 1:
             raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
                              "(candele di pausa dopo il drawdown)")

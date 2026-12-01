@@ -1025,6 +1025,10 @@ def test_insufficient_data_error_on_all_data_is_not_a_cycle_error():
     assert sig["signal"] is None and sig["order"] is None and eng.last_error is None
     assert eng.broker.get_position("BTC-USD") == 0.01                     # nessuna vendita alla cieca
     assert eng.status()["data"]["orders_blocked"] == sig["orders_blocked"]
+    # Il minimo dichiarato si ricorda: bars_needed e data_readiness (quindi /api/data-health) lo usano.
+    assert eng.bars_needed == 5000
+    data, info = fetcher.get_ohlcv_with_info("BTC-USD", "60d", "1h")
+    assert eng.data_readiness(data, info)[1] == sig["orders_blocked"]
 
 
 def test_status_works_for_a_strategy_without_moving_average_windows():

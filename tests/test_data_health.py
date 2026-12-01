@@ -270,3 +270,13 @@ def test_api_data_health_with_rsi_macd_before_the_first_cycle(monkeypatch, extra
                                           f"{closed + 1}: nessun ordine")
     else:
         assert body["orders_blocked"] is None and body["ok"] is True
+
+
+def test_api_data_health_is_503_while_the_archive_suspends_the_orders(monkeypatch, tmp_path):
+    import main
+
+    monkeypatch.setattr(type(main.engine), "store_block", property(lambda self: "archivio bot.db illeggibile"))
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert r.status_code == 503 and body["ok"] is False and "archivio bot.db" in body["orders_blocked"]
