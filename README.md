@@ -614,7 +614,9 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
   broker paper, `BTC-USD` a candele 1h su 60 giorni). Conto, log e storia dell'equity
   restano nel branch `bot-state` (un solo commit, riscritto a ogni esecuzione): `broker.json`
   (stato completo del paper broker), `status.json` (come `/api/status`, più `mode`, `cycles`,
-  `last_rejection` e `broker_saved`), `logs.json` ed `equity.csv`. `broker_saved` è `false`
+  `last_rejection`, `broker_saved` e `blocked_cycles`), `logs.json` ed `equity.csv`. In
+  `last_signal.signal_key` c'è la candela già valutata: l'esecuzione dopo, se la candela chiusa è la
+  stessa, riusa il segnale (punto 12). `broker_saved` è `false`
   quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
   prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
   solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.
@@ -642,7 +644,13 @@ pianificate (si riattivano da Actions). Niente pulsanti Avvia/Ferma: si usa `BOT
 *Run workflow*. Per ripartire con un conto nuovo cancella il branch `bot-state`.
 Avvisi: un ciclo fallito rende rossa l'esecuzione (GitHub manda la notifica), gli ordini sospesi
 per dati mock o vecchi compaiono come avviso nella run, e la pagina mostra «IN RITARDO» se lo
-stato ha più di 3 ore. Uno stato salvato illeggibile o alterato non viene mai sostituito da un
+stato ha più di 3 ore. Ordini sospesi a lungo (punto 64): `blocked_cycles` conta i cicli di fila
+con ordini sospesi (resta com'è con `BOT_ENABLED=false` o con un ciclo fallito, torna a 0 al primo
+ciclo valido); dal sesto di fila (6 ore con Yahoo bloccato o dati vecchi) `tools/bot_once.py`
+salva lo stato, scrive un errore `::error::` nella run ed esce con il codice 3, così anche
+l'esecuzione diventa rossa e GitHub manda l'e-mail, a ogni ora finché i dati non tornano validi.
+Il passo finale «Esito del bot» parla però di «ciclo fallito» anche in questo caso: il motivo vero
+è nell'errore del passo «Ciclo del bot» e in «Stato del bot» nella pagina. Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
 workflow* da un altro branch ricostruisce la pagina senza toccare `bot-state`.
 Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazione dello script).

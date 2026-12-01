@@ -207,6 +207,10 @@ def test_corrupted_state_is_reported_and_not_reset(env, damage):
     lambda st: {**st, "cycles": -5},
     lambda st: {**st, "last_rejection": 5},
     lambda st: {**st, "last_rejection": "BUY"},
+    lambda st: {**st, "blocked_cycles": "3"},
+    lambda st: {**st, "blocked_cycles": -1},
+    lambda st: {**st, "blocked_cycles": 2.5},
+    lambda st: {**st, "blocked_cycles": False},
 ])
 def test_status_with_wrong_shape_is_reported_and_not_fatal(env, damage):
     # status.json leggibile ma di forma sbagliata: l'errore va scritto nello stato (uscita 1),
@@ -409,3 +413,60 @@ def test_status_failure_still_writes_status_and_logs(env, monkeypatch):
     logs = json.loads((env / "logs.json").read_text())
     assert any("stato guasto" in l["message"] and l["level"] == "ERROR" for l in logs)
     assert (env / "equity.csv").read_text().count("\n") == 2      # nessuna riga per la run fallita
+
+
+# ------------------------------------- Punto 64: ordini sospesi a lungo -> run rossa
+def _yahoo_down(monkeypatch):
+    monkeypatch.setenv("DATA_SOURCE", "yahoo")
+    monkeypatch.setattr(df_mod, "fetch_yahoo", lambda *a, **k: (_ for _ in ()).throw(df_mod.DataFetchError("no")))
+
+
+def _blocked_cycles(env):
+    return json.loads((env / "status.json").read_text())["blocked_cycles"]
+
+
+def test_six_blocked_cycles_in_a_row_exit_with_the_dedicated_code(env, monkeypatch, capsys):
+    _yahoo_down(monkeypatch)
+    for n in range(1, bot_once.BLOCKED_CYCLES_LIMIT):
+        assert bot_once.main(["--state-dir", str(env)]) == 0
+        assert _blocked_cycles(env) == n
+    assert "::error::" not in capsys.readouterr().out
+    assert bot_once.main(["--state-dir", str(env)]) == bot_once.BLOCKED_EXIT_CODE == 3
+    status = json.loads((env / "status.json").read_text())
+    assert status["blocked_cycles"] == 6 and status["cycles"] == 6 and status["last_error"] is None
+    assert (env / "broker.json").exists()                                 # lo stato si salva comunque
+    out = capsys.readouterr().out.splitlines()
+    errors = [line for line in out if line.startswith("::error::")]
+    assert len(errors) == 1 and "6 cicli" in errors[0] and "mock" in errors[0]
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("6 cicli" in l["message"] and l["level"] == "ERROR" for l in logs)
+    # Finché restano sospesi la run resta rossa; il primo ciclo valido azzera il contatore.
+    assert bot_once.main(["--state-dir", str(env)]) == 3 and _blocked_cycles(env) == 7
+    monkeypatch.setenv("DATA_SOURCE", "mock")                             # dati della fonte richiesta
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 0
+
+
+def test_blocked_counter_is_unchanged_when_the_bot_is_disabled_or_the_cycle_fails(env, monkeypatch):
+    _yahoo_down(monkeypatch)
+    for _ in range(6):
+        bot_once.main(["--state-dir", str(env)])
+    monkeypatch.setenv("BOT_ENABLED", "false")
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 6
+    monkeypatch.setenv("BOT_ENABLED", "true")
+    from core.engine import TradingEngine
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", lambda self: (_ for _ in ()).throw(RuntimeError("guasto")))
+    assert bot_once.main(["--state-dir", str(env)]) == 1 and _blocked_cycles(env) == 6
+
+
+def test_valid_cycle_starts_the_counter_at_zero_and_old_states_count_from_zero(env, monkeypatch):
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 0
+    status = json.loads((env / "status.json").read_text())
+    del status["blocked_cycles"]                                          # stato di una versione precedente
+    (env / "status.json").write_text(json.dumps(status))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 1
+
+
+def test_annotation_text_cannot_inject_workflow_commands():
+    assert bot_once._annotation("a\n::warning::b\r%c") == "a%0A::warning::b%0D%25c"
