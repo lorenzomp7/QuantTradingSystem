@@ -19,12 +19,20 @@ def test_non_finite_values_are_rejected_at_startup(monkeypatch, name, raw):
     assert type(exc.value) is ValueError and name in str(exc.value) and "finito" in str(exc.value)
 
 
-@pytest.mark.parametrize("raw", ["0", "-100"])
-def test_initial_capital_must_be_positive(monkeypatch, raw):
-    # Un conto con capitale iniziale <= 0 non si ricaricherebbe (PaperBroker.from_state lo rifiuta).
+@pytest.mark.parametrize("raw", ["0", "-100", "0.5", "0.999", "1000000000001", "2e12", "nan", "inf"])
+def test_initial_capital_within_the_api_limits(monkeypatch, raw):
+    # Stessi limiti di /api/backtest (da 1 a 1e12): i params di /api/status restano validi lì.
     monkeypatch.setenv("INITIAL_CAPITAL", raw)
-    with pytest.raises(ValueError, match="INITIAL_CAPITAL"):
+    with pytest.raises(ValueError) as exc:
         Settings()
+    assert str(exc.value) == (f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, "
+                              f"ricevuto {float(raw)!r}")
+
+
+@pytest.mark.parametrize("raw,expected", [("1", 1.0), ("1e12", 1e12), ("10000", 10_000.0)])
+def test_initial_capital_limits_are_inclusive(monkeypatch, raw, expected):
+    monkeypatch.setenv("INITIAL_CAPITAL", raw)
+    assert Settings().initial_capital == expected
 
 
 @pytest.mark.parametrize("name,raw,expected", [

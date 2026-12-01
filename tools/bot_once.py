@@ -196,10 +196,13 @@ def run(state_dir: Path, enabled: bool) -> int:
             order = (sig or {}).get("order")
             if order:
                 # L'ordine di questo ciclo esiste solo in memoria: la pagina non deve darlo per fatto.
+                outcome = {"filled": "eseguito", "rejected": "rifiutato"}.get(order.get("status"), "inviato")
                 note = (f"{order.get('side')} {order.get('quantity')} {order.get('symbol')} "
-                        f"({order.get('status')}) eseguito in memoria ma non salvato: stato del broker non valido")
+                        f"{outcome} in memoria ma non salvato: stato del broker non valido")
                 problem += f"; ordine di questo ciclo non salvato: {note}"
-                engine.last_signal = {**sig, "action": "HOLD", "skipped": note}
+                # Niente ordine in pagina (non esiste su disco); `order_saved` dice perché manca.
+                engine.last_signal = {**sig, "action": "HOLD", "skipped": note, "order": None,
+                                      "order_saved": False}
             logger.error("%s", problem)
             error = f"{error}; {problem}" if error else problem
             # Lo stato si costruisce sul conto rimasto su disco (con i costi della configurazione,

@@ -138,15 +138,16 @@ class Settings:
         # comportano come prima: la percentuale si limita a 0-100, TRADE_QUANTITY <= 0 vuol dire
         # «usa la percentuale».
         for name, value in (("POSITION_SIZE_PCT", self.position_size_pct),
-                            ("TRADE_QUANTITY", self.trade_quantity),
-                            ("INITIAL_CAPITAL", self.initial_capital)):
+                            ("TRADE_QUANTITY", self.trade_quantity)):
             ok = isinstance(value, (int, float)) and not isinstance(value, bool)
             if not (ok and math.isfinite(value)):
                 raise ValueError(f"{name} deve essere un numero finito, ricevuto {value!r}")
-        # Un conto con capitale iniziale <= 0 non si ricaricherebbe (PaperBroker.from_state lo rifiuta).
-        if self.initial_capital <= 0:
-            raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito maggiore di 0, "
-                             f"ricevuto {self.initial_capital!r}")
-
+        # Capitale iniziale: stessi limiti di /api/backtest (da 1 a 1e12), così i params di
+        # /api/status si possono rimandare tali e quali al backtest; sotto 1 (o <= 0, che
+        # PaperBroker.from_state rifiuta) o non finito è un errore all'avvio.
+        capital = self.initial_capital
+        ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
+        if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
+            raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
 
 settings = Settings()

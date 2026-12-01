@@ -281,18 +281,26 @@ def test_status_says_broker_saved_on_a_normal_run(env):
     assert status["account"] == saved
 
 
-def test_unsaved_order_is_not_reported_as_done(env, monkeypatch):
-    # Stato nuovo non ricaricabile: la pagina mostra il conto su disco, e il BUY del ciclo
-    # (eseguito solo in memoria) non compare come fatto.
+@pytest.mark.parametrize("signal,side,outcome", [
+    (0, "SELL", "eseguito"),        # vendita della posizione aperta: filled in memoria
+    (1, "BUY", "rifiutato"),        # acquisto oltre la cassa: rejected in memoria
+])
+def test_unsaved_order_is_not_reported_as_done(env, monkeypatch, signal, side, outcome):
+    # Stato nuovo non ricaricabile: la pagina mostra il conto su disco, e l'ordine del ciclo
+    # (solo in memoria) non compare come fatto.
     _open_position(env, qty=0.01)
+    if signal == 1:                 # niente posizione aperta, così il BUY si tenta
+        b = PaperBroker.from_state(json.loads((env / "broker.json").read_text()))
+        b.place_order("BTC-USD", "SELL", 0.01, 60_000.0)
+        (env / "broker.json").write_text(json.dumps(b.to_state()))
     before = (env / "broker.json").read_text()
     saved_account = PaperBroker.from_state(json.loads(before)).get_account()
     import core.engine as engine_mod
     from core.engine import TradingEngine
 
-    monkeypatch.setenv("TRADE_QUANTITY", "0.01")
+    monkeypatch.setenv("TRADE_QUANTITY", "0.01" if signal == 0 else "1000000")
     monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
-                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 0, "action": "SELL"})
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": signal, "action": side})
     original = TradingEngine.run_cycle
 
     def run_then_corrupt(self):
@@ -309,8 +317,10 @@ def test_unsaved_order_is_not_reported_as_done(env, monkeypatch):
     assert status["account"]["cash"] == saved_account["cash"]
     assert status["account"]["order_counts"] == saved_account["order_counts"]
     sig = status["last_signal"]
-    assert sig["action"] == "HOLD" and "non salvato" in sig["skipped"] and "SELL" in sig["skipped"]
-    assert "SELL" in status["last_error"] and "non salvato" in status["last_error"]
+    assert sig["action"] == "HOLD" and "non salvato" in sig["skipped"] and side in sig["skipped"]
+    assert f"{outcome} in memoria" in sig["skipped"]
+    assert sig["order"] is None and sig["order_saved"] is False      # nessun «filled» in pagina
+    assert side in status["last_error"] and "non salvato" in status["last_error"]
     assert status["params"]["fee_bps"] == 5.0
     assert not (env / "equity.csv").exists()
 
