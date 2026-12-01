@@ -93,6 +93,7 @@ import importlib.util  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import warnings  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -528,10 +529,25 @@ def test_runner_load_frame_reads_prices_exactly(tmp_path):
     config = ce.runner_config(StrategyParams(), start_index=50)
     csv, cfg = ce.write_runner_inputs(tmp_path, data, config)
     job = common.Job("backtesting", csv, config, tmp_path / "result.json")
-    frame = common.load_frame(job)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")              # nessun avviso, con qualunque versione di pandas
+        frame = common.load_frame(job)
     for column in ("open", "high", "low", "close"):
         np.testing.assert_array_equal(frame[column].to_numpy(), data[column].to_numpy())   # bit per bit
     assert list(frame["time"]) == list(data.index.strftime(ce.TIME_FORMAT))
+    # Valori che il parser predefinito di pandas 3.0.2 arrotonda male (0.1234567890123456 invece di
+    # 0.12345678901234568): la lettura deve essere esatta come float() di Python, in ogni versione.
+    tricky = ["0.1234567890123456789", "1e-320", "123456789.12345678901", "2.2250738585072014e-308"]
+    hand = tmp_path / "hand.csv"
+    hand.write_text("time,open,high,low,close,volume\n" + "".join(
+        f"2024-01-0{i + 1} 00:00:00,{v},{v},{v},{v},1\n" for i, v in enumerate(tricky)), encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        frame = common.load_frame(common.Job("backtesting", hand, {**config, "start_index": 0},
+                                             tmp_path / "hand.json"))
+    for column in ("open", "high", "low", "close"):
+        assert frame[column].tolist() == [float(v) for v in tricky]
+        assert frame[column].dtype == np.float64
 
 
 def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path):
