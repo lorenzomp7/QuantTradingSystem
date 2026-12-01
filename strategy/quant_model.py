@@ -212,8 +212,10 @@ class BacktestResult:
         trade completi con rendimento netto, PnL, commissioni, MAE/MFE e
         `status` ("closed" o "open" per quello ancora aperto a fine periodo) ed
         `exit_reason` (`signal`, `stop_loss`, `take_profit`, `trailing_stop`;
-        None per il trade aperto). Con un'uscita nella barra d'ingresso BUY e
-        SELL hanno la stessa data (prima il BUY).
+        None per il trade aperto). Con un'uscita nella barra d'ingresso e
+        `next_open` BUY e SELL hanno la stessa data (prima il BUY); con `close`
+        il BUY ha la data della barra prima (quella del segnale, al cui close
+        si compra) e il SELL quella della barra in cui avviene l'uscita.
         Le date sono `YYYY-MM-DD` con dati giornalieri e `isoformat()` (data e
         ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
         barre di un giorno.
@@ -596,7 +598,9 @@ def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
     TR_t = picco_t(1 − tr), L_t = max degli stop attivi. Per ogni barra, in ordine:
     gap all'apertura (O ≤ L o O ≥ TP: uscita all'open; non sulla barra d'ingresso
     con `next_open`, che apre con l'ordine), minimo ≤ L (allo stop, anche se il
-    massimo tocca il target: regola prudente), massimo ≥ TP (al target).
+    massimo tocca il target: regola prudente; sulla barra d'ingresso con
+    `next_open` a min(L, O), perché con slippage >= stop L supera l'open),
+    massimo ≥ TP (al target).
     """
     n = len(c)
     out = {}
@@ -621,7 +625,10 @@ def _protective_exits(c, o, h, l, ref, held, execution, slip, sl, tp, tr):
                 elif target is not None and o[t] >= target:
                     hit = (o[t], "take_profit")
             if hit is None and level is not None and l[t] <= level:
-                hit = (level, why)
+                # Barra d'ingresso con `next_open`: con uno slippage pari o maggiore dello stop il livello
+                # P_in(1 − sl) può superare l'open (e il massimo), un prezzo mai scambiato: si esce all'open,
+                # come fa `close`, dove il gap all'apertura lo controlla già.
+                hit = (min(level, o[t]) if t == a and execution == "next_open" else level, why)
             if hit is None and target is not None and h[t] >= target:
                 hit = (target, "take_profit")
             if hit is not None:
@@ -661,7 +668,9 @@ def position_path(
       uscita allo stop, anche se il massimo tocca il target (regola prudente); massimo al
       target -> uscita al target;
     * con `next_open` la barra d'ingresso controlla solo minimo e massimo; con `close`
-      anche il gap, perché tutta la barra è in posizione;
+      anche il gap, perché tutta la barra è in posizione. Se lo slippage è pari o
+      maggiore dello stop (sl o tr < s/(1 + s)) il livello supera l'open: con `next_open`
+      l'uscita sulla barra d'ingresso è a min(livello, open), mai sopra l'open, come con `close`;
     * la barra dell'uscita da segnale non si controlla (si vende all'open, prima del resto);
     * dopo l'uscita si resta fuori finché il segnale non torna a 0: un tratto con segnale 1
       dà al massimo un trade;

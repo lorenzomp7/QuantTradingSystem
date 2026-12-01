@@ -59,8 +59,10 @@ def cost_sensitivity(
     alla commissione. In ogni riga `slippage_bps` è quello dello scenario,
     `total_slippage_bps` quello davvero applicato (base + scenario) e
     `effective_cost_bps` = commissione + `total_slippage_bps`, per cambio di
-    posizione. Le posizioni non cambiano con i costi, quindi il numero di trade
-    resta lo stesso in tutti gli scenari.
+    posizione. Senza stop le posizioni non cambiano con i costi, quindi il
+    numero di trade resta lo stesso in tutti gli scenari; con stop loss, take
+    profit o trailing stop no: lo slippage sposta il prezzo d'ingresso eseguito
+    e con lui i livelli d'uscita, quindi uscite e trade possono cambiare.
     """
     base = strategy.params
     rows = []

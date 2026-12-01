@@ -198,8 +198,13 @@ posizione effettiva:
   minimo tocca lo stop si esce allo stop, **anche se il massimo tocca il target** (regola
   prudente: dai soli OHLC non si sa cosa viene prima); se il massimo tocca il target, al target;
 - con `next_open` la barra d'ingresso controlla solo minimo e massimo (si entra all'open); con
-  `close` tutta la barra, gap compreso. Un'uscita nella barra d'ingresso è un trade nella stessa
-  barra: BUY e SELL con la stessa data, due commissioni;
+  `close` tutta la barra, gap compreso. Con uno slippage pari o maggiore dello stop il livello
+  P_in·(1 − sl) supera l'open: con `next_open` l'uscita sulla barra d'ingresso è allora all'open
+  (mai a un prezzo sopra l'open), come con `close`. Un'uscita nella barra d'ingresso è un trade
+  nella stessa barra, con due commissioni: con `next_open` BUY e SELL hanno la stessa data; con
+  `close` il BUY ha la data della barra prima (quella del segnale, al cui close si compra) e il
+  SELL quella della barra dell'uscita. Con `close` ogni uscita protettiva ha la data della barra in
+  cui avviene, mentre le uscite da segnale hanno quella della barra del segnale;
 - la barra dell'uscita da segnale non si controlla (si vende all'open, prima del resto);
 - dopo un'uscita protettiva **non si rientra** finché il segnale non torna a 0 e poi a 1: un
   segnale ancora a 1 a fine periodo non è un BUY in attesa (`pending_order`);
@@ -210,7 +215,8 @@ I trade hanno la colonna `reason` (`signal`, `stop_loss`, `take_profit`, `traili
 risposta JSON di `trades` resta `date`/`side`/`price`), `round_trips` ha `exit_reason` (None per
 il trade aperto) e con stop attivi le metriche hanno `exit_reasons`, i trade chiusi per motivo.
 Il Buy & Hold resta senza stop; la tabella dei costi e `window_returns` (walk-forward) usano gli
-stessi stop; con stop attivi `sma_grid_vectorized` passa il lavoro a `grid_search`. Un test di
+stessi stop (nella tabella dei costi, con gli stop, il numero di trade può cambiare da uno scenario
+all'altro: lo slippage sposta il prezzo d'ingresso eseguito e con lui i livelli); con stop attivi `sma_grid_vectorized` passa il lavoro a `grid_search`. Un test di
 prefisso (`tests/test_exits.py`) controlla che `backtest(dati[:t+1])` coincida con l'inizio di
 `backtest(dati)`. Le uscite dentro la candela non usano dati di dettaglio («lente» del punto 37):
 è la regola prudente sui soli OHLC.

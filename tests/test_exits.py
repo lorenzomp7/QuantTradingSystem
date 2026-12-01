@@ -371,3 +371,142 @@ def test_stops_with_partial_size_keep_pnl_equal_to_equity_change():
         assert rt["pnl"].sum() == pytest.approx(res.equity_curve.iloc[-1] - p.initial_capital, rel=1e-9)
         cash = p.initial_capital + rt["pnl"].cumsum().shift(1, fill_value=0.0)
         np.testing.assert_allclose(rt["quantity"] * rt["entry_price"] / (1 - 7e-4), cash * 0.45, rtol=1e-9)
+
+
+# ------------------------------------------- Correzioni dopo QA e revisione
+def _flat(n, o=100.0, h=100.05, l=99.9, c=100.0, sig=(0, 1, 1, 1)):
+    return [(o, h, l, c, s) for s in sig[:n]]
+
+
+@pytest.mark.parametrize("kw", [{"stop_loss_pct": 0.1}, {"trailing_pct": 0.1}])
+def test_entry_bar_stop_above_the_open_exits_at_the_open(kw):
+    # Candela del QA: slippage 20 bps, stop 0,1% -> livello P_in·(1 − 0,001) = 100,0998 sopra l'open (e il
+    # massimo 100,05). Il prezzo di livello non è mai stato scambiato: si esce all'open, come con `close`.
+    rows = _flat(4)
+    nxt = _run(rows, slippage_bps=20, **kw)
+    cls = _run(rows, slippage_bps=20, execution="close", **kw)
+    for res in (nxt, cls):
+        rt = res.round_trips.iloc[0]
+        assert rt["exit_price"] == pytest.approx(100.0 * (1 - 0.002))
+        assert rt["exit_price"] <= 100.05 and rt["exit_reason"] in ("stop_loss", "trailing_stop")
+    assert nxt.equity_curve.iloc[-1] == pytest.approx(cls.equity_curve.iloc[-1])
+    assert nxt.equity_curve.iloc[-1] == pytest.approx(10_000 * 100 * 0.998 / 100.2)
+
+
+def test_entry_bar_stop_with_large_slippage_reviewer_case():
+    # Candela del Reviewer: O=100, H=101, L=99, slippage 500 bps, stop 1% -> livello 103,95 > massimo.
+    rows = _flat(4, o=100.0, h=101.0, l=99.0, c=100.0)
+    res = _run(rows, slippage_bps=500, stop_loss_pct=1)
+    assert _trades(res) == [(2, "BUY", 105.0, "signal"), (2, "SELL", 95.0, "stop_loss")]
+    # Livello sotto l'open: resta lo stop al livello (nessun cambio).
+    ok = _run(_with(2, (100.0, 100.5, 94.0, 96.0)), slippage_bps=20, stop_loss_pct=5)
+    assert ok.trades["price"].iloc[1] == pytest.approx(100.2 * 0.95 * 0.998)
+
+
+def test_same_bar_exit_with_slippage():
+    res = _run(_with(2, (100.0, 100.5, 94.0, 96.0)), stop_loss_pct=5, slippage_bps=20, fee_bps=10)
+    p_in, fill = 100 * 1.002, 100 * 1.002 * 0.95 * 0.998
+    assert [(t[0], t[1]) for t in _trades(res)] == [(2, "BUY"), (2, "SELL")]
+    assert res.trades["price"].tolist() == pytest.approx([p_in, fill])
+    assert res.equity_curve.iloc[2] == pytest.approx(10_000 * fill / p_in * (1 - 0.001) ** 2)
+    assert res.round_trips["pnl"].iloc[0] == pytest.approx(res.equity_curve.iloc[-1] - 10_000)
+
+
+def test_close_execution_protective_exit_is_dated_on_its_own_bar():
+    # Con `close` gli ordini da segnale hanno la data della barra del segnale; l'uscita protettiva
+    # (qui non nella barra d'ingresso) quella della barra in cui avviene.
+    res = _run(_with(3, (101.0, 101.0, 94.0, 96.0)), stop_loss_pct=5, execution="close")
+    assert _trades(res) == [(1, "BUY", 100.0, "signal"), (3, "SELL", 95.0, "stop_loss")]
+    assert res.round_trips["bars"].iloc[0] == 2
+    plain = _run(_with(3, (101.0, 101.0, 96.0, 96.0)), stop_loss_pct=5, execution="close")
+    # Uscita da segnale eseguita sulla barra 5: con `close` ha la data della barra del segnale (4).
+    assert _trades(plain)[1][0] == 4 and _trades(plain)[1][3] == "signal"
+
+
+def test_close_execution_mae_mfe_stop_at_the_exit_price():
+    # Gap a 90 sulla barra 3, poi il minimo va a 85: dopo l'uscita non conta (MAE −10%, non −15%).
+    res = _run(_with(3, (90.0, 91.0, 85.0, 86.0)), stop_loss_pct=5, execution="close")
+    rt = res.round_trips.iloc[0]
+    assert rt["exit_price"] == 90.0
+    assert rt["mae_pct"] == pytest.approx(-10.0) and rt["mfe_pct"] == pytest.approx(2.0)   # massimo 102 della barra 2
+
+
+def test_nan_high_uses_max_of_open_and_close_for_the_trailing_peak():
+    # Barra 2 (ingresso) senza massimo e minimo, open 100 > close 99,5 -> massimo = open; barra 3
+    # senza massimo, open 108 > close 103 -> massimo 108 (non il close): trailing 5% dalla barra 4 = 102,6.
+    rows = [(100, 101, 99, 100, 0), (100, 101, 99, 100, 1), (100, np.nan, np.nan, 99.5, 1),
+            (108, np.nan, 102.9, 103, 1), (103, 103.5, 102.0, 102.5, 1), (102.5, 103, 102, 102.5, 0)]
+    res = _run(rows, trailing_pct=5)
+    assert _trades(res)[1] == (4, "SELL", pytest.approx(102.6), "trailing_stop")
+    # Minimo mancante con open < close: vale l'open, e un open sotto lo stop è un gap (uscita all'open).
+    gap = _run(_with(3, (94.0, np.nan, np.nan, 101.0)), stop_loss_pct=5)
+    assert _trades(gap)[1] == (3, "SELL", 94.0, "stop_loss")
+    calm = _run(_with(3, (96.0, np.nan, np.nan, 101.0)), stop_loss_pct=5)
+    assert [t[3] for t in _trades(calm)] == ["signal", "signal"]
+
+
+def test_missing_open_uses_previous_close_in_the_gap_check():
+    # Trailing 10% dal massimo 120 della barra 2 -> livello 108 sulla barra 3, che non ha open: vale il
+    # close precedente (100), sotto il livello, quindi è un gap e si esce a 100, non a 108.
+    rows = _with(2, (100.0, 120.0, 99.0, 100.0))
+    rows = _with(3, (np.nan, 101.0, 99.0, 100.5), rows)
+    res = _run(rows, trailing_pct=10)
+    assert _trades(res)[1] == (3, "SELL", 100.0, "trailing_stop")
+
+
+def test_trailing_starts_from_the_executed_entry_price():
+    # Slippage 1%: P_in = 101 (non l'open 100). Trailing 2% -> 98,98 (da R sarebbe 98,0): il minimo 98,5 lo tocca.
+    rows = _with(2, (100.0, 100.5, 99.0, 100.0))
+    rows = _with(3, (100.0, 100.2, 98.5, 99.0), rows)
+    res = _run(rows, trailing_pct=2, slippage_bps=100)
+    assert res.trades["reason"].iloc[1] == "trailing_stop"
+    assert res.trades["price"].iloc[1] == pytest.approx(101 * 0.98 * 0.99)
+
+
+def test_exit_reasons_do_not_count_the_open_trade():
+    rows = [(100, 101, 99, 100, 0), (100, 101, 99, 100, 1), (100, 102, 99, 101, 1), (101, 101, 94, 96, 1),
+            (96, 99, 95, 98, 1), (98, 99, 97, 98, 0), (98, 99, 97, 98, 1), (98, 100, 97, 99, 1),
+            (99, 100, 98, 99.5, 1)]
+    res = _run(rows, stop_loss_pct=5)
+    assert len(res.round_trips) == 2 and res.round_trips["status"].iloc[-1] == "open"
+    assert res.metrics["exit_reasons"] == {"signal": 0, "stop_loss": 1, "take_profit": 0, "trailing_stop": 0}
+
+
+def test_window_returns_with_stops_size_and_same_bar():
+    data = _mock()
+    p = StrategyParams(short_window=5, long_window=20, fee_bps=7, slippage_bps=3,
+                       stop_loss_pct=1, take_profit_pct=3, trailing_pct=2, position_size_pct=45)
+    start, stop = 60, 450
+    w = window_returns(MovingAverageCrossover(p), data, start, stop)
+    assert len(w.same_bar) > 0
+    bt = MovingAverageCrossover(p).backtest(data.iloc[:stop], start=data.index[start])
+    ret = bt.equity_curve.pct_change().fillna(0.0)
+    np.testing.assert_allclose(w.returns.to_numpy()[:-1], ret.to_numpy()[:-1], rtol=1e-10, atol=1e-14)
+    wt = _window_trades(w)
+    n = len(bt.trades)
+    assert list(wt["side"])[:n] == list(bt.trades["side"]) and list(wt["reason"])[:n] == list(bt.trades["reason"])
+
+
+# ----------------------------------------- Griglia e genetico senza high/low
+def test_search_with_stops_needs_high_and_low():
+    from strategy.optimization import genetic_search
+
+    data = _mock()[["open", "close"]]
+    base = StrategyParams(stop_loss_pct=3)
+    grid = {"short_window": [5, 10], "long_window": [20, 50]}
+    with pytest.raises(ValueError, match="high"):
+        grid_search(MovingAverageCrossover, data, grid, base)
+    with pytest.raises(ValueError, match="high"):
+        sma_grid_vectorized(data, [5, 10], [20, 50], base)
+    with pytest.raises(ValueError, match="high"):
+        genetic_search(MovingAverageCrossover, data, {"short_window": (5, 10), "long_window": (20, 50)}, base,
+                       population=4, generations=1)
+    # Stop solo nello spazio dei parametri.
+    with pytest.raises(ValueError, match="high"):
+        grid_search(MovingAverageCrossover, data, {**grid, "trailing_pct": [None, 5]}, StrategyParams())
+    with pytest.raises(ValueError, match="high"):
+        genetic_search(MovingAverageCrossover, data, {"short_window": (5, 10), "take_profit_pct": (2, 8)},
+                       StrategyParams(), population=4, generations=1)
+    # Senza stop i dati senza high/low vanno bene come prima.
+    assert len(grid_search(MovingAverageCrossover, data, grid, StrategyParams())) == 4
+    assert len(grid_search(MovingAverageCrossover, data, {**grid, "trailing_pct": [None]}, StrategyParams())) == 4
