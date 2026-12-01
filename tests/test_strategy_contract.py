@@ -9,7 +9,11 @@ import pandas as pd
 import pytest
 
 from backtest.event_driven import signal_min_bars
-from strategy.quant_model import InsufficientDataError, MovingAverageCrossover, StrategyParams
+from strategy.quant_model import (
+    InsufficientDataError,
+    MovingAverageCrossover,
+    StrategyParams,
+)
 from strategy.rsi_macd import RsiMacdFuzzy, RsiMacdParams
 from utils.data_fetcher import generate_mock_ohlcv
 
@@ -51,6 +55,7 @@ def _cases() -> dict:
     out["MovingAverageCrossover_5_20"] = lambda: MovingAverageCrossover(StrategyParams(short_window=5,
                                                                                       long_window=20))
     out["RsiMacdFuzzy_rsi_lunga"] = lambda: RsiMacdFuzzy(RsiMacdParams(rsi_window=90))
+    out["RsiMacdFuzzy_stocastico_lungo"] = lambda: RsiMacdFuzzy(RsiMacdParams(sto_k=80))   # domina lo stocastico
     return out
 
 

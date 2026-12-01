@@ -12,8 +12,9 @@ suo slippage. I passi sono quelli di `TradingEngine.run_cycle`
 `Executor`. Serve a verificare il backtest vettorizzato
 (`BaseStrategy.backtest`): `parity_report` confronta i due.
 
-Solo lato server: `execution/broker.py` importa `config` a livello di modulo,
-quindi questo file non va in `PY_FILES` (`tools/build_static_site.py`).
+Dal giro 4 va anche nel sito senza server, con `engine=events`: il broker non
+importa più `config` all'avvio (la lista dei file è `PY_FILES` di
+`tools/build_static_site.py`).
 
 Regola d'esecuzione, come il vettorizzato:
 
@@ -53,7 +54,10 @@ inviato al broker (eseguito a X·(1 − s), con commissione, motivo `stop_loss`,
 come un ordine di stop già al broker). Dopo un'uscita protettiva nessun rientro
 finché il segnale non torna a 0. Livelli dal prezzo eseguito del BUY, picco del
 trailing dai massimi delle barre precedenti. Con `lens` le barre ambigue si
-decidono con le sottocandele, come nel vettorizzato. Il bot non applica stop.
+decidono con le sottocandele, come nel vettorizzato. Il bot non applica gli stop
+della strategia (`stop_loss_pct` dei parametri); lo stop delle protezioni del bot
+(`RISK_STOP_LOSS_PCT`) è al ciclo, al prezzo di mercato: qui è un `RiskManager`
+che chiede la vendita, e il SELL porta il motivo del target (`risk_stop_loss`).
 """
 
 from __future__ import annotations
@@ -84,7 +88,9 @@ from core.pipeline import (
 from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
 from strategy.metrics import round_trip_table, time_formatter
 from strategy.quant_model import (
+    EVENT_EXIT_REASONS,
     EXIT_REASONS,
+    RISK_STOP_REASON,
     BaseStrategy,
     _bar_exit,
     _lens_reader,
@@ -96,6 +102,7 @@ from strategy.quant_model import (
     compute_metrics,
     exit_bars,
     exit_levels,
+    lens_duration,
     position_returns,
     start_position,
 )
@@ -140,6 +147,9 @@ class EventBacktestResult:
     round_trips: pd.DataFrame = field(repr=False)
     positions: pd.Series = field(repr=False)
     broker_state: dict = field(repr=False)
+    # Note del controllo del rischio (`RiskDecision.note`), una riga per barra con la nota, anche quando non
+    # hanno fermato un ordine dovuto (indice = barra della decisione, colonna `note`).
+    risk_notes: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=["note"]), repr=False)
 
 
 def _check_quantity(value: Any) -> float:
@@ -178,7 +188,7 @@ def _frame(rows: list[tuple], columns: list[str], index: pd.Index, bars: list[in
         if col in frame.columns:
             frame[col] = frame[col].astype(float)
     # Testo con lo stesso tipo anche a frame vuoto (con pandas 3 sarebbe object invece di str).
-    for col in ("side", "reason", "order_id"):
+    for col in ("side", "reason", "order_id", "note"):
         if col in frame.columns:
             frame[col] = frame[col].astype(str)
     return frame
@@ -239,6 +249,7 @@ def run_event_backtest(
     start: str | pd.Timestamp | None = None,
     strict: bool = True,
     lens: pd.DataFrame | None = None,
+    lens_interval=None,
 ) -> EventBacktestResult:
     """
     Backtest a eventi di `strategy` su `data` con un `PaperBroker` nuovo
@@ -268,9 +279,14 @@ def run_event_backtest(
     La valutazione parte da t0 (vedi il docstring del modulo); `ValueError`
     con `next_open` senza la colonna `open`, stop attivi senza `high` e
     `low`, parametri di dimensionamento non validi, `lens` non valida o
-    nessuna barra da valutare. Con stop attivi le metriche hanno
-    `exit_reasons`; con `lens` anche `lens` (`{"used", "ambiguous_bars",
-    "resolved", "unresolved"}`), come il vettorizzato.
+    nessuna barra da valutare. Con stop attivi, o con almeno un'uscita
+    `risk_stop_loss`, le metriche hanno `exit_reasons` sui motivi di
+    `EVENT_EXIT_REASONS` (quelli del vettorizzato più `risk_stop_loss`); con
+    `lens` anche `lens` (`{"used", "ambiguous_bars", "resolved",
+    "unresolved"}`), come il vettorizzato, e `lens_interval` è la durata delle
+    barre per la finestra dell'ultima (vedi `lens_duration`). Un SELL porta il
+    motivo del target (`Target.reason`, "signal" se vuoto). `risk_notes`: le
+    note del rischio per barra.
 
     Regola delle decisioni, la stessa di `run_cycle`: BUY se il peso del
     target è > 0 e non c'è posizione; SELL di tutta la posizione se il peso è
@@ -283,6 +299,7 @@ def run_event_backtest(
         raise ValueError("Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low'.")
     if lens is not None:
         check_lens(lens)
+        duration = lens_duration(lens_interval)
     if "close" not in data.columns:
         raise ValueError("Il DataFrame deve contenere la colonna 'close'.")
     if execution == "next_open" and "open" not in data.columns:
@@ -320,7 +337,7 @@ def run_event_backtest(
                                                 data["high"].to_numpy(dtype=float)[t0:],
                                                 data["low"].to_numpy(dtype=float)[t0:])
         if lens is not None:
-            lens_bar = _lens_reader(index[t0:], lens, bar_high, bar_low)
+            lens_bar = _lens_reader(index[t0:], lens, bar_high, bar_low, duration)
 
     def signal_at(t: int) -> int:
         # Come `latest_signal` (che fa int(...)): NaN o valori non numerici sono un errore in entrambe le modalità.
@@ -343,6 +360,8 @@ def run_event_backtest(
     rejected_bars: list[int] = []
     skipped: list[tuple] = []
     skipped_bars: list[int] = []
+    notes: list[tuple] = []
+    note_bars: list[int] = []
 
     def would_trade(target: Target | None) -> str | None:
         position = broker.get_position(symbol)
@@ -375,14 +394,19 @@ def run_event_backtest(
                               equity=broker.cash + position * float(close[t]),
                               entry_price=state["entry_price"] if position > 0 else None)
         decision = risk.review(target, context)
+        if decision.note:
+            notes.append((decision.note,))
+            note_bars.append(t)
+        # Prima di tutto lo stop: dopo un'uscita protettiva con il segnale a 1 il BUY non è dovuto, quindi né
+        # un blocco né una nota lo «saltano».
+        if state["stopped"] and target is not None and target.weight > 0:
+            return None                                # dopo uno stop: niente rientro con il segnale a 1
         if decision.blocked:
             side = would_trade(decision.target if decision.target is not None else target)
             if side is not None:
                 quantity = broker.get_position(symbol) if side == "SELL" else 0.0
                 skip(t, side, close[t], quantity, decision.blocked)
             return None
-        if state["stopped"] and target is not None and target.weight > 0:
-            return None                                # dopo uno stop: niente rientro con il segnale a 1
         if decision.target is None and decision.note and would_trade(target) == "BUY":
             skip(t, "BUY", close[t], 0.0, decision.note)    # protezione voluta: BUY non inviato, non un blocco
             return None
@@ -412,7 +436,8 @@ def run_event_backtest(
         trail = trade["peak"] * (1 - tr) if tr is not None else None
         hit, lens_state = _bar_exit(bar_open[i], bar_high[i], bar_low[i], trade["stop"], trail, trade["target"],
                                     gap=not entry_next_open, cap=entry_next_open,
-                                    lens_bar=lens_bar(i) if lens_bar is not None else None)
+                                    lens_bar=lens_bar(i) if lens_bar is not None else None,
+                                    peak=trade["peak"] if tr is not None else None)
         if lens_state is not None:
             lens_stats["ambiguous_bars"] += 1
             lens_stats[lens_state] += 1
@@ -442,7 +467,9 @@ def run_event_backtest(
                 return
             record(executor.execute(sizing.intent, key=key, timestamp=stamp), t)
         elif side == "SELL":
-            record(executor.execute(exit_intent(target, broker.get_position(symbol), price), timestamp=stamp), t)
+            # Motivo del target (per esempio `risk_stop_loss` delle protezioni del bot), altrimenti "signal".
+            record(executor.execute(exit_intent(target, broker.get_position(symbol), price), timestamp=stamp), t,
+                   target.reason or "signal")
 
     def mark(t: int) -> float:
         broker.mark_price(symbol, float(close[t]))
@@ -524,15 +551,16 @@ def run_event_backtest(
         "strategy": strategy.name,
         "params": asdict(p),
     })
-    if levels:
-        closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
-        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EXIT_REASONS}
+    closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
+    if levels or (closed == RISK_STOP_REASON).any():
+        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EVENT_EXIT_REASONS}
     if lens is not None:
         metrics["lens"] = {"used": bool(levels), **lens_stats}
     return EventBacktestResult(
         metrics=metrics, equity_curve=equity_curve, trades=trades_df,
         rejected=_frame(rejected, REJECTED_COLUMNS, index, rejected_bars), skipped=skipped_df,
         benchmark_curve=benchmark, round_trips=round_trips, positions=positions, broker_state=broker.to_state(),
+        risk_notes=_frame(notes, ["note"], index, note_bars),
     )
 
 
@@ -697,7 +725,8 @@ def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
         twin = copy.copy(strategy)
         twin.params = replace(strategy.params, position_size_pct=_check_pct(pct))
     start = ev.equity_curve.index[0]
-    vec = twin.backtest(data, bars_per_year=kw.get("bars_per_year"), start=start, lens=kw.get("lens"))
+    vec = twin.backtest(data, bars_per_year=kw.get("bars_per_year"), start=start, lens=kw.get("lens"),
+                        lens_interval=kw.get("lens_interval"))
 
     vt, et = vec.trades, ev.trades
     same_trades = bool(len(vt) == len(et) and list(vt.index) == list(et.index)

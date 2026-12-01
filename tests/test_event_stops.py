@@ -18,7 +18,7 @@ import pandas as pd
 import pytest
 
 from backtest.event_driven import parity_report, run_event_backtest
-from core.pipeline import NoRisk, RiskDecision
+from core.pipeline import NoRisk, RiskDecision, Target
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from tests.conftest import FixedSignal
 from tests.test_exits import BASE, _frame, _with
@@ -75,7 +75,8 @@ def test_stop_hit_exits_at_stop_price():
     assert _rows(ev) == [(2, "BUY", 100.0, "signal"), (3, "SELL", 95.0, "stop_loss")]
     np.testing.assert_allclose(ev.equity_curve.to_numpy(), [10_000, 10_000, 10_100, 9_500, 9_500, 9_500])
     assert list(ev.positions) == [0, 0, 1, 0, 0, 0]
-    assert ev.metrics["exit_reasons"] == {"signal": 0, "stop_loss": 1, "take_profit": 0, "trailing_stop": 0}
+    assert ev.metrics["exit_reasons"] == {"signal": 0, "stop_loss": 1, "take_profit": 0, "trailing_stop": 0,
+                                          "risk_stop_loss": 0}
     assert ev.round_trips["exit_reason"].tolist() == ["stop_loss"]
     assert ev.broker_state["orders"][-1]["side"] == "SELL"
     assert ev.broker_state["orders"][-1]["timestamp"] == _frame(BASE).index[3].isoformat()
@@ -278,3 +279,101 @@ def test_stops_need_high_and_low():
     data = _frame(BASE).drop(columns=["high"])
     with pytest.raises(ValueError, match="high"):
         run_event_backtest(_fixed(stop_loss_pct=5), data, bars_per_year=252, strict=False)
+
+
+# ------------------------------------------- Stop delle protezioni del bot (I7)
+class _RiskStop(NoRisk):
+    """Alla barra `at`, in posizione, chiede l'uscita con il motivo dello stop delle protezioni del bot."""
+
+    def __init__(self, at: str) -> None:
+        self.at = at
+
+    def review(self, target, context):
+        if context.bar == self.at and context.entry_price is not None:
+            return RiskDecision(target=Target("ASSET", 0.0, reason="risk_stop_loss"))
+        return RiskDecision(target=target)
+
+
+@pytest.mark.parametrize("execution, sell_bar", [("next_open", 3), ("close", 2)])
+def test_risk_stop_loss_reason_is_recorded(execution, sell_bar):
+    data = _frame(BASE)
+    ev = run_event_backtest(_fixed(execution=execution), data, risk=_RiskStop(data.index[2].isoformat()),
+                            bars_per_year=252, strict=False)
+    sells = ev.trades[ev.trades["side"] == "SELL"]
+    assert sells["reason"].iloc[0] == "risk_stop_loss" and sells.index[0] == data.index[sell_bar]
+    assert ev.round_trips["exit_reason"].iloc[0] == "risk_stop_loss"
+    assert ev.metrics["exit_reasons"]["risk_stop_loss"] == 1
+    # Senza stop della strategia e senza stop del rischio la chiave non c'è, come prima.
+    assert "exit_reasons" not in run_event_backtest(_fixed(execution=execution), data, bars_per_year=252,
+                                                    strict=False).metrics
+
+
+def test_risk_stop_loss_with_strategy_stops():
+    data = _frame(_with(4, (100.5, 101.0, 90.0, 100.0)))
+    ev = run_event_backtest(_fixed(stop_loss_pct=50), data, risk=_RiskStop(data.index[2].isoformat()),
+                            bars_per_year=252, strict=False)
+    # Lo stop della strategia (50%) non scatta: la prima uscita è quella del rischio, contata a parte; poi
+    # (questo rischio finto non ha pause) si rientra sulla barra 4 e si esce per segnale sulla 5.
+    assert ev.metrics["exit_reasons"] == {"signal": 1, "stop_loss": 0, "take_profit": 0, "trailing_stop": 0,
+                                          "risk_stop_loss": 1}
+
+
+def test_round_trip_table_accepts_risk_stop_loss():
+    from strategy.metrics import round_trip_table
+    from strategy.quant_model import EVENT_EXIT_REASONS, EXIT_REASONS
+
+    assert "risk_stop_loss" in EVENT_EXIT_REASONS and "risk_stop_loss" not in EXIT_REASONS
+    idx = pd.date_range("2024-01-01", periods=3, freq="D")
+    trades = pd.DataFrame({"side": ["BUY", "SELL"], "price": [100.0, 95.0], "reason": ["signal", "risk_stop_loss"]},
+                          index=idx[:2])
+    rt = round_trip_table(trades, idx, 0.0)
+    assert rt["exit_reason"].tolist() == ["risk_stop_loss"]
+
+
+# ------------------------------------------ Ordine dei controlli in decide e note
+STOP_ROWS = [(100, 101, 99, 100, 0), (100, 101, 99, 100, 1), (100, 101, 99, 100, 1), (100, 101, 90, 95, 1),
+             (95, 96, 94, 95, 1), (95, 96, 94, 95, 1), (95, 96, 94, 95, 1), (95, 96, 94, 95, 1)]
+
+
+class _From(NoRisk):
+    """Dalla barra `start` in poi: blocca (`blocked`) o toglie il target con una nota (`note`)."""
+
+    def __init__(self, mode: str, start: str) -> None:
+        self.mode, self.start = mode, start
+
+    def review(self, target, context):
+        if context.bar >= self.start:
+            if self.mode == "blocked":
+                return RiskDecision(target=None, blocked="dati vecchi")
+            return RiskDecision(target=None, note="pausa voluta")
+        return RiskDecision(target=target)
+
+
+@pytest.mark.parametrize("mode", ["blocked", "note"])
+def test_after_a_stop_no_buy_is_due_so_nothing_is_skipped(mode):
+    # Stop alla barra 3 con il segnale ancora a 1: il BUY non è dovuto (nessun rientro), quindi né un
+    # blocco né una nota del rischio devono registrare BUY saltati.
+    data = _frame([tuple(float(v) for v in r[:4]) + (r[4],) for r in STOP_ROWS])
+    ev = run_event_backtest(_fixed(stop_loss_pct=5), data, risk=_From(mode, data.index[4].isoformat()),
+                            bars_per_year=252, strict=False)
+    assert ev.trades["reason"].tolist() == ["signal", "stop_loss"]
+    assert ev.skipped.empty and ev.metrics["skipped_buys"] == 0
+    if mode == "note":                                # la nota resta registrata per barra
+        assert list(ev.risk_notes.index) == list(data.index[4:])
+        assert set(ev.risk_notes["note"]) == {"pausa voluta"}
+
+
+def test_note_with_a_due_sell_is_not_a_skipped_buy():
+    # In posizione e segnale a 0 (SELL dovuto) con target None e nota: nessun SELL, nessuna voce in
+    # skipped (le note riguardano i BUY), la nota resta in risk_notes.
+    data = _frame(BASE)
+    ev = run_event_backtest(_fixed(), data, risk=_From("note", data.index[4].isoformat()), bars_per_year=252,
+                            strict=False)
+    assert ev.trades["side"].tolist() == ["BUY"]
+    assert ev.skipped.empty
+    assert list(ev.risk_notes.index) == list(data.index[4:]) and ev.metrics["pending_order"] is None
+
+
+def test_risk_notes_empty_without_notes():
+    ev = run_event_backtest(_fixed(), _frame(BASE), bars_per_year=252, strict=False)
+    assert ev.risk_notes.empty and list(ev.risk_notes.columns) == ["note"]
