@@ -3359,3 +3359,173 @@ def test_cdn_hashes_match_the_npm_files_when_they_are_at_hand():
 def test_every_id_in_the_page_is_unique():
     ids = re.findall(r'\bid="([^"]+)"', HTML)
     assert sorted({i for i in ids if ids.count(i) > 1}) == []
+
+
+def test_price_markers_drop_the_words_on_phones(page):
+    curve = _curve(12)
+    trades = [{"date": curve[3]["date"], "side": "BUY", "price": 1}, {"date": curve[6]["date"], "side": "SELL", "price": 1}]
+    u = page(f"""
+      const out = {{}};
+      for (const wide of [true, false]) {{
+        const p = await loaded({{ wide }});
+        await p.backtested(BT({{}}, {{ equity_curve: {json.dumps(curve)}, trades: {json.dumps(trades)}, round_trips: [], bars: BARS({json.dumps(curve)}) }}));
+        out[wide ? "wide" : "phone"] = p.lwc().markers.map(m => [m.text, m.shape, m.color]);
+      }}
+      return out;
+    """)
+    assert u["wide"] == [["BUY", "arrowUp", "#22c55e"], ["SELL", "arrowDown", "#ef4444"]]
+    assert u["phone"] == [["", "arrowUp", "#22c55e"], ["", "arrowDown", "#ef4444"]]
+
+
+# ------------------------------------------- Giro 4: studi (Piano 16, 17 e 34), formati I4 e I5
+TAIL = {"symbol": "SPY", "interval": "1d", "period": "2y", "data_source": "mock"}
+_TRAIN = {"bars": 254, "total_return_pct": 7.06, "cagr_pct": 7.0, "sharpe_ratio": 0.493, "sortino_ratio": 0.746, "calmar_ratio": 0.516,
+          "max_drawdown_pct": -13.57, "round_trips": 5, "num_trades": 10, "buy_and_hold_return_pct": 18.55}
+HOLDOUT = {"objective": "jesse", "optimal_trades": 30, "jesse_ratio": "sharpe",
+           "split": {"train_start": "2024-12-26", "training_evaluated_from": "2025-05-14", "train_end": "2026-05-04",
+                     "test_start": "2026-05-05", "test_end": "2026-12-01", "train_bars": 353, "training_evaluated_bars": 254, "test_bars": 151},
+           "candidates": [{"parameters": {"short_window": 5, "long_window": 50}, "score": 0.0001, "usable": False, "training": _TRAIN},
+                          {"parameters": {"short_window": 20, "long_window": 100}, "score": 0.0001, "usable": False,
+                           "training": {**_TRAIN, "total_return_pct": -0.3, "sharpe_ratio": 0.06}}],
+           "usable": False, "usable_candidates": 0, "chosen_index": 0, "chosen_reason": "first_by_order",
+           "chosen": {"short_window": 5, "long_window": 50}, "training": _TRAIN,
+           "test": {**_TRAIN, "bars": 151, "total_return_pct": 8.63, "sharpe_ratio": 0.99}, "degraded": True,
+           "degrade_reason": "below_threshold", "degrade_threshold": 0.5, "candidates_count": 2,
+           "note": "un solo taglio training/test: rilanciarlo dopo aver visto il test equivale a scegliere sul test", **TAIL}
+MC = {"method": "shuffle", "simulations": 200, "seed": 12345, "exposure": 1.0, "trades": 2, "level": "closed_trades", "sample_warning": True,
+      "actual": {"final_return_pct": -4.0965, "max_drawdown_pct": -5.1045},
+      "final_return_pct": {"p5": -4.0965, "p25": -4.0965, "p50": -4.0965, "p75": -4.0965, "p95": -4.0965},
+      "max_drawdown_pct": {"p5": -9.0865, "p25": -9.0865, "p50": -9.0865, "p75": -5.2234, "p95": -5.1045},
+      "note": "drawdown sull'equity a fine trade: sottostima quello per barra", "bands_note": None,
+      "bands": {"step": [0, 1, 2], "p5": [0.0, -4.1962, -8.1012], "p25": [0.0, -4.0, -5.2], "p50": [0.0, -4.0, -5.1],
+                "p75": [0.0, -1.0, 1.1], "p95": [0.0, 5.4888, 4.3577], "actual": [0.0, -4.076, -5.1045]}, **TAIL}
+SIGNAL = {"entry": "next_open", "warmup_bars": 49, "bars": 504,
+          "horizons": [{"horizon": 1, "events": 5, "excluded_events": 0, "positive_pct": 0.0, "mean_pct": -0.5187, "median_pct": -0.4331,
+                        "worst_pct": -1.1215, "fragility_ratio": None, "baseline": {"bars": 454, "positive_pct": 48.24, "mean_pct": 0.0272,
+                        "median_pct": -0.0373}, "excess_mean_pct": -0.5458}],
+          "events": [{"date": "2025-05-21", "returns_pct": {"1": -0.4}}] * 5,
+          "note": "qualità del segnale, non un rendimento ottenibile: niente costi, uscite né sovrapposizioni", **TAIL}
+
+
+def test_study_panels_are_closed_and_say_they_use_the_vectorized_engine():
+    for box in ("study-holdout", "study-mc", "study-signal"):
+        tag = re.search(rf'<details id="{box}"[^>]*>', HTML).group(0)
+        assert " open" not in tag, tag
+    assert "sempre con il motore vettorizzato" in re.search(r'id="studies-note">(.*?)</div>', HTML).group(1)
+
+
+def test_studies_run_only_when_opened_with_the_backtest_parameters(page):
+    u = page(f"""
+      const p = await loaded();
+      p.change("bt-engine", "events"); p.el("bt-qty").value = "2";
+      p.el("bt-run").click(); await p.settle();
+      await p.backtested(BT());
+      const before = ["holdout", "monte-carlo", "signal-study"].map(x => p.sentTo("/api/backtest/" + x));
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const ho = p.query("/api/backtest/holdout");
+      const busy = p.el("study-holdout").getAttribute("aria-busy");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("sig-horizons").value = " 1, 5 ,20 "; open("study-signal"); await p.settle();
+      const sig = p.query("/api/backtest/signal-study");
+      await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
+      // Chiuso e riaperto: già calcolato per questo backtest, nessuna richiesta nuova.
+      p.el("study-holdout").open = false; open("study-holdout"); await p.settle();
+      return {{ before, ho, busy, sig, again: p.sentTo("/api/backtest/holdout"),
+               holdout: p.el("study-holdout-body").innerHTML, signal: p.el("study-signal-body").innerHTML,
+               idle: p.el("study-holdout").getAttribute("aria-busy") }};
+    """)
+    assert u["before"] == [0, 0, 0], "nessuno studio finché il suo riquadro non si apre"
+    assert u["ho"] == FIRST_QUERY, "studi sui parametri del backtest, senza motore né quantità"
+    assert u["sig"] == {**FIRST_QUERY, "horizons": "1,5,20"} and u["again"] == 1
+    assert u["busy"] == "true" and u["idle"] == "false"
+    h = text_of(u["holdout"])
+    assert "Training dal 2025-05-14 al 2026-05-04 (254 barre valutate), test dal 2026-05-05 al 2026-12-01 (151 barre)" in h
+    assert "scelto SMA 5/50 solo sul training" in h and "Candidati: 2" in h
+    assert "non utilizzabile" in h and "Nessun candidato è utilizzabile sul training (0 su 2)" in h
+    assert "degradato" in h and "Sharpe di test sotto la soglia rispetto a quello di training (soglia 50%)" in h
+    assert "Non riscegliere dopo aver visto il test" in h
+    assert 'class="chosen"' in u["holdout"] and u["holdout"].count("<tr") == 3 + 8, "candidati e training contro test"
+    s = text_of(u["signal"])
+    assert "senza costi" in s and "5 passaggi del segnale da 0 a 1" in s and "Baseline: media %" in s and "-0,55" in s
+
+
+def test_superseded_study_answers_are_dropped(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-mc"); await p.settle();
+      p.change("mc-method", "bootstrap"); await p.settle();          // secondo calcolo dello stesso studio
+      const methods = [0, 1].map(i => p.query("/api/backtest/monte-carlo", i).method);
+      await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, simulations: 111 }}, {{ nth: 0 }});
+      const afterOld = p.el("study-mc-body").textContent;
+      await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, method: "bootstrap", simulations: 222 }});
+      const afterNew = p.el("study-mc-body").textContent;
+      // Nuovo backtest mentre lo studio calcola: la risposta vecchia non si mostra, e lo studio riparte (è aperto).
+      p.change("mc-method", "shuffle"); await p.settle();
+      p.el("bt-run").click(); await p.settle();
+      await p.respond("/api/backtest/monte-carlo", 200, {{ ...{json.dumps(MC)}, simulations: 333 }});
+      const during = p.el("study-mc-body").textContent;
+      await p.backtested(BT());
+      await p.settle();
+      const restarted = p.open("/api/backtest/monte-carlo").length;
+      return {{ methods, afterOld, afterNew, during, restarted }};
+    """)
+    assert u["methods"] == ["shuffle", "bootstrap"]
+    assert u["afterOld"] == "Calcolo in corso…" and "222 scenari" in u["afterNew"] and "ricampionati" in u["afterNew"]
+    assert "333" not in u["during"] and u["restarted"] == 1
+
+
+def test_monte_carlo_band_on_the_equity_chart_at_the_exit_instants(page):
+    curve = _curve(12)
+    trips = [{"entry_time": curve[2]["date"], "exit_time": curve[4]["date"], "status": "closed", "bars": 2},
+             {"entry_time": curve[6]["date"], "exit_time": curve[9]["date"], "status": "closed", "bars": 3},
+             {"entry_time": curve[10]["date"], "exit_time": curve[11]["date"], "status": "open", "bars": 1}]
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ equity_curve: {json.dumps(curve)}, round_trips: {json.dumps(trips)}, trades: [] }}));
+      p.el("study-mc").open = true; p.el("study-mc").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/monte-carlo", 200, {json.dumps(MC)});
+      const ds = p.run("chart.config.data.datasets.map(d => [d.label, d.data])");
+      const text = p.el("study-mc-body").textContent;
+      p.el("bt-run").click(); await p.settle(); await p.backtested(BT());
+      return {{ ds, text, after: p.run("chart.config.data.datasets.map(d => d.label)") }};
+    """)
+    labels = [d[0] for d in u["ds"]]
+    assert labels == ["Strategia SPY", "Buy & Hold", "Monte Carlo p95", "Monte Carlo p5"]
+    hi, lo = u["ds"][2][1], u["ds"][3][1]
+    assert [i for i, v in enumerate(hi) if v is not None] == [0, 4, 9], "inizio della curva e uscite dei trade chiusi"
+    assert hi[4] == pytest.approx(10000 * 1.054888) and lo[9] == pytest.approx(10000 * (1 - 0.081012))
+    t = html.unescape(u["text"])
+    assert "200 scenari (ordine dei trade rimescolato, seme 12345) su 2 trade chiusi, quota 100%" in t
+    assert "campione piccolo" in t and "Banda p5–p95 sul grafico dell'equity" in t and "-9,09" in t
+    assert u["after"] == ["Strategia SPY", "Buy & Hold"], "un nuovo backtest ridisegna il grafico senza la banda vecchia"
+
+
+def test_study_errors_are_said_in_the_panel(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("sig-horizons").value = "1,2,3,4,5,6";
+      p.el("study-signal").open = true; p.el("study-signal").listeners.toggle.forEach(f => f({})); await p.settle();
+      await p.respond("/api/backtest/signal-study", 422, { detail: "horizons: al massimo 5 valori, ricevuti 6" });
+      return p.el("study-signal-body").textContent;
+    """)
+    assert u == "Errore: horizons: al massimo 5 valori, ricevuti 6"
+
+
+def test_static_site_runs_the_studies_in_python_or_says_they_are_missing(page):
+    u = page("""
+      const out = {};
+      for (const has of [true, false]) {
+        const s = makePage({ staticSite: true }); await s.settle();
+        s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+          api: { snapshot_name: () => { throw new Error("no"); } }, index: { symbols: {} },
+          studies: ${has} ? { holdout: (p, csv) => ({ got: p, csv }) } : null })`);
+        out[has] = await s.run(`staticGet("/api/backtest/holdout", new URLSearchParams({ symbol: "SPY", train_frac: "0.7" }))`);
+      }
+      return out;
+    """)
+    assert u["true"] == {"ok": True, "status": 200, "body": {"got": {"symbol": "SPY", "train_frac": "0.7"}, "csv": None}}
+    assert u["false"] == {"ok": False, "status": 404, "body": {"detail": "studio non disponibile in questa versione del sito senza server"}}

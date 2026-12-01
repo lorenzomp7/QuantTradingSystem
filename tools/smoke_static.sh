@@ -29,8 +29,12 @@
 #
 # PYODIDE_DIR: cartella estratta da pyodide-<versione>.tar.bz2 (release GitHub di Pyodide),
 # con numpy e pandas; viene servita dalla stessa origine del sito.
-# Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS
-# come in tools/smoke_dashboard.sh.
+# Giro 4: grafico dei prezzi (Lightweight Charts) controllato come nella dashboard, Subresource Integrity
+# (una copia alterata della libreria viene rifiutata) e un backtest con il motore a eventi calcolato nel
+# browser uguale al Python locale.
+# Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
+# LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
+# e si caricano con l'integrity dei tag della pagina).
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 
 set -euo pipefail
@@ -107,7 +111,7 @@ BT_LOOK="$(cat <<'EOF'
     const data = pc.candles.data(), pbox = $("price-box");
     price = { candles: data.length, increasing: data.every((x, i) => !i || x.time > data[i - 1].time),
       first: data.length ? data[0].time : null, last: data.length ? data[data.length - 1].time : null,
-      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.text === "BUY").length,
+      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.shape === "arrowUp").length,
       drawdown: pc.drawdown.data().length, ddMin: Math.min(0, ...pc.drawdown.data().map(x => x.value)), panes: pc.chart.panes().length,
       height: pbox.clientHeight, width: pbox.clientWidth, overflow: pbox.scrollWidth - pbox.clientWidth,
       canvases: [...pbox.querySelectorAll("canvas")].filter(c => c.width > 0 && c.height > 0).length,
@@ -362,6 +366,30 @@ if [[ -n "${CHARTJS_FILE:-}" ]]; then
   [[ -f "$CHARTJS_FILE" ]] || fail "CHARTJS_FILE non trovato: $CHARTJS_FILE"
   cp "$CHARTJS_FILE" "$SITE/chart.umd.js"
 fi
+if [[ -n "${LWC_FILE:-}" ]]; then
+  [[ -f "$LWC_FILE" ]] || fail "LWC_FILE non trovato: $LWC_FILE"
+  cp "$LWC_FILE" "$SITE/lwc.js"
+  { cat "$LWC_FILE"; echo "/* copia alterata */"; } > "$SITE/lwc-alterato.js"
+fi
+# Copie locali delle librerie che il CDN non ha dato (rete chiusa), con l'integrity del tag della pagina.
+# load_local_libs [rifai]: con «rifai» ridisegna anche il backtest.
+load_local_libs() {
+  js "(async () => {
+    const want = [['Chart', 'chart.js@', '${CHARTJS_FILE:+chart.umd.js}'], ['LightweightCharts', 'lightweight-charts@', '${LWC_FILE:+lwc.js}']];
+    const loaded = [];
+    for (const [name, pkg, url] of want) {
+      if (!url || window[name]) continue;
+      const tag = document.querySelector('script[src*=\"/npm/' + pkg + '\"]');
+      await new Promise((res, rej) => { const s = document.createElement('script');
+        s.integrity = tag.integrity; s.crossOrigin = 'anonymous'; s.src = url;
+        s.onload = () => res(true); s.onerror = () => rej('copia locale di ' + name + ' rifiutata o mancante');
+        document.head.appendChild(s); });
+      loaded.push(name);
+    }
+    if (loaded.length && '${1:-}' === 'rifai') await backtest();
+    return loaded;
+  })()"
+}
 ok "sito statico in $SITE (Pyodide: $PYODIDE_URL)"
 
 # Numeri attesi: lo stesso modulo eseguito dal Python locale sullo stesso snapshot.
@@ -421,11 +449,10 @@ EOF
     || fail "[$W×$H] il backtest nel browser non mostra le metriche: $(ab get text '#metrics' 2>/dev/null)"
   [[ "$(js 'document.querySelectorAll("#metrics .metric").length')" -ge 9 ]] \
     || fail "[$W×$H] il backtest nel browser è finito in errore: $(ab get text '#bt-params' 2>/dev/null)"
-  if [[ -n "${CHARTJS_FILE:-}" ]] && [[ "$(js '!!window.Chart')" == false ]]; then
-    js "new Promise((res, rej) => { const s = document.createElement('script');
-         s.src = 'chart.umd.js'; s.onload = () => res(true); s.onerror = () => rej('load');
-         document.head.appendChild(s); })" >/dev/null
-    js 'backtest().then(() => true)' >/dev/null
+  load_local_libs rifai >/dev/null || fail "[$W×$H] copie locali delle librerie non caricate"
+  if [[ "$(js '!!window.LightweightCharts')" == false ]]; then
+    [[ "${ALLOW_NO_LWC:-0}" == 1 ]] || fail "[$W×$H] Lightweight Charts non caricato dal CDN: niente grafico dei prezzi (ALLOW_NO_LWC=1 o LWC_FILE=…)"
+    echo "! [$W×$H] Lightweight Charts non disponibile (rete chiusa): grafico dei prezzi non verificato"
   fi
   # La tabella dei costi può stare nel riquadro chiuso (a 390 px): si aspetta che esista, non che si veda.
   AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '!!document.querySelector("#costs table")' >/dev/null || fail "[$W×$H] la tabella dei costi non compare: $(ab get text '#costs' 2>/dev/null)"
@@ -473,6 +500,11 @@ import json, sys
 msgs = json.load(sys.stdin)["data"]["messages"]
 print(len([m for m in msgs if m.get("type") == "error"]))')"
   [[ "$console_err" == 0 ]] || { ab console; fail "[$W×$H] errori in console: $console_err"; }
+  if [[ "$(js '!!window.LightweightCharts')" == true ]]; then
+    ab scrollintoview "#price-box" >/dev/null
+    ab screenshot "$OUT_DIR/static-prezzi-${W}x${H}.png" >/dev/null
+    ok "[$W×$H] grafico dei prezzi nel browser: $(python3 -c 'import json,sys; p=json.loads(sys.argv[1])["price"]; print("%d candele, %d segni (uno per ordine), drawdown fino a %.2f%%, logo TradingView" % (p["candles"], p["markers"], p["ddMin"]))' "$card") ($OUT_DIR/static-prezzi-${W}x${H}.png)"
+  fi
   ab screenshot "$OUT_DIR/static-${W}x${H}.png" >/dev/null
   ab screenshot --full "$OUT_DIR/static-${W}x${H}-full.png" >/dev/null   # pagina intera, con «Altre statistiche» aperta
   ok "[$W×$H] pagina senza errori, screenshot in $OUT_DIR/static-${W}x${H}.png"
@@ -589,11 +621,7 @@ wait_backtest() {
 }
 # Candele settimanali su 5 anni: lo snapshot è giornaliero, quindi il calcolo usa la serie mock
 # e lo dice. Gli stessi numeri del Python locale (pandas 2 qui, pandas 3 nel browser).
-if [[ -n "${CHARTJS_FILE:-}" ]] && [[ "$(js '!!window.Chart')" == false ]]; then   # pagina riaperta: Chart.js di nuovo dalla copia locale
-  js "new Promise((res, rej) => { const s = document.createElement('script');
-       s.src = 'chart.umd.js'; s.onload = () => res(true); s.onerror = () => rej('load');
-       document.head.appendChild(s); })" >/dev/null
-fi
+load_local_libs >/dev/null || fail "pagina riaperta: copie locali delle librerie non caricate"   # di nuovo dalle copie locali
 ab select '#bt-interval' --by value 1wk >/dev/null
 ab select '#bt-period' --by value 5y >/dev/null
 ab click '#bt-run' >/dev/null
@@ -685,6 +713,53 @@ assert t["lines"][1] == "Trade: BUY" and t["lines"][2].startswith("Trade: SELL (
 PYEOF
   ok "barra $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["date"])' "$tip"): tooltip $(python3 -c 'import json,sys; print(" / ".join(json.loads(sys.argv[1])["lines"]))' "$tip")"
 fi
+js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
+
+# Subresource Integrity (Piano 66): la copia alterata di Lightweight Charts, con l'integrity della pagina, non si esegue.
+if [[ -n "${LWC_FILE:-}" ]]; then
+  rejected="$(js "new Promise(res => { const tag = document.querySelector('script[src*=\"/npm/lightweight-charts@\"]');
+    const s = document.createElement('script'); s.integrity = tag.integrity; s.crossOrigin = 'anonymous';
+    s.src = 'lwc-alterato.js'; s.onload = () => res('eseguita'); s.onerror = () => res('rifiutata');
+    document.head.appendChild(s); })")"
+  [[ "$rejected" == '"rifiutata"' ]] || fail "SRI: la copia alterata di Lightweight Charts è stata $rejected"
+  ok "SRI attivo: la copia alterata di Lightweight Charts è rifiutata dal browser"
+fi
+
+# Motore a eventi (giro 4) nel browser: SPY giornaliero, quantità fissa 3, contro static_api nel Python locale.
+js '(() => { document.getElementById("bt-advanced").open = true; return true; })()' >/dev/null
+set_advanced 10000 5 0 next_open
+ab select '#bt-engine' --by value events >/dev/null
+ab fill '#bt-qty' '3' >/dev/null
+ab click '#bt-run' >/dev/null
+wait_backtest "Risultati per SPY · candele 1d · periodo 2y"
+AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '!document.getElementById("bt-engine-used").hidden' >/dev/null || fail "motore a eventi: nessuna nota del motore"
+query="$(js 'readForm().bq.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
+[[ "$query" == *"engine=events&trade_quantity=3" ]] || fail "motore a eventi: richiesta $query"
+EVENTS_JSON="$OUT_DIR/backtest-events.json"
+python - "$query" "$OUT_DIR/state/data/SPY.csv" "$EVENTS_JSON" <<'PYEOF'
+import json, sys, urllib.parse as up
+from pathlib import Path
+from web import static_api
+params = dict(up.parse_qsl(sys.argv[1], keep_blank_values=True))
+Path(sys.argv[3]).write_text(json.dumps(static_api.backtest(params, Path(sys.argv[2]).read_text(encoding="utf-8"))), encoding="utf-8")
+PYEOF
+js 'document.getElementById("more-stats").open = false' >/dev/null   # BT_LOOK la riapre: il controllo la vuole chiusa all'inizio
+card="$(js "$BT_LOOK")"
+check_backtest_card "[eventi]" "$card" "$EVENTS_JSON"
+events="$(js '({ note: document.getElementById("bt-engine-used").textContent, ret: [...document.querySelectorAll("#metrics .metric")][0].querySelector("b").textContent,
+  sizing: document.querySelector("#bt-assumptions-body [data-field=sizing]").textContent })')"
+python3 - "$events" "$EVENTS_JSON" <<'PYEOF' || fail "motore a eventi nel browser diverso dal Python locale: $events"
+import json, sys
+u, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+assert body["assumptions"]["engine"] == "events" and {t["quantity"] for t in body["trades"]} == {3.0}, body["assumptions"]
+assert float(u["ret"].replace(".", "").replace(",", ".")) == body["metrics"]["total_return_pct"], (u["ret"], body["metrics"]["total_return_pct"])
+assert u["note"].startswith("Motore a eventi: ordini veri del PaperBroker, quantità fissa 3 a ogni acquisto"), u["note"]
+assert u["sizing"] == "quantità fissa 3 a ogni acquisto (TRADE_QUANTITY)", u["sizing"]
+PYEOF
+ab screenshot "$OUT_DIR/static-eventi.png" >/dev/null
+ok "motore a eventi nel browser uguale al Python locale ($(python3 -c 'import json,sys; u=json.loads(sys.argv[1]); print("rendimento", u["ret"], "-", u["note"])' "$events"))"
+ab select '#bt-engine' --by value vectorized >/dev/null
+ab fill '#bt-qty' '0' >/dev/null
 js '(() => { document.getElementById("bt-advanced").open = false; return true; })()' >/dev/null
 
 # «Usa la configurazione del bot»: il modulo prende simbolo e parametri di state/status.json

@@ -215,7 +215,7 @@ BT_LOOK="$(cat <<'EOF'
     const data = pc.candles.data(), pbox = $("price-box");
     price = { candles: data.length, increasing: data.every((x, i) => !i || x.time > data[i - 1].time),
       first: data.length ? data[0].time : null, last: data.length ? data[data.length - 1].time : null,
-      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.text === "BUY").length,
+      markers: pc.markers.markers().length, buys: pc.markers.markers().filter(x => x.shape === "arrowUp").length,
       drawdown: pc.drawdown.data().length, ddMin: Math.min(0, ...pc.drawdown.data().map(x => x.value)), panes: pc.chart.panes().length,
       height: pbox.clientHeight, width: pbox.clientWidth, overflow: pbox.scrollWidth - pbox.clientWidth,
       canvases: [...pbox.querySelectorAll("canvas")].filter(c => c.width > 0 && c.height > 0).length,

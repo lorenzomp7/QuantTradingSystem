@@ -97,6 +97,15 @@
   table.trades tbody tr[data-trip] { cursor:pointer; }
   table.trades tbody tr[data-trip]:hover td { background:rgba(59,130,246,.12); }
   table.trades tbody tr[data-trip]:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  /* Studi (Piano 16, 17 e 34): tre riquadri richiudibili, calcolati solo quando si aprono. */
+  details.study { margin-top:12px; } details.study > summary h2 { font-size:14px; }
+  .study-controls { margin:0 0 8px; } .study-controls label { max-width:220px; }
+  table.study { border-collapse:collapse; font-size:13px; white-space:nowrap; min-width:100%; margin:6px 0; }
+  table.study th, table.study td { padding:4px 10px; text-align:right; border-bottom:1px solid var(--border); }
+  table.study th { color:var(--muted); font-weight:500; } table.study th:first-child, table.study td:first-child { text-align:left; }
+  table.study td.pos { color:#22c55e; } table.study td.neg { color:#f87171; }
+  table.study tr.chosen td { background:rgba(59,130,246,.08); }
+  .badge.on { background:rgba(34,197,94,.15); color:var(--green); }
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
     background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
 </style>
@@ -202,6 +211,21 @@
       <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
       <div class="bt-note" id="costs-engine-note" style="margin:0 0 8px;">Sempre con il motore vettorizzato, anche quando il backtest sopra usa quello a eventi.</div>
       <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
+    </details>
+    <div class="bt-note" id="studies-note">Studi sui parametri del backtest qui sopra, sempre con il motore vettorizzato: si calcolano quando apri il riquadro.</div>
+    <details id="study-holdout" class="fold study">
+      <summary><h2>Training e test (holdout)</h2></summary>
+      <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
+    </details>
+    <details id="study-mc" class="fold study">
+      <summary><h2>Monte Carlo sui trade</h2></summary>
+      <div class="row study-controls"><label>Scenari<select id="mc-method"></select></label></div>
+      <div id="study-mc-body" class="scroll" tabindex="0" role="region" aria-label="Monte Carlo sui trade"><small>—</small></div>
+    </details>
+    <details id="study-signal" class="fold study">
+      <summary><h2>Studio del segnale</h2></summary>
+      <div class="row study-controls"><label>Orizzonti (barre, separati da virgole)<input id="sig-horizons" type="text" inputmode="numeric" autocomplete="off" value="1,5,20"></label></div>
+      <div id="study-signal-body" class="scroll" tabindex="0" role="region" aria-label="Studio del segnale"><small>—</small></div>
     </details>
   </section>
 
@@ -667,6 +691,88 @@ function tripWindow(trip, times) {
   const pad = Math.max(3, Math.ceil((b - a) / 4));
   return { from: times[Math.max(0, a - pad)], to: times[Math.min(times.length - 1, b + pad)] };
 }
+// Studi (Piano 16, 17 e 34): markup già passato da esc(). Formati: contratti I4 e I5 del giro 4
+// (web/studies.py, funzioni di strategy/research.py più symbol, interval, period e data_source).
+const HOLDOUT_REASONS = { training_not_positive: "Sharpe di training ≤ 0: la scelta era già debole, nessun confronto con il test",
+  test_not_available: "Sharpe di test non disponibile", sign_change: "Sharpe di test ≤ 0 con quello di training positivo",
+  below_threshold: "Sharpe di test sotto la soglia rispetto a quello di training" };
+const OBJECTIVES = { jesse: "punteggio di Jesse (Sharpe e numero di trade)", sharpe: "Sharpe", total_return: "rendimento totale" };
+function tone(v, digits = 2) { const r = shown(v, digits); return !r ? "" : r > 0 ? ' class="pos"' : ' class="neg"'; }
+function studyTable(head, rows) {
+  return `<table class="study"><thead><tr>${head.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
+    rows.join("") + "</tbody></table>";
+}
+function holdoutHtml(o) {
+  const sp = o.split || {}, isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const rows = Array.isArray(o.candidates) ? o.candidates : [];
+  const pair = (p) => p && isNum(p.short_window) && isNum(p.long_window) ? `SMA ${num(p.short_window)}/${num(p.long_window)}` : "—";
+  const head = `<p class="bt-note">Training dal ${esc(when(sp.training_evaluated_from))} al ${esc(when(sp.train_end))} ` +
+    `(${esc(num(sp.training_evaluated_bars))} barre valutate), test dal ${esc(when(sp.test_start))} al ${esc(when(sp.test_end))} ` +
+    `(${esc(num(sp.test_bars))} barre). Obiettivo: ${esc(OBJECTIVES[o.objective] || txt(o.objective))}. ` +
+    `Candidati: ${esc(num(isNum(o.candidates_count) ? o.candidates_count : rows.length))}; scelto ${esc(pair(o.chosen))} solo sul training.</p>`;
+  const alerts = [];
+  if (o.usable === false) alerts.push(`<div class="bt-alert"><span class="badge warn">non utilizzabile</span><span>Nessun candidato è ` +
+    `utilizzabile sul training (${esc(num(o.usable_candidates ?? 0))} su ${esc(num(rows.length))}): la scelta c'è, ma non va usata.</span></div>`);
+  if (o.degraded === true) alerts.push(`<div class="bt-alert"><span class="badge warn">degradato</span><span>${esc(HOLDOUT_REASONS[o.degrade_reason] || txt(o.degrade_reason))}` +
+    (o.degrade_reason === "below_threshold" && isNum(o.degrade_threshold) ? ` (soglia ${esc(num(o.degrade_threshold * 100))}%)` : "") + ".</span></div>");
+  else if (o.degraded === false) alerts.push(`<div class="bt-alert" style="color:var(--fg)"><span class="badge on">tenuto</span><span>Lo Sharpe di test ` +
+    `resta sopra la soglia rispetto a quello di training.</span></div>`);
+  const cand = studyTable(["Candidato", "Punteggio", "Utilizzabile", "Sharpe training", "Rendimento training %", "Max DD training %", "Trade chiusi"],
+    rows.map((c, i) => { const t = c && c.training || {};
+      return `<tr${i === o.chosen_index ? ' class="chosen"' : ""}><td>${esc(pair(c && c.parameters))}${i === o.chosen_index ? ' <span class="badge on">scelto</span>' : ""}</td>` +
+        `<td>${esc(num(c && c.score, 4))}</td><td>${c && c.usable === true ? "sì" : c && c.usable === false ? "no" : "—"}</td>` +
+        `<td>${esc(num(t.sharpe_ratio, 3))}</td><td${tone(t.total_return_pct)}>${esc(signed(t.total_return_pct, 2))}</td>` +
+        `<td>${esc(num(t.max_drawdown_pct, 2))}</td><td>${esc(num(t.round_trips))}</td></tr>`; }));
+  const tr = o.training || {}, te = o.test || {};
+  const metric = (label, key, digits, sign = false) => `<tr><td>${esc(label)}</td>` + [tr, te].map(m =>
+    `<td${sign ? tone(m[key], digits) : ""}>${esc(sign ? signed(m[key], digits) : num(m[key], digits))}</td>`).join("") + "</tr>";
+  const vs = studyTable(["Parametri scelti", "Training", "Test"], [metric("Rendimento %", "total_return_pct", 2, true),
+    metric("CAGR %", "cagr_pct", 2, true), metric("Sharpe", "sharpe_ratio", 3), metric("Sortino", "sortino_ratio", 3),
+    metric("Max DD %", "max_drawdown_pct", 2), metric("Trade chiusi", "round_trips"), metric("Buy & Hold %", "buy_and_hold_return_pct", 2, true)]);
+  return head + alerts.join("") + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test</strong>: ` +
+    `${esc(typeof o.note === "string" && o.note ? o.note : "rilanciarlo con altri candidati equivale a scegliere sul test")}.</p>`;
+}
+function monteCarloHtml(o) {
+  const p = ["p5", "p25", "p50", "p75", "p95"], isObj = (v) => v && typeof v === "object";
+  const head = `<p class="bt-note">${esc(num(o.simulations))} scenari (${o.method === "bootstrap" ? "trade ricampionati con reinserimento" : "ordine dei trade rimescolato"}, ` +
+    `seme ${esc(txt(o.seed))}) su ${esc(num(o.trades))} trade chiusi, quota ${esc(shareText(typeof o.exposure === "number" ? o.exposure * 100 : null))}%.</p>`;
+  const small = o.sample_warning === true ? `<div class="bt-alert"><span class="badge warn">campione piccolo</span><span>meno di 30 trade chiusi: percentili poco affidabili.</span></div>` : "";
+  if (!isObj(o.actual)) return head + small + `<p class="bt-note">${esc(txt(o.note))}.</p>`;
+  const row = (label, key) => { const v = isObj(o[key]) ? o[key] : {};
+    return `<tr><td>${esc(label)}</td>${p.map(k => `<td${tone(v[k])}>${esc(signed(v[k], 2))}</td>`).join("")}<td${tone(o.actual[key])}>${esc(signed(o.actual[key], 2))}</td></tr>`; };
+  const table = studyTable(["%", "p5", "p25", "p50", "p75", "p95", "Reale"], [row("Rendimento finale", "final_return_pct"), row("Max drawdown", "max_drawdown_pct")]);
+  const band = isObj(o.bands) ? "Banda p5–p95 sul grafico dell'equity, agli istanti d'uscita dei trade chiusi."
+             : typeof o.bands_note === "string" && o.bands_note ? `Banda non disegnata: ${o.bands_note}.` : "";
+  return head + small + table + `<p class="bt-note">${esc(txt(o.note))}.${band ? " " + esc(band) : ""}</p>`;
+}
+function signalHtml(o) {
+  const rows = Array.isArray(o.horizons) ? o.horizons : [];
+  const events = Array.isArray(o.events) ? o.events.length : null;
+  const head = `<p class="bt-note">Ingresso ${o.entry === "next_open" ? "all'apertura della barra dopo il segnale" : "al close della barra del segnale"} · ` +
+    `${events === null ? "" : `${esc(num(events))} passaggi del segnale da 0 a 1 · `}<strong>senza costi</strong>: la qualità del segnale, non un rendimento ottenibile.</p>`;
+  const table = studyTable(["Orizzonte (barre)", "Eventi", "Positivi %", "Media %", "Mediana %", "Peggiore %", "Baseline: media %", "Baseline: positivi %", "Media − baseline"],
+    rows.map(h => { const b = h && h.baseline || {};
+      return `<tr><td>${esc(num(h.horizon))}</td><td>${esc(num(h.events))}</td><td>${esc(num(h.positive_pct, 2))}</td>` +
+        `<td${tone(h.mean_pct)}>${esc(signed(h.mean_pct, 2))}</td><td${tone(h.median_pct)}>${esc(signed(h.median_pct, 2))}</td>` +
+        `<td${tone(h.worst_pct)}>${esc(signed(h.worst_pct, 2))}</td><td${tone(b.mean_pct)}>${esc(signed(b.mean_pct, 2))}</td>` +
+        `<td>${esc(num(b.positive_pct, 2))}</td><td${tone(h.excess_mean_pct)}>${esc(signed(h.excess_mean_pct, 2))}</td></tr>`; }));
+  return head + table + `<p class="bt-note">Baseline: lo stesso esito da tutte le barre valutate. ${esc(txt(o.note))}.</p>`;
+}
+// Banda Monte Carlo (I5) sui punti della curva: step 0 = inizio della curva, step k = uscita del k-esimo trade
+// chiuso (round_trips in ordine). Valori in % dal capitale → equity. null dove non c'è un istante d'uscita.
+function mcBandPoints(bands, curve, trips, capital) {
+  if (!bands || !Array.isArray(bands.step) || !Array.isArray(curve) || !curve.length) return null;
+  const at = {}; curve.forEach((p, i) => { if (p && !has(at, p.date)) at[p.date] = i; });
+  const exits = (Array.isArray(trips) ? trips : []).filter(t => t && t.status === "closed").map(t => t.exit_time);
+  const lo = new Array(curve.length).fill(null), hi = new Array(curve.length).fill(null);
+  bands.step.forEach((k, j) => {
+    const i = k === 0 ? 0 : has(at, exits[k - 1]) ? at[exits[k - 1]] : -1;
+    const a = bands.p5 && bands.p5[j], b = bands.p95 && bands.p95[j];
+    if (i < 0 || typeof a !== "number" || typeof b !== "number") return;
+    lo[i] = capital * (1 + a / 100); hi[i] = capital * (1 + b / 100);
+  });
+  return lo.some(v => v !== null) ? { lo, hi } : null;
+}
 // --- funzioni pure: fine ---
 
 // Data relativa con la data completa nel tooltip; tickTimes() la tiene aggiornata.
@@ -771,12 +877,14 @@ function loadPython() {
     }
     py.runPython(`import sys; sys.path.insert(0, "${root}")`);
     const api = py.pyimport("web.static_api");
+    // Studi (giro 4): web/studies.py c'è solo nei siti costruiti con quel modulo (tools/build_static_site.py).
+    const studies = manifest.files.includes("web/studies.py") ? py.pyimport("web.studies") : null;
     const json = py.pyimport("json");
     let index = { symbols: {} };
     try { const r = await siteFile("data/index.json"); if (r.ok) index = await r.json(); } catch (e) {}
     stop();
     pyLoaded = true;
-    return { py, api, json, index };
+    return { py, api, studies, json, index };
   })();
   pyTries++;
   pyLoads.push(attempt);
@@ -817,12 +925,14 @@ async function staticGet(path, q, ms = 0) {
     return { ok: true, status: 200, body: logs.slice(-Number(q.get("limit") || 100)) };
   }, ms);
   const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs" }[path];
-  if (!fn) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
+  const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study" }[path];
+  if (!fn && !study) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
   const ctx = await loadPython();
+  if (study && !ctx.studies) return { ok: false, status: 404, body: { detail: "studio non disponibile in questa versione del sito senza server" } };
   const params = Object.fromEntries(q.entries());
   const snap = await snapshotFor(ctx, params.symbol || "");
   try {
-    const out = JSON.parse(ctx.json.dumps(ctx.api[fn](ctx.py.toPy(params), snap.csv)));
+    const out = JSON.parse(ctx.json.dumps(study ? ctx.studies[study](ctx.py.toPy(params), snap.csv) : ctx.api[fn](ctx.py.toPy(params), snap.csv)));
     // La data dello snapshot vale solo se il calcolo l'ha usato (con candele non giornaliere usa la serie mock).
     if (snap.info && snap.csv && out.data_source === "snapshot") out.data_as_of = snap.info.last;
     return { ok: true, status: 200, body: out };
@@ -1224,6 +1334,7 @@ function clearBacktest() {
   clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
+  resetStudies();
   $("trades-summary").textContent = "";
   $("bt-params").textContent = ""; $("bt-params").className = "bt-note";
   $("chart").setAttribute("aria-label", CHART_LABEL);
@@ -1421,6 +1532,8 @@ async function backtest(byUser = false) {
     drawPriceChart(body);
   } catch (e) { return fail("Errore: risposta non valida."); }
   costs(q, seq);
+  studyQuery = q; studyBody = body;   // gli studi usano i parametri del backtest, senza motore né quantità
+  runOpenStudies();
 }
 
 // Trade chiusi e aperti: dai conteggi delle metriche; un'API più vecchia non li dà, e allora
@@ -1686,6 +1799,66 @@ function drawChart(body) {
   }
 }
 
+// Studi (Piano 16, 17 e 34): tre riquadri chiusi all'apertura; uno studio si calcola solo quando il suo
+// riquadro è aperto, sui parametri dell'ultimo backtest riuscito (la richiesta dei costi: motore vettorizzato).
+// Come per backtest e costi, una risposta superata (nuovo backtest, nuovo calcolo dello stesso studio) si scarta.
+fillSelect("mc-method", { shuffle: "ordine dei trade rimescolato", bootstrap: "trade ricampionati (bootstrap)" }, "shuffle");
+const STUDIES = {
+  holdout: { box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", extra: () => ({}), html: holdoutHtml },
+  mc: { box: "study-mc", body: "study-mc-body", path: "/api/backtest/monte-carlo", extra: () => ({ method: $("mc-method").value }),
+        html: monteCarloHtml, after: drawMcBand },
+  signal: { box: "study-signal", body: "study-signal-body", path: "/api/backtest/signal-study",
+            extra: () => ({ horizons: $("sig-horizons").value.replace(/\s+/g, "") }), html: signalHtml },
+};
+const studySeq = {}, studyDone = {};
+let studyQuery = null, studyBody = null;   // parametri e risposta dell'ultimo backtest riuscito
+function resetStudies() {
+  studyQuery = null; studyBody = null;
+  for (const [name, st] of Object.entries(STUDIES)) {
+    studySeq[name] = (studySeq[name] || 0) + 1; studyDone[name] = null;
+    $(st.body).textContent = "—"; $(st.box).setAttribute("aria-busy", "false");
+  }
+}
+async function runStudy(name) {
+  const st = STUDIES[name], body = $(st.body);
+  if (!studyQuery) { body.textContent = "Esegui prima un backtest: lo studio usa i suoi parametri."; return; }
+  const seq = studySeq[name] = (studySeq[name] || 0) + 1, bt = btSeq;
+  const q = new URLSearchParams(studyQuery);
+  for (const [k, v] of Object.entries(st.extra())) q.set(k, v);
+  body.textContent = "Calcolo in corso…"; $(st.box).setAttribute("aria-busy", "true");
+  let r, why = null;
+  try { r = await backtestGet(st.path, q); } catch (e) { why = failureText(e); }
+  if (seq !== studySeq[name] || bt !== btSeq) return;   // superata: c'è un calcolo più recente
+  $(st.box).setAttribute("aria-busy", "false");
+  studyDone[name] = bt;
+  if (why !== null) { body.textContent = why; return; }
+  if (!r.ok) { body.textContent = `Errore: ${detailText(r.body && r.body.detail, r.status)}`; return; }
+  try {
+    if (!r.body || typeof r.body !== "object") throw new Error("forma");
+    body.innerHTML = st.html(r.body);
+    if (st.after) st.after(r.body);
+  } catch (e) { body.textContent = "Errore: risposta non valida."; }
+}
+function runOpenStudies() { for (const [name, st] of Object.entries(STUDIES)) if ($(st.box).open) runStudy(name); }
+for (const [name, st] of Object.entries(STUDIES)) {
+  $(st.box).addEventListener("toggle", () => { if ($(st.box).open && studyDone[name] !== btSeq) runStudy(name); });
+}
+$("mc-method").addEventListener("change", () => { if ($("study-mc").open) runStudy("mc"); });
+$("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) runStudy("signal"); });
+// Banda p5–p95 del Monte Carlo sul grafico dell'equity (Chart.js), sostituita a ogni nuovo calcolo.
+function drawMcBand(o) {
+  if (!chart || !studyBody) return;
+  const ds = chart.config.data.datasets.filter(d => !d.mcBand);
+  const pts = mcBandPoints(o && o.bands, studyBody.equity_curve, studyBody.round_trips, Number(studyBody.metrics.initial_capital));
+  if (pts) {
+    const style = { borderColor: "rgba(192,132,252,.8)", borderWidth: 1, pointRadius: 2, spanGaps: true, borderDash: [3, 3], mcBand: true };
+    ds.push({ ...style, label: "Monte Carlo p95", data: pts.hi, fill: false },
+            { ...style, label: "Monte Carlo p5", data: pts.lo, fill: "-1", backgroundColor: "rgba(192,132,252,.12)" });
+  }
+  chart.config.data.datasets = ds;
+  if (typeof chart.update === "function") chart.update();
+}
+
 // Grafico dei prezzi (Piano 19 e 45) con Lightweight Charts: sopra candele, SMA breve e lunga e un segno per
 // ordine eseguito (createSeriesMarkers); sotto il drawdown % della strategia, calcolato qui dall'equity. Tempi in
 // secondi UTC; il grafico segue la larghezza del riquadro (autoSize). Il logo di TradingView resta acceso (licenza).
@@ -1733,7 +1906,9 @@ function drawPriceChart(body) {
   line("#60a5fa", "SMA breve", series.short);
   line("#f59e0b", "SMA lunga", series.long);
   const { markers, missing } = priceMarkers(body.trades, series.index);
-  const markerApi = L.createSeriesMarkers(candles, markers);
+  // Sul telefono le scritte BUY/SELL si accavallano: restano frecce e colori, spiegati dalla legenda.
+  const narrow = typeof window.matchMedia === "function" && !window.matchMedia(FOLD_WIDE).matches;
+  const markerApi = L.createSeriesMarkers(candles, narrow ? markers.map(m => ({ ...m, text: "" })) : markers);
   // Drawdown % sulle stesse date: pannello sotto.
   const curve = body.equity_curve.filter(p => p && has(series.index, p.date));
   const dd = drawdownPct(curve.map(p => p.equity));
