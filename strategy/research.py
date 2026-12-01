@@ -304,3 +304,110 @@ def walk_forward(
                                       "buy_and_hold_return_pct")},
         "holdout": holdout,
     }
+
+
+# ======================================================= Monte Carlo
+_MC_PERCENTILES = (5, 25, 50, 75, 95)
+_MC_CHUNK_VALUES = 1_000_000   # valori per blocco di scenari: memoria limitata anche nel browser
+
+
+def _closed_net_pct(round_trips) -> np.ndarray:
+    """`net_pct` dei trade chiusi da una tabella `round_trips` (DataFrame o lista di dizionari)."""
+    table = round_trips if isinstance(round_trips, pd.DataFrame) else pd.DataFrame(list(round_trips))
+    if len(table) == 0:
+        return np.empty(0)
+    if "net_pct" not in table.columns:
+        raise ValueError("La tabella dei trade deve avere la colonna 'net_pct' (vedi BacktestResult.round_trips).")
+    if "status" in table.columns:
+        table = table[table["status"].astype(object) == "closed"]
+    values = table["net_pct"].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("Ogni trade chiuso deve avere un net_pct finito.")
+    return values
+
+
+def _paths(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rendimento finale e max drawdown (frazioni) di ogni riga di fattori, partendo da equity 1."""
+    equity = np.cumprod(factors, axis=1)
+    peaks = np.maximum(np.maximum.accumulate(equity, axis=1), 1.0)   # il capitale iniziale è il primo massimo
+    drawdown = np.minimum((equity / peaks).min(axis=1) - 1.0, 0.0)
+    return equity[:, -1] - 1.0, drawdown
+
+
+def _pct_summary(values: np.ndarray) -> dict:
+    q = np.percentile(values * 100, _MC_PERCENTILES)
+    return {f"p{p}": round(float(v), 4) for p, v in zip(_MC_PERCENTILES, q)}
+
+
+def monte_carlo(round_trips, n: int = 1000, seed: int = 12345, method: str = "shuffle",
+                exposure: float = 1.0) -> dict:
+    """
+    Monte Carlo sui trade chiusi: quanto rendimento finale e drawdown dipendono
+    dall'ordine (o dalla scelta) dei trade (punto 17 del Piano).
+
+    `round_trips` è la tabella dei trade del backtest (`BacktestResult.round_trips`,
+    o la lista `round_trips` del JSON): contano solo le righe con `status ==
+    "closed"`; il trade ancora aperto resta fuori, quindi il rendimento «reale»
+    qui è quello all'ultima uscita, non `total_return_pct` se a fine periodo c'è
+    una posizione aperta. `net_pct` è il rendimento netto (commissioni e
+    slippage compresi) sul capitale **investito** nel trade e non dipende da
+    `position_size_pct`; per questo `exposure` (= `position_size_pct / 100`,
+    in (0, 1]) va passata: ogni trade moltiplica l'equity per
+    `1 + exposure · net_pct / 100`, come in `round_trip_rows` (fuori dai trade
+    l'equity non si muove).
+
+    `method`:
+    * `"shuffle"`: n permutazioni casuali degli stessi trade. Il prodotto dei
+      fattori non dipende dall'ordine, quindi il rendimento finale è uguale in
+      tutti gli scenari (percentili tutti uguali al reale): varia solo il drawdown.
+    * `"bootstrap"`: n campioni con reinserimento, stesso numero di trade:
+      variano sia il rendimento finale sia il drawdown.
+
+    Il drawdown è calcolato sull'equity **dopo ogni trade chiuso** (punto di
+    partenza compreso), sia negli scenari sia nel reale (`actual`): non vede i
+    minimi dentro i trade, quindi **sottostima** il drawdown per barra e non va
+    confrontato con `max_drawdown_pct` del backtest, solo con `actual`.
+
+    Risultati in punti percentuali, percentili 5/25/50/75/95 (con il drawdown,
+    negativo, p5 è lo scenario peggiore). Stesso seme, stessi trade → stesso
+    risultato: il generatore è `np.random.RandomState`, come in
+    `metrics.trade_confidence`, perché la sua sequenza è fissata tra le versioni
+    di numpy (server e browser danno gli stessi numeri). Permutazioni e indici
+    vengono da numeri uniformi (`random_sample`) letti a blocchi di scenari,
+    così la memoria resta limitata e il risultato non dipende dai blocchi.
+    """
+    if not isinstance(n, (int, np.integer)) or n < 1:
+        raise ValueError("n deve essere un intero >= 1.")
+    if method not in ("shuffle", "bootstrap"):
+        raise ValueError("method deve essere 'shuffle' o 'bootstrap'.")
+    exposure = float(exposure)
+    if not 0 < exposure <= 1:
+        raise ValueError("exposure deve essere in (0, 1] (position_size_pct / 100).")
+    net = _closed_net_pct(round_trips)
+    k = len(net)
+    out = {"method": method, "simulations": int(n), "seed": int(seed), "exposure": exposure,
+           "trades": k, "level": "closed_trades", "sample_warning": k < 30}
+    if k == 0:
+        return {**out, "actual": None, "final_return_pct": None, "max_drawdown_pct": None,
+                "note": "nessun trade chiuso: niente da simulare"}
+
+    factors = 1.0 + exposure * net / 100.0
+    real_final, real_dd = _paths(factors[None, :])
+    rng = np.random.RandomState(seed)
+    finals, drawdowns = [], []
+    rows = max(1, _MC_CHUNK_VALUES // k)
+    for first in range(0, n, rows):
+        u = rng.random_sample((min(rows, n - first), k))
+        idx = np.argsort(u, axis=1, kind="stable") if method == "shuffle" else np.minimum((u * k).astype(int), k - 1)
+        f, d = _paths(factors[idx])
+        finals.append(f)
+        drawdowns.append(d)
+    return {
+        **out,
+        "actual": {"final_return_pct": round(float(real_final[0]) * 100, 4),
+                   "max_drawdown_pct": round(float(real_dd[0]) * 100, 4)},
+        "final_return_pct": _pct_summary(np.concatenate(finals)),
+        "max_drawdown_pct": _pct_summary(np.concatenate(drawdowns)),
+        "note": "drawdown sull'equity a fine trade: sottostima quello per barra, non confrontarlo "
+                "con max_drawdown_pct del backtest",
+    }
