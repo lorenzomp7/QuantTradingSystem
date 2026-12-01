@@ -262,12 +262,18 @@ def test_holdout_test_bars_do_not_change_choice_or_training(data):
 
 
 def test_holdout_tie_goes_to_first_candidate(data):
-    same = [{"short_window": 10, "long_window": 50}, {"short_window": 10, "long_window": 50}]
+    same = [{"short_window": 5, "long_window": 20}, {"short_window": 5, "long_window": 20}]   # Sharpe > 0
     out = holdout_validation(MovingAverageCrossover, data, same, objective="sharpe", base_params=StrategyParams(),
                              bars_per_year=252)
     assert out["candidates"][0]["score"] == out["candidates"][1]["score"]
     assert out["chosen_index"] == 0
     assert out["usable"] and out["chosen_reason"] == "tie_first_by_order"
+    # Pari ma non utilizzabili (Sharpe < 0): vince il primo per ordine, e il risultato lo dice.
+    weak = [{"short_window": 10, "long_window": 50}, {"short_window": 10, "long_window": 50}]
+    out = holdout_validation(MovingAverageCrossover, data, weak, objective="sharpe", base_params=StrategyParams(),
+                             bars_per_year=252)
+    assert out["candidates"][0]["score"] < 0
+    assert out["usable"] is False and out["chosen_index"] == 0 and out["chosen_reason"] == "first_by_order"
 
 
 def test_holdout_best_score_reason(data):
@@ -302,3 +308,66 @@ def test_holdout_rejects_bad_arguments(data):
         holdout_validation(MovingAverageCrossover, data, [], base_params=StrategyParams())
     with pytest.raises(ValueError):
         holdout_validation(MovingAverageCrossover, data, [{"short_window": 60, "long_window": 50}])
+
+
+# ------------------------- Candidati utilizzabili per obiettivo e training dopo il riscaldamento
+SLOW = [{"short_window": 10, "long_window": 50}, {"short_window": 20, "long_window": 100}]
+
+
+@pytest.mark.parametrize("objective", ["sharpe", "total_return"])
+def test_holdout_usable_follows_objective_when_all_negative(data, objective):
+    # Sui dati RESEARCH di 5 anni entrambi i candidati perdono sul training: nessuno è utilizzabile,
+    # anche se uno dei due ha comunque il punteggio migliore.
+    out = holdout_validation(MovingAverageCrossover, data, SLOW, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    assert all(c["training"]["sharpe_ratio"] < 0 and c["training"]["total_return_pct"] < 0
+               for c in out["candidates"])
+    assert [c["usable"] for c in out["candidates"]] == [False, False]
+    assert out["usable"] is False and out["usable_candidates"] == 0
+    assert out["chosen_reason"] == "best_score"           # scelta unica, ma da non usare
+
+
+@pytest.mark.parametrize("objective", ["jesse", "sharpe", "total_return"])
+def test_holdout_usable_rule_per_candidate(data, objective):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    for c in out["candidates"]:
+        t = c["training"]
+        expected = {"jesse": c["score"] > 0.0001,
+                    "sharpe": t["sharpe_ratio"] > 0,
+                    "total_return": t["total_return_pct"] > 0 and t["round_trips"] >= 1}[objective]
+        assert c["usable"] is expected
+    assert out["usable_candidates"] == sum(c["usable"] for c in out["candidates"])
+    assert out["usable"] is out["candidates"][out["chosen_index"]]["usable"]
+
+
+def test_holdout_training_starts_after_longest_warmup(data):
+    from strategy.research import _window_metrics
+
+    kwargs = {"objective": "sharpe", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    split, start = out["split"]["train_bars"], 99            # riscaldamento più lungo: SMA 100
+    assert out["split"]["training_evaluated_from"] == data.index[start].strftime("%Y-%m-%d")
+    assert out["split"]["training_evaluated_bars"] == split - start
+    for c in out["candidates"]:
+        # Tutti sullo stesso tratto, anche la SMA 20 che sarebbe pronta dalla barra 19.
+        assert c["training"]["bars"] == split - start
+        strat = MovingAverageCrossover(StrategyParams(fee_bps=5, **c["parameters"]))
+        m, _ = _window_metrics(strat, data, start, split, 252)
+        assert c["score"] == m["sharpe_ratio"]
+    # Il test fuori campione non cambia: stessa finestra e stessi parametri congelati.
+    chosen = MovingAverageCrossover(StrategyParams(fee_bps=5, **out["chosen"]))
+    test_m, _ = _window_metrics(chosen, data, split, len(data), 252)
+    assert out["test"]["sharpe_ratio"] == test_m["sharpe_ratio"]
+    assert out["test"]["bars"] == len(data) - split
+
+
+def test_holdout_warmup_changes_only_training_not_test(data):
+    # Con un solo candidato il test fuori campione è lo stesso aggiungendo un candidato più lento.
+    base = {"objective": "sharpe", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    alone = holdout_validation(MovingAverageCrossover, data, [CANDIDATES[0]], **base)
+    both = holdout_validation(MovingAverageCrossover, data, [CANDIDATES[0], {"short_window": 50, "long_window": 200}],
+                              **base)
+    assert alone["split"]["training_evaluated_from"] != both["split"]["training_evaluated_from"]
+    if both["chosen_index"] == 0:
+        assert both["test"] == alone["test"]

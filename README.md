@@ -529,8 +529,13 @@ Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e das
   predefinito è il punteggio di ottimizzazione di [Jesse](https://github.com/jesse-ai/jesse) (MIT),
   riscritto da zero (`jesse_score`): `min(log10(trade) / log10(optimal_trades), 1)` × rapporto
   normalizzato, 0,0001 con 5 trade o meno o con rapporto ≤ 0 (Jesse scarta solo il negativo: qui
-  anche lo 0, perché lo Sharpe arriva arrotondato). Se tutti i candidati sono al minimo, `usable` è
-  falso e vince il primo per ordine (`chosen_reason = "first_by_order"`). `degraded` è vero, con il
+  anche lo 0, perché lo Sharpe arriva arrotondato). Tutti i candidati sono valutati sul training
+  dalla barra in cui è pronto quello con il riscaldamento più lungo (`training_evaluated_from`),
+  così le medie lunghe non pagano barre piatte. Ogni candidato ha `usable`: con "jesse" punteggio
+  sopra il minimo, con "sharpe" Sharpe di training > 0, con "total_return" rendimento > 0 con almeno
+  un trade chiuso. Se nessuno lo è, `usable` del risultato è falso: la scelta c'è ma non va usata
+  (a parità vince il primo per ordine, `chosen_reason = "first_by_order"`). `walk_forward` invece
+  valuta ancora ogni fold dall'inizio del training, riscaldamento compreso. `degraded` è vero, con il
   motivo in `degrade_reason`, in quattro casi: Sharpe di training ≤ 0 (`training_not_positive`: la
   scelta era già debole), Sharpe di test non disponibile (`test_not_available`), test ≤ 0 con
   training positivo (`sign_change`), test sotto `degrade_threshold` (0,5) × training

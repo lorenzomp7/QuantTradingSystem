@@ -236,6 +236,14 @@ def _window_metrics(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop
     return m, w
 
 
+def _longest_warmup(strategy_cls: type[BaseStrategy], base: StrategyParams,
+                    candidates: list[dict]) -> tuple[int, dict]:
+    """Riscaldamento più lungo tra i candidati e il candidato che lo ha (il primo a parità)."""
+    warmups = [int(strategy_cls(replace(base, **c)).warmup_bars()) for c in candidates]
+    i = int(np.argmax(warmups))
+    return warmups[i], candidates[i]
+
+
 # ===================================================== Walk-forward
 def walk_forward(
     strategy_cls: type[BaseStrategy],
@@ -252,6 +260,13 @@ def walk_forward(
 ) -> dict:
     """
     Scelta dei parametri sul training, poi test fuori campione con parametri congelati.
+
+    Nota: qui ogni candidato è valutato dall'inizio del training, comprese le barre
+    piatte del suo riscaldamento se il training parte prima che sia pronto (primo
+    fold, o tutti con `training="expanding"`): le finestre lunghe ne escono un po'
+    penalizzate. `holdout_validation` invece parte dal riscaldamento più lungo; qui
+    non è stato cambiato perché cambierebbe scelte e risultati fuori campione già
+    pubblicati e la lunghezza dei primi training «rolling».
 
     `candidates` è un elenco di modifiche a `base_params` (es. `{"short_window": 10,
     "long_window": 50}`). Per ogni fold vince il candidato con il punteggio migliore
@@ -333,7 +348,7 @@ def walk_forward(
 _JESSE_RATIOS = {"sharpe": ("sharpe_ratio", 5.0), "sortino": ("sortino_ratio", 15.0),
                  "calmar": ("calmar_ratio", 30.0)}
 _JESSE_FLOOR = 0.0001
-_HOLDOUT_KEYS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "calmar_ratio",
+_HOLDOUT_KEYS = ("bars", "total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "calmar_ratio",
                  "max_drawdown_pct", "round_trips", "num_trades", "buy_and_hold_return_pct")
 
 
@@ -423,11 +438,20 @@ def holdout_validation(
     il primo dell'elenco. Il test non partecipa alla scelta: gli indicatori del
     test usano lo storico del training come riscaldamento, mai il contrario.
 
-    `usable` è falso quando nessun candidato è utilizzabile (con "jesse": tutti al
-    minimo 0.0001, cioè 5 trade o meno o rapporto <= 0 sul training); allora vince il
-    primo per ordine e `chosen_reason` è "first_by_order". Altrimenti "best_score",
-    o "tie_first_by_order" se più candidati hanno il punteggio migliore.
-    `usable_candidates` li conta.
+    Tutti i candidati si valutano sullo stesso tratto del training, da
+    `split["training_evaluated_from"]`: la barra in cui è pronto il candidato con il
+    riscaldamento più lungo (`warmup_bars()`). Gli indicatori usano lo storico
+    precedente, che non entra nelle metriche: le finestre lunghe non pagano barre
+    piatte di riscaldamento. Il test non cambia.
+
+    Ogni candidato ha `usable`, che dipende dall'obiettivo: con "jesse" punteggio
+    sopra il minimo 0.0001 (più di 5 trade e rapporto > 0), con "sharpe" Sharpe di
+    training > 0, con "total_return" rendimento di training > 0 con almeno un trade
+    chiuso. `usable` del risultato è quello del candidato scelto, falso solo quando
+    nessuno è utilizzabile (`usable_candidates` li conta): la scelta c'è comunque, ma
+    non va usata. `chosen_reason`: "best_score" se il punteggio migliore è di un solo
+    candidato; a parità vince il primo dell'elenco, "tie_first_by_order" tra candidati
+    utilizzabili, "first_by_order" quando nessuno lo è (con "jesse", tutti al minimo).
 
     `degraded` dice quando non fidarsi del risultato (vedi `_degradation`): Sharpe di
     training <= 0, Sharpe di test mancante, Sharpe di test <= 0 o sotto
@@ -456,9 +480,20 @@ def holdout_validation(
     split = round(n * train_frac)
     if split < 2 or n - split < 2:
         raise ValueError("Training e test devono avere almeno 2 barre ciascuno.")
+    warmup, slowest = _longest_warmup(strategy_cls, base, candidates)
+    if split - warmup < 2:
+        raise ValueError(f"Il candidato {slowest} non è valutabile sul training ({split} barre su {n}, "
+                         f"train_frac={train_frac}): riscaldamento di {warmup} barre.")
 
     def subset(m: dict) -> dict:
         return {k: m.get(k) for k in _HOLDOUT_KEYS}
+
+    def usable(m: dict, value: float) -> bool:
+        if objective == "jesse":
+            return value > _JESSE_FLOOR
+        if objective == "sharpe":
+            return value > 0
+        return value > 0 and (m.get("round_trips") or 0) >= 1     # total_return
 
     def score(m: dict) -> float:
         if objective == "jesse":
@@ -471,20 +506,19 @@ def holdout_validation(
     rows = []
     for c in candidates:
         try:
-            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, 0, split, bars_per_year)
+            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, warmup, split, bars_per_year)
         except ValueError as exc:
             raise ValueError(f"Il candidato {c} non è valutabile sul training ({split} barre "
                              f"su {n}, train_frac={train_frac}): {exc}") from exc
-        rows.append({"parameters": c, "score": score(m), "training": subset(m)})
+        value = score(m)
+        rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m)})
     best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
     chosen = candidates[best]
-    usable_count = (sum(r["score"] > _JESSE_FLOOR for r in rows) if objective == "jesse" else len(rows))
-    if not usable_count:
-        chosen_reason = "first_by_order"
-    elif sum(r["score"] == rows[best]["score"] for r in rows) > 1:
-        chosen_reason = "tie_first_by_order"
-    else:
+    usable_count = sum(r["usable"] for r in rows)
+    if sum(r["score"] == rows[best]["score"] for r in rows) == 1:
         chosen_reason = "best_score"
+    else:
+        chosen_reason = "tie_first_by_order" if rows[best]["usable"] else "first_by_order"
     test_m, _ = _window_metrics(strategy_cls(replace(base, **chosen)), data, split, n, bars_per_year)
     train, test = rows[best]["training"], subset(test_m)
     degraded, reason = _degradation(train["sharpe_ratio"], test["sharpe_ratio"], degrade_threshold)
@@ -493,12 +527,12 @@ def holdout_validation(
     return {
         "objective": objective,
         **({"optimal_trades": optimal_trades, "jesse_ratio": jesse_ratio} if objective == "jesse" else {}),
-        "split": {"train_start": fmt(idx[0]), "train_end": fmt(idx[split - 1]),
-                  "test_start": fmt(idx[split]), "test_end": fmt(idx[-1]),
-                  "train_bars": split, "test_bars": n - split},
+        "split": {"train_start": fmt(idx[0]), "training_evaluated_from": fmt(idx[warmup]),
+                  "train_end": fmt(idx[split - 1]), "test_start": fmt(idx[split]), "test_end": fmt(idx[-1]),
+                  "train_bars": split, "training_evaluated_bars": split - warmup, "test_bars": n - split},
         "base_params": asdict(base),
         "candidates": rows,
-        "usable": bool(usable_count),
+        "usable": rows[best]["usable"],
         "usable_candidates": usable_count,
         "chosen_index": best,
         "chosen_reason": chosen_reason,
