@@ -143,7 +143,7 @@ def effective_bars_per_year(index: Any, default: int = DEFAULT_BARS_PER_YEAR) ->
 
 
 ROUND_TRIP_COLUMNS = ["entry_time", "exit_time", "entry_price", "exit_price", "bars", "gross_pct", "net_pct",
-                      "pnl", "fees", "quantity", "mae_pct", "mfe_pct", "status"]
+                      "pnl", "fees", "quantity", "mae_pct", "mfe_pct", "status", "exit_reason"]
 
 
 def time_formatter(index: Any):
@@ -180,6 +180,7 @@ def round_trip_rows(
     low: pd.Series | None = None,
     close: pd.Series | None = None,
     execution: str = "next_open",
+    exposure: float = 1.0,
 ) -> list[dict]:
     """
     Tabella dei trade: una riga (dizionario) per ogni BUY, chiuso dal SELL
@@ -193,14 +194,21 @@ def round_trip_rows(
         gross_pct = P_out / P_in − 1
         net_pct   = (P_out / P_in) · (1 − c)² − 1
 
-    Percentuali in punti percentuali. Con `initial_capital` il capitale è
-    tutto investito a ogni ingresso (come nel backtest): `quantity`, `pnl` e
-    `fees` in valuta, e la somma dei `pnl` è la variazione dell'equity.
-    `bars` (barre tra ingresso e uscita) richiede `index`.
+    Percentuali in punti percentuali. Con `initial_capital` a ogni ingresso
+    si investe la quota `exposure` del capitale (1 = tutto, come nel backtest
+    al 100%; `position_size_pct / 100` altrimenti): `quantity`, `pnl` e `fees`
+    in valuta, e la somma dei `pnl` è la variazione dell'equity. `gross_pct`,
+    `net_pct`, `mae_pct` e `mfe_pct` sono sul capitale investito nel trade e
+    non dipendono da `exposure`. `bars` (barre tra ingresso e uscita) richiede `index`.
 
     Un BUY senza SELL è il trade ancora aperto: `status = "open"`, uscita
     all'ultimo `close` con la sola commissione d'ingresso (senza `close` i
     campi d'uscita restano vuoti).
+
+    `exit_reason` è il motivo dell'uscita, dalla colonna `reason` dei trade
+    (`signal` se manca; None per il trade aperto). Con un'uscita protettiva
+    (stop, target, trailing) la barra d'uscita conta solo fino al prezzo
+    d'uscita, con entrambe le esecuzioni: il resto della barra viene dopo.
 
     `mae_pct` / `mfe_pct` sono il peggiore e il migliore scostamento dal prezzo
     d'ingresso toccati durante il trade, da `low` e `high` (vuoti se mancano).
@@ -215,7 +223,8 @@ def round_trip_rows(
     capital = float(initial_capital) if initial_capital is not None else None
     rows: list[dict] = []
 
-    def add(entry_ts, entry_price: float, exit_ts, exit_price: float | None, closed: bool) -> None:
+    def add(entry_ts, entry_price: float, exit_ts, exit_price: float | None, closed: bool,
+            reason: str | None = None) -> None:
         nonlocal capital
         i_in = _bar_position(index, entry_ts) if index is not None else None
         i_out = _bar_position(index, exit_ts) if index is not None and exit_ts is not None else None
@@ -225,10 +234,11 @@ def round_trip_rows(
             net = (1 + gross) * (1 - c) * ((1 - c) if closed else 1.0) - 1
         quantity = pnl = fees = None
         if capital is not None:
-            quantity = capital * (1 - c) / entry_price
-            fees = capital * c
+            invested = capital * exposure                      # quota della cassa messa nel trade
+            quantity = invested * (1 - c) / entry_price
+            fees = invested * c
             if net is not None:
-                pnl = capital * net
+                pnl = invested * net
                 if closed:
                     fees += quantity * exit_price * c
                     capital += pnl
@@ -238,6 +248,8 @@ def round_trip_rows(
                 first, stop = i_in, (i_out if closed else i_out + 1)
             else:
                 first, stop = i_in + 1, i_out + 1
+            if closed and reason not in (None, "signal"):     # uscita dentro la barra: il resto non conta
+                stop = i_out
             worst, best = min(entry_price, exit_price), max(entry_price, exit_price)
             if stop > first:
                 worst = min(worst, float(np.nanmin(np.append(lo[first:stop], worst))))
@@ -250,15 +262,17 @@ def round_trip_rows(
             "net_pct": net * 100 if net is not None else None,
             "pnl": pnl, "fees": fees, "quantity": quantity, "mae_pct": mae, "mfe_pct": mfe,
             "status": "closed" if closed else "open",
+            "exit_reason": (reason or "signal") if closed else None,
         })
 
     entry_price, entry_time = None, None
     # zip sulle colonne e non iterrows: la tabella si costruisce a ogni backtest di una griglia.
-    for ts, side, price in zip(trades.index, trades["side"].tolist(), trades["price"].tolist()):
+    reasons = trades["reason"].tolist() if "reason" in trades.columns else [None] * len(trades)
+    for ts, side, price, reason in zip(trades.index, trades["side"].tolist(), trades["price"].tolist(), reasons):
         if side == "BUY":
             entry_price, entry_time = float(price), ts
         elif entry_price is not None:
-            add(entry_time, entry_price, ts, float(price), closed=True)
+            add(entry_time, entry_price, ts, float(price), closed=True, reason=reason)
             entry_price, entry_time = None, None
     if entry_price is not None:                               # trade ancora aperto a fine periodo
         if close is not None and len(close):
@@ -278,11 +292,12 @@ def round_trip_table(
     low: pd.Series | None = None,
     close: pd.Series | None = None,
     execution: str = "next_open",
+    exposure: float = 1.0,
 ) -> pd.DataFrame:
     """Le righe di `round_trip_rows` come DataFrame (colonne `ROUND_TRIP_COLUMNS`, vuoti = NaN)."""
-    rows = round_trip_rows(trades, index, fee_bps, initial_capital, high, low, close, execution)
+    rows = round_trip_rows(trades, index, fee_bps, initial_capital, high, low, close, execution, exposure)
     table = pd.DataFrame(rows, columns=ROUND_TRIP_COLUMNS)
-    numeric = [c_ for c_ in ROUND_TRIP_COLUMNS if c_ not in ("entry_time", "exit_time", "status")]
+    numeric = [c_ for c_ in ROUND_TRIP_COLUMNS if c_ not in ("entry_time", "exit_time", "status", "exit_reason")]
     table[numeric] = table[numeric].astype(float)             # None -> NaN, uguale con pandas 2 e 3
     return table
 

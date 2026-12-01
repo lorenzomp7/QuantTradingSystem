@@ -30,7 +30,9 @@ from strategy.quant_model import (
     _reference_price,
     _returns_core,
     check_close,
+    EXIT_LIMITS,
     check_execution,
+    exit_levels,
     start_position,
 )
 
@@ -55,6 +57,19 @@ def _require_open(data: pd.DataFrame, executions) -> None:
     """
     if "open" not in data.columns and any(e == "next_open" for e in executions):
         raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
+
+
+def _require_high_low(data: pd.DataFrame, base, stop_names) -> None:
+    """
+    Stop loss, take profit o trailing stop attivi (nella base o nello spazio dei parametri) su dati
+    senza `high` o `low`: errore subito. Il backtest solleverebbe `ValueError` per ogni candidato e
+    `_evaluate` li scarterebbe tutti in silenzio, restituendo un elenco vuoto.
+    """
+    if exit_levels(base) or any(stop_names):
+        missing = [c for c in ("high", "low") if c not in data.columns]
+        if missing:
+            raise ValueError(f"Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low' "
+                             f"(mancano {missing}).")
 
 
 def _common_start(strategy_cls, base, data: pd.DataFrame, candidates, start) -> pd.Timestamp:
@@ -116,6 +131,8 @@ def grid_search(
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
     _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
+    _require_high_low(data, base_params, [k for k, values in grid.items()
+                                          if k in EXIT_LIMITS and any(v is not None for v in values)])
     names = list(grid)
     combos = [dict(zip(names, values)) for values in itertools.product(*(grid[n] for n in names))]
     common = _common_start(strategy_cls, base_params, data, combos, start)
@@ -159,6 +176,7 @@ def genetic_search(
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
     _require_open(data, [getattr(base_params, "execution", "next_open")])
+    _require_high_low(data, base_params, [k for k in space if k in EXIT_LIMITS])
     names = list(space)
     types = {f.name: f.type for f in fields(base_params)}
     is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
@@ -240,6 +258,11 @@ def sma_grid_vectorized(
     la più tarda tra `start` (una data, facoltativa) e la fine del
     riscaldamento più lungo della griglia (`long − 1` della finestra lunga più
     grande che sta nei dati).
+
+    Con `position_size_pct` diverso da 100 la matrice non basta (la quota
+    investita dipende dalla storia di ogni coppia): la funzione passa il lavoro
+    a `grid_search`, con le stesse coppie e lo stesso `start`. Lo stesso con
+    stop loss, take profit o trailing stop attivi (uscite che dipendono dal percorso).
     """
     from strategy.metrics import effective_bars_per_year
 
@@ -247,6 +270,11 @@ def sma_grid_vectorized(
     pairs = [(s, l) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= len(data)]
     if not pairs:
         return []
+    if float(getattr(base_params, "position_size_pct", 100.0)) != 100.0 or exit_levels(base_params):
+        from strategy.quant_model import MovingAverageCrossover
+
+        grid = {"short_window": [int(s) for s in shorts], "long_window": [int(l) for l in longs]}
+        return grid_search(MovingAverageCrossover, data, grid, base_params, objective, bars_per_year, start)
     execution = check_execution(getattr(base_params, "execution", "next_open"))
     _require_open(data, [execution])
     close = data["close"].astype(float)

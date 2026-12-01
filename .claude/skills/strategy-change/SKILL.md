@@ -28,11 +28,24 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
 - L'ordine si esegue all'open della barra t (`execution="next_open"`, predefinito): la barra
   d'ingresso rende open→close, quella d'uscita close precedente→open. `execution="close"`
   (close della barra del segnale) serve solo per confronto: non usarlo per presentare risultati.
-- Rendimenti, costi e prezzi dei trade escono da una sola funzione, `position_returns`
+- Rendimenti, costi, prezzi dei trade e posizione effettiva escono da una sola funzione,
+  `position_path` (`position_returns` ne è l'involucro senza stop)
   (`strategy/quant_model.py`), usata anche da `research.window_returns` e, in matrice, da
   `optimization.sma_grid_vectorized`: una modifica alla formula va fatta lì.
 - I costi sono `fee_bps` a ogni cambio di posizione, sulla barra d'esecuzione, in forma
   moltiplicativa: `(1 − fee_bps/10000)`.
+- Stop loss, take profit e trailing stop (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`, spenti
+  di norma) stanno solo in `position_path`: livelli dal prezzo d'ingresso eseguito; gap all'apertura
+  -> uscita all'open; candela che tocca stop e target -> stop (regola prudente); trailing dal massimo
+  delle barre **precedenti**; barra d'ingresso con `next_open` solo minimo/massimo, uscita a
+  min(livello, open) (con slippage >= stop il livello supera l'open); nessun controllo
+  sulla barra dell'uscita da segnale; nessun rientro finché il segnale non torna a 0. Il bot non li
+  applica: dichiaralo quando presenti un backtest con stop. Ogni modifica va con il test di prefisso
+  (`test_stops_are_prefix_invariant`: `backtest(dati[:t+1])` = inizio di `backtest(dati)`).
+- `position_size_pct` < 100: a ogni BUY si investe quella quota della cassa e **non si ribilancia**
+  fino alla vendita (`scale_exposure`, chiamata dopo i rendimenti al 100%; mai «quota × rendimento
+  per barra»). Al 100% la funzione non si chiama e i risultati restano identici al bit. Il Buy &
+  Hold resta al 100%; la griglia in matrice delega a `grid_search`.
 - Un segnale che cambia sull'ultima barra non è un trade: va in `metrics["pending_order"]`.
 - Il bot live (`core/engine.py`) in intraday usa solo barre chiuse: l'ultima barra in
   formazione si scarta prima di `latest_signal`.

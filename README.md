@@ -171,6 +171,56 @@ open × (1 − s), e i trade riportano quel prezzo. La tabella dei costi (`cost_
 lo stesso meccanismo: lo slippage di ogni scenario si somma a quello di base sul prezzo, non
 alla commissione.
 
+`position_size_pct` (predefinito 100; in `StrategyParams`, `RsiMacdParams`, `/api/backtest` e sito
+senza server) è la quota della cassa investita a ogni BUY, come `POSITION_SIZE_PCT` del bot
+(`core.engine._buy_quantity`). Il resto resta in liquidità e la posizione **non si ribilancia**
+fino alla vendita: con w = quota / 100 e G(t) = crescita dall'ingresso del trade, il capitale
+vale `(1 − w) + w · G(t)` volte quello di prima dell'ingresso (`quant_model.scale_exposure`),
+non «w × rendimento di ogni barra». Nella tabella dei trade `quantity`, `pnl` e `fees` sono
+sulla quota investita; `net_pct`, MAE/MFE, win rate, expectancy ed `exposure_pct` non cambiano. Il
+Buy & Hold resta al 100% del capitale. La commissione d'ingresso del backtest è w·E·c, quella
+del bot w·E·c/(1 + c): differenza dell'ordine di c². La quantità fissa del bot (`TRADE_QUANTITY`)
+non è modellata. Con una quota diversa da 100 `sma_grid_vectorized` passa il lavoro a
+`grid_search` (stessi risultati, più lento).
+
+**Stop loss, take profit e trailing stop** (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`;
+predefinito spenti; in `StrategyParams`, `RsiMacdParams`, `/api/backtest` e sito senza server)
+valgono **solo nel backtest: il bot non li applica**, quindi un backtest con stop non descrive il
+bot attuale. Tutto passa da `quant_model.position_path`, unica fonte di rendimenti, costi, prezzi e
+posizione effettiva:
+
+- i livelli si misurano dal prezzo d'ingresso eseguito P_in (slippage compreso): stop a
+  P_in·(1 − sl), target a P_in·(1 + tp);
+- trailing: picco = massimo tra P_in e i massimi delle barre **precedenti** del trade (il massimo
+  della barra t conta da t+1, niente look-ahead), stop a picco·(1 − tr); vale il più alto tra
+  stop fisso e trailing;
+- a ogni barra in posizione: se apre oltre lo stop o il target si esce **all'open** (gap); se il
+  minimo tocca lo stop si esce allo stop, **anche se il massimo tocca il target** (regola
+  prudente: dai soli OHLC non si sa cosa viene prima); se il massimo tocca il target, al target;
+- con `next_open` la barra d'ingresso controlla solo minimo e massimo (si entra all'open); con
+  `close` tutta la barra, gap compreso. Con uno slippage pari o maggiore dello stop il livello
+  P_in·(1 − sl) supera l'open: con `next_open` l'uscita sulla barra d'ingresso è allora all'open
+  (mai a un prezzo sopra l'open), come con `close`. Un'uscita nella barra d'ingresso è un trade
+  nella stessa barra, con due commissioni: con `next_open` BUY e SELL hanno la stessa data; con
+  `close` il BUY ha la data della barra prima (quella del segnale, al cui close si compra) e il
+  SELL quella della barra dell'uscita. Con `close` ogni uscita protettiva ha la data della barra in
+  cui avviene, mentre le uscite da segnale hanno quella della barra del segnale;
+- la barra dell'uscita da segnale non si controlla (si vende all'open, prima del resto);
+- dopo un'uscita protettiva **non si rientra** finché il segnale non torna a 0 e poi a 1: un
+  segnale ancora a 1 a fine periodo non è un BUY in attesa (`pending_order`);
+- l'uscita paga slippage e commissione come ogni vendita (anche al target); massimo o minimo
+  mancanti valgono max(open, close) e min(open, close); servono le colonne `high` e `low`.
+
+I trade hanno la colonna `reason` (`signal`, `stop_loss`, `take_profit`, `trailing_stop`; la
+risposta JSON di `trades` resta `date`/`side`/`price`), `round_trips` ha `exit_reason` (None per
+il trade aperto) e con stop attivi le metriche hanno `exit_reasons`, i trade chiusi per motivo.
+Il Buy & Hold resta senza stop; la tabella dei costi e `window_returns` (walk-forward) usano gli
+stessi stop (nella tabella dei costi, con gli stop, il numero di trade può cambiare da uno scenario
+all'altro: lo slippage sposta il prezzo d'ingresso eseguito e con lui i livelli); con stop attivi `sma_grid_vectorized` passa il lavoro a `grid_search`. Un test di
+prefisso (`tests/test_exits.py`) controlla che `backtest(dati[:t+1])` coincida con l'inizio di
+`backtest(dati)`. Le uscite dentro la candela non usano dati di dettaglio («lente» del punto 37):
+è la regola prudente sui soli OHLC.
+
 Il `PaperBroker` del bot usa la stessa regola per il **prezzo eseguito**: `SLIPPAGE_BPS`
 (predefinito 0) lo sposta a prezzo × (1 + s) in acquisto e prezzo × (1 − s) in vendita, e la
 commissione si paga su quel prezzo. A parità di prezzo di mercato il prezzo è quello del
@@ -236,6 +286,9 @@ backtest funziona comunque.
 | `initial_capital` | da 1 a 1e12 | `INITIAL_CAPITAL` |
 | `fee_bps` / `slippage_bps` | 0–500 | `FEE_BPS` / `SLIPPAGE_BPS` |
 | `execution` | `next_open`, `close` | `next_open` |
+| `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (solo backtest, il bot non li usa) |
+| `take_profit_pct` | maggiore di 0, fino a 1000 | spento (solo backtest) |
+| `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
   BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
@@ -254,14 +307,14 @@ backtest funziona comunque.
   gli altri intervalli il calcolo usa la serie mock e lo dichiara in `data_source`.
 - `/api/status` riporta in `params` la configurazione del bot con gli stessi nomi
   (`short_window`, `long_window`, `fee_bps`, `slippage_bps`, `initial_capital`, `interval`,
-  `period`, più `position_size_pct`, che il backtest non usa ancora).
+  `period`, `position_size_pct`): passati tali e quali a `/api/backtest` sono una richiesta valida.
 
 ### Trade e metriche
 
 `BacktestResult.round_trips` (e `round_trips` nella risposta di `/api/backtest`) è la tabella dei
 trade: ingresso e uscita, prezzi eseguiti, barre, rendimento lordo e **netto**
 `(P_out / P_in)·(1 − c)² − 1`, PnL e commissioni in valuta, quantità, MAE/MFE da minimi e massimi,
-`status`. Il trade ancora aperto a fine periodo c'è, con `status = "open"`, valorizzato
+`status` ed `exit_reason`. Il trade ancora aperto a fine periodo c'è, con `status = "open"`, valorizzato
 all'ultimo close e con la sola commissione d'ingresso; non entra nelle statistiche
 (`open_trades` lo conta). Win rate, guadagno e perdita medi, profit factor e `avg_trade_pct` si
 calcolano sui netti: un trade a +0,05% lordo con 10 bps di commissione è una perdita di 0,15%.

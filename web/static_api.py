@@ -20,7 +20,7 @@ import re
 
 import pandas as pd
 
-from strategy.quant_model import EXECUTIONS, MovingAverageCrossover, StrategyParams
+from strategy.quant_model import EXECUTIONS, MovingAverageCrossover, StrategyParams, resolve_position_size
 from utils.data_fetcher import (
     BACKTEST_PERIODS,
     backtest_bars_per_year,
@@ -40,6 +40,7 @@ DEFAULT_LONG_WINDOW = 50
 INITIAL_CAPITAL = 10_000.0
 DEFAULT_FEE_BPS = 5.0
 DEFAULT_SLIPPAGE_BPS = 0.0
+DEFAULT_POSITION_SIZE_PCT = 100.0
 MIN_INITIAL_CAPITAL = 1.0
 MAX_INITIAL_CAPITAL = 1e12
 PERIODS = set(BACKTEST_PERIODS)
@@ -90,6 +91,27 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
         raise ValueError("initial_capital deve essere un numero") from exc
     if not (math.isfinite(capital) and MIN_INITIAL_CAPITAL <= capital <= MAX_INITIAL_CAPITAL):
         raise ValueError(f"initial_capital deve essere tra {MIN_INITIAL_CAPITAL:g} e {MAX_INITIAL_CAPITAL:g}")
+    size = None                                                # None: quota del bot, come l'API
+    if "position_size_pct" in params and params["position_size_pct"] is not None:
+        try:
+            size = float(params["position_size_pct"])
+        except ValueError as exc:
+            raise ValueError("position_size_pct deve essere un numero") from exc
+        if not 0 < size <= 100:                                # come Query(gt=0, le=100); NaN compreso
+            raise ValueError("position_size_pct deve essere maggiore di 0 e al massimo 100")
+    exits = {}                                                 # come i Query dell'API: gt=0, lt=100 (le=1000)
+    for name, hi, inclusive in (("stop_loss_pct", 100.0, False), ("take_profit_pct", 1000.0, True),
+                                ("trailing_pct", 100.0, False)):
+        if params.get(name) is None:
+            continue
+        try:
+            value = float(params[name])
+        except ValueError as exc:
+            raise ValueError(f"{name} deve essere un numero") from exc
+        if not (0 < value and (value <= hi if inclusive else value < hi)):     # NaN compreso
+            raise ValueError(f"{name} deve essere maggiore di 0 e " + (f"al massimo {hi:g}" if inclusive
+                                                                       else f"minore di {hi:g}"))
+        exits[name] = value
     execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
@@ -100,6 +122,8 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
         fee_bps=fee,
         execution=execution,
         slippage_bps=slippage,
+        position_size_pct=resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT),
+        **exits,
     )
     return symbol, period, interval, strat
 

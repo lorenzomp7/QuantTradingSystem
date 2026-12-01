@@ -24,7 +24,7 @@ from utils.data_fetcher import (
 from web import static_api
 
 BOT_ENV = ("SYMBOL", "DATA_INTERVAL", "DATA_PERIOD", "INITIAL_CAPITAL", "FEE_BPS", "SLIPPAGE_BPS",
-           "SHORT_WINDOW", "LONG_WINDOW")
+           "SHORT_WINDOW", "LONG_WINDOW", "POSITION_SIZE_PCT")
 
 
 @pytest.fixture
@@ -290,12 +290,14 @@ def test_static_defaults_match_settings(monkeypatch):
     assert static_api.INITIAL_CAPITAL == cfg.initial_capital
     assert static_api.DEFAULT_FEE_BPS == cfg.fee_bps
     assert static_api.DEFAULT_SLIPPAGE_BPS == cfg.slippage_bps
+    assert static_api.DEFAULT_POSITION_SIZE_PCT == cfg.position_size_pct
     assert (static_api.DEFAULT_SHORT_WINDOW, static_api.DEFAULT_LONG_WINDOW) == (cfg.short_window, cfg.long_window)
     # E parse_params li usa davvero.
     symbol, period, interval, strat = static_api.parse_params({})
     assert (symbol, period, interval) == (cfg.symbol, cfg.data_period, cfg.data_interval)
     assert (strat.initial_capital, strat.fee_bps, strat.slippage_bps) == (cfg.initial_capital, cfg.fee_bps, cfg.slippage_bps)
     assert (strat.short_window, strat.long_window) == (cfg.short_window, cfg.long_window)
+    assert strat.position_size_pct == cfg.position_size_pct
 
 
 def test_api_and_static_accept_the_same_intervals_and_periods():
@@ -484,11 +486,53 @@ def test_status_params_work_as_backtest_query():
     # «Usa la configurazione del bot»: i params di /api/status, passati tali e quali, sono una richiesta valida.
     with TestClient(main.app) as client:
         status = client.get("/api/status").json()
-        q = {"symbol": status["symbol"], **{k: v for k, v in status["params"].items() if k != "position_size_pct"}}
+        q = {"symbol": status["symbol"], **status["params"]}
+        assert "position_size_pct" in q
         r = client.get("/api/backtest", params=q)
         assert r.status_code == 200, r.text
         assert r.json()["metrics"] == client.get("/api/backtest").json()["metrics"]
     assert static_api.backtest({k: str(v) for k, v in q.items()}, None)["interval"] == status["params"]["interval"]
+
+
+# ------------------------------------------------- Dimensione della posizione
+def test_backtest_defaults_to_bot_position_size(monkeypatch):
+    # Senza position_size_pct il backtest investe la quota del bot (POSITION_SIZE_PCT), limitata a [0, 100].
+    q = {"symbol": "SPY", "period": "2y", "interval": "1d", "short_window": 10, "long_window": 30}
+    with TestClient(main.app) as client:
+        whole = client.get("/api/backtest", params=q).json()
+        assert whole["metrics"]["params"]["position_size_pct"] == 100.0
+        monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=40.0))
+        bot = client.get("/api/backtest", params=q).json()
+        assert bot["metrics"]["params"]["position_size_pct"] == 40.0
+        assert bot["metrics"] == client.get("/api/backtest", params={**q, "position_size_pct": 40}).json()["metrics"]
+        assert bot["metrics"]["total_return_pct"] != whole["metrics"]["total_return_pct"]
+        assert bot["metrics"]["buy_and_hold_return_pct"] == whole["metrics"]["buy_and_hold_return_pct"]
+        assert bot["round_trips"][0]["quantity"] == pytest.approx(whole["round_trips"][0]["quantity"] * 0.4, rel=1e-5)
+        # La richiesta esplicita vince sulla configurazione del bot.
+        assert client.get("/api/backtest", params={**q, "position_size_pct": 100}).json()["metrics"] == whole["metrics"]
+        costs = client.get("/api/backtest/costs", params=q).json()
+        assert costs["rows"] == client.get("/api/backtest/costs", params={**q, "position_size_pct": 40}).json()["rows"]
+        # Oltre il 100% il bot investe tutto (stesso limite di `_buy_quantity`).
+        monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=250.0))
+        assert client.get("/api/backtest", params=q).json()["metrics"] == whole["metrics"]
+        # Un bot che non investe (0 o meno) non ha un backtest predefinito: va indicata la quota.
+        for none in (0.0, -5.0):
+            monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=none))
+            for path in ("/api/backtest", "/api/backtest/costs"):
+                r = client.get(path, params=q)
+                assert r.status_code == 422 and r.json()["detail"] == "il bot non investe: indica position_size_pct"
+                assert client.get(path, params={**q, "position_size_pct": 25}).status_code == 200
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "100.01", "101", "nan", "inf", "abc", ""])
+def test_position_size_out_of_range_is_rejected(bad):
+    q = {"symbol": "SPY", "period": "2y", "interval": "1d", "short_window": 10, "long_window": 30,
+         "position_size_pct": bad}
+    with TestClient(main.app) as client:
+        for path, fn in (("/api/backtest", static_api.backtest), ("/api/backtest/costs", static_api.costs)):
+            assert client.get(path, params=q).status_code == 422, bad
+            with pytest.raises(ValueError):
+                fn({k: str(v) for k, v in q.items()}, None)
 
 
 # -------------------------------------------------------------- Cache del fetcher
