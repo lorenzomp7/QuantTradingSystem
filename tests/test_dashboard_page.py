@@ -2663,3 +2663,57 @@ def test_fixed_quantity_with_a_bot_that_has_no_share_uses_the_form_share(page):
 def test_chart_legend_says_the_combined_marker_is_for_next_open():
     legend = re.search(r"<small[^>]*>Blu = investito.*?</small>", HTML, re.S).group(0)
     assert "BUY e SELL sulla stessa barra (con next_open" in legend, legend
+
+
+
+# ------------------------------------------------ Rifiniture dopo la revisione di chiusura
+@needs_node
+def test_range_check_and_ambiguity_use_the_same_comparator():
+    # withinLimits è il controllo dei limiti del modulo, estremi esclusi compresi; l'«ambiguo» usa lo stesso.
+    assert run_js("""[withinLimits(100, 0, 100, true, true), withinLimits(100, 0, 100, true, false), withinLimits(0, 0, 100, true, false),
+      withinLimits(0, 0, 500, false, false), withinLimits(500, 0, 500, false, false), withinLimits(1000, 0, 1000, true, true),
+      withinLimits(NaN, 0, 1, false, false)]""") == [False, True, False, True, True, False, False]
+    assert "withinLimits(Number(t.replace(\".\", \"\")), min, max, minOut, maxOut)" in function_body("checkValues")
+    assert "è rifiutato perché ambiguo" not in SCRIPT, "il commento di checkValues diceva che «10.000» è sempre rifiutato"
+
+
+@needs_node
+def test_share_text_is_readable_and_never_zero():
+    assert run_js("""[shareText(33.33333333333333), shareText(0.00001), shareText(1e-7), shareText(12.5), shareText(50),
+      shareText(99.99999), shareText(33.000001), shareText(0.000012345678)]""") == \
+        ["33,3333", "0,00001", "0,0000001", "12,5", "50", "99,99999", "33,000001", "0,00001235"]
+
+
+def test_results_row_shows_a_readable_share(page):
+    long, tiny = page("""
+      const p = await loaded();
+      const out = [await p.backtested(BT({ params: { ...BT().metrics.params, position_size_pct: 100 / 3 } }))];
+      p.run("backtest()"); await p.settle();
+      out.push(await p.backtested(BT({ params: { ...BT().metrics.params, position_size_pct: 0.00001 } })));
+      return out;
+    """)
+    assert long["bt-params"]["text"].endswith(" · quota investita 33,3333%."), long["bt-params"]["text"]
+    assert tiny["bt-params"]["text"].endswith(" · quota investita 0,00001%."), tiny["bt-params"]["text"]
+
+
+def test_bot_share_of_zero_is_not_listed_as_loaded(page):
+    partial, full = page("""
+      const out = [];
+      for (const params of [{ short_window: 10, long_window: 30, position_size_pct: 0 },
+                            { short_window: 10, long_window: 30, fee_bps: 5, slippage_bps: 0, initial_capital: 10000,
+                              position_size_pct: 0, interval: "1d", period: "2y" }]) {
+        const p = await loaded({}, STATUS({ symbol: "QQQ", data_interval: undefined, data_period: undefined, params }));
+        await p.backtested(BT());
+        p.el("bt-bot").click(); await p.settle();
+        out.push({ ...p.bt(), form: p.form() });
+      }
+      return out;
+    """)
+    # La quota 0 non viene scritta nel modulo (resta 100): non è tra le cose caricate.
+    assert partial["form"]["position_size_pct"] == "100"
+    assert partial["bt-bot-note"]["text"] == ("Configurazione del bot caricata in parte: solo simbolo, SMA breve e SMA lunga "
+        "(lo stato del bot non dice altro). Il resto del modulo è rimasto com'era. "
+        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 100%.")
+    # Tutto il resto c'è: la configurazione è caricata, e la riga dice che il bot non investe.
+    assert full["bt-bot-note"]["text"] == ("Configurazione del bot caricata: QQQ, candele 1d, periodo 2y. "
+        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 100%.")

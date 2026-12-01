@@ -278,6 +278,17 @@ function plain(v) {
   }
   return (v < 0 && s !== "0" ? "-" : "") + s.replace(".", ",");
 }
+// Una quota da leggere: al massimo 4 decimali da 1 in su, 4 cifre significative sotto 1 («33,3333»,
+// «0,00001235»). Se l'arrotondamento la porterebbe a 0 o a un intero che non è (99,99999 → 100)
+// si aggiungono cifre; in fondo resta plain(). Nel campo del modulo va invece il valore esatto.
+function shareText(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  for (let d = 4; d <= 12; d++) {
+    const r = Math.abs(v) >= 1 ? Number(v.toFixed(d)) : Number(v.toPrecision(d));
+    if (r !== 0 && (r === v || !Number.isInteger(r))) return plain(r);
+  }
+  return plain(v);
+}
 // Testo qualsiasi del server (date, stati): «—» se manca.
 function txt(v) { return v === null || v === undefined || v === "" ? "—" : String(v); }
 
@@ -360,7 +371,9 @@ function timeKind(v) {
 // italiano con i nomi delle etichette. Restituisce { values, errors }: `values` sono i testi
 // da mandare (numeri con il punto decimale), `errors` un elenco di { field, text } nell'ordine
 // dei campi. Nei numeri la virgola e il punto sono entrambi decimali («5,5» = 5.5); non c'è
-// separatore delle migliaia, e «10.000» (punto e tre cifre) è rifiutato perché ambiguo.
+// separatore delle migliaia. «10.000» (punto e tre cifre) si rifiuta come ambiguo solo se anche la
+// lettura con le migliaia (diecimila) rispetta i limiti del campo: nel capitale sì, e «1.000» nel
+// take profit; in quota, stop loss e trailing «12.125» è solo un decimale.
 // Le ultime quattro (Piano 13 e 37) hanno un estremo escluso; gli stop sono facoltativi (vuoto =
 // spento, e non si mandano). Colonne: campo, etichetta, minimo, massimo, intero, minimo escluso,
 // massimo escluso, facoltativo (con ciò che si spegne).
@@ -372,6 +385,11 @@ const FORM_NUMBERS = [
   ["stop_loss_pct", "Stop loss (%)", 0, 100, false, true, true, "lo stop loss"],
   ["take_profit_pct", "Take profit (%)", 0, 1000, false, true, false, "il take profit"],
   ["trailing_pct", "Trailing stop (%)", 0, 100, false, true, true, "il trailing stop"]];
+// n rispetta i limiti del campo? Estremi esclusi con minOut / maxOut. Lo usano sia il controllo
+// dell'intervallo sia quello dell'«ambiguo».
+function withinLimits(n, min, max, minOut = false, maxOut = false) {
+  return Number.isFinite(n) && (minOut ? n > min : n >= min) && (maxOut ? n < max : n <= max);
+}
 function checkValues(raw) {
   const text = (k) => (raw && typeof raw[k] === "string" ? raw[k].trim() : "");
   const values = {}, errors = [], parsed = {};
@@ -384,12 +402,12 @@ function checkValues(raw) {
     if (off && t === "") continue;   // stop spento
     // «10.000» è ambiguo solo se diecimila sta nel campo: per quota, stop e trailing (al massimo 100)
     // «12.125» può essere solo dodici virgola qualcosa.
-    if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t) && Number(t.replace(".", "")) <= max) {
+    if (!whole && /^[1-9]\d{0,2}\.\d{3}$/.test(t) && withinLimits(Number(t.replace(".", "")), min, max, minOut, maxOut)) {
       errors.push({ field, text: `${label}: «${t}» è ambiguo. Scrivi ${t.replace(".", "")} senza separatore delle migliaia, oppure usa la virgola per i decimali (10,5).` });
       continue;
     }
     const n = (whole ? /^\d+$/ : /^\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
-    if (!Number.isFinite(n) || (minOut ? n <= min : n < min) || (maxOut ? n >= max : n > max)) {
+    if (!withinLimits(n, min, max, minOut, maxOut)) {
       const range = minOut || maxOut
         ? `${minOut ? "maggiore di" : "almeno"} ${plain(min)} e ${maxOut ? "minore di" : "al massimo"} ${plain(max)}`
         : `tra ${plain(min)} e ${plain(max)}`;
@@ -1048,8 +1066,10 @@ function useBotConfig() {
     }
   }
   syncPeriods(true);
-  const got = Object.keys(BOT_FIELDS).filter(k => cfg[k] !== undefined).map(k => BOT_FIELDS[k]);
-  note.textContent = (got.length === Object.keys(BOT_FIELDS).length
+  // Con quota 0 la quota del bot non è scritta nel modulo: non si conta tra le cose caricate (e non manca).
+  const fields = Object.keys(BOT_FIELDS).filter(k => k !== "position_size_pct" || cfg.position_size_pct !== 0);
+  const got = fields.filter(k => cfg[k] !== undefined).map(k => BOT_FIELDS[k]);
+  note.textContent = (got.length === fields.length
     ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${sizeText}${reduced}.`
     : `Configurazione del bot caricata in parte: solo ${listText(got)} (lo stato del bot non dice altro)${reduced}. Il resto del modulo è rimasto com'era.`) + sizing;
   backtest();
@@ -1172,7 +1192,7 @@ function drawNotes(body) {
   $("bt-params").className = "bt-note";
   // Quota investita (Piano 13): detta solo se non è 100, così la riga di sempre non cambia.
   const size = typeof params.position_size_pct === "number" && Number.isFinite(params.position_size_pct) && params.position_size_pct !== 100
-    ? ` · quota investita ${plain(params.position_size_pct)}%` : "";
+    ? ` · quota investita ${shareText(params.position_size_pct)}%` : "";
   $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · candele ${txt(body.interval)} · periodo ${txt(body.period)} · SMA ${sma}` +
     ` · capitale ${num(params.initial_capital)} · commissione ${num(params.fee_bps)} bps · slippage ${num(params.slippage_bps)} bps${size}.`;
   // Stop attivi in questo backtest (Piano 37), dalla risposta: valgono solo qui, il bot non li applica.
