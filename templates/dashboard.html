@@ -509,7 +509,9 @@ function assumptionRows(a, asOf) {
   const utc = timeKind(a.period_end) === "utc" ? " (ora UTC)" : "";
   const source = txt(a.data_source) + (a.data_source === "snapshot" && typeof asOf === "string" && asOf ? ` al ${asOf.slice(0, 10)}` : "")
     + (a.data_warning === true ? ": dati simulati, non di mercato" : "");
-  const warmup = isNum(a.warmup_bars) && a.warmup_bars > 0 ? `, dopo ${num(a.warmup_bars)} ${a.warmup_bars === 1 ? "barra" : "barre"} di riscaldamento` : "";
+  const warmup = !isNum(a.warmup_bars) || a.warmup_bars <= 0 ? ""
+    : a.warmup_bars === 1 ? " (la prima barra serve a calcolare gli indicatori e non è valutata)"
+    : ` (le prime ${num(a.warmup_bars)} barre servono a calcolare gli indicatori e non sono valutate)`;
   const stops = a.stops && typeof a.stops === "object" ? [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
     .filter(([k]) => isNum(a.stops[k])).map(([k, label]) => `${label} ${plain(a.stops[k])}%`) : [];
   const sizing = a.sizing && typeof a.sizing === "object" ? a.sizing : {};
@@ -518,12 +520,12 @@ function assumptionRows(a, asOf) {
   return [
     ["data_source", "Fonte dei dati", source],
     ["period", "Periodo valutato", `dal ${when(a.period_start)} al ${when(a.period_end)}${utc}: ${num(a.bars)} barre`],
-    ["data_start", "Dati usati dal", `${when(a.data_start)}${warmup}`],
+    ["data_start", "Dati usati", `dal ${when(a.data_start)}${warmup}`],
     ["execution", "Esecuzione", txt(execution.rule)],
     ["fee_bps", "Commissione", `${num(a.fee_bps)} bps a ogni cambio di posizione`],
     ["slippage_bps", "Slippage", `${num(a.slippage_bps)} bps sul prezzo eseguito, a sfavore`],
     ["sizing", "Dimensionamento", `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
-      (sizing.trade_quantity_modeled === false ? "; la quantità fissa del bot non è modellata" : "")],
+      (sizing.trade_quantity_modeled === false ? "; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest" : "")],
     ["stops", "Stop", stops.length ? `${stops.join(" · ")} (solo nel backtest: il bot non li applica)` : "spenti"],
     ["annualization", "Annualizzazione", `${num(ann.bars_per_year)} barre l'anno` +
       (ann.method === "market" ? " (dal mercato e dalle candele)" : ann.method === "measured" ? " (misurate dalle date dei dati)" : "")],
@@ -552,7 +554,8 @@ function stopConfirmText(s) {
     return "Fermare il bot? Le posizioni aperte non sono note: lo stato del bot non è disponibile. Fermare il bot non chiude le posizioni.";
   const open = Object.entries(pos).filter(([, q]) => typeof q === "number" && Number.isFinite(q) && q !== 0);
   if (!open.length) return "Fermare il bot? Nell'ultimo stato non ci sono posizioni aperte.";
-  return `Fermare il bot? Posizioni aperte nell'ultimo stato: ${open.map(([sym, q]) => `${sym} ${num(q)}`).join(", ")}. ` +
+  // plain(): tutte le cifre, così una posizione piccola non si legge «0».
+  return `Fermare il bot? Posizioni aperte nell'ultimo stato: ${open.map(([sym, q]) => `${sym} ${plain(q)}`).join(", ")}. ` +
     "Restano aperte e nessuno le gestisce finché non riavvii il bot.";
 }
 
@@ -981,26 +984,29 @@ function showOffline() {
 window.addEventListener("offline", showOffline);
 window.addEventListener("online", () => { showOffline(); clearFailedCommand(); refresh(true); });
 
-// Comandi a prova di doppio tocco (Piano 54): mentre un comando è in corso i tre pulsanti sono
-// disattivati (aria-disabled, così restano raggiungibili da tastiera) e quello premuto dice cosa sta
-// facendo; un secondo tocco non parte. «Esegui un ciclo» porta anche un Idempotency-Key nuovo: se la
-// stessa richiesta arrivasse due volte, l'API esegue un ciclo solo. «Ferma» chiede conferma.
+// Comandi a prova di doppio tocco (Piano 54): il pulsante premuto resta disattivato (aria-disabled,
+// così resta raggiungibile da tastiera) e dice cosa sta facendo finché la risposta e l'aggiornamento
+// dei dati non sono arrivati, e comunque per almeno 800 ms: un ciclo mock dura pochi millisecondi e
+// un secondo tocco umano arriva dopo 150-300 ms. Gli altri pulsanti restano attivi: «Ferma» si può
+// premere anche mentre «Esegui un ciclo» aspetta un ciclo intero. «Esegui un ciclo» porta anche un
+// Idempotency-Key nuovo: se la stessa richiesta arrivasse due volte, l'API esegue un ciclo solo.
+// «Ferma» chiede conferma.
 const CONTROL_BUSY = { start: "Avvio…", stop: "Arresto…", "run-once": "Ciclo in corso…" };
-let controlBusy = null;
-function setControlBusy(action) {
-  controlBusy = action;
-  for (const a of Object.keys(CONTROL_BUSY)) {
-    const b = $("ctl-" + a);
-    if (b.dataset.label === undefined) b.dataset.label = b.textContent;
-    if (action) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
-    b.textContent = action === a ? CONTROL_BUSY[a] : b.dataset.label;
-  }
-  $("controls").setAttribute("aria-busy", String(!!action));
+const CONTROL_MIN_MS = 800;
+const controlBusy = {};   // azione → true mentre il suo comando è in corso
+function setControlBusy(action, busy) {
+  const b = $("ctl-" + action);
+  if (b.dataset.label === undefined) b.dataset.label = b.textContent;
+  controlBusy[action] = busy;
+  if (busy) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
+  b.textContent = busy ? CONTROL_BUSY[action] : b.dataset.label;
+  $("controls").setAttribute("aria-busy", String(Object.values(controlBusy).some(Boolean)));
 }
 async function control(action) {
-  if (controlBusy) return;   // doppio tocco: il primo comando è ancora in corso
+  if (controlBusy[action]) return;   // secondo tocco: lo stesso comando è ancora in corso
   if (action === "stop" && !window.confirm(stopConfirmText(lastStatus))) return;
-  setControlBusy(action);
+  const started = Date.now();
+  setControlBusy(action, true);
   const msg = $("msg");
   let failed = false;
   commandFailed = false;
@@ -1019,9 +1025,12 @@ async function control(action) {
     failed = true;
     msg.textContent = `Comando non inviato (${errorText(e, navigator.onLine !== false)}). Controlla la connessione e riprova.`;
   }
-  setControlBusy(null);   // la risposta è arrivata: i pulsanti tornano attivi, poi si aggiornano i dati
-  await refresh(true);
-  commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
+  try {
+    await refresh(true);
+    commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
+    const left = CONTROL_MIN_MS - (Date.now() - started);
+    if (left > 0) await new Promise(res => setTimeout(res, left));
+  } finally { setControlBusy(action, false); }
 }
 
 // ------------------------------------------------------------ Modulo del backtest
@@ -1306,8 +1315,9 @@ function tradeCounts(body) {
 // come la tabella sotto; gli ordini eseguiti (BUY e SELL) sono tra le altre statistiche.
 // Accanto al win rate il suo intervallo di confidenza, se c'è. Sotto rendimento, CAGR, Sharpe,
 // volatilità e max drawdown il confronto con il Buy & Hold dello stesso periodo (Piano 51), se
-// la risposta ha `benchmark_metrics`. Sul telefono si vedono prima le quattro principali
-// (rendimento, Buy & Hold, max DD, trade); le altre dietro «Mostra altre N metriche» (Piano 57).
+// la risposta ha `benchmark_metrics`. Su ogni schermo si vedono prima le quattro principali
+// (rendimento, Buy & Hold, max DD, trade); le altre dietro «Mostra altre N metriche» (Piano 57),
+// e la scelta resta per i backtest dopo (non si ricorda tra un caricamento e l'altro della pagina).
 let lastMetricsBody = null, showAllMetrics = false;
 function drawMetrics(body) {
   const m = body.metrics, counts = tradeCounts(body);

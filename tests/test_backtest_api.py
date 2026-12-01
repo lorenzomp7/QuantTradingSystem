@@ -726,6 +726,10 @@ def test_dataset_fingerprint_is_canonical():
     shifted = data.copy()
     shifted.index = shifted.index + pd.Timedelta(hours=1)
     assert len({dataset_sha256(x) for x in (data, changed, data.iloc[:-1], shifted)}) == 4
+    # Fuso: conta l'istante UTC; un indice senza fuso vale come UTC.
+    utc = data.tz_localize("UTC")
+    assert dataset_sha256(utc) == dataset_sha256(utc.tz_convert("Europe/Rome")) == GOLDEN_SHA256
+    assert dataset_sha256(data.tz_localize("Europe/Rome")) != GOLDEN_SHA256
     # NaN con un altro contenuto di bit e -0.0: stessa impronta del NaN e dello 0 canonici.
     import numpy as np
     a, b = data.copy(), data.copy()

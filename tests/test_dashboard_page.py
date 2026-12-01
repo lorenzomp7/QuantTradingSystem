@@ -2901,8 +2901,8 @@ def test_page_shows_the_assumptions_next_to_the_results(page):
                                    "annualization", "initial_capital", "engine", "dataset_sha256"]
     text = html.unescape(text_of(body))
     for needle in ("mock: dati simulati, non di mercato", "dal 2025-03-03 al 2026-11-27: 455 barre",
-                   "2024-12-24, dopo 49 barre di riscaldamento", "apertura della barra successiva", "5 bps a ogni cambio di posizione",
-                   "40% della cassa a ogni acquisto; la quantità fissa del bot non è modellata", "stop loss 3%",
+                   "dal 2024-12-24 (le prime 49 barre servono a calcolare gli indicatori e non sono valutate)", "apertura della barra successiva", "5 bps a ogni cambio di posizione",
+                   "40% della cassa a ogni acquisto; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest", "stop loss 3%",
                    "252 barre l'anno (dal mercato e dalle candele)", "10.000", "backtest vettorizzato",
                    ASSUMPTIONS["dataset_sha256"]):
         assert needle in text, (needle, text)
@@ -2932,35 +2932,72 @@ def test_stop_confirmation_lists_the_open_positions():
     one, none, unknown = run_js("""[stopConfirmText({ account: { positions: { SPY: 12.5, QQQ: 0, "BTC-USD": 0.0123 } } }),
       stopConfirmText({ account: { positions: {} } }), stopConfirmText(null)]""")
     assert one.startswith("Fermare il bot?") and "SPY 12,5" in one and "BTC-USD 0,0123" in one and "QQQ" not in one
+    # Una posizione piccola si scrive con tutte le cifre, mai «0».
+    assert "ETH-USD 0,00001234" in run_js("stopConfirmText({ account: { positions: { 'ETH-USD': 0.00001234 } } })")
     assert "Restano aperte" in one
     assert "non ci sono posizioni aperte" in none
     assert "non sono note" in unknown and "non chiude le posizioni" in unknown
 
 
-def test_page_run_once_double_click_sends_one_request_with_a_key(page):
+def test_page_run_once_double_tap_sends_one_request_with_a_key(page):
     u = page("""
       const p = await loaded({ crypto: { randomUUID: (() => { let n = 0; return () => `chiave-${++n}`; })() } });
       // Il finto DOM non legge l'HTML: i testi dei pulsanti si scrivono qui, come nella pagina.
       for (const [id, label] of [["ctl-start", "▶ Avvia"], ["ctl-stop", "■ Ferma"], ["ctl-run-once", "⟳ Esegui un ciclo"]]) p.el(id).textContent = label;
       const sent = () => p.calls.filter(c => c.url.includes("/api/bot/")).map(c => ({ url: c.url, key: c.opts.headers["Idempotency-Key"] ?? null }));
       const busy = () => Object.fromEntries(["ctl-start", "ctl-stop", "ctl-run-once"].map(id => [id, [p.el(id).getAttribute("aria-disabled"), p.el(id).textContent]]));
-      p.run('control("run-once")'); p.run('control("run-once")'); p.run('control("start")'); await p.settle();
+      // Tocco umano: il secondo arriva 150 ms dopo il primo.
+      p.run('control("run-once")'); await p.settle(); p.advance(0.15); p.run('control("run-once")'); await p.settle();
       const during = { sent: sent(), busy: busy(), controls: p.el("controls").getAttribute("aria-busy") };
+      // Il ciclo risponde subito (un ciclo mock dura pochi millisecondi) e arrivano anche stato e log:
+      // fino a 800 ms dal tocco il pulsante resta disattivato, e un altro tocco a 300 ms non parte.
       await p.respond("/api/bot/run-once", 200, { action: "HOLD", close: 101 });
-      const after = { busy: busy(), msg: p.el("msg").textContent };
       await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      p.advance(0.15); p.run('control("run-once")'); await p.settle();
+      const after = { busy: busy(), msg: p.el("msg").textContent, sent: sent().length, timers: p.timers().filter(ms => ms < 100000) };
+      p.advance(0.6); await p.fireTimers();
+      const released = busy();
       p.run('control("run-once")'); await p.settle();
-      p.run('control("start")');
-      return { during, after, sent: sent() };
+      return { during, after, released, sent: sent() };
     """)
     d = u["during"]
-    assert d["sent"] == [{"url": "/api/bot/run-once", "key": "chiave-1"}], "doppio clic: una sola richiesta"
-    assert d["busy"]["ctl-run-once"] == ["true", "Ciclo in corso…"] and d["busy"]["ctl-start"] == ["true", "▶ Avvia"]
+    assert d["sent"] == [{"url": "/api/bot/run-once", "key": "chiave-1"}], "due tocchi a 150 ms: una sola richiesta"
+    assert d["busy"]["ctl-run-once"] == ["true", "Ciclo in corso…"]
+    # Solo il pulsante premuto è bloccato: Avvia e Ferma restano premibili.
+    assert d["busy"]["ctl-start"] == [None, "▶ Avvia"] and d["busy"]["ctl-stop"] == [None, "■ Ferma"]
     assert d["controls"] == "true"
-    assert u["after"]["busy"] == {"ctl-start": [None, "▶ Avvia"], "ctl-stop": [None, "■ Ferma"], "ctl-run-once": [None, "⟳ Esegui un ciclo"]}
-    assert u["after"]["msg"] == "HOLD @ 101"
-    # Ogni comando ha la sua chiave; Avvia e Ferma non la portano.
+    a = u["after"]
+    assert a["msg"] == "HOLD @ 101" and a["sent"] == 1, "un tocco a 300 ms dal primo non parte"
+    assert a["busy"]["ctl-run-once"] == ["true", "Ciclo in corso…"] and a["timers"] == [650]
+    assert u["released"] == {"ctl-start": [None, "▶ Avvia"], "ctl-stop": [None, "■ Ferma"], "ctl-run-once": [None, "⟳ Esegui un ciclo"]}
+    # Ogni comando ha la sua chiave.
     assert u["sent"] == [{"url": "/api/bot/run-once", "key": "chiave-1"}, {"url": "/api/bot/run-once", "key": "chiave-2"}]
+
+
+def test_page_slow_refresh_keeps_the_button_busy_until_it_ends(page):
+    u = page("""
+      const p = await loaded();
+      p.run('control("run-once")'); await p.settle();
+      await p.respond("/api/bot/run-once", 200, { action: "HOLD", close: 101 });
+      p.advance(2);                                  // oltre gli 800 ms, ma stato e log non sono ancora arrivati
+      const waiting = p.el("ctl-run-once").getAttribute("aria-disabled");
+      await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      return { waiting, done: p.el("ctl-run-once").getAttribute("aria-disabled"), timers: p.timers().filter(ms => ms < 100000) };
+    """)
+    assert u == {"waiting": "true", "done": None, "timers": []}
+
+
+def test_page_stop_stays_available_while_a_cycle_is_running(page):
+    u = page("""
+      const status = STATUS({ running: true, account: { broker: "paper", cash: 5000, equity: 10000, positions: { SPY: 10 }, orders: [] } });
+      const p = await loaded({}, status);
+      p.run('control("run-once")'); await p.settle();            // il ciclo è ancora in corso
+      p.run('control("stop")'); await p.settle();
+      p.run('control("stop")'); await p.settle();                // ripetizione dello stesso comando: non parte
+      return { asked: p.asked.length, run: p.sentTo("/api/bot/run-once"), stop: p.sentTo("/api/bot/stop"),
+               busy: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => p.el(id).getAttribute("aria-disabled")) };
+    """)
+    assert u == {"asked": 1, "run": 1, "stop": 1, "busy": [None, "true", "true"]}
 
 
 def test_page_stop_asks_first_and_does_nothing_if_cancelled(page):
@@ -2983,6 +3020,7 @@ def test_control_buttons_have_ids_and_the_api_accepts_the_header():
     for action in ("start", "stop", "run-once"):
         assert re.search(rf'<button id="ctl-{action}" type="button"[^>]*onclick="control\(\'{action}\'\)"', HTML), action
     body = function_body("control")
-    assert body.index("if (controlBusy) return;") < body.index("fetch("), "il secondo tocco si ferma prima della richiesta"
+    assert body.index("if (controlBusy[action]) return;") < body.index("fetch("), "il secondo tocco si ferma prima della richiesta"
+    assert "CONTROL_MIN_MS" in body and re.search(r"const CONTROL_MIN_MS = 800;", SCRIPT)
     assert '"Idempotency-Key"' in body and "newIdempotencyKey(window.crypto)" in body
     assert "window.confirm(stopConfirmText(lastStatus))" in body

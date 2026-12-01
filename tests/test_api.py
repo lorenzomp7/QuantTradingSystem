@@ -214,15 +214,77 @@ def test_run_once_memory_keeps_at_most_100_keys(counted_cycles):
 
 
 def test_run_once_errors_are_repeated_not_rerun(counted_cycles):
-    counted_cycles["error"] = RuntimeError("Un ciclo è già in esecuzione.")
+    # 502 (ciclo fallito): può aver fatto qualcosa, quindi la stessa chiave riceve lo stesso errore.
+    counted_cycles["error"] = ValueError("rete")
     with TestClient(main.app) as client:
         a = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
         b = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
-        counted_cycles["error"] = ValueError("rete")
-        c = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k2"})
-    assert a.status_code == b.status_code == 409 and a.json() == b.json()
-    assert c.status_code == 502 and "Ciclo fallito" in c.json()["detail"]
+    assert a.status_code == b.status_code == 502 and a.json() == b.json() and "Ciclo fallito" in a.json()["detail"]
+    assert counted_cycles["n"] == 1
+
+
+def test_run_once_409_frees_the_key(counted_cycles):
+    # 409 «Un ciclo è già in esecuzione»: nessun effetto, chi riprova con la stessa chiave deve poter eseguire.
+    counted_cycles["error"] = RuntimeError("Un ciclo è già in esecuzione.")
+    with TestClient(main.app) as client:
+        a = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
+        assert "k" not in main._idempotency
+        counted_cycles["error"] = None
+        b = client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "k"})
+    assert a.status_code == 409 and b.status_code == 200 and b.json()["cycle"] == 2
     assert counted_cycles["n"] == 2
+
+
+def test_run_once_key_expires_30_seconds_after_the_end_of_the_cycle(counted_cycles, monkeypatch):
+    # Ciclo lungo: l'orologio avanza di 40 s durante il ciclo. La scadenza conta dalla fine, non dall'inizio.
+    now = {"t": 1000.0}
+    monkeypatch.setattr(main, "_clock", lambda: now["t"])
+    real = main.engine.run_cycle
+
+    def long_cycle():
+        now["t"] += 40.0
+        return real()
+
+    monkeypatch.setattr(main.engine, "run_cycle", long_cycle)
+    with TestClient(main.app) as client:
+        def post():
+            return client.post("/api/bot/run-once", headers={**AUTH, "Idempotency-Key": "lungo"}).json()["cycle"]
+
+        assert post() == 1                     # finito a t = 1040
+        now["t"] = 1069.0                      # 29 s dalla fine (69 dall'inizio): ancora la stessa risposta
+        assert post() == 1
+        now["t"] = 1070.5                      # 30,5 s dalla fine
+        assert post() == 2
+    assert counted_cycles["n"] == 2
+
+
+def test_run_once_cancelled_request_does_not_start_a_second_cycle(counted_cycles, caplog):
+    # La prima richiesta viene annullata (client che chiude) mentre il ciclo gira nel suo thread: il ciclo
+    # continua e resta legato alla chiave. Chi aspettava e chi riprova ricevono il suo esito vero.
+    import asyncio
+    import logging
+
+    counted_cycles["delay"] = 0.3
+
+    async def scenario():
+        first = asyncio.ensure_future(main._cycle_once("annullata"))
+        await asyncio.sleep(0.05)
+        waiting = asyncio.ensure_future(main._cycle_once("annullata"))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+        retry = await main._cycle_once("annullata")
+        return first.cancelled(), await waiting, retry
+
+    with caplog.at_level(logging.WARNING, logger="quant.main"):
+        cancelled, waited, retried = asyncio.run(scenario())
+    assert cancelled
+    assert waited == retried == (200, {"action": "HOLD", "close": 101.0, "cycle": 1})
+    assert counted_cycles["n"] == 1
+    assert any("annullat" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_run_once_second_request_waits_for_the_first_instead_of_409(counted_cycles):

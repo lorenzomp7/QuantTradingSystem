@@ -174,10 +174,13 @@ async def stop_bot() -> dict:
 
 # «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header
 # Idempotency-Key nuovo a ogni comando: una seconda richiesta con la stessa chiave entro 30 s
-# dalla fine del ciclo riceve la risposta della prima (errori compresi) senza eseguire un altro
-# ciclo, e se il primo è ancora in corso ne aspetta l'esito invece di ricevere 409. Memoria nel
-# processo, al massimo 100 chiavi (le più vecchie già concluse escono per prime). Senza header
-# tutto come prima. La chiave si guarda solo dopo il controllo di X-API-Key.
+# dalla fine del ciclo riceve la risposta della prima (anche un 502) senza eseguire un altro
+# ciclo, e se il primo è ancora in corso ne aspetta l'esito invece di ricevere 409. Il ciclo gira
+# in un task staccato dalla richiesta: se la richiesta viene annullata (client che chiude) il
+# ciclo, che nel suo thread potrebbe inviare un ordine, resta legato alla chiave e chi riprova
+# riceve il suo esito vero. Il 409 «ciclo già in esecuzione» non ha effetti e libera la chiave.
+# Memoria nel processo, al massimo 100 chiavi (le più vecchie già concluse escono per prime).
+# Senza header tutto come prima. La chiave si guarda solo dopo il controllo di X-API-Key.
 IDEMPOTENCY_TTL_SECONDS = 30.0
 IDEMPOTENCY_MAX_KEYS = 100
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
@@ -185,13 +188,13 @@ _clock = time.monotonic   # sostituibile nei test
 
 
 class _OnceEntry:
-    """Un comando con la sua chiave: l'esito (status, corpo) quando il ciclo è finito."""
+    """Un comando con la sua chiave: il task del ciclo e, quando è finito, l'esito (status, corpo)."""
 
-    __slots__ = ("done_at", "future", "result")
+    __slots__ = ("done_at", "task", "result")
 
-    def __init__(self, future: asyncio.Future) -> None:
+    def __init__(self, task: asyncio.Future) -> None:
         self.done_at: float | None = None
-        self.future = future
+        self.task = task
         self.result: tuple[int, dict] | None = None
 
 
@@ -219,27 +222,36 @@ def _forget_old_keys(now: float) -> None:
         del _idempotency[done.pop(0)]
 
 
+def _cycle_done(key: str, entry: _OnceEntry, task: asyncio.Future) -> None:
+    """Fine del ciclo di una chiave: esito e ora di fine (da qui contano i 30 s); col 409 la chiave si libera."""
+    result = (status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Ciclo interrotto: riprova."}) if task.cancelled() \
+        else task.result()
+    if task.cancelled() or result[0] == status.HTTP_409_CONFLICT:
+        if _idempotency.get(key) is entry:
+            del _idempotency[key]
+        return
+    entry.result, entry.done_at = result, _clock()
+
+
 async def _cycle_once(key: str) -> tuple[int, dict]:
     _forget_old_keys(_clock())
     entry = _idempotency.get(key)
     if entry is not None:
         logger.info("run-once ripetuto con la stessa Idempotency-Key: nessun nuovo ciclo")
-        return entry.result if entry.result is not None else await asyncio.shield(entry.future)
-    if len(_idempotency) >= IDEMPOTENCY_MAX_KEYS:   # 100 cicli ancora in corso: non succede con un bot solo
+        if entry.result is not None:
+            return entry.result
+    elif len(_idempotency) >= IDEMPOTENCY_MAX_KEYS:   # 100 cicli ancora in corso: non succede con un bot solo
         return status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Troppi comandi in corso: riprova tra poco."}
-    entry = _idempotency[key] = _OnceEntry(asyncio.get_running_loop().create_future())
-    result: tuple[int, dict] = (status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Ciclo interrotto: riprova."})
-    try:
-        result = await _cycle()
-    except BaseException:
-        _idempotency.pop(key, None)        # richiesta annullata: chi aspettava riceve 503, la chiave si libera
-        raise
     else:
-        entry.result, entry.done_at = result, _clock()
-    finally:
-        if not entry.future.done():
-            entry.future.set_result(result)
-    return result
+        task = asyncio.ensure_future(_cycle())        # staccato dalla richiesta: un annullamento non lo ferma
+        entry = _idempotency[key] = _OnceEntry(task)
+        task.add_done_callback(lambda t, k=key, e=entry: _cycle_done(k, e, t))
+    try:
+        return await asyncio.shield(entry.task)
+    except asyncio.CancelledError:
+        logger.warning("run-once annullato mentre il ciclo era in corso: il ciclo continua e chi riprova "
+                       "con la stessa Idempotency-Key riceve il suo esito")
+        raise
 
 
 @app.post("/api/bot/run-once", tags=["bot"], dependencies=[Depends(require_api_key)])

@@ -46,6 +46,10 @@ def dataset_sha256(data: pd.DataFrame) -> str:
     dell'indice, us con pandas 3 e ns con pandas 2, non conta) e i valori come
     float64 little-endian, colonna dopo colonna. NaN e -0.0 si scrivono in un
     solo modo. Niente `hash_pandas_object`, che dipende dalla versione.
+
+    Fuso orario: con un indice con fuso l'impronta è quella degli istanti UTC
+    (lo stesso istante in due fusi dà la stessa impronta); un indice senza fuso
+    è trattato come se fosse già in UTC (le sue ore si prendono così come sono).
     """
     cols = [c for c in OHLCV if c in data.columns]
     index = data.index

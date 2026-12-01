@@ -22,8 +22,8 @@
 # 390 px senza scorrimento laterale; il server locale gira con POSITION_SIZE_PCT=50, così «Usa la
 # configurazione del bot» porta nel modulo una quota diversa da 100 e svuota gli stop),
 # poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave («Ferma» chiede conferma con le
-# posizioni aperte: Annulla non ferma nulla) e il doppio clic su «Esegui un ciclo» (Piano 54: una sola
-# richiesta, con Idempotency-Key). Per finestra controlla anche ipotesi del backtest, confronto con il
+# posizioni aperte: Annulla non ferma nulla) e il doppio tocco su «Esegui un ciclo» (Piano 54: doppio
+# clic e due tocchi a 150 e 300 ms, una sola richiesta, con Idempotency-Key; Avvia e Ferma restano attivi). Per finestra controlla anche ipotesi del backtest, confronto con il
 # Buy & Hold e «Mostra altre metriche» (Piano 20, 51 e 57), costi e log aperti a 1280 e chiusi a
 # 390 px, e a 390 px quanto si scorre dall'inizio della scheda alla fine del grafico. Salva gli screenshot.
 # In mezzo prova le sezioni indipendenti (punto 53 del Piano): /api/logs che risponde 500
@@ -96,9 +96,11 @@ ok() { echo "✓ $*"; }
 ab() { agent-browser --session "$SESSION" "$@"; }
 # Valore JS come JSON su stdout.
 js() { ab --json eval "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["data"]["result"]) if d.get("success") else sys.exit("eval fallito: %s" % d.get("error")))'; }
-msg_after_click() {  # testo di #msg dopo il clic su un pulsante
+msg_after_click() {  # testo di #msg dopo il clic su un pulsante (selettore: #ctl-start, #ctl-stop, #ctl-run-once)
+  # Per id e non per testo: «avvia» è anche in «Bot avviato» dei log, che a 390 px stanno nel riquadro chiuso.
   ab eval 'document.getElementById("msg").textContent = ""' >/dev/null
-  ab find text "$1" click >/dev/null
+  ab wait --fn "!document.querySelector('$1').getAttribute('aria-disabled')" >/dev/null || true
+  ab click "$1" >/dev/null
   for _ in $(seq 1 120); do   # fino a 30 s: Avvia e Ferma aspettano un ciclo completo
     local m; m="$(ab get text '#msg' 2>/dev/null || true)"
     [[ -n "$m" && "$m" != "…" ]] && { echo "$m"; return; }
@@ -842,7 +844,7 @@ ab fill '#apikey' '' >/dev/null     # se l'emulazione non funzionasse, Avvia dar
 ab set offline on >/dev/null
 ab wait --fn '!document.getElementById("offline-banner").hidden' >/dev/null \
   || { ab set offline off >/dev/null; fail "offline: l'avviso in alto non compare"; }
-m="$(msg_after_click "Avvia")"
+m="$(msg_after_click "#ctl-start")"
 look="$(js 'refresh().then(() => __look())')"
 # L'aggiornamento periodico chiama la refresh() originale: questo contatore vede solo la
 # chiamata fatta dall'evento "online".
@@ -883,7 +885,7 @@ errors="$(ab --json errors | python3 -c 'import json,sys; print(len(json.load(sy
 
 # ------------------------------------------------------------ Avvia / Ferma
 ab fill '#apikey' '' >/dev/null
-m="$(msg_after_click "Avvia")"
+m="$(msg_after_click "#ctl-start")"
 [[ "$m" == *"401"* ]] || fail "Avvia senza chiave doveva dare 401, ha dato: '$m'"
 ok "Avvia senza chiave: $m"
 
@@ -900,7 +902,7 @@ if [[ -n "$API_KEY" ]]; then
     echo "! il bot remoto è fermo: Avvia non provato (farebbe un ciclo vero); ALLOW_CONTROL=1 per provarlo"
   else
     ab fill '#apikey' "$API_KEY" >/dev/null
-    m="$(msg_after_click "Avvia")"
+    m="$(msg_after_click "#ctl-start")"
     [[ "$m" == *"avviato"* || "$m" == *"già in esecuzione"* ]] || fail "Avvia con chiave: '$m'"
     ok "Avvia con chiave: $m"
     [[ "$(bot_running)" == True ]] || fail "dopo Avvia /health dice che il bot è fermo"
@@ -909,14 +911,14 @@ if [[ -n "$API_KEY" ]]; then
     else
       # «Ferma» chiede conferma (Piano 54) con le posizioni aperte dell'ultimo stato: Annulla non manda nulla.
       ab eval 'document.getElementById("msg").textContent = ""' >/dev/null
-      ab find text "Ferma" click >/dev/null
+      ab click '#ctl-stop' >/dev/null
       dialog="$(ab --json dialog status | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d.get("type", ""), d.get("message", ""), sep="|")')"
       [[ "$dialog" == "confirm|Fermare il bot?"* ]] || fail "«Ferma» doveva chiedere conferma, dialogo: '$dialog'"
       ab dialog dismiss >/dev/null
       sleep 1
       [[ "$(bot_running)" == True && -z "$(ab get text '#msg' 2>/dev/null)" ]] || fail "dopo Annulla il bot doveva restare acceso, senza comando inviato"
       ok "«Ferma» chiede conferma: ${dialog#confirm|} — Annulla: il bot resta acceso"
-      ab find text "Ferma" click >/dev/null
+      ab click '#ctl-stop' >/dev/null
       ab dialog accept >/dev/null
       m=""
       for _ in $(seq 1 120); do
@@ -933,38 +935,59 @@ else
 fi
 
 # ------------------------------------------------ «Esegui un ciclo»: doppio tocco (Piano 54)
-# Due clic subito uno dopo l'altro (prima dallo script della pagina, per leggere lo stato dei pulsanti
-# nello stesso istante, poi un doppio clic vero): ogni volta una sola richiesta, con un Idempotency-Key
-# che l'API accetta; durante la richiesta i tre pulsanti sono disattivati. Esegue un ciclo vero: solo
-# sul server locale o con ALLOW_CONTROL=1.
+# Due clic nello stesso istante (dallo script della pagina, per leggere lo stato dei pulsanti), un doppio
+# clic vero e due tocchi «umani» a 150 e a 300 ms: ogni volta una sola richiesta, con un Idempotency-Key
+# che l'API accetta. Un ciclo mock dura pochi millisecondi: il secondo tocco arriva a risposta già
+# ricevuta, e lo ferma il pulsante che resta disattivato almeno 800 ms. Durante il comando solo il
+# pulsante premuto è disattivato: «Ferma» resta premibile. Esegue un ciclo vero: solo sul server locale
+# o con ALLOW_CONTROL=1.
 if [[ -n "$API_KEY" && ( "$REMOTE" == 0 || "${ALLOW_CONTROL:-0}" == 1 ) ]]; then
   ab fill '#apikey' "$API_KEY" >/dev/null
+  # Il comando di prima (Ferma) tiene il suo pulsante disattivato per almeno 800 ms: si parte a pulsanti liberi.
+  ab wait --fn '!["ctl-start", "ctl-stop", "ctl-run-once"].some(id => document.getElementById(id).getAttribute("aria-disabled"))' >/dev/null \
+    || fail "i pulsanti dei comandi restano disattivati"
   js '(() => { window.__runOnce = []; window.__ctlFetch = window.fetch;
     window.fetch = (u, o) => { if (String(u).includes("/api/bot/run-once")) window.__runOnce.push((o && o.headers && o.headers["Idempotency-Key"]) || null);
       return window.__ctlFetch(u, o); };
     document.getElementById("msg").textContent = ""; return true; })()' >/dev/null
+  released='(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()'
   busy="$(js '(() => { const b = document.getElementById("ctl-run-once"); b.click(); b.click();
     return { sent: window.__runOnce.length, text: b.textContent,
              disabled: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => document.getElementById(id).getAttribute("aria-disabled")) }; })()')"
-  ab wait --fn '(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()' >/dev/null \
-    || fail "«Esegui un ciclo» non ha risposto: $(ab get text '#msg' 2>/dev/null)"
+  ab wait --fn "$released" >/dev/null || fail "«Esegui un ciclo» non ha risposto: $(ab get text '#msg' 2>/dev/null)"
   first="$(ab get text '#msg')"
   js 'document.getElementById("msg").textContent = ""; true' >/dev/null
   ab dblclick '#ctl-run-once' >/dev/null
-  ab wait --fn '(() => { const m = document.getElementById("msg").textContent; return m && m !== "…" && !document.getElementById("ctl-run-once").getAttribute("aria-disabled"); })()' >/dev/null \
-    || fail "doppio clic su «Esegui un ciclo»: nessuna risposta ($(ab get text '#msg' 2>/dev/null))"
+  ab wait --fn "$released" >/dev/null || fail "doppio clic su «Esegui un ciclo»: nessuna risposta ($(ab get text '#msg' 2>/dev/null))"
+  human="$(js '(async () => {
+    const b = document.getElementById("ctl-run-once"), wait = (ms) => new Promise(r => setTimeout(r, ms)), out = [];
+    for (const gap of [150, 300]) {
+      document.getElementById("msg").textContent = "";
+      const before = window.__runOnce.length;
+      b.click(); await wait(gap);
+      const answered = document.getElementById("msg").textContent, disabled = b.getAttribute("aria-disabled");
+      b.click();
+      for (let i = 0; i < 100 && (b.getAttribute("aria-disabled") || !document.getElementById("msg").textContent); i++) await wait(50);
+      out.push({ gap, sent: window.__runOnce.length - before, answeredBeforeSecondTap: !!answered && answered !== "…", disabled });
+    }
+    return out; })()')"
   sent="$(js '(() => { window.fetch = window.__ctlFetch; return { keys: window.__runOnce, msg: document.getElementById("msg").textContent,
     labels: ["ctl-start", "ctl-stop", "ctl-run-once"].map(id => document.getElementById(id).textContent) }; })()')"
-  python3 - "$busy" "$sent" "$first" <<'PYEOF' || fail "doppio tocco su «Esegui un ciclo»: $busy $sent"
+  python3 - "$busy" "$sent" "$first" "$human" <<'PYEOF' || fail "doppio tocco su «Esegui un ciclo»: $busy $sent $human"
 import json, re, sys
-busy, sent, first = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
-assert busy["sent"] == 1 and busy["text"] == "Ciclo in corso…" and busy["disabled"] == ["true"] * 3, busy
-assert len(sent["keys"]) == 2, "due doppi clic dovevano mandare due richieste in tutto: %s" % sent["keys"]
-assert all(k and re.fullmatch(r"[A-Za-z0-9-]{1,64}", k) for k in sent["keys"]) and sent["keys"][0] != sent["keys"][1], sent["keys"]
+busy, sent, first, human = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
+assert busy["sent"] == 1 and busy["text"] == "Ciclo in corso…", busy
+assert busy["disabled"] == [None, None, "true"], "solo il pulsante premuto è disattivato: %s" % busy["disabled"]
+for h in human:
+    assert h["sent"] == 1 and h["disabled"] == "true", "due tocchi a %d ms: %s" % (h["gap"], h)
+assert len(sent["keys"]) == 4, "quattro doppi tocchi dovevano mandare quattro richieste in tutto: %s" % sent["keys"]
+assert all(k and re.fullmatch(r"[A-Za-z0-9-]{1,64}", k) for k in sent["keys"]) and len(set(sent["keys"])) == 4, sent["keys"]
 assert re.match(r"(BUY|SELL|HOLD) @ ", first) and re.match(r"(BUY|SELL|HOLD) @ ", sent["msg"]), (first, sent["msg"])
 assert sent["labels"] == ["▶ Avvia", "■ Ferma", "⟳ Esegui un ciclo"], sent["labels"]
+print("; ".join("tocchi a %d ms: 1 richiesta (risposta %s del secondo tocco)" % (h["gap"], "arrivata prima" if h["answeredBeforeSecondTap"] else "non ancora arrivata al momento")
+                for h in human))
 PYEOF
-  ok "doppio tocco su «Esegui un ciclo»: una richiesta per doppio clic, con Idempotency-Key ($first; poi: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["msg"])' "$sent"))"
+  ok "doppio tocco su «Esegui un ciclo»: una richiesta per doppio clic e per due tocchi a 150 e 300 ms, con Idempotency-Key; Avvia e Ferma restano attivi ($first)"
 else
   echo "! «Esegui un ciclo» non provato (dashboard remota: ALLOW_CONTROL=1 per eseguire un ciclo vero)"
 fi

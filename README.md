@@ -73,15 +73,19 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   sito senza server il riquadro «Dati» riporta la data dello snapshot solo quando il calcolo l'ha usato.
 - **Ipotesi del backtest** (Piano 20 e 24; riquadro richiudibile, chiuso all'apertura): fonte dei
   dati, periodo valutato e barre, dati usati dal … con il riscaldamento, regola d'esecuzione,
-  commissione, slippage, quota investita (la quantità fissa del bot non è modellata), stop,
+  commissione, slippage, quota investita (una quantità fissa, `TRADE_QUANTITY`, non è modellata), stop,
   annualizzazione (dal mercato o misurata dalle date), capitale, motore (vettorizzato) e
   **impronta SHA-256 dei dati** con il numero di barre: due backtest con la stessa impronta sono
   fatti sugli stessi dati. Le note sopra le metriche restano.
-- **Comandi del bot** (Piano 54): mentre un comando è in corso Avvia, Ferma ed «Esegui un ciclo»
-  sono disattivati e quello premuto dice cosa sta facendo («Ciclo in corso…»): un doppio tocco manda
-  una richiesta sola. «Esegui un ciclo» manda anche un header `Idempotency-Key` nuovo (un UUID, o 32
-  cifre esadecimali fuori da https/localhost): la stessa chiave entro 30 secondi non esegue un
-  secondo ciclo e riceve la risposta del primo, anche se il primo è ancora in corso. «Ferma» chiede
+- **Comandi del bot** (Piano 54): il pulsante premuto si disattiva e dice cosa sta facendo («Ciclo in
+  corso…») finché non arrivano la risposta e i dati aggiornati, e comunque per almeno 800 ms: un
+  doppio tocco (anche a 150–300 ms, quando un ciclo mock ha già risposto) manda una richiesta sola. Gli
+  altri pulsanti restano attivi: «Ferma» si può premere anche mentre un ciclo è in corso. «Esegui un
+  ciclo» manda anche un header `Idempotency-Key` nuovo (un UUID, o 32 cifre esadecimali fuori da
+  https/localhost): la stessa chiave entro 30 secondi dalla fine del ciclo non esegue un secondo ciclo
+  e riceve la risposta del primo (anche un 502), pure se il primo è ancora in corso o se la richiesta
+  che l'ha avviato è stata annullata (il ciclo continua sul server). Un 409 «ciclo già in esecuzione»
+  libera la chiave. «Ferma» chiede
   conferma e dice le posizioni aperte dell'ultimo stato («Posizioni aperte nell'ultimo stato: SPY 10.
   Restano aperte…»): fermare il bot non le chiude. Nel sito senza server i comandi non ci sono.
 - **Candele intraday**: note, asse e tooltip del grafico e tabella dei trade mostrano data e ora
