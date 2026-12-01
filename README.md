@@ -666,6 +666,46 @@ walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 
              train_bars=400, test_bars=150, holdout_bars=150)
 ```
 
+Altri tre studi in `strategy/research.py` (per ora solo libreria: endpoint e dashboard arrivano dopo):
+
+- `holdout_validation` (punto 16): un solo taglio training/test (70/30 di norma), scelta dei
+  parametri solo sul training e verifica sul test con parametri congelati. L'obiettivo
+  predefinito è il punteggio di ottimizzazione di [Jesse](https://github.com/jesse-ai/jesse) (MIT),
+  riscritto da zero (`jesse_score`): `min(log10(trade) / log10(optimal_trades), 1)` × rapporto
+  normalizzato, 0,0001 con 5 trade o meno o con rapporto ≤ 0 (Jesse scarta solo il negativo: qui
+  anche lo 0, perché lo Sharpe arriva arrotondato). Tutti i candidati sono valutati sul training
+  dalla barra in cui è pronto quello con il riscaldamento più lungo (`training_evaluated_from`),
+  così le medie lunghe non pagano barre piatte. Ogni candidato ha `usable`: con "jesse" punteggio
+  sopra il minimo, con "sharpe" Sharpe di training > 0, con "total_return" rendimento > 0 con almeno
+  un trade chiuso. Se nessuno lo è, `usable` del risultato è falso: la scelta c'è ma non va usata
+  (a parità vince il primo per ordine, `chosen_reason = "first_by_order"`). `walk_forward` invece
+  valuta ancora ogni fold dall'inizio del training, riscaldamento compreso. `degraded` è vero, con il
+  motivo in `degrade_reason`, in quattro casi: Sharpe di training ≤ 0 (`training_not_positive`: la
+  scelta era già debole), Sharpe di test non disponibile (`test_not_available`), test ≤ 0 con
+  training positivo (`sign_change`), test sotto `degrade_threshold` (0,5) × training
+  (`below_threshold`). **Rilanciarla cambiando i candidati dopo aver visto il test equivale a
+  scegliere sul test**: per una verifica onesta usa `walk_forward` con il periodo finale riservato
+  (`holdout_bars`), valutato una volta sola.
+- `monte_carlo` (punto 17): rimescola (`shuffle`) o ricampiona (`bootstrap`) i trade chiusi della
+  tabella `round_trips` e dà i percentili 5/25/50/75/95 di rendimento finale e drawdown. Con
+  `shuffle` il rendimento finale non cambia (cambia solo il drawdown). Il drawdown è sull'equity a
+  fine trade: sottostima quello per barra, quindi va confrontato con `actual`, non con
+  `max_drawdown_pct`. Con `position_size_pct` < 100 passa `exposure=position_size_pct / 100`.
+  Al massimo 10 000 scenari e n · trade ≤ 20 milioni; seme in [0, 2³²).
+- `signal_study` (punto 34): rendimento a 1, 5 e 20 barre dopo ogni ingresso (segnale da 0 a 1
+  tra due barre dopo il riscaldamento: un segnale già a 1 sulla prima barra valida non conta),
+  dal close del segnale o dall'open successivo, confrontato con la stessa misura su tutte le barre
+  (baseline). Misura la qualità del segnale, non un rendimento ottenibile: niente costi né uscite.
+  Close non finiti o ≤ 0 dopo il riscaldamento danno errore, come nel backtest.
+
+```python
+from strategy.research import holdout_validation, monte_carlo, signal_study
+holdout_validation(MovingAverageCrossover, data, candidati, train_frac=0.7, optimal_trades=30)
+res = MovingAverageCrossover(params).backtest(data)
+monte_carlo(res.round_trips, n=1000, seed=12345, method="shuffle", exposure=params.position_size_pct / 100)
+signal_study(MovingAverageCrossover(params), data, horizons=(1, 5, 20), entry="next_open")
+```
+
 ### App di riferimento analizzate con REA
 
 `tools/analyze_apps.sh` usa [REA](https://github.com/morluto/REA) (MIT) sul tuo computer, con il
