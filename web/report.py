@@ -37,6 +37,8 @@ from strategy.quant_model import BacktestResult, BaseStrategy, compute_metrics
 OHLCV = ("open", "high", "low", "close", "volume")
 ENGINE = "vectorized"
 ENGINES = ("vectorized", "events")
+ENGINE_CHOICES = ("auto", *ENGINES)    # auto: events con una quantità fissa > 0, altrimenti vectorized
+LISTED_ORDERS = 50                     # ordini rifiutati e saltati elencati nella risposta (gli altri contati)
 EXECUTION_RULES = {
     "next_open": "Segnale calcolato al close della barra; ordine eseguito all'apertura della barra successiva "
                  "(nessun look-ahead), con commissione e slippage a ogni cambio di posizione.",
@@ -189,7 +191,9 @@ def event_to_dict(ev, index: pd.Index | None = None) -> dict:
     `round_trips`) e stessi arrotondamenti, più `rejected` e `skipped`. Gli ordini
     portano quantità, commissione e motivo ma **non** `order_id`: sono uuid casuali,
     e due backtest uguali (API e sito senza server) devono dare lo stesso JSON.
-    `in_market` è la posizione detenuta quando l'equity della barra si registra. `index`
+    `in_market` è la posizione detenuta quando l'equity della barra si registra. Di `rejected`
+    e `skipped` si elencano solo i primi `LISTED_ORDERS` (la dashboard usa il conteggio), con il
+    totale in `rejected_total` e `skipped_total`. `index`
     (l'indice dei dati, riscaldamento compreso) sceglie il formato delle date come
     `to_dict`; senza, quello della curva.
     """
@@ -218,23 +222,29 @@ def event_to_dict(ev, index: pd.Index | None = None) -> dict:
                           "in_market": int(held[i])} for i, (d, v) in enumerate(ev.equity_curve.items())],
         "trades": orders(ev.trades, ("side", "price", "quantity", "fee", "reason")),
         "round_trips": trips,
-        "rejected": orders(ev.rejected, ("side", "price", "quantity", "reason")),
-        "skipped": orders(ev.skipped, ("side", "price", "quantity", "reason")),
+        "rejected": orders(ev.rejected.iloc[:LISTED_ORDERS], ("side", "price", "quantity", "reason")),
+        "rejected_total": int(len(ev.rejected)),
+        "skipped": orders(ev.skipped.iloc[:LISTED_ORDERS], ("side", "price", "quantity", "reason")),
+        "skipped_total": int(len(ev.skipped)),
     }
 
 
 def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
     """
     Motore e quantità fissa di una richiesta di backtest, come li accettano l'API e il sito
-    senza server: `engine` tra `ENGINES` (nessuna pulizia del testo), `trade_quantity` un numero
-    finito >= 0 (0 = quota della cassa). Una quantità > 0 vale solo con `engine="events"`: il
-    backtest vettorizzato non la modella. `ValueError` con il motivo.
+    senza server: `engine` tra `ENGINE_CHOICES` (nessuna pulizia del testo), `trade_quantity` un
+    numero finito >= 0 (0 = quota della cassa). `auto` (il predefinito) diventa `events` con una
+    quantità > 0 e `vectorized` altrimenti: così i `params` di /api/status, che portano la quantità
+    del bot, sono una richiesta valida. Una quantità > 0 con `engine="vectorized"` chiesto è un
+    `ValueError`: il backtest vettorizzato non la modella. Restituisce il motore usato davvero.
     """
-    if engine not in ENGINES:
-        raise ValueError(f"engine deve essere uno di {list(ENGINES)}, ricevuto {engine!r}")
+    if engine not in ENGINE_CHOICES:
+        raise ValueError(f"engine deve essere uno di {list(ENGINE_CHOICES)}, ricevuto {engine!r}")
     ok = isinstance(trade_quantity, numbers.Real) and not isinstance(trade_quantity, bool)
     if not ok or not math.isfinite(trade_quantity) or trade_quantity < 0:
         raise ValueError("trade_quantity deve essere un numero finito maggiore o uguale a 0 (0 = quota della cassa)")
+    if engine == "auto":
+        engine = "events" if trade_quantity > 0 else "vectorized"
     if engine == "vectorized" and trade_quantity > 0:
         raise ValueError("trade_quantity > 0 richiede engine=events: il backtest vettorizzato non modella "
                          "la quantità fissa")
@@ -242,19 +252,23 @@ def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
 
 
 def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
-                      engine: str = ENGINE, trade_quantity: float = 0.0) -> dict:
+                      engine: str = "auto", trade_quantity: float = 0.0) -> dict:
     """
     Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
     scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
     (segnali calcolati una volta: uguale a `strict` per le strategie senza look-ahead, che
-    `tests/test_lookahead.py` verifica) e con la quantità fissa `trade_quantity` (0 = quota).
+    `tests/test_lookahead.py` verifica), con la quantità fissa `trade_quantity` (0 = quota), con il
+    simbolo della richiesta (nei motivi degli ordini) e senza log degli ordini (`quiet_orders`):
+    il broker del backtest non deve riempire il registro del bot.
     """
     engine, trade_quantity = check_engine(engine, trade_quantity)
     if engine == "events":
         from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
+        from execution.broker import quiet_orders
 
-        result = run_event_backtest(strategy, data, trade_quantity=trade_quantity, bars_per_year=bars_per_year,
-                                    strict=False)
+        with quiet_orders():
+            result = run_event_backtest(strategy, data, symbol=str(tail.get("symbol") or "ASSET"),
+                                        trade_quantity=trade_quantity, bars_per_year=bars_per_year, strict=False)
         out = event_to_dict(result, data.index)
     else:
         result = strategy.backtest(data, bars_per_year=bars_per_year)

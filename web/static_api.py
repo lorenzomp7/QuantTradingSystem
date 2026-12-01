@@ -34,7 +34,7 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import ENGINE, backtest_response
+from web.report import backtest_response
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -170,11 +170,12 @@ def _run(params: dict, csv_text: str | None):
 def parse_engine(params: dict) -> tuple[str, float]:
     """
     `engine` e `trade_quantity` di GET /api/backtest (solo lì: costi e studi restano
-    vettorizzati). Nessuna pulizia del motore, come il Query dell'API; la quantità
-    predefinita è `DEFAULT_TRADE_QUANTITY`, come `Settings` senza variabili d'ambiente.
+    vettorizzati). Motore predefinito `auto` (events con una quantità > 0), nessuna pulizia
+    del testo, come il Query dell'API; la quantità predefinita è `DEFAULT_TRADE_QUANTITY`,
+    come `Settings` senza variabili d'ambiente.
     I limiti li controlla `web.report.check_engine`, lo stesso codice dell'API.
     """
-    engine = str(params.get("engine", ENGINE))
+    engine = str(params.get("engine", "auto"))
     raw = params.get("trade_quantity")
     if raw is None:
         return engine, DEFAULT_TRADE_QUANTITY

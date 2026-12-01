@@ -59,8 +59,8 @@ comandi davvero eseguiti e i loro esiti.
   tutta la repo, ma lì nessuno installa né esegue le librerie). Equity e drawdown si confrontano dopo
   aver tolto lo scarto noto (1 − c²)^ingressi (equity entro 1e-6). Se un confronto dà «DIVERSO», non
   allargare le tolleranze: trova la regola che non coincide.
-- Il sito senza server esegue `strategy/` e `utils/` nel browser (Pyodide 314.0.8, che ha
-  pandas 3 mentre il server usa pandas 2): niente import di rete o di FastAPI a livello di
+- Il sito senza server esegue `strategy/`, `utils/`, `backtest/`, `core/pipeline.py`, `execution/` e `web/` nel browser (Pyodide 314.0.8, che ha
+  pandas 3 mentre il server usa pandas 2): niente import di rete, di FastAPI o di `config` a livello di
   modulo nei file di `PY_FILES` (`tools/build_static_site.py`), e `web/static_api.py` deve
   restituire esattamente ciò che danno `/api/backtest` e `/api/backtest/costs` (test e
   `tools/smoke_static.sh` lo controllano).

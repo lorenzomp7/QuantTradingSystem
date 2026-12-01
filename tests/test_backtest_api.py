@@ -806,7 +806,7 @@ def test_backtest_with_the_event_engine_uses_the_paper_broker_orders():
     assert vec["assumptions"]["engine"] == "vectorized" and ev["assumptions"]["engine"] == "events"
     assert ev["metrics"]["engine"] == "events" and ev["metrics"]["strict"] is False
     # Stesse chiavi della risposta vettorizzata, più ordini rifiutati e saltati; niente order_id (uuid casuali).
-    assert set(vec) | {"rejected", "skipped"} == set(ev)
+    assert set(vec) | {"rejected", "skipped", "rejected_total", "skipped_total"} == set(ev)
     assert ev["trades"] and set(ev["trades"][0]) == {"date", "side", "price", "quantity", "fee", "reason"}
     assert all("order_id" not in r for r in ev["trades"] + ev["rejected"])
     assert set(ev["round_trips"][0]) == set(vec["round_trips"][0])
@@ -826,7 +826,8 @@ def test_event_engine_with_a_fixed_quantity():
 
 
 @pytest.mark.parametrize("q", [
-    {"trade_quantity": "2"},                               # quantità fissa: solo il motore a eventi
+    {"engine": "vectorized", "trade_quantity": "2"},       # quantità fissa: il vettorizzato non la modella
+    {"engine": "vettorizzato"}, {"engine": "AUTO"},
     {"engine": "events", "trade_quantity": "-1"},
     {"engine": "events", "trade_quantity": "nan"},
     {"engine": "events", "trade_quantity": "inf"},
@@ -851,14 +852,92 @@ def test_engine_and_quantity_do_not_change_the_costs_table():
     assert plain == with_engine
 
 
-def test_event_engine_default_quantity_is_the_bot_one(monkeypatch):
-    monkeypatch.setattr(main, "settings", replace(main.settings, trade_quantity=2.0))
+def test_event_engine_default_quantity_is_the_bot_one_only_for_the_bot_market(monkeypatch):
+    # TRADE_QUANTITY del bot vale per il suo simbolo e le sue candele: 2 BTC non sono 2 azioni SPY.
+    monkeypatch.setattr(main, "settings", replace(main.settings, symbol="SPY", data_interval="1d", trade_quantity=2.0))
     with TestClient(main.app) as client:
         ev = client.get("/api/backtest", params={**EVENT_Q, "engine": "events"}).json()
+        other = client.get("/api/backtest", params={**EVENT_Q, "symbol": "QQQ", "engine": "events"}).json()
+        weekly = client.get("/api/backtest", params={**EVENT_Q, "interval": "1wk", "engine": "events"}).json()
         vec = client.get("/api/backtest", params=EVENT_Q)
-    assert {t["quantity"] for t in ev["trades"]} == {2.0}
-    # Il vettorizzato non modella la quantità del bot: la ignora (422 solo se chiesta esplicitamente).
-    assert vec.status_code == 200 and vec.json()["assumptions"]["sizing"]["trade_quantity_modeled"] is False
+    assert {t["quantity"] for t in ev["trades"]} == {2.0} and ev["metrics"]["sizing"] == "fixed"
+    assert other["metrics"]["sizing"] == weekly["metrics"]["sizing"] == "percent"
+    assert other["metrics"]["trade_quantity"] == weekly["metrics"]["trade_quantity"] == 0.0
+    # Senza engine né trade_quantity: tutto come prima, vettorizzato, la quantità del bot non entra.
+    assert vec.status_code == 200 and vec.json()["assumptions"]["engine"] == "vectorized"
+    assert vec.json()["assumptions"]["sizing"]["trade_quantity_modeled"] is False
+
+
+@pytest.mark.parametrize("q, engine", [({}, "vectorized"), ({"trade_quantity": "0"}, "vectorized"),
+                                       ({"trade_quantity": "2"}, "events"), ({"engine": "auto", "trade_quantity": "2"}, "events"),
+                                       ({"engine": "auto"}, "vectorized"), ({"engine": "events"}, "events")])
+def test_auto_engine_uses_events_when_a_fixed_quantity_is_asked(q, engine):
+    params = {**EVENT_Q, **q}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=params).json()
+    mine = static_api.backtest(params, None)
+    assert api["assumptions"]["engine"] == mine["assumptions"]["engine"] == engine
+    assert mine == api
+
+
+def test_status_params_with_a_fixed_quantity_are_a_valid_backtest_query():
+    # Un bot con TRADE_QUANTITY: i params di /api/status, passati tali e quali, sono di nuovo una richiesta
+    # valida (motore auto → eventi); prima del motore auto davano 422.
+    with TestClient(main.app) as client:
+        status = client.get("/api/status").json()
+        q = {"symbol": status["symbol"], **status["params"], "trade_quantity": 0.5}
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 200, r.text
+    assert r.json()["assumptions"]["engine"] == "events" and r.json()["metrics"]["trade_quantity"] == 0.5
+
+
+# ------------------------------------------------- Backtest a eventi: niente rumore nei log del bot
+def test_event_backtest_does_not_fill_the_bot_log():
+    import uuid
+
+    from execution.broker import PaperBroker
+    from utils.logger import get_logger, memory_handler
+
+    def after(mark):
+        logs = [r["message"] for r in memory_handler.get_logs(limit=500)]
+        assert mark in logs, "la riga sentinella è uscita dal registro"
+        return logs[logs.index(mark) + 1:]
+
+    mark = f"sentinella {uuid.uuid4()}"
+    get_logger("quant.test").warning(mark)
+    with TestClient(main.app) as client:
+        # Quantità enorme: ogni BUY è rifiutato (WARNING) o saltato; quota: ordini eseguiti (INFO).
+        huge = client.get("/api/backtest", params={**EVENT_Q, "engine": "events", "trade_quantity": "1000000"}).json()
+        share = client.get("/api/backtest", params={**EVENT_Q, "engine": "events"}).json()
+    assert huge["metrics"]["rejected_orders"] > 0 and share["trades"]
+    assert not [m for m in after(mark) if "[PAPER]" in m], "il backtest a eventi non scrive nel registro del bot"
+    # Il broker del bot, nello stesso processo, continua a scrivere (eseguiti e rifiutati).
+    broker = PaperBroker(initial_cash=1000)
+    broker.place_order("SPY", "BUY", 1, 10.0)
+    broker.place_order("SPY", "BUY", 1000, 10.0)
+    paper = [m for m in after(mark) if "[PAPER]" in m]
+    assert len(paper) == 2 and "rifiutato" in paper[1], paper
+
+
+def test_event_backtest_orders_carry_the_real_symbol_and_long_lists_are_cut():
+    params = {**EVENT_Q, "engine": "events", "trade_quantity": "1000000"}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=params).json()
+    reasons = {r["reason"] for r in api["skipped"]}
+    assert any("SPY" in r for r in reasons) and not any("ASSET" in r for r in reasons), reasons
+    # Solo i primi 50 ordini saltati e rifiutati, con il totale (la pagina usa il conteggio).
+    total = api["metrics"]["skipped_buys"] + api["metrics"]["skipped_sells"]
+    assert api["skipped_total"] == total > 50 and len(api["skipped"]) == 50
+    assert api["rejected_total"] == api["metrics"]["rejected_orders"] == len(api["rejected"]) >= 1
+    assert static_api.backtest(params, None) == api
+
+
+def test_big_answers_are_compressed():
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=EVENT_Q, headers={"Accept-Encoding": "gzip"})
+        small = client.get("/health", headers={"Accept-Encoding": "gzip"})
+    assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip"
+    assert "content-encoding" not in small.headers, "sotto 1024 byte niente compressione"
 
 
 def test_static_default_quantity_matches_settings(monkeypatch):

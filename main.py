@@ -42,6 +42,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
@@ -59,7 +60,7 @@ from utils.data_fetcher import (
     resolve_backtest_range,
 )
 from utils.logger import get_logger, memory_handler, setup_logging
-from web.report import ENGINE, backtest_response
+from web.report import backtest_response
 
 __version__ = "1.0.0"
 
@@ -96,6 +97,10 @@ app = FastAPI(
     description="Sistema di trading quantitativo con dashboard di monitoraggio.",
     lifespan=lifespan,
 )
+
+# Risposte compresse quando il browser le accetta: un backtest intraday (curva, trade e barre del
+# grafico) arriva a qualche MB di JSON, che compresso diventa una frazione.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # La dashboard pubblicata su GitHub Pages chiama l'API da un'altra origine.
 if settings.cors_origins:
@@ -352,21 +357,28 @@ class BacktestRequest:
 @app.get("/api/backtest", tags=["strategy"])
 async def run_backtest(
     req: BacktestRequest = Depends(),
-    engine: str = Query(ENGINE, max_length=20,
-                        description="Motore: vectorized (predefinito) o events (ordini veri del PaperBroker, "
-                                    "come il bot; stop non modellati)"),
-    trade_quantity: float | None = Query(None, description="Quantità fissa per ogni BUY (solo engine=events; "
-                                                           "0 = quota della cassa). Predefinito: TRADE_QUANTITY del bot"),
+    engine: str = Query("auto", max_length=20,
+                        description="Motore: auto (predefinito: events se c'è una trade_quantity > 0, altrimenti "
+                                    "vectorized), vectorized o events (ordini veri del PaperBroker, come il bot; "
+                                    "stop non modellati)"),
+    trade_quantity: float | None = Query(None, description="Quantità fissa per ogni BUY (0 = quota della cassa; "
+                                                           "> 0 non con engine=vectorized). Predefinito con "
+                                                           "engine=events: TRADE_QUANTITY del bot, se simbolo e "
+                                                           "candele sono quelli del bot; altrimenti 0"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
 
     `engine` e `trade_quantity` valgono solo qui: `/api/backtest/costs` e gli studi restano
-    vettorizzati. Con `engine=events` la quantità predefinita è quella del bot
-    (`TRADE_QUANTITY`, <= 0 = quota); con il vettorizzato una quantità > 0 chiesta è un 422.
+    vettorizzati. `engine=auto` (predefinito) usa il motore a eventi solo se la richiesta porta una
+    quantità > 0: senza parametri tutto come prima, e i `params` di /api/status (che hanno
+    `trade_quantity`) sono una richiesta valida. Con `engine=events` senza quantità vale quella del
+    bot (`TRADE_QUANTITY`, <= 0 = quota) solo se simbolo e candele sono quelli del bot: 2 BTC non
+    sono 2 azioni. Con `engine=vectorized` una quantità > 0 è un 422.
     """
     if trade_quantity is None:
-        trade_quantity = max(settings.trade_quantity, 0.0) if engine == "events" else 0.0
+        bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
+        trade_quantity = max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
 
     def _job() -> dict:
         data, bpy, tail = req.load()

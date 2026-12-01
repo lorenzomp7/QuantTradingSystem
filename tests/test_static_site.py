@@ -340,6 +340,8 @@ def test_static_default_engine_is_vectorized_and_quantity_zero():
     assert out["assumptions"]["engine"] == "vectorized" and "rejected" not in out
     ev = static_api.backtest({**q, "engine": "events"}, None)
     assert ev["metrics"]["trade_quantity"] == 0.0 and ev["metrics"]["sizing"] == "percent"
+    auto = static_api.backtest({**q, "trade_quantity": "1.5"}, None)
+    assert auto["assumptions"]["engine"] == "events" and auto["metrics"]["trade_quantity"] == 1.5
 
 
 def test_browser_modules_run_the_event_backtest_without_config(tmp_path):

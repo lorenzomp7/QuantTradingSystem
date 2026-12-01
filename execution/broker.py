@@ -18,6 +18,8 @@ import numbers
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -29,6 +31,33 @@ if TYPE_CHECKING:  # solo per il tipo di create_broker: nel sito senza server (P
     from config import Settings
 
 logger = get_logger(__name__)
+
+# Ordini senza log (`quiet_orders`): il backtest a eventi crea un PaperBroker suo per ogni richiesta
+# e, sulla VM, gira nello stesso processo del bot. Senza questo una sola richiesta 60d a 5 minuti
+# scriverebbe centinaia di righe [PAPER] nel registro del bot (500 righe, /api/logs). È una variabile
+# di contesto: vale solo nel thread (o task) che la accende, non per il ciclo del bot.
+_QUIET_ORDERS: ContextVar[bool] = ContextVar("qts_quiet_orders", default=False)
+
+
+@contextmanager
+def quiet_orders():
+    """Dentro il blocco i PaperBroker non scrivono nel log gli ordini eseguiti e rifiutati."""
+    token = _QUIET_ORDERS.set(True)
+    try:
+        yield
+    finally:
+        _QUIET_ORDERS.reset(token)
+
+
+def _log_fill(side: str, quantity: float, symbol: str, fill: float, price: float, slippage_bps: float, fee: float) -> None:
+    if not _QUIET_ORDERS.get():
+        logger.info("[PAPER] %s %.4f %s @ %.4f (mercato %.4f, slippage %s bps, fee %.2f)",
+                    side, quantity, symbol, fill, price, slippage_bps, fee)
+
+
+def _log_rejection(reason: str | None) -> None:
+    if not _QUIET_ORDERS.get():
+        logger.warning("[PAPER] ordine rifiutato: %s", reason)
 
 # Stati dell'ordine, dall'elenco di Vibe-Trading (agent/src/tools/paper_trade/
 # order_lifecycle.py, MIT), che usa i nomi di JoinQuant. Lì "filled" vuol dire
@@ -361,8 +390,7 @@ class PaperBroker(BaseBroker):
             order.transition(STATUS_FILLED)
             self.orders.append(order)
 
-        logger.info("[PAPER] %s %.4f %s @ %.4f (mercato %.4f, slippage %s bps, fee %.2f)",
-                    side, quantity, symbol, fill, price, self.slippage_bps, fee)
+        _log_fill(side, quantity, symbol, fill, price, self.slippage_bps, fee)
         return order
 
     def _reject(self, order: Order, reason: str, keep: bool = True) -> Order:
@@ -374,7 +402,7 @@ class PaperBroker(BaseBroker):
         if keep:
             self.rejected_orders.append(order)
         self.rejected_count += 1
-        logger.warning("[PAPER] ordine rifiutato: %s", order.reason)
+        _log_rejection(order.reason)
         return order
 
     def submit_order(self, symbol: str, side: str, quantity: float, price: float) -> Order:
