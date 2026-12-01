@@ -228,7 +228,9 @@ def test_compare_trades_flags_date_side_and_price_differences():
     assert "curva_max_rel_corretta" in bad(curve=engine_curve(reference)[1:])           # lunghezza diversa
     dip = engine_curve(reference)
     dip[2] = 9_000.0
-    assert bad(curve=dip) == {"max_drawdown_pct", "curva_max_rel_corretta"}
+    assert bad(curve=dip) == {"max_drawdown_pct_corretto", "curva_max_rel_corretta"}
+    assert good["max_drawdown_pct"]["informativa"] and not good["max_drawdown_pct_corretto"]["informativa"]
+    assert abs(good["max_drawdown_pct_corretto"]["differenza"]) < 1e-9
     # Commissione del Buy & Hold sbagliata di 1e-5: lo 0,1% grezzo non la vede, la riga corretta sì.
     assert bad(bh=9_000.0 / k * (1 + 1e-5)) == {"buy_and_hold_corretto"}
     assert rows_for(bh=9_000.0 / k * (1 + 1e-5))["buy_and_hold_final"]["ok"]
@@ -238,6 +240,14 @@ def test_compare_trades_flags_date_side_and_price_differences():
     curve50 = [v / (1 - c50 ** 2) ** n for v, n in zip(many["equity"], many["entry_counts"])]
     rows50 = rows_for(ref=many, curve=curve50, fee=c50, bh=9_000.0 / (1 - c50 ** 2))
     assert rows50["final_equity"]["differenza"] > 0.1 and all(r["ok"] for r in rows50.values())
+    # Lo scarto c² cresce lungo la curva e sposta il drawdown grezzo oltre 0,1 punti: decide quello corretto.
+    c150 = 150 / 10_000
+    deep = {**reference, "equity": [10_000.0, 10_400.0, 9_984.0, 9_000.0], "max_drawdown_pct": -13.4615384615,
+            "entry_counts": [0, 0, 0, 60], "final_equity": 9_000.0}
+    curve150 = [v / (1 - c150 ** 2) ** n for v, n in zip(deep["equity"], deep["entry_counts"])]
+    rows150 = rows_for(ref=deep, curve=curve150, fee=c150, bh=9_000.0 / (1 - c150 ** 2))
+    assert abs(rows150["max_drawdown_pct"]["differenza"]) > 0.1 and rows150["max_drawdown_pct"]["informativa"]
+    assert all(r["ok"] for r in rows150.values()), rows150
     table = ce.format_engine_table(list(rows_for(trades=late).values()), "Backtesting.py")
     assert "DIVERSO" in table and "trade_times" in table and "Backtesting.py" in table
     assert "info" in table and "final_equity_corretta" in table
@@ -324,11 +334,15 @@ def test_requirements_compare_is_not_referenced_by_runtime_files():
     assert "AGPL-3.0" in header and "GPLv3+" in header and "ambiente separato" in header
     assert "solo strumenti di prova" in header.lower()
     pins = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
-    assert pins == ["backtesting==0.6.6", "backtrader==1.9.78.123"]
+    assert pins == ["-c constraints-compare.txt", "backtesting==0.6.6", "backtrader==1.9.78.123"]
+    # Vincoli delle dipendenze alle versioni provate: il confronto è riproducibile.
+    constraints = (ROOT / "constraints-compare.txt").read_text(encoding="utf-8")
+    pinned = dict(line.split("==") for line in constraints.splitlines() if "==" in line and not line.startswith("#"))
+    assert pinned["pandas"] == "3.1.1" and pinned["numpy"] == "2.5.5" and pinned["bokeh"] == "3.10.2"
     assert "pandas 2.3.3" in header and "3.1.1" in header             # versioni di pandas provate
     for name in ("requirements.txt", "requirements-dev.txt", "Dockerfile"):
         runtime = (ROOT / name).read_text(encoding="utf-8").lower()
-        for word in ("requirements-compare", "backtesting", "backtrader"):
+        for word in ("requirements-compare", "constraints-compare", "backtesting", "backtrader"):
             assert word not in runtime, (name, word)
 
 
@@ -539,3 +553,28 @@ def test_runner_refuses_missing_ohlc_and_bad_config(tmp_path):
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == 4 and "Traceback" not in proc.stderr, proc.stderr
         assert json.loads(out.read_text())["error"] == "runner_error"
+
+
+
+def test_backtesting_runner_fails_on_canceled_orders(tmp_path):
+    # Messaggio reale di Backtesting.py 0.6.6 quando manca il margine: deve fermare il runner, non passare.
+    spec = importlib.util.spec_from_file_location("qts_backtesting_runner", RUNNERS / "backtesting_runner.py")
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    common = sys.modules["common"]
+    job = common.Job("backtesting", tmp_path / "data.csv", {}, tmp_path / "result.json")
+
+    class Caught:
+        def __init__(self, message):
+            self.message = UserWarning(message)
+
+    canceled = ("time=412: Broker canceled the relative-sized order due to insufficient margin "
+                "(equity=9.99e+03, margin=1.0).")
+    runner.check_warnings(job, [Caught("FutureWarning qualunque"), Caught("altro avviso")])     # nessun errore
+    assert not job.out.exists()
+    with pytest.raises(SystemExit) as err:
+        runner.check_warnings(job, [Caught("altro avviso"), Caught(canceled)])
+    assert err.value.code == 4
+    payload = json.loads(job.out.read_text())
+    assert payload["error"] == "runner_error" and "insufficient margin" in payload["message"]
