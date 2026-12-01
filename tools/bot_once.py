@@ -185,18 +185,49 @@ def run(state_dir: Path, enabled: bool) -> int:
     # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
     broker_state = None
     try:
-        broker_state = broker.to_state()
-        PaperBroker.from_state(json.loads(json.dumps(broker_state)))
-    except Exception as exc:
-        broker_state = None
-        code = 1
-        problem = f"Stato del broker non salvato (non si ricaricherebbe): {type(exc).__name__}: {exc}"
-        logger.error("%s", problem)
-        error = f"{error}; {problem}" if error else problem
+        try:
+            broker_state = broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(broker_state)))
+        except Exception as exc:
+            broker_state = None
+            code = 1
+            problem = f"Stato del broker non salvato (non si ricaricherebbe): {type(exc).__name__}: {exc}"
+            sig = engine.last_signal if engine.cycles > prev_cycles else None
+            order = (sig or {}).get("order")
+            if order:
+                # L'ordine di questo ciclo esiste solo in memoria: la pagina non deve darlo per fatto.
+                note = (f"{order.get('side')} {order.get('quantity')} {order.get('symbol')} "
+                        f"({order.get('status')}) eseguito in memoria ma non salvato: stato del broker non valido")
+                problem += f"; ordine di questo ciclo non salvato: {note}"
+                engine.last_signal = {**sig, "action": "HOLD", "skipped": note}
+            logger.error("%s", problem)
+            error = f"{error}; {problem}" if error else problem
+            # Lo stato si costruisce sul conto rimasto su disco (con i costi della configurazione,
+            # come nel ciclo), non su quello in memoria mai salvato.
+            try:
+                saved = PaperBroker.from_state(loaded_state)
+                saved.set_costs(fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps)
+                engine.broker = saved
+            except Exception as exc2:  # non dovrebbe succedere: lo stato caricato era valido
+                logger.error("Conto su disco non ricaricabile per la pagina: %s: %s", type(exc2).__name__, exc2)
+
+        try:
+            status = engine.status()
+        except Exception as exc:  # status.json e logs.json si scrivono comunque
+            code = 1
+            problem = f"Stato del bot non calcolabile: {type(exc).__name__}: {exc}"
+            logger.error("%s", problem)
+            error = f"{error}; {problem}" if error else problem
+            status = {k: v for k, v in prev.items() if k not in {"last_error", "written_at"}}
+            status.update({"cycles": engine.cycles, "last_run_at": engine.last_run_at,
+                           "last_signal": engine.last_signal})
+            try:
+                status["account"] = PaperBroker.from_state(broker_state or loaded_state).get_account()
+            except Exception:
+                status["account"] = prev.get("account")
     finally:
         logging.getLogger().removeHandler(handler)
 
-    status = engine.status()
     status.update({
         "running": enabled,
         "mode": "github-actions",
@@ -205,12 +236,10 @@ def run(state_dir: Path, enabled: bool) -> int:
         "last_rejection": list(engine._last_rejection) if engine._last_rejection else None,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
-    if status["data"] is None and prev.get("data"):
+    if status.get("data") is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
+    # False: broker.json non è stato riscritto e `account` è il conto rimasto su disco.
     status["broker_saved"] = broker_state is not None
-    if broker_state is None:
-        # La pagina mostra il conto rimasto su disco, non quello in memoria mai salvato.
-        status["account"] = PaperBroker.from_state(loaded_state).get_account()
     if broker_state is not None:
         _write_json(state_dir / "broker.json", broker_state)
     _write_json(state_dir / "status.json", status)

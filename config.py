@@ -132,6 +132,21 @@ class Settings:
                 raise ValueError(
                     f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}"
                 )
+        # Gli altri numeri con la virgola: float() accetta "nan" e "inf", che non sono valori sensati.
+        # Rifiutati qui, all'avvio, invece di diventare un errore a ogni ciclo (POSITION_SIZE_PCT=nan)
+        # o un ripiego silenzioso sulla percentuale (TRADE_QUANTITY=nan o -inf). I valori finiti si
+        # comportano come prima: la percentuale si limita a 0-100, TRADE_QUANTITY <= 0 vuol dire
+        # «usa la percentuale».
+        for name, value in (("POSITION_SIZE_PCT", self.position_size_pct),
+                            ("TRADE_QUANTITY", self.trade_quantity),
+                            ("INITIAL_CAPITAL", self.initial_capital)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value)):
+                raise ValueError(f"{name} deve essere un numero finito, ricevuto {value!r}")
+        # Un conto con capitale iniziale <= 0 non si ricaricherebbe (PaperBroker.from_state lo rifiuta).
+        if self.initial_capital <= 0:
+            raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito maggiore di 0, "
+                             f"ricevuto {self.initial_capital!r}")
 
 
 settings = Settings()

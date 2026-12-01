@@ -472,7 +472,12 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
 
 - **Bot** → ogni ora (minuto 17) il workflow `pages.yml` esegue un ciclo (`tools/bot_once.py`,
   broker paper, `BTC-USD` a candele 1h su 60 giorni). Conto, log e storia dell'equity
-  restano nel branch `bot-state` (un solo commit, riscritto a ogni esecuzione).
+  restano nel branch `bot-state` (un solo commit, riscritto a ogni esecuzione): `broker.json`
+  (stato completo del paper broker), `status.json` (come `/api/status`, più `mode`, `cycles`,
+  `last_rejection` e `broker_saved`), `logs.json` ed `equity.csv`. `broker_saved` è `false`
+  quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
+  prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
+  solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.
 - **Dashboard** → <https://lorenzomp7.github.io/QuantTradingSystem/>: stato e log dai file del
   bot; backtest e tabella dei costi calcolati nel browser con [Pyodide](https://pyodide.org)
   dallo stesso codice Python dell'API, sui prezzi giornalieri di Yahoo aggiornati una volta al
@@ -539,10 +544,10 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
-| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps). `FEE_BPS` non numerico, negativo o ≥ 10000 blocca l'avvio con un errore (prima ricadeva su 5 in silenzio) |
+| `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps). `FEE_BPS` non numerico, negativo o ≥ 10000 blocca l'avvio con un errore (prima ricadeva su 5 in silenzio); così `INITIAL_CAPITAL` non finito o ≤ 0 |
 | `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore; `tools/bot_once.py` lo scrive in `status.json` (`last_error`) ed esce con 1 |
-| `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria) |
-| `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza) |
+| `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria), limitata a 0-100. `nan` o `inf` bloccano l'avvio con un errore |
+| `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza); con 0 o meno si usa `POSITION_SIZE_PCT`. `nan`, `inf` o `-inf` bloccano l'avvio con un errore (prima `inf` fermava il motore e `nan`/`-inf` ricadevano in silenzio sulla percentuale) |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
