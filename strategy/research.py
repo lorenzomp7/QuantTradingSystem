@@ -27,6 +27,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
+from strategy.metrics import time_formatter
 from strategy.quant_model import (
     BaseStrategy,
     StrategyParams,
@@ -303,6 +304,127 @@ def walk_forward(
         "oos": {k: oos_m[k] for k in ("bars", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                                       "buy_and_hold_return_pct")},
         "holdout": holdout,
+    }
+
+
+# =================================================== Studio del segnale
+def _fragility(values: np.ndarray) -> float | None:
+    """
+    Fragility come in `metrics.round_trip_stats`, su rendimenti in frazioni: con g =
+    mediana dei guadagni, perdite di coda quelle con |perdita| >= 3·g; fragility =
+    (perdita di coda massima / g) × (n° perdite di coda / n). 0 senza perdite di coda,
+    None senza guadagni.
+    """
+    wins = values[values > 0]
+    if not len(wins):
+        return None
+    g = float(np.median(wins))
+    tail = np.abs(values[values < 0])
+    tail = tail[tail >= 3 * g - 1e-12]       # stesso margine di round_trip_stats
+    return float(tail.max() / g * len(tail) / len(values)) if len(tail) else 0.0
+
+
+def _pct(value) -> float | None:
+    return round(float(value) * 100, 4) if value is not None else None
+
+
+def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[int] = (1, 5, 20),
+                 entry: str = "close") -> dict:
+    """
+    Valore del solo segnale d'ingresso: rendimento a orizzonte fisso dopo ogni
+    passaggio del segnale da 0 a 1, indipendentemente da quando la strategia
+    uscirebbe (punto 34 del Piano; logica dal backtest dei segnali di TradeTracer).
+
+    **Misura la qualità del segnale, non un rendimento ottenibile**: niente
+    commissioni, slippage, uscite né sovrapposizione tra eventi.
+
+    Eventi: barre t >= `strategy.warmup_bars()` con segnale 1 in t e 0 in t − 1
+    (0 prima della prima barra). Esito a h barre:
+    * `entry="close"` (predefinito): close(t + h) / close(t) − 1;
+    * `entry="next_open"`: close(t + h) / open(t + 1) − 1, come l'ordine del
+      backtest; se l'open di t + 1 manca (NaN, infinito o <= 0) si usa close(t),
+      la stessa ricaduta del backtest.
+    Gli eventi con t + h oltre l'ultima barra restano fuori da quell'orizzonte
+    (`excluded_events`; nel singolo evento l'esito è None).
+
+    Per ogni orizzonte: numero di eventi, % positivi, media, mediana, peggiore
+    (in punti percentuali) e `fragility_ratio` (stessa definizione di
+    `metrics.round_trip_stats`). `baseline` è lo stesso esito calcolato da
+    **tutte** le barre valide (t da `warmup_bars` all'ultima con t + h nei dati,
+    eventi compresi); `excess_mean_pct` = media degli eventi − media della baseline.
+
+    Il segnale si calcola una volta su tutti i dati con `generate_signals`: è
+    lecito perché `assert_no_lookahead` (test_lookahead.py) garantisce che il
+    segnale in t non cambi troncando i dati dopo t, quindi l'evento in t è
+    deciso solo con dati fino a t (test_signal_study lo verifica anche qui).
+    """
+    if entry not in ("close", "next_open"):
+        raise ValueError("entry deve essere 'close' o 'next_open'.")
+    hs = list(horizons)
+    if not hs or any(isinstance(h, bool) or not isinstance(h, (int, np.integer)) or h < 1 for h in hs):
+        raise ValueError("horizons deve contenere interi >= 1.")
+    if len(set(hs)) != len(hs):
+        raise ValueError("horizons non deve avere ripetizioni.")
+    if entry == "next_open" and "open" not in data.columns:
+        raise ValueError("Con entry='next_open' serve la colonna 'open'.")
+
+    sig = strategy.generate_signals(data)
+    n = len(sig)
+    warmup = int(strategy.warmup_bars())
+    signal = sig["signal"].to_numpy(dtype=float)
+    prev = np.concatenate(([0.0], signal[:-1]))
+    events = np.flatnonzero((signal == 1) & (prev == 0))
+    events = events[events >= warmup]
+
+    close = sig["close"].to_numpy(dtype=float)
+    if entry == "close":
+        base = close
+    else:
+        nxt = np.full(n, np.nan)
+        nxt[:-1] = sig["open"].to_numpy(dtype=float)[1:]
+        with np.errstate(invalid="ignore"):
+            missing = ~(np.isfinite(nxt) & (nxt > 0))
+        base = np.where(missing, close, nxt)           # prezzo d'ingresso per un segnale in t
+
+    fmt = time_formatter(sig.index)
+    per_event = {int(t): {} for t in events}
+    rows = []
+    for h in hs:
+        h = int(h)
+        valid = np.arange(warmup, max(warmup, n - h))           # t con t + h nei dati
+        outcome = close[valid + h] / base[valid] - 1 if len(valid) else np.empty(0)
+        ok = events[events + h < n]
+        ev = close[ok + h] / base[ok] - 1
+        for t in events:
+            per_event[int(t)][str(h)] = None
+        for t, r in zip(ok, ev):
+            per_event[int(t)][str(h)] = _pct(r)
+        base_mean = float(outcome.mean()) if len(outcome) else None
+        mean = float(ev.mean()) if len(ev) else None
+        rows.append({
+            "horizon": h,
+            "events": len(ev),
+            "excluded_events": int(len(events) - len(ev)),
+            "positive_pct": round(float((ev > 0).mean()) * 100, 2) if len(ev) else None,
+            "mean_pct": _pct(mean),
+            "median_pct": _pct(np.median(ev)) if len(ev) else None,
+            "worst_pct": _pct(ev.min()) if len(ev) else None,
+            "fragility_ratio": round(f, 4) if len(ev) and (f := _fragility(ev)) is not None else None,
+            "baseline": {
+                "bars": len(outcome),
+                "positive_pct": round(float((outcome > 0).mean()) * 100, 2) if len(outcome) else None,
+                "mean_pct": _pct(base_mean),
+                "median_pct": _pct(np.median(outcome)) if len(outcome) else None,
+            },
+            "excess_mean_pct": _pct(mean - base_mean) if mean is not None and base_mean is not None else None,
+        })
+    return {
+        "entry": entry,
+        "warmup_bars": warmup,
+        "bars": n,
+        "horizons": rows,
+        "events": [{"date": fmt(sig.index[t]), "returns_pct": per_event[int(t)]} for t in events],
+        "note": "qualità del segnale, non un rendimento ottenibile: niente costi, uscite né sovrapposizioni",
     }
 
 
