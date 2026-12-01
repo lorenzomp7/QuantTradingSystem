@@ -279,3 +279,56 @@ def test_status_says_broker_saved_on_a_normal_run(env):
     assert status["broker_saved"] is True
     saved = PaperBroker.from_state(json.loads((env / "broker.json").read_text())).get_account()
     assert status["account"] == saved
+
+
+def test_unsaved_order_is_not_reported_as_done(env, monkeypatch):
+    # Stato nuovo non ricaricabile: la pagina mostra il conto su disco, e il BUY del ciclo
+    # (eseguito solo in memoria) non compare come fatto.
+    _open_position(env, qty=0.01)
+    before = (env / "broker.json").read_text()
+    saved_account = PaperBroker.from_state(json.loads(before)).get_account()
+    import core.engine as engine_mod
+    from core.engine import TradingEngine
+
+    monkeypatch.setenv("TRADE_QUANTITY", "0.01")
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 0, "action": "SELL"})
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        sig = original(self)
+        self.broker.last_prices["BTC-USD"] = 0.0
+        return sig
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    assert (env / "broker.json").read_text() == before
+    status = json.loads((env / "status.json").read_text())
+    assert status["broker_saved"] is False
+    assert status["account"]["positions"] == saved_account["positions"]
+    assert status["account"]["cash"] == saved_account["cash"]
+    assert status["account"]["order_counts"] == saved_account["order_counts"]
+    sig = status["last_signal"]
+    assert sig["action"] == "HOLD" and "non salvato" in sig["skipped"] and "SELL" in sig["skipped"]
+    assert "SELL" in status["last_error"] and "non salvato" in status["last_error"]
+    assert status["params"]["fee_bps"] == 5.0
+    assert not (env / "equity.csv").exists()
+
+
+def test_status_failure_still_writes_status_and_logs(env, monkeypatch):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    from core.engine import TradingEngine
+
+    def broken(self):
+        raise RuntimeError("stato guasto")
+
+    monkeypatch.setattr(TradingEngine, "status", broken)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert "stato guasto" in status["last_error"] and status["mode"] == "github-actions"
+    assert status["cycles"] == 2 and status["broker_saved"] is True
+    saved = PaperBroker.from_state(json.loads((env / "broker.json").read_text()))
+    assert status["account"] == saved.get_account()
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("stato guasto" in l["message"] and l["level"] == "ERROR" for l in logs)
+    assert (env / "equity.csv").read_text().count("\n") == 2      # nessuna riga per la run fallita

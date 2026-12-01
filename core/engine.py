@@ -58,7 +58,11 @@ def _now() -> str:
 
 
 def _share_pct(value) -> float:
-    """Quota della cassa per BUY come la applica il bot: limitata a [0, 100], NaN = 0."""
+    """Quota della cassa per BUY come la applica il bot, limitata a [0, 100].
+
+    Settings rifiuta all'avvio i valori non finiti: lo 0 per NaN resta solo come protezione
+    per configurazioni costruite a mano.
+    """
     pct = float(value)
     return 0.0 if math.isnan(pct) else min(max(pct, 0.0), 100.0)
 
@@ -154,7 +158,8 @@ class TradingEngine:
                 # i params passati a /api/backtest darebbero 422.
                 "position_size_pct": _share_pct(self.cfg.position_size_pct),
                 # Quantità fissa per ogni BUY (TRADE_QUANTITY) se il bot la usa, altrimenti 0:
-                # stessa regola di sizer_from_settings (> 0; NaN e valori ≤ 0 non la attivano).
+                # stessa regola di sizer_from_settings (> 0; valori ≤ 0 non la attivano, i non
+                # finiti li rifiuta Settings all'avvio).
                 "trade_quantity": _fixed_quantity(self.cfg.trade_quantity),
                 "interval": self.cfg.data_interval,
                 "period": self.data_period,
