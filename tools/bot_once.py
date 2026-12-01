@@ -19,10 +19,16 @@ ciclo si salta ma lo stato si riscrive (badge STOPPED). Esce con 1 se il ciclo
 fallisce, dopo aver salvato lo stato con l'errore.
 
 Ordini sospesi a lungo (punto 64): `blocked_cycles` in status.json conta i cicli
-di fila con ordini sospesi (dati mock di ripiego o vecchi) e torna a 0 al primo
-ciclo valido. Da `BLOCKED_CYCLES_LIMIT` cicli in poi, salvato lo stato, il
-programma scrive una riga `::error::` ed esce con `BLOCKED_EXIT_CODE` (3), così
-la run diventa rossa e GitHub manda l'e-mail. Un errore (1) ha la precedenza.
+di fila con ordini sospesi (dati mock di ripiego o vecchi, dati insufficienti) e
+torna a 0 al primo ciclo valido. Quando arriva a `BLOCKED_CYCLES_LIMIT` (6), e poi
+ogni `BLOCKED_REPEAT_EVERY` (24) cicli, salvato lo stato il programma scrive una riga
+`::error::` ed esce con `BLOCKED_EXIT_CODE` (3), così la run diventa rossa e GitHub
+manda l'e-mail; negli altri cicli ancora sospesi scrive solo `::warning::`. Un errore
+(1) ha la precedenza. Un `blocked_cycles` non valido riparte da 0 con un avviso.
+
+Tutto ciò che il ciclo scrive su stdout (log compresi) sta tra `::stop-commands::`
+e il token che riattiva i comandi di GitHub Actions: un testo nei log non può
+diventare un comando. Le annotazioni del bot si scrivono dopo.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ import csv
 import json
 import logging
 import os
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +68,7 @@ logger = get_logger("bot_once")
 MAX_LOGS = 300
 BLOCKED_CYCLES_LIMIT = 6      # 6 cicli orari di fila con ordini sospesi = 6 ore senza operare
 BLOCKED_EXIT_CODE = 3
+BLOCKED_REPEAT_EVERY = 24     # dopo la prima, una run rossa (e un'e-mail) al giorno finché dura
 EQUITY_FIELDS = ["timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked"]
 
 
@@ -124,7 +132,11 @@ def _fail_before_cycle(state_dir: Path, handler: InMemoryLogHandler, error: str)
     return 1
 
 
-def run(state_dir: Path, enabled: bool) -> int:
+def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
+    """
+    Un ciclo con stato su disco; restituisce il codice d'uscita. Le annotazioni per GitHub
+    Actions (livello, testo) vanno in `annotations` se c'è (le scrive `main`), altrimenti su stdout.
+    """
     state_dir.mkdir(parents=True, exist_ok=True)
     handler = InMemoryLogHandler(capacity=MAX_LOGS)
     try:
@@ -152,7 +164,11 @@ def run(state_dir: Path, enabled: bool) -> int:
         if not isinstance(prev, dict):
             raise ValueError(f"status.json deve contenere un oggetto, trovato {type(prev).__name__}")
         prev_cycles = _count(prev, "cycles")
-        prev_blocked = _count(prev, "blocked_cycles")
+        try:
+            prev_blocked = _count(prev, "blocked_cycles")
+        except ValueError as exc:    # il contatore è solo un avviso: non deve fermare il bot
+            logger.warning("%s: blocked_cycles riparte da 0.", exc)
+            prev_blocked = 0
         prev_rejection = prev.get("last_rejection") or None
         if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
             raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
@@ -203,14 +219,16 @@ def run(state_dir: Path, enabled: bool) -> int:
         logger.error("Ciclo non riuscito: %s", error)
     # Cicli di fila con ordini sospesi: cambia solo se il ciclo è davvero girato (non con il bot
     # disattivato né con un ciclo fallito, che non dicono nulla sui dati).
-    blocked_cycles, blocked_alert = prev_blocked, None
+    blocked_cycles, blocked_alert, red = prev_blocked, None, False
     if enabled and engine.cycles > prev_cycles:
         reason = (engine.last_signal or {}).get("orders_blocked")
         blocked_cycles = prev_blocked + 1 if reason else 0
         if reason and blocked_cycles >= BLOCKED_CYCLES_LIMIT:
+            # Run rossa (e-mail di GitHub) al sesto ciclo e poi ogni 24; negli altri solo un avviso.
+            red = (blocked_cycles - BLOCKED_CYCLES_LIMIT) % BLOCKED_REPEAT_EVERY == 0
             blocked_alert = (f"Ordini sospesi da {blocked_cycles} cicli di fila: il bot non opera "
                              f"({reason}). Vedi «Stato del bot» nella pagina.")
-            logger.error("%s", blocked_alert)
+            (logger.error if red else logger.warning)("%s", blocked_alert)
     # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
     # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
     broker_state = None
@@ -301,9 +319,13 @@ def run(state_dir: Path, enabled: bool) -> int:
                 "orders_blocked": sig.get("orders_blocked") or "",
             })
     if code == 0 and blocked_alert:
-        # Su stdout: GitHub Actions la mostra come errore della run (il codice 3 la rende rossa).
-        print(f"::error::{_annotation(blocked_alert)}", flush=True)
-        return BLOCKED_EXIT_CODE
+        # GitHub Actions la mostra nella run; con il codice 3 la run diventa rossa.
+        note = ("error" if red else "warning", blocked_alert)
+        if annotations is None:
+            print(f"::{note[0]}::{_annotation(note[1])}", flush=True)
+        else:
+            annotations.append(note)
+        return BLOCKED_EXIT_CODE if red else 0
     return code
 
 
@@ -312,7 +334,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", type=Path, default=Path("state"))
     args = ap.parse_args(argv)
     enabled = os.getenv("BOT_ENABLED", "true").strip().lower() not in {"false", "0", "no", "off"}
-    return run(args.state_dir, enabled)
+    # Comandi di GitHub Actions spenti mentre il ciclo scrive i log: un motivo con «\n::error::»
+    # resta testo. Il token è casuale, quindi nessun log può riattivarli prima del tempo.
+    token = secrets.token_hex(16)
+    annotations: list = []
+    print(f"::stop-commands::{token}", flush=True)
+    try:
+        code = run(args.state_dir, enabled, annotations)
+    finally:
+        sys.stderr.flush()
+        print(f"::{token}::", flush=True)
+    for level, text in annotations:
+        print(f"::{level}::{_annotation(text)}", flush=True)
+    return code
 
 
 if __name__ == "__main__":

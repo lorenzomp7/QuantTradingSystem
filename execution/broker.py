@@ -291,6 +291,9 @@ class PaperBroker(BaseBroker):
         self.rejected_orders: deque[Order] = deque(maxlen=50)   # ultimi rifiutati, non nel registro
         self.rejected_count = 0
         self._lock = threading.Lock()
+        # (chiave del registro, utile realizzato, {simbolo: (quantità, costo)}): si ricalcola solo
+        # quando cambiano gli ordini eseguiti; il non realizzato dipende anche dai prezzi.
+        self._ledger_cache: tuple | None = None
 
     def place_order(self, symbol: str, side: str, quantity: float, price: float, *,
                     timestamp: str | None = None) -> Order:
@@ -505,25 +508,31 @@ class PaperBroker(BaseBroker):
         Conto valorizzato agli ultimi prezzi. `pnl` (equity − capitale iniziale) si divide in
         `realized_pnl`, utile dei trade chiusi al netto delle commissioni, e `unrealized_pnl`,
         valore di mercato meno costo delle posizioni aperte (commissione d'acquisto compresa),
-        con la regola del costo medio di `execution/reconcile.py`: la somma torna al `pnl`
-        entro gli arrotondamenti (punto 60).
+        con la regola del costo medio di `execution/reconcile.py`: la somma è uguale al `pnl`
+        entro un centesimo, perché ognuno dei tre è arrotondato a sé (punto 60). Realizzato e
+        costo si ricalcolano solo quando cambiano gli ordini eseguiti.
         """
-        from execution.reconcile import reconcile   # puro: non richiama get_account
+        from execution import reconcile as _reconcile   # puro: non richiama get_account
 
         with self._lock:
             market_value = sum(q * self.last_prices.get(s, 0.0) for s, q in self.positions.items())
             equity = self.cash + market_value
-            ledger = reconcile(self.initial_cash, self.fee_bps, [o.to_dict() for o in self.orders],
-                               self.last_prices)
-            open_cost = sum(ledger.avg_cost[s] * q for s, q in ledger.positions.items())
+            key = (id(self.orders), len(self.orders), self.initial_cash)
+            if self._ledger_cache is None or self._ledger_cache[0] != key:
+                ledger = _reconcile.reconcile(self.initial_cash, self.fee_bps,
+                                              [o.to_dict() for o in self.orders])
+                held = {s: (q, ledger.avg_cost[s] * q) for s, q in ledger.positions.items()}
+                self._ledger_cache = (key, ledger.realized_pnl, held)
+            _, realized, held = self._ledger_cache
+            unrealized = sum(q * self.last_prices.get(s, 0.0) - cost for s, (q, cost) in held.items())
             return {
                 "broker": self.name,
                 "cash": round(self.cash, 2),
                 "market_value": round(market_value, 2),
                 "equity": round(equity, 2),
                 "pnl": round(equity - self.initial_cash, 2),
-                "realized_pnl": round(ledger.realized_pnl, 2) + 0.0,          # + 0.0: niente -0.0
-                "unrealized_pnl": round(ledger.market_value - open_cost, 2) + 0.0,
+                "realized_pnl": round(realized, 2) + 0.0,          # + 0.0: niente -0.0
+                "unrealized_pnl": round(unrealized, 2) + 0.0,
                 "positions": {s: q for s, q in self.positions.items() if q},
                 "orders": [o.to_dict() for o in self.orders[-50:]],
                 "rejected_orders": [o.to_dict() for o in list(self.rejected_orders)[-10:]],

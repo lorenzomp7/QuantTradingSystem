@@ -526,7 +526,6 @@ def test_status_orders_blocked_comes_from_the_risk_manager(monkeypatch):
     assert sig["orders_blocked"] and guard.status()["data"]["orders_blocked"] == sig["orders_blocked"]
 
 
-
 def test_fixed_quantity_does_not_read_the_cash_of_a_broker_without_cash_attribute(monkeypatch):
     # Broker senza `.cash` (come uno vero): la cassa costa una get_account. Con la quantità fissa
     # il ciclo legge il conto una volta sola (chiave del rifiuto), il dimensionamento mai.

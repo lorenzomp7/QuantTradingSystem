@@ -633,8 +633,10 @@ Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
   stessa, riusa il segnale (punto 12). Nel conto (`account`, anche in `/api/status`) il `pnl` si
   divide in `realized_pnl` (trade chiusi, al netto delle commissioni) e `unrealized_pnl` (posizione
   aperta al prezzo corrente meno il suo costo, commissione d'acquisto compresa), con la regola del
-  costo medio di `execution/reconcile.py`: la somma è il `pnl` entro 0,01 (punto 60, per ora senza
-  grafico né totali per mese). `broker_saved` è `false`
+  costo medio di `execution/reconcile.py`: la somma è uguale al `pnl` entro un centesimo, perché
+  ognuno dei tre è arrotondato a sé (punto 60, per ora senza grafico né totali per mese).
+  `last_rejection` è (lato, quantità, cassa, prezzo) dell'ultimo BUY rifiutato: lo stesso BUY si
+  riprova solo se cassa o quantità cambiano o se il prezzo scende. `broker_saved` è `false`
   quando lo stato prodotto dal ciclo non si ricaricherebbe: allora `broker.json` resta quello di
   prima, `account` in `status.json` è il conto rimasto su disco, l'ordine del ciclo (eseguito
   solo in memoria) compare in `last_signal.skipped` come non salvato, e la run esce con 1.
@@ -663,12 +665,25 @@ pianificate (si riattivano da Actions). Niente pulsanti Avvia/Ferma: si usa `BOT
 Avvisi: un ciclo fallito rende rossa l'esecuzione (GitHub manda la notifica), gli ordini sospesi
 per dati mock o vecchi compaiono come avviso nella run, e la pagina mostra «IN RITARDO» se lo
 stato ha più di 3 ore. Ordini sospesi a lungo (punto 64): `blocked_cycles` conta i cicli di fila
-con ordini sospesi (resta com'è con `BOT_ENABLED=false` o con un ciclo fallito, torna a 0 al primo
-ciclo valido); dal sesto di fila (6 ore con Yahoo bloccato o dati vecchi) `tools/bot_once.py`
-salva lo stato, scrive un errore `::error::` nella run ed esce con il codice 3, così anche
-l'esecuzione diventa rossa e GitHub manda l'e-mail, a ogni ora finché i dati non tornano validi.
-Il passo finale «Esito del bot» parla però di «ciclo fallito» anche in questo caso: il motivo vero
-è nell'errore del passo «Ciclo del bot» e in «Stato del bot» nella pagina. Uno stato salvato illeggibile o alterato non viene mai sostituito da un
+con ordini sospesi, per dati mock, vecchi o insufficienti (resta com'è con `BOT_ENABLED=false` o con
+un ciclo fallito, torna a 0 al primo ciclo valido; un valore rovinato riparte da 0 con un avviso).
+Al sesto ciclo di fila (6 ore) `tools/bot_once.py` salva lo stato, scrive un errore `::error::` ed
+esce con il codice 3: l'esecuzione diventa rossa e GitHub manda l'e-mail. Poi la run torna rossa
+una volta ogni 24 cicli (una al giorno), mentre negli altri cicli ancora sospesi c'è solo un avviso
+`::warning::`. I log del ciclo sono scritti con i comandi di GitHub Actions spenti
+(`::stop-commands::`), così nessun testo nei log diventa un'annotazione. Il passo finale «Esito del
+bot» parla però di «ciclo fallito» anche con il codice 3: il motivo vero è nell'errore del passo
+«Ciclo del bot» e in «Stato del bot» nella pagina.
+
+Runbook «ordini sospesi da N cicli»:
+1. **Significa** che da N ore il bot non invia ordini: il motivo è in «Ordini sospesi» nella pagina
+   (`status.json`, `data.orders_blocked`).
+2. **Controlla** `python -m utils.data_health` (Yahoo raggiungibile e dati recenti?) e, se il motivo è
+   «dati insufficienti», `DATA_PERIOD` rispetto a `LONG_WINDOW` (servono `LONG_WINDOW + 1` candele chiuse).
+3. **Sblocca**: si sblocca da solo al primo ciclo con dati validi (*Run workflow* per non aspettare
+   l'ora); se Yahoo resta bloccato per giorni, `BOT_ENABLED=false` ferma cicli e avvisi.
+
+Uno stato salvato illeggibile o alterato non viene mai sostituito da un
 conto nuovo: il ciclo si ferma con l'errore in pagina. Solo `main` aggiorna il conto: *Run
 workflow* da un altro branch ricostruisce la pagina senza toccare `bot-state`.
 Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazione dello script).

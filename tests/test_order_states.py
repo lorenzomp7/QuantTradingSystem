@@ -7,7 +7,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-
 import pytest
 
 from execution.broker import (
@@ -458,3 +457,30 @@ def test_pnl_split_on_reloaded_states_old_and_new():
         assert acct["realized_pnl"] == pytest.approx(0.04 * 62_000 * 0.9995 - 0.04 * 60_000 * 1.0005, abs=0.01)
         assert _sums_to_pnl(acct)
         assert set(again.to_state()) == STATE_KEYS                # lo stato su disco non cambia
+
+
+def test_realized_and_cost_are_recomputed_only_when_orders_change(monkeypatch):
+    import execution.reconcile as rec_mod
+
+    calls = {"n": 0}
+    original = rec_mod.reconcile
+
+    def counted(*a, **k):
+        calls["n"] += 1
+        return original(*a, **k)
+
+    monkeypatch.setattr(rec_mod, "reconcile", counted)
+    b = PaperBroker(initial_cash=10_000, fee_bps=10)
+    b.place_order("X", "BUY", 4, 100)
+    first = b.get_account()
+    b.mark_price("X", 110)
+    second = b.get_account()                                   # solo il prezzo: niente ricalcolo
+    assert calls["n"] == 1
+    assert second["unrealized_pnl"] == pytest.approx(4 * 110 - 400.4, abs=0.01) != first["unrealized_pnl"]
+    assert second["realized_pnl"] == first["realized_pnl"] == 0
+    b.place_order("X", "SELL", 1, 120)                         # ordine nuovo: si ricalcola
+    third = b.get_account()
+    assert calls["n"] == 2 and third["realized_pnl"] == pytest.approx(120 * 0.999 - 100.1, abs=0.01)
+    b.place_order("X", "BUY", 1e9, 120)                        # rifiutato: il registro non cambia
+    b.get_account()
+    assert calls["n"] == 2 and _sums_to_pnl(b.get_account())

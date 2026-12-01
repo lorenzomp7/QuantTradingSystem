@@ -207,10 +207,6 @@ def test_corrupted_state_is_reported_and_not_reset(env, damage):
     lambda st: {**st, "cycles": -5},
     lambda st: {**st, "last_rejection": 5},
     lambda st: {**st, "last_rejection": "BUY"},
-    lambda st: {**st, "blocked_cycles": "3"},
-    lambda st: {**st, "blocked_cycles": -1},
-    lambda st: {**st, "blocked_cycles": 2.5},
-    lambda st: {**st, "blocked_cycles": False},
 ])
 def test_status_with_wrong_shape_is_reported_and_not_fatal(env, damage):
     # status.json leggibile ma di forma sbagliata: l'errore va scritto nello stato (uscita 1),
@@ -441,10 +437,57 @@ def test_six_blocked_cycles_in_a_row_exit_with_the_dedicated_code(env, monkeypat
     assert len(errors) == 1 and "6 cicli" in errors[0] and "mock" in errors[0]
     logs = json.loads((env / "logs.json").read_text())
     assert any("6 cicli" in l["message"] and l["level"] == "ERROR" for l in logs)
-    # Finché restano sospesi la run resta rossa; il primo ciclo valido azzera il contatore.
-    assert bot_once.main(["--state-dir", str(env)]) == 3 and _blocked_cycles(env) == 7
+    # Poi solo un avviso (niente e-mail ogni ora); il primo ciclo valido azzera il contatore.
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 7
+    out = capsys.readouterr().out.splitlines()
+    assert not [line for line in out if line.startswith("::error::")]
+    assert [line for line in out if line.startswith("::warning::") and "7 cicli" in line]
     monkeypatch.setenv("DATA_SOURCE", "mock")                             # dati della fonte richiesta
     assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 0
+
+
+@pytest.mark.parametrize("before, code", [(28, 0), (29, 3), (52, 0), (53, 3)])
+def test_red_run_again_every_24_blocked_cycles(env, monkeypatch, before, code):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": before}))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == code and _blocked_cycles(env) == before + 1
+
+
+def test_blocked_for_six_cycles_with_unsaved_broker_exits_with_1(env, monkeypatch):
+    # L'errore ha la precedenza sull'avviso degli ordini sospesi.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": 5}))
+    _yahoo_down(monkeypatch)
+    from core.engine import TradingEngine
+
+    original = TradingEngine.run_cycle
+
+    def run_then_corrupt(self):
+        sig = original(self)
+        self.broker.last_prices["BTC-USD"] = 0.0
+        return sig
+
+    monkeypatch.setattr(TradingEngine, "run_cycle", run_then_corrupt)
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert status["blocked_cycles"] == 6 and status["broker_saved"] is False
+
+
+@pytest.mark.parametrize("bad", ["3", -1, 2.5, False, None, [6]])
+def test_invalid_blocked_counter_restarts_from_zero_with_a_warning(env, monkeypatch, bad):
+    # Il contatore è solo un avviso: un valore rovinato non deve fermare il bot.
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "blocked_cycles": bad}))
+    _yahoo_down(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 1
+    status = json.loads((env / "status.json").read_text())
+    assert status["cycles"] == 2 and status["last_error"] is None
+    logs = json.loads((env / "logs.json").read_text())
+    assert any("blocked_cycles" in l["message"] and l["level"] == "WARNING" for l in logs)
 
 
 def test_blocked_counter_is_unchanged_when_the_bot_is_disabled_or_the_cycle_fails(env, monkeypatch):
@@ -469,9 +512,37 @@ def test_valid_cycle_starts_the_counter_at_zero_and_old_states_count_from_zero(e
     assert bot_once.main(["--state-dir", str(env)]) == 0 and _blocked_cycles(env) == 1
 
 
-def test_annotation_text_cannot_inject_workflow_commands():
+def test_annotation_escapes_newlines_and_percent():
     assert bot_once._annotation("a\n::warning::b\r%c") == "a%0A::warning::b%0D%25c"
 
+
+def test_log_lines_cannot_become_workflow_commands(monkeypatch, capsys):
+    # Tutto ciò che il ciclo scrive (log compresi) sta tra ::stop-commands:: e il token che riattiva
+    # i comandi: una riga «::error::» dentro un motivo non diventa un comando. Le annotazioni del
+    # bot vengono dopo, con a capo e % protetti.
+    def fake_run(state_dir, enabled, annotations=None):
+        print("Ordini sospesi: x\n::error::iniettato")
+        annotations.append(("error", "riga 1\n::warning::riga 2"))
+        return 3
+
+    monkeypatch.setattr(bot_once, "run", fake_run)
+    assert bot_once.main(["--state-dir", "ignorata"]) == 3
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("::stop-commands::")
+    token = out[0].split("::")[2]
+    assert len(token) >= 32
+    resume = out.index(f"::{token}::")
+    assert out.index("::error::iniettato") < resume
+    assert out[resume + 1:] == ["::error::riga 1%0A::warning::riga 2"]
+
+
+def test_commands_resume_even_when_the_run_raises(monkeypatch, capsys):
+    monkeypatch.setattr(bot_once, "run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto")))
+    with pytest.raises(RuntimeError):
+        bot_once.main(["--state-dir", "ignorata"])
+    out = capsys.readouterr().out.splitlines()
+    token = out[0].split("::")[2]
+    assert out[-1] == f"::{token}::"
 
 
 def test_status_account_has_realized_and_unrealized_pnl(env):
