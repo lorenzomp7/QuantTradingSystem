@@ -242,7 +242,7 @@ Verifica prima del push che `.env` **non** compaia in `git status`
 
 ### 2a. Deploy gratuito senza server: GitHub Pages + GitHub Actions
 
-È la modalità attiva finché nel repo non ci sono le variabili `VM_HOST` o `API_HOST`.
+È la modalità attiva finché nel repo non ci sono le variabili `USA_VM` (= `true`) o `API_HOST`.
 Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
 
 - **Bot** → ogni ora (minuto 17) il workflow `pages.yml` esegue un ciclo (`tools/bot_once.py`,
@@ -293,6 +293,7 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
    | Secret | `CONTROL_API_KEY` | chiave per start/stop/run-once, es. `openssl rand -hex 24` |
    | Variable | `SYMBOL`, `DATA_INTERVAL`, `DATA_PERIOD` | facoltative (di base `BTC-USD`, `5m`, `5d`) |
    | Variable | `API_HOST` | facoltativa: dominio tuo per l'API |
+   | Variable | `USA_VM` | `true` quando il deploy sulla VM risponde: la dashboard su Pages passa all'API sulla VM |
    | Variable | `CORS_ORIGINS` | facoltativa, di base `https://lorenzomp7.github.io` |
 
 3. **Settings → Pages → Source: GitHub Actions**.
@@ -301,8 +302,8 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
    su Pages la usa in automatico; la dashboard resta disponibile anche all'indirizzo dell'API.
 5. Nella dashboard inserisci `CONTROL_API_KEY` in alto a destra per avviare/fermare il bot.
 
-Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST` impostata
-`pages.yml` collega la pagina alla VM e non esegue più il bot su Actions.
+Dai push successivi su `main` i due workflow si aggiornano da soli. Con `USA_VM` = `true`
+`pages.yml` collega la pagina alla VM (indirizzo dal secret `VM_HOST`) e non esegue più il bot su Actions.
 
 ### Variabili d'ambiente
 

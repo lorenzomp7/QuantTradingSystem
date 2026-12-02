@@ -1,7 +1,8 @@
 # Pubblica la dashboard su GitHub Pages: https://lorenzomp7.github.io/QuantTradingSystem/
 #
 # Due modalità, scelte dalle variabili del repository:
-# - con VM (VM_HOST o API_HOST impostate): config.js collega la pagina all'API sulla VM Oracle;
+# - con VM (variabile USA_VM = true, o API_HOST impostata): config.js collega la pagina all'API sulla VM
+#   Oracle, il cui IP viene solo dal secret VM_HOST (mai scritto nella repo, nascosto nei log);
 #   il sito si ricostruisce solo a ogni push e a mano, le esecuzioni pianificate non fanno nulla.
 # - senza VM (nessuna delle due): ogni ora il bot esegue un ciclo qui (tools/bot_once.py, broker
 #   paper), lo stato resta nel branch `bot-state`, i prezzi giornalieri si aggiornano una volta al
@@ -39,11 +40,11 @@ concurrency:
 jobs:
   build:
     # Con la VM la pianificazione oraria non serve: il bot gira lì.
-    if: github.event_name != 'schedule' || (vars.VM_HOST == '' && vars.API_HOST == '')
+    if: github.event_name != 'schedule' || (vars.USA_VM != 'true' && vars.API_HOST == '')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      STATIC: ${{ vars.VM_HOST == '' && vars.API_HOST == '' }}
+      STATIC: ${{ vars.USA_VM != 'true' && vars.API_HOST == '' }}
       # Il conto si aggiorna solo dal codice di main (Run workflow da un altro branch non lo tocca).
       ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
     outputs:
@@ -60,8 +61,10 @@ jobs:
         if: env.STATIC != 'true'
         env:
           API_HOST: ${{ vars.API_HOST }}
-          VM_HOST: ${{ vars.VM_HOST }}
+          VM_HOST: ${{ secrets.VM_HOST }}   # IP della VM: secret, mai scritto nella repo
         run: |
+          [ -n "$API_HOST$VM_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
+          [ -z "$VM_HOST" ] || echo "::add-mask::${VM_HOST//./-}"
           mkdir _site
           cp templates/dashboard.html _site/index.html
           if [ -z "$API_HOST" ]; then API_HOST="quant.${VM_HOST//./-}.sslip.io"; fi
