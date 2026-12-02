@@ -1,6 +1,6 @@
 # Aggiorna bot e API sulla VM Oracle Always Free a ogni push su main.
-# VM_HOST è l'IP della VM (89.168.24.182 se la variabile manca, come BoatRadar e FreeWay). Servono i secret VM_SSH_KEY e
-# CONTROL_API_KEY. Vedi README → "Deploy".
+# Servono i secret VM_HOST (IP della VM: secret e non variabile, così GitHub lo nasconde nei log pubblici;
+# mai scritto nella repo), VM_SSH_KEY e CONTROL_API_KEY. Vedi README → "Deploy".
 name: Deploy backend
 
 on:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 20
     env:
       APP: quanttradingsystem
-      VM_HOST: ${{ vars.VM_HOST || '89.168.24.182' }}
+      VM_HOST: ${{ secrets.VM_HOST }}
       VM_USER: ${{ vars.VM_USER || 'ubuntu' }}
       API_HOST: ${{ vars.API_HOST }}
     steps:
@@ -31,6 +31,9 @@ jobs:
         env:
           VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
         run: |
+          [ -n "$VM_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
+          # anche la forma con i trattini del nome sslip.io resta nascosta nei log
+          echo "::add-mask::${VM_HOST//./-}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_vm && chmod 600 ~/.ssh/id_vm
           ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts
@@ -48,6 +51,7 @@ jobs:
           DATA_INTERVAL: ${{ vars.DATA_INTERVAL }}
           DATA_PERIOD: ${{ vars.DATA_PERIOD }}
         run: |
+          echo "::add-mask::${VM_HOST//./-}"
           [ -n "$API_HOST" ] || API_HOST="quant.${VM_HOST//./-}.sslip.io"
           umask 077
           : > deploy/.env
@@ -60,11 +64,13 @@ jobs:
           echo "Indirizzo dell'API: https://$API_HOST"
       - name: Copia sulla VM e avvia
         run: |
+          echo "::add-mask::${VM_HOST//./-}"
           # pacchetto su stdin al cancello della VM: estrae, controlla deploy/compose.yml, avvia, aggiorna Caddy
           tar -czf "$RUNNER_TEMP/pacchetto.tgz" --exclude=./.git --exclude=__pycache__ .
           ssh -i "$HOME/.ssh/id_vm" -o BatchMode=yes -o ServerAliveInterval=30 "$VM_USER@$VM_HOST" deploy < "$RUNNER_TEMP/pacchetto.tgz"
       - name: Controllo
         run: |
+          echo "::add-mask::${VM_HOST//./-}"
           [ -n "$API_HOST" ] || API_HOST="quant.${VM_HOST//./-}.sslip.io"
           for i in $(seq 1 20); do curl -fsS "https://$API_HOST/health" && exit 0; sleep 6; done
           echo "L'API non risponde su https://$API_HOST/health" && exit 1
@@ -73,6 +79,7 @@ jobs:
       # il bot gira ma non invia ordini. Tre tentativi, perché il primo scarica i dati.
       - name: Salute dei dati
         run: |
+          echo "::add-mask::${VM_HOST//./-}"
           [ -n "$API_HOST" ] || API_HOST="quant.${VM_HOST//./-}.sslip.io"
           for i in 1 2 3; do
             rm -f data-health.json
