@@ -1,5 +1,5 @@
 # Aggiorna bot e API sulla VM Oracle Always Free a ogni push su main.
-# Si attiva solo dopo aver impostato la variabile VM_HOST e i secret VM_SSH_KEY e
+# VM_HOST è l'IP della VM (89.168.24.182 se la variabile manca, come BoatRadar e FreeWay). Servono i secret VM_SSH_KEY e
 # CONTROL_API_KEY. Vedi README → "Deploy".
 name: Deploy backend
 
@@ -18,12 +18,11 @@ concurrency:
 
 jobs:
   deploy:
-    if: vars.VM_HOST != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       APP: quanttradingsystem
-      VM_HOST: ${{ vars.VM_HOST }}
+      VM_HOST: ${{ vars.VM_HOST || '89.168.24.182' }}
       VM_USER: ${{ vars.VM_USER || 'ubuntu' }}
       API_HOST: ${{ vars.API_HOST }}
     steps:
