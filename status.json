@@ -1,0 +1,126 @@
+{
+ "running": true,
+ "symbol": "BTC-USD",
+ "strategy": "moving_average_crossover",
+ "params": {
+  "short_window": 20,
+  "long_window": 50,
+  "fee_bps": 5.0
+ },
+ "data_source": "yahoo",
+ "data_interval": "1h",
+ "data_period": "60d",
+ "last_data_source_used": "yahoo",
+ "data": {
+  "symbol": "BTC-USD",
+  "interval": "1h",
+  "requested_source": "yahoo",
+  "source": "yahoo",
+  "rows": 1421,
+  "last_bar": "2026-12-02T04:00:00",
+  "fetched_at": 1796186100.340363,
+  "warnings": [],
+  "fallback": false,
+  "age_seconds": 2100,
+  "orders_blocked": null
+ },
+ "loop_interval_seconds": 60,
+ "started_at": "2026-11-24T16:03:06.127043+00:00",
+ "last_run_at": "2026-12-02T04:35:00.341988+00:00",
+ "cycles": 22,
+ "last_signal": {
+  "timestamp": "2026-12-02T03:00:00",
+  "close": 60120.7305,
+  "signal": 1,
+  "action": "BUY",
+  "sma_short": 60467.2842,
+  "sma_long": 59905.6448,
+  "signal_bar_close": 59787.0508,
+  "crossover": "HOLD",
+  "order": {
+   "symbol": "BTC-USD",
+   "side": "BUY",
+   "quantity": 0.163724,
+   "price": 60120.73046875,
+   "id": "57d9e301f4e0",
+   "status": "filled",
+   "timestamp": "2026-12-02T04:35:00.341903+00:00",
+   "reason": null
+  },
+  "data_source": "yahoo",
+  "orders_blocked": null,
+  "evaluated_at": "2026-12-02T04:35:00.341988+00:00"
+ },
+ "last_error": null,
+ "account": {
+  "broker": "paper",
+  "cash": 0.02,
+  "market_value": 9843.21,
+  "equity": 9843.23,
+  "pnl": -156.77,
+  "positions": {
+   "BTC-USD": 0.163724
+  },
+  "orders": [
+   {
+    "symbol": "BTC-USD",
+    "side": "BUY",
+    "quantity": 0.164318,
+    "price": 60827.1796875,
+    "id": "902c50099f32",
+    "status": "filled",
+    "timestamp": "2026-11-26T12:44:06.777899+00:00",
+    "reason": null
+   },
+   {
+    "symbol": "BTC-USD",
+    "side": "SELL",
+    "quantity": 0.164318,
+    "price": 59736.6484375,
+    "id": "f86dbe1d3fa4",
+    "status": "filled",
+    "timestamp": "2026-11-28T07:56:11.270052+00:00",
+    "reason": null
+   },
+   {
+    "symbol": "BTC-USD",
+    "side": "BUY",
+    "quantity": 0.162879,
+    "price": 60204.1484375,
+    "id": "f2e04f8ec1e1",
+    "status": "filled",
+    "timestamp": "2026-11-30T03:29:54.505167+00:00",
+    "reason": null
+   },
+   {
+    "symbol": "BTC-USD",
+    "side": "SELL",
+    "quantity": 0.162879,
+    "price": 60493.19140625,
+    "id": "bca699259269",
+    "status": "filled",
+    "timestamp": "2026-12-01T06:57:02.804858+00:00",
+    "reason": null
+   },
+   {
+    "symbol": "BTC-USD",
+    "side": "BUY",
+    "quantity": 0.163724,
+    "price": 60120.73046875,
+    "id": "57d9e301f4e0",
+    "status": "filled",
+    "timestamp": "2026-12-02T04:35:00.341903+00:00",
+    "reason": null
+   }
+  ],
+  "rejected_orders": [],
+  "order_counts": {
+   "filled": 5,
+   "rejected": 0
+  }
+ },
+ "mode": "github-actions",
+ "schedule": "ogni ora (GitHub Actions)",
+ "last_rejection": null,
+ "written_at": "2026-12-02T04:35:00.342179+00:00"
+}

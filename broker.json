@@ -1,0 +1,66 @@
+{
+ "version": 1,
+ "initial_cash": 10000.0,
+ "fee_bps": 5.0,
+ "cash": 0.022102703143900726,
+ "positions": {
+  "BTC-USD": 0.163724
+ },
+ "last_prices": {
+  "BTC-USD": 60120.73046875
+ },
+ "orders": [
+  {
+   "symbol": "BTC-USD",
+   "side": "BUY",
+   "quantity": 0.164318,
+   "price": 60827.1796875,
+   "id": "902c50099f32",
+   "status": "filled",
+   "timestamp": "2026-11-26T12:44:06.777899+00:00",
+   "reason": null
+  },
+  {
+   "symbol": "BTC-USD",
+   "side": "SELL",
+   "quantity": 0.164318,
+   "price": 59736.6484375,
+   "id": "f86dbe1d3fa4",
+   "status": "filled",
+   "timestamp": "2026-11-28T07:56:11.270052+00:00",
+   "reason": null
+  },
+  {
+   "symbol": "BTC-USD",
+   "side": "BUY",
+   "quantity": 0.162879,
+   "price": 60204.1484375,
+   "id": "f2e04f8ec1e1",
+   "status": "filled",
+   "timestamp": "2026-11-30T03:29:54.505167+00:00",
+   "reason": null
+  },
+  {
+   "symbol": "BTC-USD",
+   "side": "SELL",
+   "quantity": 0.162879,
+   "price": 60493.19140625,
+   "id": "bca699259269",
+   "status": "filled",
+   "timestamp": "2026-12-01T06:57:02.804858+00:00",
+   "reason": null
+  },
+  {
+   "symbol": "BTC-USD",
+   "side": "BUY",
+   "quantity": 0.163724,
+   "price": 60120.73046875,
+   "id": "57d9e301f4e0",
+   "status": "filled",
+   "timestamp": "2026-12-02T04:35:00.341903+00:00",
+   "reason": null
+  }
+ ],
+ "rejected_orders": [],
+ "rejected_count": 0
+}
