@@ -309,7 +309,7 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `USA_VM`
 
 `render.yaml` descrive un servizio Render Free (`QuantTradingSystem`) con la stessa API ma **senza bot**
 (`AUTO_START_BOT=false`, broker `paper`). Si crea una volta da Render → New → Blueprint → questa repo.
-`CONTROL_API_KEY` la copia dal secret di GitHub il workflow *Chiavi su Render* (secret `RENDER_API_KEY`,
+`CONTROL_API_KEY` non si scrive su Render: alla creazione Render ne genera una a caso, poi il workflow *Chiavi su Render* la sostituisce con quella del secret di GitHub (secret `RENDER_API_KEY`,
 id e nome del servizio in `chiavi-render.yml`).
 
 ### Variabili d'ambiente

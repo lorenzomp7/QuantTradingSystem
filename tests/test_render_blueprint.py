@@ -9,7 +9,7 @@ TEXT = (ROOT / "render.yaml").read_text(encoding="utf-8")
 def _env():
     """Coppie key → value (o «sync: false») dalle envVars, senza dipendere da PyYAML."""
     out = {}
-    for m in re.finditer(r"-\s*key:\s*(\S+)\s*\n\s*(value|sync):\s*(.+)", TEXT):
+    for m in re.finditer(r"-\s*key:\s*(\S+)\s*\n\s*(value|sync|generateValue):\s*(.+)", TEXT):
         out[m.group(1)] = (m.group(2), m.group(3).strip().strip('"'))
     return out
 
@@ -29,7 +29,8 @@ def test_bot_spento_e_broker_paper():
 
 def test_nessun_segreto_nel_file():
     env = _env()
-    assert env["CONTROL_API_KEY"] == ("sync", "false")
+    # generata da Render al primo avvio (mai vuota), poi sostituita da chiavi-render.yml con quella di GitHub
+    assert env["CONTROL_API_KEY"] == ("generateValue", "true")
     for k, (kind, _) in env.items():
         if re.search(r"KEY|SECRET|TOKEN|PASSWORD", k):
-            assert kind == "sync", f"{k}: i segreti arrivano da GitHub (chiavi-render.yml), non da render.yaml"
+            assert kind in {"sync", "generateValue"}, f"{k}: i segreti arrivano da GitHub (chiavi-render.yml), non da render.yaml"

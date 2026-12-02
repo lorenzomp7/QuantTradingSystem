@@ -7,7 +7,9 @@
 #
 # Creazione (una volta sola): Render → New → Blueprint → repo lorenzomp7/QuantTradingSystem, branch main.
 # Il nome del servizio non va cambiato: con un nome nuovo il Blueprint creerebbe un secondo servizio.
-# CONTROL_API_KEY non sta qui: la copia dal secret di GitHub il workflow «Chiavi su Render» (chiavi-render.yml).
+# CONTROL_API_KEY: non si scrive su Render. Alla creazione Render ne genera una a caso (generateValue), così gli
+# endpoint di controllo sono protetti fin dal primo avvio; poi il workflow «Chiavi su Render» (chiavi-render.yml) la
+# sostituisce con quella del secret di GitHub.
 # Broker fisso a paper: nessun ordine reale.
 services:
   - type: web
@@ -28,7 +30,7 @@ services:
       - key: AUTO_START_BOT
         value: "false"
       - key: CONTROL_API_KEY
-        sync: false
+        generateValue: true
       - key: CORS_ORIGINS
         value: https://lorenzomp7.github.io
       - key: DATA_SOURCE
