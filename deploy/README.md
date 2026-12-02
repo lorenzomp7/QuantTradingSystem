@@ -1,6 +1,6 @@
 # Backend sulla VM Oracle Cloud (Always Free)
 
-> La VM è facoltativa: senza `VM_HOST` il bot gira ogni ora su GitHub Actions e la dashboard
+> La VM è facoltativa: senza la variabile `USA_VM` = `true` il bot gira ogni ora su GitHub Actions e la dashboard
 > funziona da sola su GitHub Pages (README, sezione «Deploy gratuito senza server»). Questa guida
 > serve quando vuoi il bot sempre acceso, i controlli Avvia/Ferma e l'API.
 
