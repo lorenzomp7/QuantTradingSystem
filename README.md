@@ -331,7 +331,7 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 - **Stato in memoria**: posizioni del paper broker e log si azzerano a ogni
   deploy/riavvio del container. Per persistenza aggiungi un database (es. un
   container PostgreSQL in `deploy/compose.yml`).
-- **Log**: sulla VM `sudo docker logs -f quant-trading-system`, oppure `/api/logs`.
+- **Log**: sulla VM `sudo docker logs -f quanttradingsystem`, oppure `/api/logs`.
 - **Yahoo Finance** può limitare le richieste da IP cloud: in quel caso il
   sistema passa automaticamente ai dati mock e lo segnala nei log e in
   `last_data_source_used` dello stato.

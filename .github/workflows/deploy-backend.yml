@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      APP: quant-trading-system
+      APP: quanttradingsystem
       VM_HOST: ${{ vars.VM_HOST }}
       VM_USER: ${{ vars.VM_USER || 'ubuntu' }}
       API_HOST: ${{ vars.API_HOST }}
