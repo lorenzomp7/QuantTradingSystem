@@ -44,6 +44,17 @@ Poi in **Settings → Pages → Build and deployment → Source** scegli **GitHu
 fallo per un progetto alla volta, poi gli altri. Dai push successivi su `main` si
 aggiornano da soli.
 
+## Chiavi su Render (server di riserva)
+
+Le chiavi del server si scrivono solo nei secret di GitHub: la VM le riceve da **Deploy backend**, Render dal workflow
+**Chiavi su Render** (`.github/workflows/chiavi-render.yml`), che le copia nell'Environment del servizio di riserva e,
+solo se qualcosa è cambiato, avvia un deploy. Render prende il codice da GitHub senza passare dalle Actions e i secret
+non li vede: per questo serve il workflow. Una volta sola: secret `RENDER_API_KEY` (Render → Account Settings → API
+Keys). Il servizio Render di riserva lo crea Claude e ne scrive id e nome nel workflow, che prima di scrivere controlla il
+nome; finché non c'è, il workflow non fa niente. Chiavi copiate: `CONTROL_API_KEY`, obbligatoria (senza, gli endpoint di
+controllo del bot sarebbero pubblici anche su Render: se manca il workflow si ferma con un errore). Il bot su Render non
+deve mai girare: il servizio avrà `AUTO_START_BOT=false` ed `ENVIRONMENT=production`.
+
 ## Indirizzi
 
 Senza un dominio, ogni server riceve un nome gratuito di [sslip.io](https://sslip.io) che punta

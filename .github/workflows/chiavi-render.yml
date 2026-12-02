@@ -1,0 +1,119 @@
+# Chiavi su Render: copia i secret di GitHub elencati in CHIAVI nelle variabili d'ambiente del servizio Render di
+# riserva di questo progetto e, se qualcosa è cambiato, avvia un nuovo deploy. La VM Oracle le riceve già da «Deploy backend»; Render prende il codice da
+# GitHub senza passare dalle Actions e i secret non li vede: così una chiave si scrive una volta sola, su GitHub.
+#
+# Quando parte: a mano (Actions → «Chiavi su Render» → Run workflow), dopo aver cambiato una chiave su GitHub, e da solo
+# quando cambia questo file su main.
+# Serve il secret RENDER_API_KEY (Render → Account Settings → API Keys). Senza, a mano si ferma con un errore; al push
+# lascia solo un avviso.
+# Sicurezza: prima di scrivere controlla che il servizio RENDER_SERVICE_ID si chiami RENDER_SERVICE_NAME (una chiave
+# API di Render vale per tutto l'account: un id sbagliato porterebbe le chiavi nel servizio di un altro progetto). I valori
+# e la chiave API passano solo da file temporanei del runner (curl -H @file, jq env[$k], --data-binary @-), mai negli
+# argomenti dei comandi né nei log; i file si cancellano alla fine. Le variabili di Render non elencate qui non si toccano.
+# Le chiavi in OBBLIGATORIE fermano il workflow se il secret manca (il servizio senza sarebbe insicuro o non partirebbe).
+#
+# Chiavi: CONTROL_API_KEY, obbligatoria: senza, gli endpoint di controllo del bot sarebbero pubblici anche su Render
+# (main.py, require_api_key). Su Render il bot non deve mai girare (AUTO_START_BOT=false nel servizio).
+name: Chiavi su Render
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/chiavi-render.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chiave-render
+  cancel-in-progress: false
+
+jobs:
+  copia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RENDER_API: https://api.render.com/v1
+      # nessun servizio ancora: id e nome si scrivono qui quando Claude lo crea (Piano QuantTradingSystem 68)
+      RENDER_SERVICE_ID: ""
+      RENDER_SERVICE_NAME: ""
+      CHIAVI: "CONTROL_API_KEY"
+      OBBLIGATORIE: "CONTROL_API_KEY"
+      EVENTO: ${{ github.event_name }}
+    steps:
+      - name: Copia le chiavi su Render
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          CONTROL_API_KEY: ${{ secrets.CONTROL_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CHIAVI" ]; then
+            echo "::notice::Nessuna chiave da copiare per ora (elenco CHIAVI vuoto)."
+            exit 0
+          fi
+          if [ -z "$RENDER_SERVICE_ID" ]; then
+            echo "::notice::Il servizio Render di riserva non c'è ancora: nessuna chiave copiata."
+            exit 0
+          fi
+          if [ -z "${RENDER_API_KEY:-}" ]; then
+            if [ "$EVENTO" = workflow_dispatch ]; then
+              echo "::error::Manca il secret RENDER_API_KEY: crealo in Render (Account Settings → API Keys) e aggiungilo in Settings → Secrets and variables → Actions → Secrets, poi rilancia."
+              exit 1
+            fi
+            echo "::notice::Manca il secret RENDER_API_KEY: nessuna chiave copiata."
+            exit 0
+          fi
+          for k in $OBBLIGATORIE; do
+            if [ -z "${!k:-}" ]; then
+              echo "::error::Manca il secret $k, obbligatorio per il servizio di riserva: aggiungilo su GitHub e rilancia."
+              exit 1
+            fi
+          done
+          cur="$(mktemp)"
+          hdr="$(mktemp)"
+          trap 'rm -f "$cur" "$hdr"' EXIT
+          printf 'Authorization: Bearer %s\n' "$RENDER_API_KEY" > "$hdr"
+          rc=(-sS --max-time 30 --retry 2 -H @"$hdr")
+          svc="$RENDER_API/services/$RENDER_SERVICE_ID"
+          code="$(curl "${rc[@]}" -o "$cur" -w '%{http_code}' -H 'Accept: application/json' "$svc")" || code=000
+          nome="$(jq -r '.name // .service.name // empty' "$cur" 2>/dev/null || true)"
+          if [ "$code" != 200 ] || [ -z "$nome" ] || [ "$nome" != "$RENDER_SERVICE_NAME" ]; then
+            echo "::error::Il servizio $RENDER_SERVICE_ID non risponde come «$RENDER_SERVICE_NAME» (HTTP $code, nome «$nome»): nessuna chiave copiata."
+            exit 1
+          fi
+          cambiate=0
+          for k in $CHIAVI; do
+            if [ -z "${!k:-}" ]; then
+              echo "::warning::$k: secret vuoto o assente su GitHub, su Render resta com'è."
+              continue
+            fi
+            url="$svc/env-vars/$k"
+            : > "$cur"
+            code="$(curl "${rc[@]}" -o "$cur" -w '%{http_code}' -H 'Accept: application/json' "$url")" || code=000
+            if [ "$code" = 200 ] && jq -e --arg k "$k" '(.value // .envVar.value // null) == env[$k]' "$cur" >/dev/null 2>&1; then
+              echo "$k: già uguale su Render."
+              continue
+            fi
+            : > "$cur"
+            code="$(jq -n --arg k "$k" '{value: env[$k]}' \
+              | curl "${rc[@]}" -o "$cur" -w '%{http_code}' -X PUT "$url" -H 'Content-Type: application/json' --data-binary @-)" || code=000
+            if [ "$code" != 200 ]; then
+              if [ "$code" = 000 ]; then echo "::error::$k: Render non ha risposto."; else
+                echo "::error::$k: Render ha rifiutato l'aggiornamento (HTTP $code): $(jq -r '.message // empty' "$cur" 2>/dev/null || true)"; fi
+              exit 1
+            fi
+            echo "$k: aggiornata su Render."
+            cambiate=$((cambiate + 1))
+          done
+          if [ "$cambiate" -eq 0 ]; then
+            echo "Nessuna chiave cambiata: nessun deploy."
+            exit 0
+          fi
+          : > "$cur"
+          # senza --retry: un deploy ripetuto dopo un errore di rete potrebbe partire due volte
+          code="$(curl -sS --max-time 30 -H @"$hdr" -o "$cur" -w '%{http_code}' -X POST "$svc/deploys" -H 'Content-Type: application/json' --data '{}')" || code=000
+          case "$code" in
+            200|201|202) echo "Render: deploy avviato." ;;
+            *) echo "::error::Render: deploy non avviato (HTTP $code): $(jq -r '.message // empty' "$cur" 2>/dev/null || true)"; exit 1 ;;
+          esac
