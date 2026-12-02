@@ -1,0 +1,43 @@
+# Riserva su Render (piano Free) dell'API di QuantTradingSystem. Il servizio principale è sulla VM Oracle
+# (deploy-backend.yml): Render serve solo se la VM non risponde.
+#
+# Su Render il bot NON gira (AUTO_START_BOT=false): un secondo bot avrebbe un conto suo, separato da quello della VM,
+# e il piano Free va in sleep dopo 15 minuti senza richieste, quindi il bot si fermerebbe comunque. Restano dashboard,
+# backtest e salute dei dati.
+#
+# Creazione (una volta sola): Render → New → Blueprint → repo lorenzomp7/QuantTradingSystem, branch main.
+# Il nome del servizio non va cambiato: con un nome nuovo il Blueprint creerebbe un secondo servizio.
+# CONTROL_API_KEY: non si scrive su Render. Alla creazione Render ne genera una a caso (generateValue), così gli
+# endpoint di controllo sono protetti fin dal primo avvio; poi il workflow «Chiavi su Render» (chiavi-render.yml) la
+# sostituisce con quella del secret di GitHub.
+# Broker fisso a paper: nessun ordine reale.
+services:
+  - type: web
+    name: QuantTradingSystem
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: BROKER
+        value: paper
+      - key: AUTO_START_BOT
+        value: "false"
+      - key: CONTROL_API_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://lorenzomp7.github.io
+      - key: DATA_SOURCE
+        value: yahoo
+      - key: SYMBOL
+        value: BTC-USD
+      - key: DATA_PERIOD
+        value: 5d
+      - key: DATA_INTERVAL
+        value: 5m
