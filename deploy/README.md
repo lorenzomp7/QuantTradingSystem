@@ -33,7 +33,7 @@ In **Settings → Secrets and variables → Actions**:
 |---|---|---|
 | Secret | `VM_HOST` | IP pubblico della VM, es. `130.61.10.20` (secret e non variabile: GitHub lo nasconde nei log) |
 | Variable | `VM_USER` | facoltativa, di base `ubuntu` |
-| Secret | `VM_SSH_KEY` | chiave privata di deploy **solo di questo progetto**. Dal PC: `ssh-keygen -t ed25519 -f "$HOME\.ssh\qts_deploy" -C qts_deploy`, poi `Get-Content "$HOME\.ssh\qts_deploy.pub" \| ssh oracle "sudo deploy-gate-add-key quanttradingsystem"` (la chiave può solo pubblicare quanttradingsystem: cancello delle chiavi, repo GateVM) e la chiave privata nel secret |
+| Secret | `VM_SSH_KEY` | chiave privata di deploy **solo di questo progetto**. Dal PC: `ssh-keygen -t ed25519 -f "$HOME\.ssh\quanttradingsystem_deploy" -C quanttradingsystem_deploy`, poi `Get-Content "$HOME\.ssh\quanttradingsystem_deploy.pub" \| ssh -i "$HOME\.ssh\oracle-vm.key" ubuntu@<IP della VM> "sudo deploy-gate-add-key quanttradingsystem"` (la chiave può solo pubblicare quanttradingsystem: cancello delle chiavi, repo GateVM) e la chiave privata nel secret |
 | Variable | `API_HOST` | facoltativa: tuo dominio per il server, es. `api.miosito.it` |
 
 Gli altri secret dipendono dal progetto (vedi il README principale).
