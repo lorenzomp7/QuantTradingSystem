@@ -35,6 +35,12 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_vm && chmod 600 ~/.ssh/id_vm
           ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts
+          # la chiave passa dal cancello della VM (vm/ di BoatRadar): risponde solo «check» e «deploy» di questo progetto
+          out="$(ssh -i ~/.ssh/id_vm -o BatchMode=yes -o ConnectTimeout=20 "$VM_USER@$VM_HOST" check 2>&1)" || true
+          if [ "$out" != "cancello: $APP" ]; then
+            echo "::error::La chiave di deploy non è autorizzata per $APP sulla VM (risposta: $out). Dal PC: Get-Content \"\$HOME\\.ssh\\qts_deploy.pub\" | ssh oracle \"sudo deploy-gate-add-key $APP\""
+            exit 1
+          fi
       - name: Configurazione dell'app
         env:
           CONTROL_API_KEY: ${{ secrets.CONTROL_API_KEY }}
@@ -52,14 +58,12 @@ jobs:
           put SYMBOL "$SYMBOL"
           put DATA_INTERVAL "$DATA_INTERVAL"
           put DATA_PERIOD "$DATA_PERIOD"
-          printf '%s {\n\treverse_proxy %s:10000\n}\n' "$API_HOST" "$APP" > deploy/site.caddy
           echo "Indirizzo dell'API: https://$API_HOST"
       - name: Copia sulla VM e avvia
         run: |
-          SSH="ssh -i $HOME/.ssh/id_vm"
-          $SSH "$VM_USER@$VM_HOST" "sudo mkdir -p /opt/apps/$APP && sudo chown \$USER /opt/apps/$APP && (command -v rsync >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq rsync))"
-          rsync -az --delete -e "$SSH" --exclude .git --exclude __pycache__ ./ "$VM_USER@$VM_HOST:/opt/apps/$APP/"
-          $SSH "$VM_USER@$VM_HOST" "bash /opt/apps/$APP/deploy/remote-deploy.sh $APP"
+          # pacchetto su stdin al cancello della VM: estrae, controlla deploy/compose.yml, avvia, aggiorna Caddy
+          tar -czf "$RUNNER_TEMP/pacchetto.tgz" --exclude=./.git --exclude=__pycache__ .
+          ssh -i "$HOME/.ssh/id_vm" -o BatchMode=yes -o ServerAliveInterval=30 "$VM_USER@$VM_HOST" deploy < "$RUNNER_TEMP/pacchetto.tgz"
       - name: Controllo
         run: |
           [ -n "$API_HOST" ] || API_HOST="quant.${VM_HOST//./-}.sslip.io"
