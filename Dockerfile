@@ -6,7 +6,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 RUN useradd --create-home app && chown -R app /app
-# file leggibili dall'utente dell'app qualunque sia il loro modo sulla VM (cancello delle chiavi, vm/ di BoatRadar)
+# file leggibili dall'utente dell'app qualunque sia il loro modo sulla VM (cancello delle chiavi, repo VMGate)
 RUN chmod -R a+rX /app
 USER app
 EXPOSE 10000
