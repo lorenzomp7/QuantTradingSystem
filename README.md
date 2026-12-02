@@ -288,7 +288,7 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
 
    | Tipo | Nome | Valore |
    |---|---|---|
-   | Variable | `VM_HOST` | IP pubblico della VM |
+   | Secret | `VM_HOST` | IP pubblico della VM (secret e non variabile: GitHub lo nasconde nei log) |
    | Secret | `VM_SSH_KEY` | chiave privata SSH della VM |
    | Secret | `CONTROL_API_KEY` | chiave per start/stop/run-once, es. `openssl rand -hex 24` |
    | Variable | `SYMBOL`, `DATA_INTERVAL`, `DATA_PERIOD` | facoltative (di base `BTC-USD`, `5m`, `5d`) |
