@@ -101,12 +101,16 @@ def test_dashboard_calls_go_through_the_api_address():
     import re
 
     html = (Path(main.__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
-    calls = re.findall(r"fetch\(\s*([^,)]+)", html)
+    calls = re.findall(r"(?<![A-Za-z])fetch\(\s*([^,)]+)", html)
     assert calls, "nessuna chiamata fetch trovata"
     # L'unica eccezione è siteFile(): file del sito statico (stato del bot, moduli Python, snapshot).
+    # fetch(url, …) è dentro fetchT(), che riceve sempre l'indirizzo di un server dell'elenco (b.url).
     for arg in calls:
-        assert arg.strip().startswith(("API_BASE", "`${API_BASE}", "new URL(name")), \
+        assert arg.strip().startswith(("url", "`${apiBase(", "new URL(name")), \
             f"fetch senza l'indirizzo dell'API: {arg}"
+    for arg in re.findall(r"fetchT\(\s*([^,)]+)", html):
+        assert arg.strip().startswith(("b.url", "url")), f"fetchT senza l'indirizzo di un server: {arg}"
+    assert html.count("fetch(url,") == 2   # le due strade di fetchT(): senza e con limite di tempo
     assert html.count("new URL(name, document.baseURI") == 1
     # Pyodide tratta una globale `API` come il proprio runtime e non si avvia: va evitata.
     assert not re.search(r"\b(const|let|var)\s+API\b", html)

@@ -1,0 +1,86 @@
+# Staffetta del bot su Render: scrive sul servizio di riserva QuantTradingSystem la variabile STANDBY_PRIMARY_URL
+# (il /health dell'API sulla VM) e lo rideploya, come «Staffetta aisstream su Render» di BoatRadar. Con la variabile,
+# Render avvia il bot solo quando la VM non risponde da 3 minuti e lo ferma quando la VM risponde di nuovo da 2 minuti
+# (core/standby.py); senza, su Render il bot resta sempre spento.
+#
+# L'indirizzo contiene l'IP della VM: viene solo dal secret VM_HOST (o dalla variabile API_HOST se c'è un dominio), non
+# è mai scritto nella repo né nei log (render.yaml lo dichiara con sync: false, così il Blueprint non lo tocca).
+# Quando parte: da sola quando cambia questo file su main, e a mano (Actions → «Staffetta del bot su Render» → Run
+# workflow), per esempio se cambia l'IP della VM. Servono i secret RENDER_API_KEY e VM_HOST.
+# Sicurezza: come chiavi-render.yml controlla prima che il servizio RENDER_SERVICE_ID si chiami RENDER_SERVICE_NAME, e
+# la chiave API e il valore passano solo da file temporanei del runner, mai negli argomenti dei comandi.
+name: Staffetta del bot su Render
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/staffetta-render.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chiave-render
+  cancel-in-progress: false
+
+jobs:
+  imposta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RENDER_API: https://api.render.com/v1
+      # lo stesso servizio di chiavi-render.yml: https://quanttradingsystem.onrender.com
+      RENDER_SERVICE_ID: "srv-dc85kjnavr4c73bl08l0"
+      RENDER_SERVICE_NAME: "QuantTradingSystem"
+      VM_HOST: ${{ secrets.VM_HOST }}   # IP della VM: secret, mai scritto nella repo
+      API_HOST: ${{ vars.API_HOST }}
+    steps:
+      - name: Scrivi STANDBY_PRIMARY_URL su Render e rideploya
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -z "$VM_HOST" ] || echo "::add-mask::${VM_HOST//./-}"
+          if [ -z "$VM_HOST$API_HOST" ]; then
+            echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions → Secrets."
+            exit 1
+          fi
+          if [ -z "${RENDER_API_KEY:-}" ]; then
+            echo "::error::Manca il secret RENDER_API_KEY: crealo in Render (Account Settings → API Keys) e aggiungilo in Settings → Secrets and variables → Actions → Secrets, poi rilancia."
+            exit 1
+          fi
+          export STANDBY_PRIMARY_URL="https://${API_HOST:-quant.${VM_HOST//./-}.sslip.io}/health"
+          echo "::add-mask::$STANDBY_PRIMARY_URL"
+          cur="$(mktemp)"; hdr="$(mktemp)"
+          trap 'rm -f "$cur" "$hdr"' EXIT
+          printf 'Authorization: Bearer %s\n' "$RENDER_API_KEY" > "$hdr"
+          svc="$RENDER_API/services/$RENDER_SERVICE_ID"
+          code="$(curl -sS --max-time 30 --retry 2 -H @"$hdr" -H 'Accept: application/json' -o "$cur" -w '%{http_code}' "$svc")" || code=000
+          nome="$(jq -r '.name // .service.name // empty' "$cur" 2>/dev/null || true)"
+          if [ "$code" != 200 ] || [ "$nome" != "$RENDER_SERVICE_NAME" ]; then
+            echo "::error::Il servizio $RENDER_SERVICE_ID non risponde come «$RENDER_SERVICE_NAME» (HTTP $code, nome «$nome»): niente scritto."
+            exit 1
+          fi
+          : > "$cur"
+          code="$(curl -sS --max-time 30 --retry 2 -H @"$hdr" -H 'Accept: application/json' -o "$cur" -w '%{http_code}' "$svc/env-vars/STANDBY_PRIMARY_URL")" || code=000
+          if [ "$code" = 200 ] && jq -e '(.value // .envVar.value // null) == env.STANDBY_PRIMARY_URL' "$cur" >/dev/null 2>&1; then
+            echo "STANDBY_PRIMARY_URL: già uguale su Render, nessun deploy."
+            exit 0
+          fi
+          : > "$cur"
+          code="$(jq -n '{value: env.STANDBY_PRIMARY_URL}' \
+            | curl -sS --max-time 30 --retry 2 -H @"$hdr" -o "$cur" -w '%{http_code}' -X PUT "$svc/env-vars/STANDBY_PRIMARY_URL" \
+                -H 'Content-Type: application/json' --data-binary @-)" || code=000
+          if [ "$code" != 200 ]; then
+            echo "::error::Render ha rifiutato STANDBY_PRIMARY_URL (HTTP $code): $(jq -r '.message // empty' "$cur" 2>/dev/null || true)"
+            exit 1
+          fi
+          echo "STANDBY_PRIMARY_URL: aggiornata su Render."
+          : > "$cur"
+          # senza --retry: un deploy ripetuto dopo un errore di rete potrebbe partire due volte
+          code="$(curl -sS --max-time 30 -H @"$hdr" -o "$cur" -w '%{http_code}' -X POST "$svc/deploys" -H 'Content-Type: application/json' --data '{}')" || code=000
+          case "$code" in
+            200|201|202) echo "Render: deploy avviato." ;;
+            *) echo "::error::Render: deploy non avviato (HTTP $code): $(jq -r '.message // empty' "$cur" 2>/dev/null || true)"; exit 1 ;;
+          esac

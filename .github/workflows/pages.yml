@@ -2,7 +2,8 @@
 #
 # Due modalità, scelte dalle variabili del repository:
 # - con VM (variabile USA_VM = true, o API_HOST impostata): config.js collega la pagina all'API sulla VM
-#   Oracle, il cui IP viene solo dal secret VM_HOST (mai scritto nella repo, nascosto nei log);
+#   Oracle, il cui IP viene solo dal secret VM_HOST (mai scritto nella repo, nascosto nei log), e a Render
+#   (RENDER_HOST, predefinito quanttradingsystem.onrender.com) se la VM non risponde (tools/config_pages.py);
 #   il sito si ricostruisce solo a ogni push e a mano, le esecuzioni pianificate non fanno nulla.
 # - senza VM (nessuna delle due): ogni ora il bot esegue un ciclo qui (tools/bot_once.py, broker
 #   paper), lo stato resta nel branch `bot-state`, i prezzi giornalieri si aggiornano una volta al
@@ -25,6 +26,7 @@ on:
       - tools/bot_once.py
       - tools/build_static_site.py
       - tools/data_snapshot.py
+      - tools/config_pages.py
       - .github/workflows/pages.yml
   schedule:
     - cron: "17 * * * *"   # ogni ora al minuto 17 (GitHub può ritardare o saltare un'esecuzione)
@@ -57,19 +59,20 @@ jobs:
           persist-credentials: false
 
       # ---------------------------------------------------------- con VM
-      - name: Sito collegato all'API sulla VM
+      # config.js con l'elenco dei server: prima la VM, poi Render (riserva). La pagina passa da sola a Render
+      # quando la VM non risponde e ci torna appena la VM risponde di nuovo (come BoatRadar).
+      - name: Sito collegato all'API sulla VM (e a Render di riserva)
         if: env.STATIC != 'true'
         env:
           API_HOST: ${{ vars.API_HOST }}
           VM_HOST: ${{ secrets.VM_HOST }}   # IP della VM: secret, mai scritto nella repo
+          RENDER_HOST: ${{ vars.RENDER_HOST || 'quanttradingsystem.onrender.com' }}
         run: |
           [ -n "$API_HOST$VM_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
           [ -z "$VM_HOST" ] || echo "::add-mask::${VM_HOST//./-}"
           mkdir _site
           cp templates/dashboard.html _site/index.html
-          if [ -z "$API_HOST" ]; then API_HOST="quant.${VM_HOST//./-}.sslip.io"; fi
-          [[ "$API_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::API_HOST/VM_HOST non validi: $API_HOST"; exit 1; }
-          printf 'window.QTS_API = "https://%s";\n' "$API_HOST" > _site/config.js
+          python3 tools/config_pages.py > _site/config.js
           cat _site/config.js
 
       # -------------------------------------------------------- senza VM

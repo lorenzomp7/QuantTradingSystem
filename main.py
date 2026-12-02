@@ -42,6 +42,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
 from core.engine import TradingEngine
+from core.standby import StandbyOptions, StandbyRelay
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from strategy.metrics import bars_per_year, infer_market
 from utils.logger import get_logger, memory_handler, setup_logging
@@ -52,6 +53,20 @@ setup_logging(settings.log_level)
 logger = get_logger("quant.main")
 
 engine = TradingEngine(settings)
+
+
+def make_relay(cfg, eng) -> StandbyRelay | None:
+    """Staffetta solo sul server di riserva: STANDBY_PRIMARY_URL impostata e bot non avviato all'avvio."""
+    if not cfg.standby_primary_url:
+        return None
+    if cfg.auto_start_bot:
+        logger.error("STANDBY_PRIMARY_URL ignorata: con AUTO_START_BOT=true il bot gira già sempre qui")
+        return None
+    opts = StandbyOptions.from_values(cfg.standby_check_seconds, cfg.standby_down_seconds, cfg.standby_up_seconds)
+    return StandbyRelay(cfg.standby_primary_url, eng, opts)
+
+
+relay = make_relay(settings, engine)
 DASHBOARD_HTML = (Path(__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
 
 
@@ -68,9 +83,14 @@ async def lifespan(app: FastAPI):
         logger.warning("CONTROL_API_KEY non impostata: gli endpoint di controllo sono pubblici!")
     if settings.auto_start_bot:
         await engine.start()
+    if relay is not None:
+        logger.info("Server di riserva: il bot parte qui solo se la VM non risponde (staffetta)")
+        relay.start()
 
     yield
 
+    if relay is not None:
+        await relay.stop()
     await engine.stop()
     logger.info("Shutdown completato.")
 
@@ -135,16 +155,27 @@ async def dashboard_config() -> Response:
 
 @app.get("/health", tags=["system"])
 async def health() -> dict:
-    return {"status": "ok", "version": __version__, "bot_running": engine.is_running}
+    out = {"status": "ok", "version": __version__, "bot_running": engine.is_running}
+    if relay is not None:
+        # letto dalla sentinella e dalla dashboard: il bot è di Render perché la VM è giù?
+        out["standby"] = {"active": relay.standby.active, "primary_ok": relay.primary_ok}
+    return out
 
 
 @app.get("/api/status", tags=["bot"])
 async def get_status() -> dict:
-    return engine.status()
+    out = engine.status()
+    if relay is not None:
+        out["standby"] = relay.status()
+    return out
 
 
 @app.post("/api/bot/start", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def start_bot() -> dict:
+    if relay is not None and not relay.standby.active:
+        # server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde")
     started = await engine.start()
     return {"started": started, "running": engine.is_running,
             "detail": "Bot avviato" if started else "Bot già in esecuzione"}

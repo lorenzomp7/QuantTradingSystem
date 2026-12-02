@@ -1,0 +1,88 @@
+# Guardia della sentinella (sentinella.yml). La sentinella è una catena: ogni esecuzione mette in coda la successiva
+# appena parte. Se un'esecuzione muore prima di farlo (per esempio fallisce già in «Set up job» durante un guasto di
+# GitHub Actions) la catena si ferma, e il cron di riserva della sentinella GitHub non l'ha mai avviato.
+# Questa guardia parte quando un'esecuzione della sentinella finisce, in qualunque modo (completata, fallita, annullata):
+# la avvia la sentinella stessa nel suo ultimo passo (workflow_dispatch con «dopo» = l'esecuzione che finisce, che non va
+# contata come «in corso»), e workflow_run per le esecuzioni avviate da una persona (GitHub non crea workflow_run per
+# quelle avviate con GITHUB_TOKEN, cioè per la catena).
+# per al più un'ora controlla ogni 5 min che una sentinella sia in corso. Appena ne vede una esce (di solito dopo un
+# minuto). Se non ce n'è nessuna, né in corso né in attesa, la riavvia; una in attesa da più di 15 min senza nessuna in
+# corso la rimpiazza. Se dopo un'ora non è ancora ripartita apre una issue (con la notifica al proprietario) e finisce
+# in errore. Un errore dell'API di GitHub non fa riavviare niente: si riprova al giro dopo.
+# Per spegnere la sentinella: «Disable workflow» su Sentinella VM e anche qui. Costo: 0 € (repo pubblica).
+name: Guardia sentinella
+
+on:
+  workflow_run:
+    workflows: [Sentinella VM]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dopo:
+        description: "Esecuzione della sentinella che sta finendo (non conta come in corso)"
+        required: false
+        default: ""
+
+permissions:
+  actions: write
+  contents: read
+  issues: write
+
+concurrency:
+  group: guardia-sentinella
+  # basta l'ultima guardia: quella prima guardava la stessa catena
+  cancel-in-progress: true
+
+jobs:
+  guarda:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      RAMO: ${{ github.event.repository.default_branch }}
+      # l'esecuzione della sentinella che ha fatto partire questa guardia: se è ancora in corso non conta
+      DOPO: ${{ inputs.dopo || github.event.workflow_run.id || '' }}
+      TITOLO: "Sentinella ferma: non riparte da sola"
+      GIRI: ${{ vars.GUARDIA_GIRI || '12' }}
+      PAUSA: ${{ vars.GUARDIA_PAUSA || '300' }}
+    steps:
+      - name: Controlla che la sentinella sia ripartita
+        run: |
+          stato() {
+            gh run list --workflow sentinella.yml --limit 20 --json status,databaseId \
+              --jq '[.[] | select((.databaseId | tostring) != env.DOPO)] | "\([.[] | select(.status == "in_progress")] | length) \([.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length)"'
+          }
+          attesa_da=""
+          riavvii=0
+          # la successiva parte qualche secondo dopo la fine della precedente
+          sleep 60
+          for (( g = 1; g <= GIRI; g++ )); do
+            s="$(stato)" || { echo "::warning::GitHub non risponde: riprovo tra $PAUSA s"; sleep "$PAUSA"; continue; }
+            read -r corso attesa <<< "$s"
+            if [ "${corso:-0}" -gt 0 ]; then
+              echo "Sentinella in corso: tutto a posto (riavvii: $riavvii)."
+              exit 0
+            fi
+            if [ "${attesa:-0}" -gt 0 ]; then
+              [ -n "$attesa_da" ] || attesa_da=$(date +%s)
+              if [ $(( $(date +%s) - attesa_da )) -lt 900 ]; then
+                echo "Sentinella in attesa di partire: aspetto."
+                sleep "$PAUSA"
+                continue
+              fi
+              echo "::warning::Sentinella in attesa da più di 15 min senza nessuna in corso: la rimpiazzo"
+            else
+              echo "::warning::Nessuna sentinella in corso né in attesa: la riavvio"
+            fi
+            attesa_da=""
+            if gh workflow run sentinella.yml --ref "$RAMO"; then riavvii=$(( riavvii + 1 )); fi
+            sleep "$PAUSA"
+          done
+          echo "::error::La sentinella non è ripartita in un'ora (riavvii tentati: $riavvii)"
+          if [ "$(gh repo view "$GH_REPO" --json hasIssuesEnabled --jq .hasIssuesEnabled 2>/dev/null)" = "true" ] \
+            && [ -z "$(gh issue list --state open --search "in:title \"$TITOLO\"" --json number --jq '.[0].number // empty' 2>/dev/null)" ]; then
+            gh issue create --title "$TITOLO" --assignee "$OWNER" --body "@$OWNER la Sentinella VM non è ripartita da sola in un'ora (riavvii tentati: $riavvii). Controlla Actions → Sentinella VM e, se serve, avviala a mano (Run workflow). Chiudi questa issue quando è ripartita." || true
+          fi
+          exit 1

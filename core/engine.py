@@ -250,7 +250,10 @@ class TradingEngine:
         if not self.is_running:
             return False
         assert self._stop_event is not None and self._task is not None
+        task = self._task
         self._stop_event.set()
-        await self._task
-        self._task = None
+        await task
+        # se nel frattempo è partita una task nuova (start durante lo stop) resta quella: non va persa
+        if self._task is task:
+            self._task = None
         return True

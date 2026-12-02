@@ -1,9 +1,14 @@
-# Riserva su Render (piano Free) dell'API di QuantTradingSystem. Il servizio principale è sulla VM Oracle
-# (deploy-backend.yml): Render serve solo se la VM non risponde.
+# Riserva su Render (piano Free) di QuantTradingSystem, come quella di BoatRadar. Il servizio principale è sulla VM
+# Oracle (deploy-backend.yml): Render lavora solo quando la VM non risponde.
 #
-# Su Render il bot NON gira (AUTO_START_BOT=false): un secondo bot avrebbe un conto suo, separato da quello della VM,
-# e il piano Free va in sleep dopo 15 minuti senza richieste, quindi il bot si fermerebbe comunque. Restano dashboard,
-# backtest e salute dei dati.
+# Bot a staffetta (core/standby.py): all'avvio è spento (AUTO_START_BOT=false); Render controlla ogni minuto il /health
+# della VM (STANDBY_PRIMARY_URL) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma quando risponde di nuovo
+# da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti). Un avvio a mano su Render con la VM su è
+# rifiutato e un bot acceso qui con la VM su viene fermato al controllo dopo. Il conto paper di Render è suo (in memoria,
+# come quello della VM dopo un riavvio).
+# Durante il guasto la sentinella (sentinella.yml) tiene Render sveglio e la dashboard su Pages passa da sola a Render
+# (tools/config_pages.py). STANDBY_PRIMARY_URL contiene l'IP della VM: non sta qui (repo pubblica), la scrive su Render
+# il workflow «Staffetta del bot su Render» (staffetta-render.yml) dal secret VM_HOST.
 #
 # Creazione (una volta sola): Render → New → Blueprint → repo lorenzomp7/QuantTradingSystem, branch main.
 # Il nome del servizio non va cambiato: con un nome nuovo il Blueprint creerebbe un secondo servizio.
@@ -41,3 +46,6 @@ services:
         value: 5d
       - key: DATA_INTERVAL
         value: 5m
+      # /health della VM per la staffetta del bot: sync: false, il Blueprint non lo tocca (staffetta-render.yml)
+      - key: STANDBY_PRIMARY_URL
+        sync: false
