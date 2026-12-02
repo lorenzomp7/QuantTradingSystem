@@ -35,9 +35,9 @@ jobs:
     timeout-minutes: 5
     env:
       RENDER_API: https://api.render.com/v1
-      # nessun servizio ancora: id e nome si scrivono qui quando Claude lo crea (Piano QuantTradingSystem 68)
-      RENDER_SERVICE_ID: ""
-      RENDER_SERVICE_NAME: ""
+      # servizio di riserva creato dal Blueprint (render.yaml) il 02/12/2026: https://quanttradingsystem.onrender.com
+      RENDER_SERVICE_ID: "srv-dc85kjnavr4c73bl08l0"
+      RENDER_SERVICE_NAME: "QuantTradingSystem"
       CHIAVI: "CONTROL_API_KEY"
       OBBLIGATORIE: "CONTROL_API_KEY"
       EVENTO: ${{ github.event_name }}
