@@ -43,7 +43,8 @@ def test_staffetta_con_indirizzo_della_vm_fuori_dalla_repo():
 def test_sentinella_tiene_sveglio_questo_servizio():
     wf = (ROOT / ".github/workflows/sentinella.yml").read_text(encoding="utf-8")
     assert "quant/health" in wf
-    assert "quanttradingsystem.onrender.com' }}/health" in wf
+    assert "RENDER_HOST: ${{ vars.RENDER_HOST || 'quanttradingsystem.onrender.com' }}" in wf
+    assert 'RENDER_URLS="https://' in wf and '/health"' in wf
     codice = "\n".join(l for l in wf.splitlines() if not l.lstrip().startswith("#")).lower()
     assert "boatradar" not in codice, "la sentinella di questo progetto controlla solo QuantTradingSystem"
     guardia = (ROOT / ".github/workflows/guardia-sentinella.yml").read_text(encoding="utf-8")

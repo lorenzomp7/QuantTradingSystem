@@ -56,9 +56,8 @@ jobs:
         quant/health
       VM_HOST: ${{ secrets.VM_HOST }}
       API_HOST: ${{ vars.API_HOST }}
-      # servizio di riserva su Render da svegliare (render.yaml, chiavi-render.yml)
-      RENDER_URLS: |
-        https://${{ vars.RENDER_HOST || 'quanttradingsystem.onrender.com' }}/health
+      # servizio di riserva su Render da svegliare (render.yaml, chiavi-render.yml): nome dell'host, con o senza https://
+      RENDER_HOST: ${{ vars.RENDER_HOST || 'quanttradingsystem.onrender.com' }}
       TITLE: "Sentinella: VM Oracle non raggiungibile"
       INTERVALLO: ${{ vars.SENTINELLA_INTERVALLO || '180' }}
       DURATA: ${{ inputs.durata || vars.SENTINELLA_DURATA || '20400' }}
@@ -90,7 +89,7 @@ jobs:
       - name: Controlla il secret VM_HOST
         id: segreto
         run: |
-          [ -n "$VM_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
+          [ -n "$VM_HOST$API_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
       # prima dei controlli: se questa esecuzione muore a metà, la successiva parte lo stesso
       - name: Metti in coda la prossima esecuzione
         run: |
@@ -101,7 +100,8 @@ jobs:
         run: |
           eval "$ACCODA"
           ip="${VM_HOST//./-}"
-          echo "::add-mask::$ip"
+          [ -z "$ip" ] || echo "::add-mask::$ip"
+          RENDER_URLS="https://$(sed -E 's#^https?://##I; s#/+$##' <<< "$RENDER_HOST")/health"
           url_vm() { if [ -n "$API_HOST" ]; then echo "https://$API_HOST/${1#*/}"; else echo "https://${1%%/*}.$ip.sslip.io/${1#*/}"; fi; }
           fine=$(( $(date +%s) + DURATA ))
           vm_giu() {

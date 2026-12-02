@@ -110,7 +110,7 @@ def test_dashboard_calls_go_through_the_api_address():
             f"fetch senza l'indirizzo dell'API: {arg}"
     for arg in re.findall(r"fetchT\(\s*([^,)]+)", html):
         assert arg.strip().startswith(("b.url", "url")), f"fetchT senza l'indirizzo di un server: {arg}"
-    assert html.count("fetch(url,") == 1
+    assert html.count("fetch(url,") == 2   # le due strade di fetchT(): senza e con limite di tempo
     assert html.count("new URL(name, document.baseURI") == 1
     # Pyodide tratta una globale `API` come il proprio runtime e non si avvia: va evitata.
     assert not re.search(r"\b(const|let|var)\s+API\b", html)

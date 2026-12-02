@@ -172,6 +172,10 @@ async def get_status() -> dict:
 
 @app.post("/api/bot/start", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def start_bot() -> dict:
+    if relay is not None and not relay.standby.active:
+        # server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde")
     started = await engine.start()
     return {"started": started, "running": engine.is_running,
             "detail": "Bot avviato" if started else "Bot già in esecuzione"}

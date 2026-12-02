@@ -233,3 +233,66 @@ def test_senza_staffetta_health_invariato():
     with TestClient(main.app) as client:
         assert "standby" not in client.get("/health").json()
         assert "standby" not in client.get("/api/status").json()
+
+
+def test_riconciliazione_ferma_un_bot_acceso_a_mano_con_la_vm_su():
+    engine = FakeEngine()
+    now = [0.0]
+    relay = _relay([True, True], engine, lambda: now[0])
+    engine.is_running = True                     # avviato a mano su Render mentre la VM gira
+    asyncio.run(relay.check_once())
+    assert engine.is_running is False and engine.stops == 1
+
+
+def test_riconciliazione_riavvia_il_bot_fermato_durante_il_guasto():
+    engine = FakeEngine()
+    now = [0.0]
+    relay = _relay([False] * 6, engine, lambda: now[0])
+
+    async def run():
+        for _ in range(4):                       # t=0..180: presa
+            await relay.check_once()
+            now[0] += 60
+        engine.is_running = False                # fermato a mano o morto
+        await relay.check_once()
+
+    asyncio.run(run())
+    assert engine.is_running is True and engine.starts == 2
+
+
+def test_controllo_minimo_5_secondi():
+    assert StandbyOptions.from_values(check="0").check_seconds == 5
+
+
+def test_avvio_a_mano_rifiutato_sul_server_di_riserva_con_la_vm_su(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import main
+
+    fake = StandbyRelay("https://vm.example/health", main.engine, OPTS, probe=lambda url, timeout: True)
+    monkeypatch.setattr(main, "relay", fake)
+    with TestClient(main.app) as client:
+        r = client.post("/api/bot/start", headers={"X-API-Key": "test-key"})
+        assert r.status_code == 409 and "VM" in r.json()["detail"]
+        assert client.get("/health").json()["bot_running"] is False
+
+
+def test_stop_non_perde_una_task_partita_nel_frattempo():
+    import main
+    from core.engine import TradingEngine
+
+    eng = TradingEngine(main.settings)
+
+    async def run():
+        old = asyncio.get_running_loop().create_future()   # la task vecchia, non ancora finita
+        eng._task, eng._stop_event = old, asyncio.Event()
+        stop = asyncio.create_task(eng.stop())
+        await asyncio.sleep(0)                               # stop aspetta la task vecchia
+        new = asyncio.create_task(asyncio.sleep(10))         # start partito nel frattempo
+        eng._task = new
+        old.set_result(None)
+        await stop
+        assert eng._task is new, "stop ha perso la task nuova: un bot che nessuno può più fermare"
+        new.cancel()
+
+    asyncio.run(run())

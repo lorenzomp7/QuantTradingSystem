@@ -50,7 +50,8 @@ class StandbyOptions:
             return v if math.isfinite(v) and v >= 0 else default
 
         return cls(
-            check_seconds=pick(check, d.check_seconds),
+            # almeno 5 s fra due controlli: con 0 la sonda chiamerebbe la VM senza pausa
+            check_seconds=max(5.0, pick(check, d.check_seconds)),
             down_seconds=pick(down, d.down_seconds),
             up_seconds=pick(up, d.up_seconds),
             timeout_seconds=pick(timeout, d.timeout_seconds),
@@ -150,10 +151,18 @@ class StandbyRelay:
             if action == TAKE:
                 logger.warning("Staffetta: VM giù da %ds, il bot parte su questo server di riserva",
                                int(self.opts.down_seconds))
-                await self.engine.start()
             elif action == RELEASE:
                 logger.warning("Staffetta: VM di nuovo su da %ds, il bot si ferma su questo server di riserva",
                                int(self.opts.up_seconds))
+            # riconciliazione a ogni controllo, non solo ai cambi: un bot avviato a mano qui con la VM su si
+            # ferma, e un bot fermato (o morto) durante il guasto riparte
+            if self.standby.active and not self.engine.is_running:
+                if action != TAKE:
+                    logger.warning("Staffetta: VM ancora giù e bot fermo su questo server: lo riavvio")
+                await self.engine.start()
+            elif not self.standby.active and self.engine.is_running:
+                if action != RELEASE:
+                    logger.warning("Staffetta: la VM ha il suo bot, fermo quello acceso qui")
                 await self.engine.stop()
             self.last_error = None
         except Exception as exc:  # il relay non deve morire per un errore del motore

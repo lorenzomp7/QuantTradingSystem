@@ -311,11 +311,14 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `USA_VM`
 con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRadar:
 
 - **Dashboard:** in modalità VM `config.js` elenca prima la VM e poi Render (`tools/config_pages.py`). Se la VM
-  non risponde la pagina passa da sola a Render (mentre Render si sveglia, fino a un minuto, lo dice in alto);
-  da Render riprova la VM ogni 5 minuti e quando la riapri, e ci torna appena risponde.
+  non risponde davvero (anche `/health` giù; senza rete sul telefono non cambia) la pagina passa da sola a Render
+  (mentre Render si sveglia, fino a un minuto, lo dice in alto); da Render riprova la VM ogni 5 minuti, quando la
+  riapri e appena Render la vede di nuovo su, e ci torna.
 - **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
   il `/health` della VM (`STANDBY_PRIMARY_URL`) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma
-  quando la VM risponde di nuovo da 2 minuti: mai due bot accesi insieme. Il conto paper di Render è suo.
+  quando la VM risponde di nuovo da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti).
+  Con la VM su, «Avvia» su Render risponde 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di
+  Render è suo. Se la VM gira ma il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
   `/health` e `/api/status` di Render mostrano `standby` (attiva, VM vista su o giù), mai l'indirizzo della VM.
 - **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe):
   controlla la VM ogni 3 minuti e, se è giù, sveglia Render e lo tiene sveglio finché la VM non torna; apre una

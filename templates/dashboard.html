@@ -108,22 +108,24 @@ const API_LIST = Array.isArray(window.QTS_APIS) && window.QTS_APIS.length
   ? window.QTS_APIS.map(b => ({ url: clean(b.url), name: b.name || "", sleeps: !!b.sleeps }))
   : [{ url: clean(window.QTS_API), name: "", sleeps: false }];
 const PRIMARY_RECHECK_MS = 5 * 60 * 1000;   // su un server di riserva: ogni 5 min si riprova la VM
-let apiIdx = 0, lastPrimaryCheck = 0, waking = false;
+let apiIdx = 0, lastPrimaryCheck = 0, waking = 0;   // waking: richieste in corso verso un server che dorme
 const apiBase = () => API_LIST[apiIdx].url;
 
 // Render Free dorme dopo 15 min senza visite e tiene la richiesta finché non è sveglio (circa un minuto).
 async function fetchT(url, opts, ms) {
+  if (!ms) return fetch(url, opts);          // un solo server: come prima, senza limite di tempo
   const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
   try { return await fetch(url, { ...opts, signal: ctl.signal }); } finally { clearTimeout(t); }
 }
-const waitMs = (b, data) => b.sleeps ? 150000 : (data ? 30000 : 12000);
+// backtest lunghi sulla VM: un timeout non fa cambiare server se /health risponde (apiFetch)
+const waitMs = (b, data) => API_LIST.length < 2 ? 0 : b.sleeps ? 150000 : (data ? 90000 : 12000);
 
 async function alive(i) {
   const b = API_LIST[i];
-  if (b.sleeps) { waking = true; showServer(); }
+  if (b.sleeps) { waking++; showServer(); }
   try { return (await fetchT(b.url + "/health", { cache: "no-store" }, waitMs(b, false))).ok; }
   catch (e) { return false; }
-  finally { if (b.sleeps) { waking = false; showServer(); } }
+  finally { if (b.sleeps) { waking--; showServer(); } }
 }
 
 function showServer() {
@@ -148,24 +150,27 @@ async function backToPrimary(force) {
   lastPrimaryCheck = Date.now();
   if (await alive(0)) useServer(0);
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) backToPrimary(true).then(refresh); });
+if (API_LIST.length > 1) {
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) backToPrimary(true).then(refresh); });
+}
 
-// Lettura con passaggio al server successivo. Un 5xx con il server vivo (es. Yahoo non risponde) è un errore
-// dell'app e non fa cambiare server; un errore di rete o un 5xx con /health che non risponde sì.
+// Lettura con passaggio al server successivo, solo se il server in uso è giù davvero: un 5xx, un errore di rete o
+// un timeout con /health che risponde (es. Yahoo lento, backtest lungo) è un errore della richiesta e non fa cambiare
+// server; senza rete sul dispositivo (navigator.onLine false) non si cambia mai, per non svegliare Render per niente.
 async function apiFetch(path) {
   await backToPrimary(false);
   let lastErr;
   for (let n = 0; n < API_LIST.length; n++) {
     const i = apiIdx, b = API_LIST[i];
-    if (b.sleeps) { waking = true; showServer(); }
+    if (b.sleeps) { waking++; showServer(); }
     try {
       const r = await fetchT(b.url + path, { cache: "no-store" }, waitMs(b, true));
-      if (r.status < 500 || API_LIST.length === 1 || await alive(i)) return r;
+      if (r.status < 500 || API_LIST.length === 1 || navigator.onLine === false || await alive(i)) return r;
       lastErr = new Error(`${b.name || b.url}: HTTP ${r.status}`);
     } catch (e) {
       lastErr = e;
-      if (API_LIST.length === 1) throw e;
-    } finally { if (b.sleeps) { waking = false; showServer(); } }
+      if (API_LIST.length === 1 || navigator.onLine === false || await alive(i)) throw e;
+    } finally { if (b.sleeps) { waking--; showServer(); } }
     if (apiIdx === i) { useServer((i + 1) % API_LIST.length); if (apiIdx > 0) lastPrimaryCheck = Date.now(); }
   }
   throw new Error(`nessun server risponde (${API_LIST.map(b => b.name || b.url).join(", ")}): ${lastErr}`);
@@ -265,7 +270,12 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const s = (await apiGet("/api/status")).body;
+    let s = (await apiGet("/api/status")).body;
+    // su Render: se la staffetta vede la VM di nuovo su, si prova subito a tornare alla VM (senza aspettare 5 min)
+    if (apiIdx > 0 && s && s.standby && s.standby.primary_ok) {
+      await backToPrimary(true);
+      if (apiIdx === 0) s = (await apiGet("/api/status")).body;
+    }
     if (!s) {
       $("badge").textContent = "IN ATTESA"; $("status").innerHTML = kv({ Stato: "il bot non ha ancora completato un ciclo" });
       $("account").innerHTML = ""; $("logs").textContent = "Nessun log";
