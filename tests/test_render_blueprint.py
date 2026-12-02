@@ -23,8 +23,31 @@ def test_un_solo_servizio_con_nome_fisso():
 
 def test_bot_spento_e_broker_paper():
     env = _env()
+    # spento all'avvio: parte solo a staffetta, quando la VM non risponde (core/standby.py)
     assert env["AUTO_START_BOT"] == ("value", "false")
     assert env["BROKER"] == ("value", "paper")
+
+
+def test_staffetta_con_indirizzo_della_vm_fuori_dalla_repo():
+    # contiene l'IP della VM: lo scrive staffetta-render.yml dal secret VM_HOST, il Blueprint non lo tocca
+    assert _env()["STANDBY_PRIMARY_URL"] == ("sync", "false")
+    wf = (ROOT / ".github/workflows/staffetta-render.yml").read_text(encoding="utf-8")
+    chiavi = (ROOT / ".github/workflows/chiavi-render.yml").read_text(encoding="utf-8")
+    sid = re.search(r'RENDER_SERVICE_ID:\s*"(srv-[a-z0-9]+)"', chiavi).group(1)
+    assert f'RENDER_SERVICE_ID: "{sid}"' in wf, "staffetta-render.yml deve scrivere sullo stesso servizio di chiavi-render.yml"
+    assert 'RENDER_SERVICE_NAME: "QuantTradingSystem"' in wf
+    assert "STANDBY_PRIMARY_URL=\"https://${API_HOST:-quant.${VM_HOST//./-}.sslip.io}/health\"" in wf
+    assert "::add-mask::$STANDBY_PRIMARY_URL" in wf
+
+
+def test_sentinella_tiene_sveglio_questo_servizio():
+    wf = (ROOT / ".github/workflows/sentinella.yml").read_text(encoding="utf-8")
+    assert "quant/health" in wf
+    assert "quanttradingsystem.onrender.com' }}/health" in wf
+    codice = "\n".join(l for l in wf.splitlines() if not l.lstrip().startswith("#")).lower()
+    assert "boatradar" not in codice, "la sentinella di questo progetto controlla solo QuantTradingSystem"
+    guardia = (ROOT / ".github/workflows/guardia-sentinella.yml").read_text(encoding="utf-8")
+    assert "workflows: [Sentinella VM]" in guardia
 
 
 def test_nessun_segreto_nel_file():

@@ -307,10 +307,25 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `USA_VM`
 
 ### 2c. Riserva su Render
 
-`render.yaml` descrive un servizio Render Free (`QuantTradingSystem`) con la stessa API ma **senza bot**
-(`AUTO_START_BOT=false`, broker `paper`). Si crea una volta da Render → New → Blueprint → questa repo.
-`CONTROL_API_KEY` non si scrive su Render: alla creazione Render ne genera una a caso, poi il workflow *Chiavi su Render* la sostituisce con quella del secret di GitHub (secret `RENDER_API_KEY`,
-id e nome del servizio in `chiavi-render.yml`).
+`render.yaml` descrive un servizio Render Free (`QuantTradingSystem`, https://quanttradingsystem.onrender.com)
+con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRadar:
+
+- **Dashboard:** in modalità VM `config.js` elenca prima la VM e poi Render (`tools/config_pages.py`). Se la VM
+  non risponde la pagina passa da sola a Render (mentre Render si sveglia, fino a un minuto, lo dice in alto);
+  da Render riprova la VM ogni 5 minuti e quando la riapri, e ci torna appena risponde.
+- **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
+  il `/health` della VM (`STANDBY_PRIMARY_URL`) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma
+  quando la VM risponde di nuovo da 2 minuti: mai due bot accesi insieme. Il conto paper di Render è suo.
+  `/health` e `/api/status` di Render mostrano `standby` (attiva, VM vista su o giù), mai l'indirizzo della VM.
+- **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe):
+  controlla la VM ogni 3 minuti e, se è giù, sveglia Render e lo tiene sveglio finché la VM non torna; apre una
+  issue durante il guasto e la chiude dopo. È solo di questo progetto: non dipende da quella di BoatRadar.
+
+Si crea una volta da Render → New → Blueprint → questa repo. Le variabili con segreti o con l'IP della VM non si
+scrivono su Render a mano: *Chiavi su Render* (`chiavi-render.yml`) copia `CONTROL_API_KEY` dal secret di GitHub
+e *Staffetta del bot su Render* (`staffetta-render.yml`) scrive `STANDBY_PRIMARY_URL` dal secret `VM_HOST`
+(servono il secret `RENDER_API_KEY`, e id e nome del servizio nei due workflow). Costo: 0 € (Render Free, minuti
+di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consumano solo durante i guasti.
 
 ### Variabili d'ambiente
 
@@ -318,6 +333,8 @@ id e nome del servizio in `chiavi-render.yml`).
 |---|---|---|---|
 | `CONTROL_API_KEY` | **sì (prod)** | — | Protegge start/stop/run-once. Senza, chiunque può controllare il bot |
 | `CORS_ORIGINS` | no | `https://lorenzomp7.github.io` | Origini (separate da virgola) da cui il browser può chiamare l'API |
+| `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
+| `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
 | `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |

@@ -1,0 +1,182 @@
+# Sentinella di QuantTradingSystem (stessa di BoatRadar, ma sua: i progetti restano separati e non condividono i
+# guasti). Controlla l'API sulla VM Oracle ogni 3 minuti. Se la VM non risponde sveglia il servizio di riserva su Render
+# e lo tiene sveglio (Render Free dorme dopo 15 min senza visite) finché la VM non torna: così su Render parte il bot
+# (staffetta, core/standby.py, dopo 3 minuti di VM giù) e la dashboard su Pages, che passa da sola a Render, trova il
+# server acceso. Le 750 ore al mese di Render, condivise da tutti i servizi Free dell'account, si consumano solo durante
+# i guasti. Apre una issue quando la VM è giù e la chiude quando torna.
+# L'IP della VM viene solo dal secret VM_HOST (mai scritto nella repo): log, riepilogo e issue nominano il progetto, non
+# gli indirizzi della VM.
+#
+# Perché un giro lungo e non «ogni 5 minuti»: GitHub salta le pianificazioni (la vecchia «*/5» e l'oraria qui sotto
+# non sono mai partite da sole dal 01/12/2026; l'oraria di pages.yml è partita 19 volte in 7 giorni). Ogni
+# esecuzione controlla per 5 h 40 min, e già all'inizio, prima dei controlli, mette in coda la successiva
+# (workflow_dispatch con GITHUB_TOKEN, ammesso da GitHub): il gruppo di concurrency la tiene in attesa finché questa
+# non finisce, poi parte subito. Così la catena non si rompe se questa esecuzione muore a metà (runner perso, timeout,
+# passo finale saltato). La coda si ricontrolla ogni 30 min e alla fine (ACCODA: una sola esecuzione in attesa, mai
+# doppioni). Se un'esecuzione muore prima ancora di mettere in coda la successiva (es. fallisce in «Set up job»), la
+# riavvia la Guardia sentinella (guardia-sentinella.yml), che parte quando ogni esecuzione di questa finisce. Il cron
+# orario resta solo come ultima riserva, se GitHub un giorno lo avvia. Per spegnerla: «Disable workflow» su Sentinella
+# VM e su Guardia sentinella (l'esecuzione già in coda può ancora partire una volta). Costo: 0 € (repo pubblica: minuti di Actions gratuiti); occupa un job dei 20 che l'account
+# può avere in contemporanea.
+name: Sentinella VM
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    inputs:
+      durata:
+        description: "Secondi di controlli prima che parta la prossima esecuzione (vuoto = 5 h 40 min; per le prove)"
+        required: false
+        default: ""
+  # un cambio di questo file su main riavvia subito la sentinella con il codice nuovo (ferma quella in corso)
+  push:
+    branches: [main]
+    paths: [.github/workflows/sentinella.yml]
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: sentinella
+  # solo il push del codice nuovo ferma l'esecuzione in corso; cron e catena aspettano la fine come prima
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  controlla:
+    runs-on: ubuntu-latest
+    # 340 min di controlli più l'ultimo giro e i passi finali; massimo di GitHub 360
+    timeout-minutes: 355
+    env:
+      # l'API sulla VM: nome sslip.io seguito dal percorso di stato (https://quant.<IP con i trattini>.sslip.io/health,
+      # come deploy-backend.yml); con la variabile API_HOST (dominio) si usa https://<API_HOST>/health
+      VM_APPS: |
+        quant/health
+      VM_HOST: ${{ secrets.VM_HOST }}
+      API_HOST: ${{ vars.API_HOST }}
+      # servizio di riserva su Render da svegliare (render.yaml, chiavi-render.yml)
+      RENDER_URLS: |
+        https://${{ vars.RENDER_HOST || 'quanttradingsystem.onrender.com' }}/health
+      TITLE: "Sentinella: VM Oracle non raggiungibile"
+      INTERVALLO: ${{ vars.SENTINELLA_INTERVALLO || '180' }}
+      DURATA: ${{ inputs.durata || vars.SENTINELLA_DURATA || '20400' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      # funzioni della coda, caricate con eval nei passi che le usano. in_coda: quante esecuzioni di questo workflow
+      # aspettano (concurrency) o sono in coda; accoda: mette in coda la successiva solo se non ce n'è già una, con 3
+      # tentativi; se non ci riesce lascia un avviso e non ferma i controlli (ci riprova dopo 30 min e alla fine)
+      ACCODA: |
+        in_coda() {
+          gh run list --workflow sentinella.yml --limit 20 --json status \
+            --jq '[.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length'
+        }
+        accoda() {
+          local n i
+          for i in 1 2 3; do
+            if n="$(in_coda)" && [ -n "$n" ]; then
+              if [ "$n" -gt 0 ]; then echo "Prossima esecuzione già in coda."; return 0; fi
+              if gh workflow run sentinella.yml --ref "$GITHUB_REF_NAME"; then echo "Prossima esecuzione messa in coda."; return 0; fi
+            fi
+            sleep $(( i * 20 ))
+          done
+          echo "::warning::Non riesco a mettere in coda la prossima esecuzione della sentinella: riprovo più tardi"
+          return 0
+        }
+    steps:
+      # senza il secret la catena si ferma qui (niente esecuzioni che falliscono una dopo l'altra); riparte col cron
+      - name: Controlla il secret VM_HOST
+        id: segreto
+        run: |
+          [ -n "$VM_HOST" ] || { echo "::error::Manca il secret VM_HOST (IP della VM) in Settings → Secrets and variables → Actions"; exit 1; }
+      # prima dei controlli: se questa esecuzione muore a metà, la successiva parte lo stesso
+      - name: Metti in coda la prossima esecuzione
+        run: |
+          echo "INIZIO=$(date +%s)" >> "$GITHUB_ENV"
+          eval "$ACCODA"
+          accoda
+      - name: Controlli fino alla prossima esecuzione
+        run: |
+          eval "$ACCODA"
+          ip="${VM_HOST//./-}"
+          echo "::add-mask::$ip"
+          url_vm() { if [ -n "$API_HOST" ]; then echo "https://$API_HOST/${1#*/}"; else echo "https://${1%%/*}.$ip.sslip.io/${1#*/}"; fi; }
+          fine=$(( $(date +%s) + DURATA ))
+          vm_giu() {
+            local down="" a u
+            for a in $VM_APPS; do
+              u="$(url_vm "$a")"
+              # due tentativi: un errore isolato non sveglia Render
+              if ! curl -fsS -o /dev/null --max-time 20 "$u" && { sleep 15; ! curl -fsS -o /dev/null --max-time 20 "$u"; }; then
+                down="$down ${a%%/*}"
+              fi
+            done
+            echo "${down# }"
+          }
+          stato_server() {
+            local a u nome
+            {
+              for a in $VM_APPS; do echo "${a%%/*}(VM) $(url_vm "$a")"; done
+              if [ -n "$1" ]; then for u in $RENDER_URLS; do echo "$u $u"; done; fi
+            } | while read -r nome u; do
+              # if/else e non «curl | jq || echo»: lo stato di una pipeline è quello di jq, e un server giù sparirebbe
+              # dal riepilogo; niente «// null» perché per jq false vale come assente
+              if out="$(curl -fsS --max-time 20 "$u" 2>/dev/null)"; then
+                jq -c --arg u "$nome" '{server: $u, stato: .status, bot: .bot_running, staffetta: .standby.active, vm_vista_da_render: .standby.primary_ok}' <<< "$out" \
+                  || echo "{\"server\":\"$nome\",\"stato\":\"risposta non valida\"}"
+              else
+                echo "{\"server\":\"$nome\",\"stato\":\"non risponde\"}"
+              fi
+            done
+          }
+          issue() {
+            [ "$(gh repo view "$GH_REPO" --json hasIssuesEnabled --jq .hasIssuesEnabled 2>/dev/null)" = "true" ] || return 0
+            local open
+            open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty') || return 0
+            if [ -n "$1" ] && [ -z "$open" ]; then
+              gh issue create --title "$TITLE" --assignee "$OWNER" --body "@$OWNER la VM Oracle non risponde: $1
+
+          La dashboard su Pages passa da sola a Render, che la sentinella tiene sveglio; dopo 3 minuti di VM giù il bot riparte su Render (conto paper suo). Si chiude da sola quando la VM torna." || true
+            elif [ -z "$1" ] && [ -n "$open" ]; then
+              gh issue close "$open" --comment "La VM risponde di nuovo." || true
+            fi
+          }
+          prima=x
+          coda_alle=$(( $(date +%s) + 1800 ))
+          while :; do
+            # ogni 30 min: la successiva è ancora in coda? (se l'inizio non c'è riuscito, o se è sparita)
+            if [ "$(date +%s)" -ge "$coda_alle" ]; then accoda; coda_alle=$(( $(date +%s) + 1800 )); fi
+            down="$(vm_giu)"
+            if [ -n "$down" ]; then
+              echo "::warning::$(date -u +%H:%M) non risponde: $down"
+              for u in $RENDER_URLS; do
+                # Render tiene la richiesta finché il servizio non è sveglio (circa un minuto)
+                curl -sS -o /dev/null --max-time 120 -w "Render $u: HTTP %{http_code} in %{time_total} s\n" "$u" || echo "::warning::Render non risponde: $u"
+              done
+            fi
+            if [ "$down" != "$prima" ]; then
+              { echo "### $(date -u '+%d/%m %H:%M') UTC"; stato_server "$down"; } | tee -a "$GITHUB_STEP_SUMMARY"
+              issue "$down"
+              prima="$down"
+            fi
+            [ "$(date +%s)" -lt "$fine" ] || break
+            sleep "$INTERVALLO"
+          done
+      # un errore subito non fa partire una raffica di esecuzioni: questa resta in piedi almeno 10 min dall'inizio
+      - name: Pausa dopo un errore
+        if: failure() && steps.segreto.outcome == 'success'
+        run: |
+          resto=$(( ${INIZIO:-0} + 600 - $(date +%s) ))
+          if [ "$resto" -gt 0 ]; then echo "Errore dopo pochi minuti: aspetto $resto s prima della prossima esecuzione"; sleep "$resto"; fi
+      # anche se questa esecuzione è stata annullata o è scaduta: la coda si ricontrolla e la guardia controlla per un'ora
+      # che la successiva parta davvero (se muore in «Set up job» la riavvia). La guardia va avviata da qui: GitHub non
+      # crea workflow_run per le esecuzioni avviate con GITHUB_TOKEN, cioè per tutte quelle della catena.
+      - name: Controlla la coda alla fine
+        if: always() && steps.segreto.outcome == 'success'
+        run: |
+          eval "$ACCODA"
+          accoda
+          gh workflow run guardia-sentinella.yml --ref "$GITHUB_REF_NAME" -f dopo="$GITHUB_RUN_ID" \
+            || echo "::warning::Non riesco ad avviare la guardia della sentinella"

@@ -32,11 +32,13 @@
   table.costs th { color:var(--muted); font-weight:500; }
   .metric { background:#0b0f14; border-radius:6px; padding:8px; } .metric b { display:block; font-size:18px; } .metric small { color:var(--muted); }
   #msg { font-size:13px; color:var(--muted); min-height:18px; margin-top:8px; }
+  #server { background:rgba(59,130,246,.15); color:var(--accent); font-weight:500; }
+  #server.backup { background:rgba(245,158,11,.15); color:#f59e0b; }
 </style>
 </head>
 <body>
 <header>
-  <h1>📈 QuantTradingSystem <span id="badge" class="badge off">—</span></h1>
+  <h1>📈 QuantTradingSystem <span id="badge" class="badge off">—</span> <span id="server" class="badge" hidden></span></h1>
   <div id="apikey-box" style="flex:1 1 220px; max-width:320px;"><input id="apikey" type="password" placeholder="X-API-Key (endpoint di controllo)"></div>
 </header>
 <main>
@@ -93,12 +95,81 @@ const kv = (obj) => Object.entries(obj).map(([k, v]) =>
   `<span>${esc(k)}</span><span>${v === null || v === undefined ? "—" : esc(typeof v === "object" ? JSON.stringify(v) : v)}</span>`).join("");
 
 // config.js sceglie la modalità:
-// - window.QTS_API: indirizzo dell'API (VM); vuoto = stesso server FastAPI;
+// - window.QTS_APIS: elenco dei server, prima la VM Oracle (sempre accesa) poi Render (si addormenta):
+//   la pagina passa da sola al successivo quando quello in uso non risponde, e da un server di riserva
+//   ricontrolla la VM ogni PRIMARY_RECHECK_MS e ci torna appena risponde (come BoatRadar);
+// - window.QTS_API: un solo indirizzo dell'API; vuoto = stesso server FastAPI;
 // - window.QTS_STATIC: niente server. Stato e log dai file pubblicati dal bot su GitHub Actions,
 //   backtest e costi calcolati nel browser con Pyodide e lo stesso codice Python dell'API.
 const STATIC = window.QTS_STATIC || null;
+const clean = (u) => String(u || "").replace(/\/$/, "");
 // Non chiamarla API: Pyodide legge una globale con quel nome (runtimeEnv) e non si avvia.
-const API_BASE = (window.QTS_API || "").replace(/\/$/, "");
+const API_LIST = Array.isArray(window.QTS_APIS) && window.QTS_APIS.length
+  ? window.QTS_APIS.map(b => ({ url: clean(b.url), name: b.name || "", sleeps: !!b.sleeps }))
+  : [{ url: clean(window.QTS_API), name: "", sleeps: false }];
+const PRIMARY_RECHECK_MS = 5 * 60 * 1000;   // su un server di riserva: ogni 5 min si riprova la VM
+let apiIdx = 0, lastPrimaryCheck = 0, waking = false;
+const apiBase = () => API_LIST[apiIdx].url;
+
+// Render Free dorme dopo 15 min senza visite e tiene la richiesta finché non è sveglio (circa un minuto).
+async function fetchT(url, opts, ms) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); } finally { clearTimeout(t); }
+}
+const waitMs = (b, data) => b.sleeps ? 150000 : (data ? 30000 : 12000);
+
+async function alive(i) {
+  const b = API_LIST[i];
+  if (b.sleeps) { waking = true; showServer(); }
+  try { return (await fetchT(b.url + "/health", { cache: "no-store" }, waitMs(b, false))).ok; }
+  catch (e) { return false; }
+  finally { if (b.sleeps) { waking = false; showServer(); } }
+}
+
+function showServer() {
+  const el = $("server");
+  if (API_LIST.length < 2) { el.hidden = true; return; }
+  const b = API_LIST[apiIdx], backup = apiIdx > 0;
+  el.hidden = false;
+  el.className = "badge" + (backup || waking ? " backup" : "");
+  el.textContent = waking ? "Sveglio Render (fino a un minuto)…"
+    : backup ? `Server di riserva (${b.name || b.url}): la VM non risponde` : `Server: ${b.name || b.url}`;
+}
+
+function useServer(i) {
+  if (i === apiIdx) return;
+  apiIdx = i;
+  showServer();
+}
+
+// Su un server di riserva: ogni PRIMARY_RECHECK_MS una prova leggera della VM; se risponde si torna lì.
+async function backToPrimary(force) {
+  if (apiIdx === 0 || (!force && Date.now() - lastPrimaryCheck < PRIMARY_RECHECK_MS)) return;
+  lastPrimaryCheck = Date.now();
+  if (await alive(0)) useServer(0);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) backToPrimary(true).then(refresh); });
+
+// Lettura con passaggio al server successivo. Un 5xx con il server vivo (es. Yahoo non risponde) è un errore
+// dell'app e non fa cambiare server; un errore di rete o un 5xx con /health che non risponde sì.
+async function apiFetch(path) {
+  await backToPrimary(false);
+  let lastErr;
+  for (let n = 0; n < API_LIST.length; n++) {
+    const i = apiIdx, b = API_LIST[i];
+    if (b.sleeps) { waking = true; showServer(); }
+    try {
+      const r = await fetchT(b.url + path, { cache: "no-store" }, waitMs(b, true));
+      if (r.status < 500 || API_LIST.length === 1 || await alive(i)) return r;
+      lastErr = new Error(`${b.name || b.url}: HTTP ${r.status}`);
+    } catch (e) {
+      lastErr = e;
+      if (API_LIST.length === 1) throw e;
+    } finally { if (b.sleeps) { waking = false; showServer(); } }
+    if (apiIdx === i) { useServer((i + 1) % API_LIST.length); if (apiIdx > 0) lastPrimaryCheck = Date.now(); }
+  }
+  throw new Error(`nessun server risponde (${API_LIST.map(b => b.name || b.url).join(", ")}): ${lastErr}`);
+}
 // File statici del sito (stessa origine della pagina, mai l'API).
 const siteFile = (name) => fetch(new URL(name, document.baseURI), { cache: "no-store" });
 
@@ -177,7 +248,7 @@ async function staticGet(path, q) {
 async function apiGet(path, q = new URLSearchParams()) {
   if (STATIC) return staticGet(path, q);
   const qs = q.toString();
-  const r = await fetch(API_BASE + path + (qs ? "?" + qs : ""));
+  const r = await apiFetch(path + (qs ? "?" + qs : ""));
   return { ok: r.ok, status: r.status, body: await r.json() };
 }
 
@@ -189,7 +260,10 @@ if (STATIC) {
     "Per un ciclo subito usa «Run workflow»; per fermarlo imposta la variabile del repository BOT_ENABLED a false." + link;
 }
 
+let refreshing = false;   // Render che si sveglia può tenere una richiesta per un minuto: niente giri sovrapposti
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   try {
     const s = (await apiGet("/api/status")).body;
     if (!s) {
@@ -226,11 +300,13 @@ async function refresh() {
     const logs = (await apiGet("/api/logs", new URLSearchParams({ limit: 100 }))).body;
     $("logs").textContent = logs.reverse().map(l => `${l.timestamp.slice(0,19)} ${l.level.padEnd(7)} ${l.message}`).join("\n") || "Nessun log";
   } catch (e) { $("msg").textContent = "Errore di aggiornamento: " + e; }
+  finally { refreshing = false; }
 }
 
 async function control(action) {
   $("msg").textContent = "…";
-  const r = await fetch(`${API_BASE}/api/bot/${action}`, { method: "POST", headers: { "X-API-Key": $("apikey").value } });
+  // un comando va solo al server in uso: non si ripete su un altro server
+  const r = await fetch(`${apiBase()}/api/bot/${action}`, { method: "POST", headers: { "X-API-Key": $("apikey").value } });
   const body = await r.json();
   $("msg").textContent = r.ok ? (body.detail || `${body.action} @ ${body.close}`) : `Errore ${r.status}: ${body.detail}`;
   refresh();
@@ -298,6 +374,7 @@ async function costs(q) {
 }
 
 // Senza server lo stato cambia al massimo a ogni esecuzione pianificata: basta un controllo al minuto.
+if (!STATIC) showServer();
 refresh(); backtest(); setInterval(refresh, STATIC ? 60000 : 10000);
 </script>
 </body>

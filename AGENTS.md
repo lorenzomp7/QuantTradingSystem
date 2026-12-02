@@ -4,7 +4,8 @@ Sistema didattico di trading quantitativo in Python ≥ 3.10: strategia Moving
 Average Crossover, backtest vettorizzato (pandas/NumPy), paper broker e dashboard
 FastAPI. Dashboard su GitHub Pages; bot ogni ora su GitHub Actions (stato nel branch
 `bot-state`, backtest nel browser con Pyodide) oppure, con la variabile `USA_VM` = `true` (IP dal secret `VM_HOST`), API e bot in Docker su una VM Oracle
-Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`). Lavora su `main_claude` salvo indicazione diversa.
+Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), con Render di riserva come in BoatRadar
+(dashboard che passa da sola a Render, bot a staffetta in `core/standby.py`, `sentinella.yml`). Lavora su `main_claude` salvo indicazione diversa.
 
 ## Struttura
 
