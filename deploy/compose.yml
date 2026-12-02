@@ -1,4 +1,4 @@
-# Bot di trading + API sulla VM Oracle. Caddy (bootstrap.sh di VMGate, deploy con il cancello di VMGate) espone l'API in HTTPS
+# Bot di trading + API sulla VM Oracle. Caddy (bootstrap.sh di GateVM, deploy con il cancello di GateVM) espone l'API in HTTPS
 # raggiungendo il container "quant-trading-system" sulla rete Docker condivisa "web".
 # Il broker resta "paper" (simulato): nessun ordine reale.
 services:

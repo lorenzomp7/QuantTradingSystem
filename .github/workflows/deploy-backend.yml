@@ -35,7 +35,7 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_vm && chmod 600 ~/.ssh/id_vm
           ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts
-          # la chiave passa dal cancello della VM (repo VMGate): risponde solo «check» e «deploy» di questo progetto
+          # la chiave passa dal cancello della VM (repo GateVM): risponde solo «check» e «deploy» di questo progetto
           out="$(ssh -i ~/.ssh/id_vm -o BatchMode=yes -o ConnectTimeout=20 "$VM_USER@$VM_HOST" check 2>&1)" || true
           if [ "$out" != "cancello: $APP" ]; then
             echo "::error::La chiave di deploy non è autorizzata per $APP sulla VM (risposta: $out). Dal PC: Get-Content \"\$HOME\\.ssh\\qts_deploy.pub\" | ssh oracle \"sudo deploy-gate-add-key $APP\""
