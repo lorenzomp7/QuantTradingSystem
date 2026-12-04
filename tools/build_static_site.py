@@ -28,8 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # backtest/, core/pipeline.py ed execution/ servono al backtest a eventi (`engine=events`).
 PY_FILES = [
     "strategy/__init__.py", "strategy/quant_model.py", "strategy/metrics.py", "strategy/research.py",
-    "strategy/indicators.py", "strategy/rsi_macd.py",
-    "strategy/optimization.py",          # griglia SMA di web/studies.py (giro 5, I10): senza, studies.grid fallisce
+    "strategy/indicators.py", "strategy/rsi_macd.py", "strategy/optimization.py",
     "utils/__init__.py", "utils/data_fetcher.py", "utils/logger.py",
     "backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
     "execution/__init__.py", "execution/broker.py", "execution/reconcile.py",

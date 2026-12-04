@@ -1028,11 +1028,15 @@ studio, e solo con il motore vettorizzato:
 | `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200) | `train_frac` 0,5–0,9; candidati = coppie con corta < lunga, da 1 a 40 |
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
+| `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400 |
+| `GET /api/backtest/multi` | `symbols` (obbligatorio, es. `SPY,QQQ,BTC-USD`) | da 1 a 6 simboli, senza ripetizioni; ognuno da 1 a 20 caratteri tra lettere, cifre e `^ = . -` (come i nomi degli snapshot) |
 
 ```bash
 curl "http://localhost:10000/api/backtest/holdout?symbol=SPY&period=5y&objective=sharpe&short_windows=5,20&long_windows=50,100"
 curl "http://localhost:10000/api/backtest/monte-carlo?symbol=SPY&period=5y&n=500&method=bootstrap"
 curl "http://localhost:10000/api/backtest/signal-study?symbol=SPY&period=5y&horizons=1,5,20"
+curl "http://localhost:10000/api/backtest/grid?symbol=SPY&period=5y&short_windows=5,10,20&long_windows=50,100&metric=sharpe"
+curl "http://localhost:10000/api/backtest/multi?symbols=SPY,QQQ,BTC-USD&period=5y&short_window=20&long_window=50"
 ```
 
 La risposta è il risultato della funzione di `research.py` (solo tipi JSON: valori non finiti come
@@ -1051,6 +1055,42 @@ oltre ai limiti gira **uno studio alla volta**; mentre uno è in corso gli altri
 gli stessi studi girano nel browser con `web/studies.py` (`holdout`, `monte_carlo`, `signal_study`,
 stessi argomenti di `static_api.backtest`): stesso JSON byte per byte dell'API sui dati mock
 (`tests/test_studies_api.py`), controllato anche in Pyodide 314.0.8 (numpy 2.4.6, pandas 3.0.2).
+
+**Griglia in campione (voce 15, contratto I10).** `/api/backtest/grid` calcola con
+`sma_grid_vectorized` (a blocchi di al massimo 1 000 000 di elementi coppie × barre, per la VM da
+1 GB) tutte le coppie corta < lunga e restituisce una cella per coppia (rendimento, CAGR, Sharpe,
+drawdown, trade e `value` = la metrica scelta), la migliore (`best`), il Buy & Hold dello stesso
+periodo e capitale e la nota «scelta in campione: verificala in "Training e test"»: la cella migliore
+è scelta guardando tutti i dati, quindi va verificata con l'holdout o il walk-forward. Tutte le celle
+partono dallo stesso inizio (`start`, fine del riscaldamento della finestra lunga più grande): una
+cella coincide con `/api/backtest` delle stesse finestre quando la sua lunga è la più grande della
+griglia, altrimenti con il backtest dallo stesso `start`. Oltre 400 celle: 422. Con quota investita
+diversa da 100% o con stop, take profit o trailing ogni cella è un backtest a sé: al massimo 40 celle
+e 800 000 celle × barre, altrimenti 422. Una finestra lunga che lascerebbe meno di 30 barre valutate
+non entra nel calcolo (le sue celle sono `null`). Con `metric=max_drawdown` una cella senza trade
+(drawdown 0) vince sempre: guarda anche `num_trades`. Stesse regole degli
+studi (un calcolo alla volta, 503 con `Retry-After`, lettura pubblica) e stessa funzione nel sito
+statico (`web.studies.grid`).
+
+**Più simboli (voce 18, contratto I11).** `/api/backtest/multi?symbols=SPY,QQQ` esegue lo stesso
+backtest vettorizzato (stessi parametri, `symbol` non conta) su ogni simbolo: una riga per simbolo
+con le metriche di `/api/backtest` per quel simbolo, il suo Buy & Hold (`buy_and_hold`, stesso
+periodo, capitale e commissione d'ingresso) e `excess_return_pct`, più la riga `average` (media
+semplice delle righe riuscite: ogni simbolo ha il suo periodo e i suoi dati, non è un portafoglio).
+Una riga su serie simulata (`data_source` = `mock`, chiesta o di ripiego quando Yahoo non risponde, o
+nel sito statico un simbolo senza snapshot) ha `data_warning: true` e resta fuori dalla media se
+almeno un altro simbolo ha dati veri (`mock_count` le conta, `average.mock_excluded` dice quante ne
+sono rimaste fuori); se sono tutte simulate, la media le usa tutte.
+Un simbolo che fallisce (dati insufficienti, snapshot illeggibile, errore inatteso del calcolo o
+della fonte) ha `error` e le altre chiavi `null`, e non ferma gli altri: per i dati insufficienti il
+messaggio, per un errore inatteso solo il tipo e un testo generico (il dettaglio con il traceback è
+nel log del server). Quando Yahoo non risponde e la fonte ripiega sulla serie simulata, invece, la
+riga non ha `error`: ha `data_warning: true`, come sopra. Nel sito statico
+`web.studies.multi(params, {simbolo: csv})` usa lo snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD
+ed ETH-USD, `SNAPSHOT_SYMBOLS`) e la serie mock per gli altri o con candele non giornaliere;
+`web.studies.multi_symbols(params)` dice quali snapshot caricare. Sul server i dati dei simboli si
+scaricano dentro la coda degli studi: finché arrivano tutti (fino a 6 richieste a Yahoo) gli altri
+studi ricevono 503.
 
 ### App di riferimento analizzate con REA
 

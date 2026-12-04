@@ -2,6 +2,7 @@
 
 import ast
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,8 @@ from web import studies
 
 BASE = {"symbol": "SPY", "period": "5y", "short_window": "10", "long_window": "30"}
 ENDPOINTS = {"holdout": "/api/backtest/holdout", "monte_carlo": "/api/backtest/monte-carlo",
-             "signal_study": "/api/backtest/signal-study"}
+             "signal_study": "/api/backtest/signal-study", "grid": "/api/backtest/grid",
+             "multi": "/api/backtest/multi"}
 
 
 def _dump(obj) -> str:
@@ -371,11 +373,11 @@ def test_grid_contract_i10():
     assert json.loads(json.dumps(out)) == out
 
 
-MULTI_ROW_KEYS = {"symbol", "data_source", "error", "start", "end", "bars", "bars_per_year", "final_equity",
+MULTI_ROW_KEYS = {"symbol", "data_source", "data_warning", "error", "start", "end", "bars", "bars_per_year", "final_equity",
                   "total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "sortino_ratio",
                   "max_drawdown_pct", "num_trades", "round_trips", "win_rate_pct", "exposure_pct",
                   "buy_and_hold_return_pct", "buy_and_hold", "excess_return_pct"}
-MULTI_AVG_KEYS = {"symbol", "count", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
+MULTI_AVG_KEYS = {"symbol", "count", "mock_excluded", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                   "num_trades", "win_rate_pct", "exposure_pct", "buy_and_hold_return_pct", "buy_and_hold",
                   "excess_return_pct"}
 
@@ -383,7 +385,10 @@ MULTI_AVG_KEYS = {"symbol", "count", "total_return_pct", "cagr_pct", "sharpe_rat
 def test_multi_contract_i11():
     q = {**BASE, "symbols": "SPY, qqq,BTC-USD"}
     out = studies.multi(q, {"SPY": None})
-    assert set(out) == {"symbols", "rows", "average", "failed_count", "params", "note", "interval", "period"}
+    assert set(out) == {"symbols", "rows", "average", "failed_count", "mock_count", "params", "note", "interval",
+                        "period"}
+    assert out["mock_count"] == 3 and all(r["data_warning"] is True for r in out["rows"])
+    assert out["average"]["mock_excluded"] == 0          # tutti simulati: la media li usa tutti
     assert out["symbols"] == ["SPY", "QQQ", "BTC-USD"] and out["failed_count"] == 0
     assert [r["symbol"] for r in out["rows"]] == ["SPY", "QQQ", "BTC-USD"]
     for r in out["rows"]:
@@ -601,3 +606,436 @@ def test_multi_rejects_bad_symbols(value, match):
         studies.multi(q, None)
     with pytest.raises(ValueError, match=match):
         studies.multi_symbols(q)
+
+
+# ------------------------------------------------------------- GET /api/backtest/grid (B1)
+GRID_PARITY = [
+    {},
+    {"short_windows": "5,10,20", "long_windows": "30,50", "metric": "total_return", "fee_bps": "0"},
+    {"metric": "max_drawdown", "execution": "close", "slippage_bps": "3"},
+    {"metric": "cagr", "position_size_pct": "50", "short_windows": "5,20", "long_windows": "50,100"},
+    {"period": "2y", "symbol": "BTC-USD", "short_windows": "5,10", "long_windows": "20,400"},
+]
+
+
+@pytest.mark.parametrize("extra", GRID_PARITY)
+def test_grid_api_and_static_give_byte_identical_json(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 200, r.text
+    mine = studies.grid(q, None)
+    assert _dump(r.json()) == _dump(mine)
+    _python_types_only(mine)
+
+
+def test_grid_cell_20_50_matches_api_backtest():
+    import main
+
+    q = {**BASE, "short_window": "20", "long_window": "50", "fee_bps": "7"}
+    with TestClient(main.app) as client:
+        single = client.get("/api/backtest", params=q).json()
+        out = client.get(ENDPOINTS["grid"], params={**q, "short_windows": "5,10,20", "long_windows": "20,30,50"})
+    assert out.status_code == 200, out.text
+    out = out.json()
+    _same_metrics(_cell(out, 20, 50), single["metrics"])
+    assert out["start"] == single["metrics"]["start"]
+    assert out["buy_and_hold"] == {k: single["benchmark_metrics"][k] for k in BH_KEYS}
+    assert out["note"] == 'scelta in campione: verificala in "Training e test"'
+
+
+@pytest.mark.parametrize("extra", [
+    {"short_windows": ",".join(map(str, range(1, 31))), "long_windows": ",".join(map(str, range(31, 61)))},
+    {"short_windows": "100", "long_windows": "50"},
+    {"metric": "calmar"},
+    {"short_windows": "5,5"},
+    {"period": "1y", "short_windows": "10", "long_windows": "400"},
+    {"metrc": "sharpe"},
+])
+def test_grid_api_and_static_reject_with_the_same_text(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+
+
+def test_grid_waits_for_the_study_gate():
+    import main
+
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            r = client.get(ENDPOINTS["grid"], params=BASE)
+            assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+            assert r.headers["retry-after"] == "5"
+            # Opzioni sbagliate: 422 subito, anche con lo studio occupato.
+            assert client.get(ENDPOINTS["grid"], params={**BASE, "metric": "x"}).status_code == 422
+    finally:
+        main._STUDY_GATE.release()
+    assert _api(ENDPOINTS["grid"], BASE).status_code == 200
+    assert not main._STUDY_GATE.locked()
+
+
+def test_grid_is_public_like_the_studies():
+    import main
+
+    # conftest imposta CONTROL_API_KEY: senza X-API-Key la griglia risponde lo stesso (lettura pubblica).
+    assert main.settings.control_api_key
+    assert _api(ENDPOINTS["grid"], BASE).status_code == 200
+
+
+# ------------------------------------------------------------ GET /api/backtest/multi (B2)
+MULTI_PARITY = [
+    {"symbols": "SPY"},
+    {"symbols": "SPY, qqq ,BTC-USD,ETH-USD,AAPL,MSFT"},
+    {"symbols": "SPY,BTC-USD", "execution": "close", "fee_bps": "9", "position_size_pct": "70"},
+    {"symbols": "SPY,BTC-USD", "period": "1y", "short_window": "10", "long_window": "300"},   # SPY fallisce
+    {"symbols": "BTC-USD,SPY", "interval": "1h", "period": "60d", "stop_loss_pct": "3"},
+]
+
+
+@pytest.mark.parametrize("extra", MULTI_PARITY)
+def test_multi_api_and_static_give_byte_identical_json(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 200, r.text
+    mine = studies.multi(q, None)
+    assert _dump(r.json()) == _dump(mine)
+    _python_types_only(mine)
+
+
+def test_multi_rows_equal_api_backtest_of_each_symbol():
+    import main
+
+    q = {**BASE, "symbols": "SPY,qqq,BTC-USD", "fee_bps": "6"}
+    with TestClient(main.app) as client:
+        out = client.get(ENDPOINTS["multi"], params=q).json()
+        for row, sym in zip(out["rows"], ["SPY", "qqq", "BTC-USD"]):
+            single = client.get("/api/backtest", params={**q, "symbol": sym}).json()
+            assert row["symbol"] == single["symbol"] and row["data_source"] == single["data_source"]
+            assert {k: row[k] for k in studies.MULTI_ROW_METRICS} == \
+                {k: single["metrics"][k] for k in studies.MULTI_ROW_METRICS}
+            assert row["buy_and_hold"] == single["benchmark_metrics"]
+    assert out["average"]["count"] == 3 and out["failed_count"] == 0
+
+
+def test_multi_symbol_that_breaks_the_source_does_not_stop_the_others(monkeypatch):
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def flaky(symbol, *args, **kwargs):
+        if symbol.upper() == "QQQ":
+            raise RuntimeError("Yahoo non risponde")
+        return real(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", flaky)
+    seen = []
+    monkeypatch.setattr(main.logger, "exception", lambda msg, *a, **k: seen.append((msg % a, sys.exc_info()[1])))
+    r = _api(ENDPOINTS["multi"], {**BASE, "symbols": "SPY,QQQ,BTC-USD"})
+    assert r.status_code == 200, r.text
+    rows = r.json()["rows"]
+    # Nella risposta pubblica solo il tipo e un testo generico; il dettaglio va nel log del server.
+    assert rows[1]["error"] == "RuntimeError: " + studies.MULTI_UNEXPECTED_ERROR and rows[1]["total_return_pct"] is None
+    assert "Yahoo" not in r.text
+    assert len(seen) == 1 and "QQQ" in seen[0][0] and str(seen[0][1]) == "Yahoo non risponde"
+    assert rows[0]["error"] is None and rows[2]["error"] is None
+    assert r.json()["failed_count"] == 1 and r.json()["average"]["count"] == 2
+    assert not main._STUDY_GATE.locked()
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"symbols": ""},
+    {"symbols": "SPY,,QQQ"},
+    {"symbols": "A,B,C,D,E,F,G"},
+    {"symbols": "SPY,spy"},
+    {"symbols": "X" * 21},
+    {"symbols": "S" * 400},
+    {"symbol": "SPY", "simbols": "SPY"},
+])
+def test_multi_api_and_static_reject_with_the_same_text(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.multi(q, None)
+    assert r.json()["detail"] == str(exc.value)
+
+
+def test_multi_waits_for_the_study_gate():
+    import main
+
+    q = {**BASE, "symbols": "SPY,QQQ"}
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            r = client.get(ENDPOINTS["multi"], params=q)
+            assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+            assert r.headers["retry-after"] == "5"
+            assert client.get(ENDPOINTS["multi"], params=BASE).status_code == 422     # symbols manca
+    finally:
+        main._STUDY_GATE.release()
+    assert _api(ENDPOINTS["multi"], q).status_code == 200
+    assert not main._STUDY_GATE.locked()
+
+
+# ------------------------------------------------- Revisione del giro 5: moduli del sito statico
+# Moduli del progetto che web/studies.py può importare solo sul server (nessuno, per ora): se un giorno
+# servisse, va scritto qui con il motivo, e il sito statico non deve arrivare a quella riga.
+STUDIES_SERVER_ONLY: set[str] = set()
+_PROJECT_PACKAGES = ("strategy", "web", "utils", "core", "backtest", "execution")
+
+
+def _module_imports(path: Path) -> set[str]:
+    """Tutti i moduli importati dal file, anche dentro le funzioni (import locali), come nomi puntati."""
+    out = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            out |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            out.add(node.module)
+            # `from web import studies`: `web.studies` è un modulo, non un nome di web/__init__.py.
+            out |= {f"{node.module}.{a.name}" for a in node.names}
+    return out
+
+
+def _module_file(root: Path, module: str) -> str | None:
+    rel = module.replace(".", "/")
+    if (root / f"{rel}.py").is_file():
+        return f"{rel}.py"
+    if (root / rel / "__init__.py").is_file():
+        return f"{rel}/__init__.py"
+    return None                                  # un nome dentro un modulo (es. strategy.research.monte_carlo)
+
+
+def test_every_project_module_reached_by_studies_is_in_the_static_site():
+    # Il sito statico carica solo PY_FILES: un import di strategy.*, web.* o utils.* (anche dentro una
+    # funzione, anche indiretto) che manca lì rompe la funzione nel browser con ModuleNotFoundError.
+    from tools import build_static_site
+
+    root = Path(build_static_site.ROOT)
+    site = set(build_static_site.PY_FILES) | set(build_static_site.OPTIONAL_PY_FILES)
+    todo, seen, missing = ["web/studies.py"], set(), []
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        for module in _module_imports(root / rel):
+            if not module.startswith(_PROJECT_PACKAGES) or module in STUDIES_SERVER_ONLY:
+                continue
+            target = _module_file(root, module)
+            if target is None:
+                continue
+            if target not in site:
+                missing.append((rel, module))
+            else:
+                todo.append(target)
+    assert not missing, missing
+
+
+# ---------------------------------------- Griglia: ramo lento (un backtest per cella), al massimo 40
+_CELLS_41 = {"short_windows": "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,"
+                              "32,33,34,35,36,37,38,39,40,41", "long_windows": "60"}
+
+
+@pytest.mark.parametrize("slow", [{"stop_loss_pct": "5"}, {"position_size_pct": "50"}, {"trailing_pct": "8"},
+                                  {"take_profit_pct": "20"}])
+def test_slow_grid_over_40_cells_is_rejected_with_the_same_text(slow):
+    q = {**BASE, **_CELLS_41, **slow}
+    detail = _both_reject_grid(q)
+    assert "41 celle" in detail and "al massimo 40" in detail and "un backtest" in detail
+    # Senza quota e uscite le stesse 41 celle vanno (matrice unica).
+    assert studies.grid({**BASE, **_CELLS_41}, None)["cells_count"] == 41
+
+
+def _both_reject_grid(q) -> str:
+    import main
+
+    assert not main._STUDY_GATE.locked()
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert not main._STUDY_GATE.locked()
+    return str(exc.value)
+
+
+def test_slow_grid_with_40_cells_is_accepted():
+    q = {**BASE, "short_windows": ",".join(map(str, range(1, 41))), "long_windows": "60", "stop_loss_pct": "5"}
+    out = studies.grid(q, None)
+    assert out["cells_count"] == 40 == out["evaluated_count"]
+
+
+def test_slow_grid_also_has_a_cells_times_bars_budget(monkeypatch):
+    monkeypatch.setattr(studies, "GRID_SLOW_MAX_MATRIX", 10 * 1000)
+    q = {**BASE, "short_windows": "5,10,15,20,25,30,35,40,45,50,55", "long_windows": "60",
+         "position_size_pct": "50"}                                    # 11 celle, 1260 barre > 10 000
+    detail = _both_reject_grid(q)
+    assert "11 celle" in detail and "al massimo 7" in detail and "1260 barre" in detail
+    assert studies.grid({**q, "short_windows": "5,10,15,20,25,30,35"}, None)["cells_count"] == 7
+
+
+# ------------------------------- Griglia: finestre lunghe che lascerebbero meno di 30 barre valutate
+def test_grid_long_window_close_to_the_data_length_is_null():
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    data = generate_mock_ohlcv("SPY", "1y", "1d")
+    n = len(data)
+    q = {**BASE, "period": "1y", "short_windows": "5,10", "long_windows": "20,251"}
+    out = studies.grid(q, None)
+    # La 251 lascerebbe 2 barre: esclusa dall'inizio comune, che resta quello della 20.
+    assert out["start"] == data.index[19].strftime("%Y-%m-%d") and out["bars"] == n - 19
+    assert [c["value"] is None for c in out["cells"]] == [False, True, False, True]
+    assert out["evaluated_count"] == 2 and out["best"]["long_window"] == 20
+    assert _dump(_api(ENDPOINTS["grid"], q).json()) == _dump(out)
+    # Al limite: con n barre la lunga massima è n − 29 (30 barre valutate), una in più è null.
+    edge = studies.grid({**q, "long_windows": f"{n - 29},{n - 28}"}, None)
+    assert [c["value"] is None for c in edge["cells"]] == [False, True, False, True]
+    assert edge["bars"] == studies.GRID_MIN_BARS == 30
+
+
+def test_grid_without_any_cell_with_30_bars_is_422():
+    q = {**BASE, "period": "1y", "short_windows": "5,10", "long_windows": "251"}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert "Nessuna coppia valutabile" in str(exc.value) and "30 barre" in str(exc.value)
+
+
+
+# ------------------------------------------- Più simboli: righe con dati simulati fuori dalla media
+def test_multi_mock_row_stays_out_of_the_average_when_others_have_real_data(monkeypatch):
+    import dataclasses
+
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def partly_real(symbol, *args, **kwargs):
+        data, info = real(symbol, *args, **kwargs)
+        # Finto: dati «veri» per tutti tranne QQQ, che resta sulla serie simulata (ripiego).
+        return data, info if symbol.upper() == "QQQ" else dataclasses.replace(info, source="yahoo")
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", partly_real)
+    out = _api(ENDPOINTS["multi"], {**BASE, "symbols": "SPY,QQQ,BTC-USD"}).json()
+    spy, qqq, btc = out["rows"]
+    assert (spy["data_warning"], qqq["data_warning"], btc["data_warning"]) == (False, True, False)
+    assert qqq["data_source"] == "mock" and qqq["total_return_pct"] is not None   # la riga resta, con l'avviso
+    assert out["mock_count"] == 1
+    avg = out["average"]
+    assert avg["count"] == 2 and avg["mock_excluded"] == 1
+    assert avg["total_return_pct"] == round((spy["total_return_pct"] + btc["total_return_pct"]) / 2, 2)
+    assert "simulati" in out["note"]
+
+
+def test_multi_static_symbol_without_snapshot_stays_out_of_the_average():
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    snaps = {s: generate_mock_ohlcv(s + "X", "10y", "1d").to_csv() for s in ("SPY", "BTC-USD")}
+    out = studies.multi({**BASE, "symbols": "SPY,QQQ,BTC-USD"}, snaps)
+    assert [r["data_source"] for r in out["rows"]] == ["snapshot", "mock", "snapshot"]
+    assert [r["data_warning"] for r in out["rows"]] == [False, True, False]
+    assert out["mock_count"] == 1 and out["average"]["count"] == 2 and out["average"]["mock_excluded"] == 1
+    rows = out["rows"]
+    assert out["average"]["sharpe_ratio"] == round((rows[0]["sharpe_ratio"] + rows[2]["sharpe_ratio"]) / 2, 3)
+
+
+def test_multi_error_row_has_no_data_warning():
+    q = {**BASE, "period": "1y", "short_window": "10", "long_window": "300", "symbols": "SPY,BTC-USD"}
+    bad, good = studies.multi(q, None)["rows"]
+    assert bad["data_warning"] is None and good["data_warning"] is True
+
+
+# --------------------------------------- Più simboli: stessa regola dei nomi degli snapshot
+@pytest.mark.parametrize("bad", ["BAD SYMBOL", "A..B", "SPY/QQQ", "ÀB", "a$b", "X" * 21])
+def test_multi_invalid_symbol_is_422_with_the_same_text(bad):
+    q = {**BASE, "symbols": f"SPY,{bad}"}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.multi(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert "simbolo non valido" in str(exc.value) and "da 1 a 20 caratteri" in str(exc.value)
+
+
+def test_multi_accepts_the_symbols_the_snapshots_accept():
+    from web.static_api import snapshot_name
+
+    syms = ["^GSPC", "EURUSD=X", "brk.b", "BTC-USD", "0700.HK"]
+    assert studies.multi_symbols({"symbols": ",".join(syms)}) == [s.upper() for s in syms]
+    for s in syms:
+        snapshot_name(s)                                  # la stessa regola, nessun errore
+
+
+
+def test_multi_unexpected_error_text_is_generic_and_on_error_sees_the_exception():
+    from strategy.quant_model import StrategyParams
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    def load(symbol):
+        if symbol == "QQQ":
+            raise KeyError("/percorso/segreto")
+        if symbol == "AAPL":
+            raise ValueError("Dati insufficienti: servono almeno 50 barre, ricevute 3.")
+        return generate_mock_ohlcv(symbol, "2y", "1d"), 252, "mock"
+
+    seen = []
+    out = studies.run_multi(StrategyParams(), {"symbols": ("SPY", "QQQ", "AAPL")}, load,
+                            on_error=lambda sym, exc: seen.append((sym, type(exc).__name__)))
+    errors = [r["error"] for r in out["rows"]]
+    assert errors[0] is None and errors[1] == "KeyError: " + studies.MULTI_UNEXPECTED_ERROR
+    assert "segreto" not in json.dumps(out)
+    assert errors[2] == "Dati insufficienti: servono almeno 50 barre, ricevute 3."     # ValueError: il testo resta
+    assert seen == [("QQQ", "KeyError")]                                             # solo gli errori inattesi
+
+
+# ------------------------------------------- Opzioni del giro 5 negli altri studi (STUDY_OPTIONS)
+@pytest.mark.parametrize("study", ["holdout", "monte_carlo", "signal_study", "grid"])
+def test_symbols_and_metric_are_ignored_by_the_other_studies(study):
+    # `symbols` è un'opzione di multi e `metric` della griglia: negli altri studi si ignorano, anche
+    # con valori che lì sarebbero errori (prima del giro 5 `symbols` dava 422 «forse 'symbol'?»).
+    q = {**BASE, "symbols": "A..B,,", **({} if study == "grid" else {"metric": "calmar"})}
+    r = _api(ENDPOINTS[study], q)
+    assert r.status_code == 200, r.text
+    assert _dump(r.json()) == _dump(getattr(studies, study)(q, None))
+    assert "symbols" in studies.STUDY_OPTIONS and "metric" in studies.STUDY_OPTIONS
+
+
+@pytest.mark.parametrize("study", ["grid", "holdout", "multi"])
+def test_metrics_is_rejected_with_a_hint_to_metric(study):
+    q = {**BASE, "metrics": "sharpe", "symbols": "SPY"}
+    detail = _both_reject(study, q, q)
+    assert detail == "Parametro sconosciuto 'metrics': forse 'metric'?"
+
+
+def test_grid_lists_are_limited_by_text_length_and_cells_not_by_count():
+    # Con 300 caratteri al massimo una lista ha circa 100 valori: il limite che conta sono le 400 celle.
+    shorts = ",".join(map(str, range(1, 101)))                          # 291 caratteri, 100 valori
+    assert len(shorts) <= studies.MAX_TEXT
+    with pytest.raises(ValueError, match="Troppe celle: 500 coppie"):
+        studies.parse_grid_options({"short_windows": shorts, "long_windows": "101,102,103,104,105"})
+    with pytest.raises(ValueError, match="troppo lungo"):
+        studies.parse_grid_options({"short_windows": shorts + ",101,102,103"})
+    assert len(studies.parse_grid_options({"short_windows": shorts, "long_windows": "101,102,103,104"})["pairs"]) \
+        == 400
+
+
+def test_slow_grid_limit_uses_the_bot_default_position_size(monkeypatch):
+    # Senza position_size_pct nella query vale POSITION_SIZE_PCT del bot: se è 50 ogni cella è un
+    # backtest a sé anche senza uscite, e 41 celle danno 422 (nel sito statico il predefinito è 100).
+    from dataclasses import replace
+
+    import main
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=50.0))
+    r = _api(ENDPOINTS["grid"], {**BASE, **_CELLS_41})
+    assert r.status_code == 422, r.text
+    assert "41 celle" in r.json()["detail"] and "al massimo 40" in r.json()["detail"]
+    assert not main._STUDY_GATE.locked()
+    assert _api(ENDPOINTS["grid"], {**BASE, **_CELLS_41, "position_size_pct": "100"}).status_code == 200
