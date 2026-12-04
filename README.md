@@ -1005,10 +1005,12 @@ Una riga su serie simulata (`data_source` = `mock`, chiesta o di ripiego quando 
 nel sito statico un simbolo senza snapshot) ha `data_warning: true` e resta fuori dalla media se
 almeno un altro simbolo ha dati veri (`mock_count` le conta, `average.mock_excluded` dice quante ne
 sono rimaste fuori); se sono tutte simulate, la media le usa tutte.
-Un simbolo che fallisce (dati insufficienti, Yahoo che non risponde) ha `error` e le altre chiavi
-`null`, e non ferma gli altri: per i dati insufficienti il messaggio, per un errore inatteso solo il
-tipo e un testo generico (il dettaglio con il traceback è nel log del server). Nel sito statico `web.studies.multi(params, {simbolo: csv})` usa lo
-snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD
+Un simbolo che fallisce (dati insufficienti, snapshot illeggibile, errore inatteso del calcolo o
+della fonte) ha `error` e le altre chiavi `null`, e non ferma gli altri: per i dati insufficienti il
+messaggio, per un errore inatteso solo il tipo e un testo generico (il dettaglio con il traceback è
+nel log del server). Quando Yahoo non risponde e la fonte ripiega sulla serie simulata, invece, la
+riga non ha `error`: ha `data_warning: true`, come sopra. Nel sito statico
+`web.studies.multi(params, {simbolo: csv})` usa lo snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD
 ed ETH-USD, `SNAPSHOT_SYMBOLS`) e la serie mock per gli altri o con candele non giornaliere;
 `web.studies.multi_symbols(params)` dice quali snapshot caricare. Sul server i dati dei simboli si
 scaricano dentro la coda degli studi: finché arrivano tutti (fino a 6 richieste a Yahoo) gli altri

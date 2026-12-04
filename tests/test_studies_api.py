@@ -1024,3 +1024,18 @@ def test_grid_lists_are_limited_by_text_length_and_cells_not_by_count():
         studies.parse_grid_options({"short_windows": shorts + ",101,102,103"})
     assert len(studies.parse_grid_options({"short_windows": shorts, "long_windows": "101,102,103,104"})["pairs"]) \
         == 400
+
+
+def test_slow_grid_limit_uses_the_bot_default_position_size(monkeypatch):
+    # Senza position_size_pct nella query vale POSITION_SIZE_PCT del bot: se è 50 ogni cella è un
+    # backtest a sé anche senza uscite, e 41 celle danno 422 (nel sito statico il predefinito è 100).
+    from dataclasses import replace
+
+    import main
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, position_size_pct=50.0))
+    r = _api(ENDPOINTS["grid"], {**BASE, **_CELLS_41})
+    assert r.status_code == 422, r.text
+    assert "41 celle" in r.json()["detail"] and "al massimo 40" in r.json()["detail"]
+    assert not main._STUDY_GATE.locked()
+    assert _api(ENDPOINTS["grid"], {**BASE, **_CELLS_41, "position_size_pct": "100"}).status_code == 200
