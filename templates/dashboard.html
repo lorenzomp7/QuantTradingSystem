@@ -2562,13 +2562,17 @@ function multiHtml(o) {
   const line = (r, avg = false) => {
     if (!avg && r.error) return `<tr><th scope="row">${esc(txt(r.symbol))}</th><td colspan="8" style="text-align:left">Errore: ${esc(r.error)}</td></tr>`;
     const bh = r.buy_and_hold && typeof r.buy_and_hold === "object" ? r.buy_and_hold.total_return_pct : r.buy_and_hold_return_pct;
-    return `<tr${avg ? ' class="chosen"' : ""}><th scope="row">${esc(avg ? `media (${num(r.count)})` : txt(r.symbol))}</th>` +
-      `<td>${esc(avg ? "—" : txt(r.data_source))}</td><td${tone(r.total_return_pct)}>${esc(signed(r.total_return_pct, 2))}</td>` +
+    // Riga su dati simulati (data_warning, I11): la parola oltre al colore; la media le lascia fuori (mock_excluded).
+    const mock = !avg && r.data_warning === true ? ' <span class="badge danger">dati simulati</span>' : "";
+    const left = avg && typeof r.mock_excluded === "number" && r.mock_excluded > 0 ? `; ${num(r.mock_excluded)} simulati esclusi` : "";
+    return `<tr${avg ? ' class="chosen"' : ""}><th scope="row">${esc(avg ? `media (${num(r.count)}${left})` : txt(r.symbol))}</th>` +
+      `<td>${esc(avg ? "—" : txt(r.data_source))}${mock}</td><td${tone(r.total_return_pct)}>${esc(signed(r.total_return_pct, 2))}</td>` +
       `<td${tone(bh)}>${esc(signed(bh, 2))}</td><td${tone(r.excess_return_pct)}>${esc(signed(r.excess_return_pct, 2))}</td>` +
       `<td>${esc(num(r.sharpe_ratio, 3))}</td><td>${esc(num(r.max_drawdown_pct, 2))}</td><td>${esc(num(r.num_trades, avg ? 2 : undefined))}</td>` +
       `<td>${esc(num(r.win_rate_pct, 2))}</td></tr>`;
   };
-  const failed = typeof o.failed_count === "number" && o.failed_count > 0 ? ` ${num(o.failed_count)} non ${o.failed_count === 1 ? "riuscito" : "riusciti"}.` : "";
+  const failed = (typeof o.failed_count === "number" && o.failed_count > 0 ? ` ${num(o.failed_count)} non ${o.failed_count === 1 ? "riuscito" : "riusciti"}.` : "") +
+    (typeof o.mock_count === "number" && o.mock_count > 0 ? ` ${num(o.mock_count)} su dati simulati, non di mercato.` : "");
   return `<p class="bt-note">Stesso backtest (motore vettorizzato) su ${esc(num(rows.length))} simboli, candele ${esc(txt(o.interval))}, periodo ${esc(txt(o.period))}.${esc(failed)} ` +
     `Scarto = rendimento − Buy &amp; Hold dello stesso simbolo. ${esc(sentence(o.note))}</p>` +
     studyTable(["Simbolo", "Dati", "Rendimento %", "Buy & Hold %", "Scarto", "Sharpe", "Max DD %", "Ordini", "Win rate %"],

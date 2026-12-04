@@ -4520,6 +4520,22 @@ def test_page_multi_study_has_one_row_per_symbol_and_the_average(page):
     assert "1 non riuscito." in text_of(u["html"])
 
 
+def test_page_multi_marks_the_rows_on_simulated_data(page):
+    body = {**MULTI, "mock_count": 1, "rows": [{**MULTI["rows"][0], "data_warning": True},
+                                               {**MULTI["rows"][0], "symbol": "QQQ", "data_source": "snapshot", "data_warning": False}],
+            "average": {**MULTI["average"], "mock_excluded": 1}}
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-multi").open = true; p.el("study-multi").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/multi", 200, {json.dumps(body)});
+      return p.el("study-multi-body").innerHTML;
+    """)
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", u).group(0))
+    assert '<span class="badge danger">dati simulati</span>' in rows[0] and "dati simulati" not in rows[1]
+    assert "media (1; 1 simulati esclusi)" in rows[2] and "1 su dati simulati, non di mercato." in text_of(u)
+
+
 def test_page_static_multi_loads_one_snapshot_per_symbol(page):
     u = page("""
       const s = makePage({ staticSite: true }); await s.settle();

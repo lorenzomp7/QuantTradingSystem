@@ -208,7 +208,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
 - **Più simboli** (giro 5, voce 18; `/api/backtest/multi` o `studies.multi` nel browser): da 1 a 6 simboli,
   una riga per simbolo con fonte dei dati, rendimento, Buy & Hold dello stesso simbolo, scarto, Sharpe, max
   DD, ordini e win rate, e la riga «media» (media semplice, non un portafoglio). Un simbolo che fallisce ha
-  la sua riga d'errore e non ferma gli altri. Nel sito senza server ogni simbolo passa da
+  la sua riga d'errore e non ferma gli altri. Una riga su dati simulati (`data_warning`) ha il badge «dati
+  simulati», la nota dice quante sono (`mock_count`) e la media le lascia fuori quando ci sono dati veri
+  («media (2; 1 simulati esclusi)», `mock_excluded`). Nel sito senza server ogni simbolo passa da
   `static_api.snapshot_name` prima di cercare `data/<SIMBOLO>.csv` (un simbolo con caratteri non ammessi non
   diventa un percorso e usa la serie mock); `data_as_of` per riga lo aggiunge la pagina.
 - **Qualità delle candele e riscaldamento** (giro 5, contratti I14 e I8): nelle «Ipotesi del backtest» la riga
