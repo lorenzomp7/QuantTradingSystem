@@ -76,8 +76,16 @@ engine = TradingEngine(settings)
 
 
 def make_relay(cfg, eng) -> StandbyRelay | None:
-    """Staffetta solo sul server di riserva: STANDBY_PRIMARY_URL impostata e bot non avviato all'avvio."""
+    """
+    Staffetta solo sul server di riserva: STANDBY_PRIMARY_URL impostata e bot non avviato all'avvio.
+    Il cancello degli ordini (`eng.order_gate = relay.gate`) lo collega il lifespan, non questa funzione:
+    così un relay creato e mai avviato (i test lo fanno con main.engine) non tocca il motore.
+    """
     if not cfg.standby_primary_url:
+        if cfg.render and not cfg.auto_start_bot:
+            logger.warning("Server di riserva (Render) senza STANDBY_PRIMARY_URL e con AUTO_START_BOT=false: "
+                           "se la VM si ferma il bot non parte qui. Rilancia il workflow «Staffetta del bot "
+                           "su Render».")
         return None
     if cfg.auto_start_bot:
         logger.error("STANDBY_PRIMARY_URL ignorata: con AUTO_START_BOT=true il bot gira già sempre qui")
@@ -103,15 +111,20 @@ async def lifespan(app: FastAPI):
         logger.warning("CONTROL_API_KEY non impostata: gli endpoint di controllo sono pubblici!")
     if settings.auto_start_bot:
         await engine.start()
-    if relay is not None:
+    gated = relay
+    if gated is not None:
         logger.info("Server di riserva: il bot parte qui solo se la VM non risponde (staffetta)")
-        relay.start()
+        # prima di ogni ordine una sonda fresca della VM: con la VM su l'ordine non parte (D1, giro 5)
+        engine.order_gate = gated.gate
+        gated.start()
 
     yield
 
-    if relay is not None:
-        await relay.stop()
+    if gated is not None:
+        await gated.stop()
     await engine.stop()
+    if gated is not None and engine.order_gate == gated.gate:
+        engine.order_gate = None
     logger.info("Shutdown completato.")
 
 
@@ -195,12 +208,20 @@ async def get_status() -> dict:
     return out
 
 
+RESERVE_BUSY_DETAIL = "Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde"
+
+
+def _reserve_conflict() -> None:
+    """409 sul server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo."""
+    if relay is not None and not relay.standby.active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=RESERVE_BUSY_DETAIL)
+
+
 @app.post("/api/bot/start", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def start_bot() -> dict:
-    if relay is not None and not relay.standby.active:
-        # server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde")
+    _reserve_conflict()
+    if relay is not None:
+        relay.resume()                 # durante il guasto: toglie lo stop a mano
     started = await engine.start()
     return {"started": started, "running": engine.is_running,
             "detail": "Bot avviato" if started else "Bot già in esecuzione"}
@@ -208,9 +229,19 @@ async def start_bot() -> dict:
 
 @app.post("/api/bot/stop", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def stop_bot() -> dict:
+    """
+    Ferma il bot. Sul server di riserva durante il guasto della VM lo stop vale come stop a mano: la staffetta
+    non lo riavvia (lo si vede in /api/status["standby"]["manual_stop"]) finché non arriva start o la VM torna.
+    """
+    held = relay is not None and relay.standby.active
+    if held:
+        relay.hold()
     stopped = await engine.stop()
-    return {"stopped": stopped, "running": engine.is_running,
-            "detail": "Bot fermato" if stopped else "Bot non in esecuzione"}
+    detail = "Bot fermato" if stopped else "Bot non in esecuzione"
+    if held:
+        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia "
+                   "o la VM torna")
+    return {"stopped": stopped, "running": engine.is_running, "detail": detail}
 
 
 # «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header
@@ -297,6 +328,8 @@ async def _cycle_once(key: str) -> tuple[int, dict]:
 
 @app.post("/api/bot/run-once", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def run_once(idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> dict:
+    # Prima della Idempotency-Key: sul server di riserva con la VM su nessun ciclo (e nessun ordine) qui.
+    _reserve_conflict()
     if idempotency_key is None:
         code, body = await _cycle()
     elif not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
