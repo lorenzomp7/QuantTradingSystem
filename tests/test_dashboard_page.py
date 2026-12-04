@@ -425,6 +425,10 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     tick: async () => { interval.f(); await settle(); },
     intervalMs: () => interval.ms,
     fireTimers: async () => { for (const t of timers.splice(0)) t.f(); await settle(); },
+    // Solo i timer di `ms` millisecondi (per esempio il tempo per tentativo, non il limite complessivo).
+    fireTimersOf: async (ms) => { const due = timers.filter(t => t.ms === ms);
+      for (const t of due) timers.splice(timers.indexOf(t), 1);
+      for (const t of due) t.f(); await settle(); },
     advance: (seconds) => { now += seconds * 1000; },
     isoAgo: (seconds) => new Date(now - seconds * 1000).toISOString(),
     click: async (id) => { el(id + "-note").querySelector("button").click(); await settle(); },
@@ -992,12 +996,62 @@ def test_page_503_with_the_vm_alive_does_not_change_server(page):
     assert u["r"]["status"] == 503 and u["idx"] == 0 and u["render"] == 0
 
 
+def test_page_backtest_moves_to_render_when_the_vm_hangs_and_its_health_fails(page):
+    # La VM resta appesa sul backtest: scade il tentativo (120 s), /health della VM fallisce, risponde Render.
+    # Il limite complessivo del backtest (e di request) deve lasciare il tempo al passaggio: il risultato di
+    # Render compare senza errore. Prima scadeva insieme al tentativo sulla VM.
+    u = page(TWO + """
+      const p = makePage({ apis: APIS });
+      await p.settle();
+      await p.respond("vm.test/api/status", 200, STATUS()); await p.respond("vm.test/api/logs", 200, LOGS());
+      const limits = p.timers();
+      await p.fireTimersOf(120000);
+      await p.fail("vm.test/health");
+      await p.respond("render.test/api/backtest?", 200, BT());
+      if (p.open("render.test/api/backtest/costs").length)
+        await p.respond("render.test/api/backtest/costs", 200, { rows: [], break_even_brackets: [] });
+      return { limits, bt: p.bt(), idx: p.run("apiIdx"), left: p.timers() };
+    """)
+    assert 120000 in u["limits"] and 120000 + 2 * 12000 + 150000 in u["limits"]
+    assert u["idx"] == 1
+    assert "Errore" not in u["bt"]["metrics"]["text"] and "Rendimento" in u["bt"]["metrics"]["text"], u["bt"]["metrics"]
+    assert "periodo" in u["bt"]["bt-params"]["text"]
+
+
+def test_page_two_servers_body_that_never_ends_becomes_an_error(page):
+    # Con più server il tempo per tentativo copre solo l'arrivo della risposta: se il corpo non finisce mai
+    # di arrivare, il limite complessivo di request() porta comunque la sezione in errore con «Riprova».
+    u = page(TWO + """
+      const p = makePage({ apis: APIS });
+      await p.settle();
+      const call = p.open("vm.test/api/status")[0];
+      call.done = true;
+      call.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) });
+      await p.settle();
+      await p.respond("vm.test/api/logs", 200, LOGS());
+      const limits = p.timers();
+      await p.fireTimersOf(15000 + 2 * 12000 + 150000);
+      return { ...p.look(), limits };
+    """)
+    assert 15000 + 2 * 12000 + 150000 in u["limits"]
+    assert u["state"]["status"] == "error" and "nessuna risposta entro 189 secondi" in u["note"]["status"]["text"]
+
+
+def test_page_one_server_backtest_limit_is_unchanged(page):
+    u = page("""
+      const p = makePage();
+      await p.settle();
+      return { limits: p.timers(), sent: p.sentTo("/api/backtest") };
+    """)
+    assert u["sent"] == 1 and max(u["limits"]) == 120000
+
+
 def test_page_two_servers_time_each_attempt_and_a_timeout_with_the_vm_alive_stays(page):
     u = page(TWO + """
       const p = makePage({ apis: APIS });
       await p.settle();
       const first = p.timers();
-      await p.fireTimers();
+      await p.fireTimersOf(15000);   // il tempo per tentativo delle sezioni, non il limite complessivo
       const health = p.timers();
       await p.respond("vm.test/health", 200, { status: "ok" });
       await p.respond("vm.test/health", 200, { status: "ok" });

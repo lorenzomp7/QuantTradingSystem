@@ -900,18 +900,23 @@ async function fetchT(url, opts, ms) {
   const ctl = new AbortController(), outer = opts.signal, stop = () => ctl.abort();
   let late = false;
   const t = setTimeout(() => { late = true; ctl.abort(); }, ms);
-  if (outer) { if (outer.aborted) ctl.abort(); else outer.addEventListener("abort", stop); }
+  // L'ascolto su opts.signal resta anche dopo gli header: il limite di request() annulla pure la lettura del corpo.
+  if (outer) { if (outer.aborted) ctl.abort(); else outer.addEventListener("abort", stop, { once: true }); }
   try { return await fetch(url, { ...opts, signal: ctl.signal }); }
   catch (e) { throw late ? new LoadError("timeout", `nessuna risposta entro ${ms / 1000} secondi`) : e; }
-  finally { clearTimeout(t); if (outer) outer.removeEventListener("abort", stop); }
+  finally { clearTimeout(t); }
 }
 // Tempo per tentativo con più server: Render che dorme fino a 150 s; sulla VM il tempo di chi chiede (sezioni
 // 15 s, backtest 120 s) o 90 s; /health 12 s. Un timeout con /health che risponde non fa cambiare server (apiFetch).
 // Scelte accettate: con più server una sezione sulla VM può arrivare all'errore dopo 15 + 12 s (tentativo e poi
-// /health) invece dei 15 s di un solo server; e il tempo copre l'arrivo della risposta, non la lettura del corpo
-// (request() ha tempo 0 e fetchT spegne il timer agli header), che con un solo server è invece coperta.
+// /health) invece dei 15 s di un solo server; e il tempo per tentativo copre l'arrivo della risposta, non la
+// lettura del corpo (fetchT spegne il timer agli header): per quella c'è solo il limite complessivo (overallMs).
 const HEALTH_MS = 12000;
 const waitMs = (b, data, ms) => API_LIST.length < 2 ? 0 : b.sleeps ? 150000 : data ? (ms || 90000) : HEALTH_MS;
+// Limite complessivo di una richiesta di `ms` (request() e within()): con un solo server, o senza server, è `ms`;
+// con più server copre tutti i tentativi, cioè la VM (ms), il suo /health, Render che si sveglia (150 s) e un
+// /health per backToPrimary. È un limite di sicurezza (anche sulla lettura del corpo): i tempi veri sono per tentativo.
+const overallMs = (ms) => !STATIC && API_LIST.length > 1 && ms ? ms + 2 * HEALTH_MS + 150000 : ms;
 
 async function alive(i) {
   const b = API_LIST[i];
@@ -963,7 +968,8 @@ async function apiFetch(path, { signal, ms = 0 } = {}) {
       lastErr = new Error(`${b.name || b.url}: HTTP ${r.status}`);
     } catch (e) {
       lastErr = e;
-      if (API_LIST.length === 1 || navigator.onLine === false || await alive(i)) throw e;
+      // annullata da chi chiede (limite di request()): non si controlla /health e non si cambia server
+      if (API_LIST.length === 1 || navigator.onLine === false || (signal && signal.aborted) || await alive(i)) throw e;
     } finally { if (b.sleeps) { waking--; showServer(); } }
     if (apiIdx === i) { useServer((i + 1) % API_LIST.length); if (apiIdx > 0) lastPrimaryCheck = Date.now(); }
   }
@@ -984,11 +990,17 @@ const SECTION_TIMEOUT_MS = 15000;
 // il browser scarica Pyodide, numpy e pandas.
 const BACKTEST_TIMEOUT_MS = 120000, PYTHON_LOAD_TIMEOUT_MS = 300000;
 
-// Esegue send(signal), cioè richiesta e lettura della risposta, entro `ms` (0 = senza limite).
+// Esegue send(signal), cioè richiesta e lettura della risposta, entro `ms` (0 = senza limite). Allo scadere
+// annulla la richiesta e smette di aspettare, anche una lettura del corpo che non reagisce all'annullamento.
 async function request(send, ms = 0) {
   const ctl = new AbortController();
-  const timer = ms ? setTimeout(() => ctl.abort(), ms) : null;
-  try { return await send(ctl.signal); }
+  let timer = null;
+  const late = new Promise((_, reject) => {
+    if (ms) timer = setTimeout(() => { ctl.abort(); reject(new LoadError("timeout", `nessuna risposta entro ${ms / 1000} secondi`)); }, ms);
+  });
+  const sent = send(ctl.signal);
+  sent.catch(() => {});   // se vince il tempo massimo, l'esito tardivo non interessa più
+  try { return await Promise.race([sent, late]); }
   catch (e) {
     if (e instanceof LoadError) throw e;
     throw ctl.signal.aborted ? new LoadError("timeout", `nessuna risposta entro ${ms / 1000} secondi`)
@@ -1121,13 +1133,13 @@ async function staticGet(path, q, ms = 0) {
 async function apiGet(path, q = new URLSearchParams(), ms = 0) {
   if (STATIC) return staticGet(path, q, ms);
   const qs = q.toString();
-  // Con più server il tempo vale per ogni tentativo (apiFetch), non per l'insieme: mentre la pagina passa a
-  // Render, che si sveglia in un minuto, la richiesta non deve scadere.
+  // Con più server il tempo vale per ogni tentativo (apiFetch); request() ha solo il limite complessivo di
+  // sicurezza (overallMs), così mentre la pagina passa a Render la richiesta non scade, ma non resta mai appesa.
   const multi = API_LIST.length > 1;
   return request(async (signal) => {
     const r = await apiFetch(path + (qs ? "?" + qs : ""), { signal, ms: multi ? ms : 0 });
     return { ok: r.ok, status: r.status, body: (await readJson(r)) ?? (r.ok ? null : {}) };
-  }, multi ? 0 : ms);
+  }, overallMs(ms));
 }
 // Come apiGet, ma con il tempo massimo delle sezioni, e un errore HTTP diventa un'eccezione:
 // lo mostra la sezione che ha chiesto i dati.
@@ -1670,7 +1682,7 @@ async function backtestGet(path, q) {
   const loading = STATIC && !pyLoaded, ms = loading ? PYTHON_LOAD_TIMEOUT_MS : BACKTEST_TIMEOUT_MS;
   const sent = apiGet(path, q, ms);
   sent.catch(() => {});   // se vince il tempo massimo, l'esito tardivo non interessa più
-  try { return await within(sent, ms); }
+  try { return await within(sent, overallMs(ms)); }   // con più server lascia il tempo di passare a Render
   catch (e) {
     // Python non ha finito di caricarsi: il prossimo tentativo ne avvia un altro (vedi loadPython),
     // senza buttare quello appeso, che se arriva in fondo viene usato.
