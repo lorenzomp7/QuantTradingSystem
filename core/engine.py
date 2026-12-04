@@ -326,6 +326,8 @@ class TradingEngine:
         # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
         # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
         self.order_gate: Callable[[], str | None] | None = None
+        # ENTRY_AFTER_NEW_CROSS: True finché, dopo l'avvio, non si è visto un segnale a 0 (niente BUY fino ad allora).
+        self._await_cross = bool(getattr(cfg, "entry_after_new_cross", False))
         self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
         # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
         if hasattr(self.fetcher, "pin"):
@@ -555,6 +557,8 @@ class TradingEngine:
             if isinstance(self.broker, PaperBroker) and not info.fallback:
                 self.broker.mark_price(self.symbol, price)
 
+            if signal["signal"] == 0:
+                self._await_cross = False              # da qui un segnale a 1 è un incrocio nuovo
             position = self.broker.get_position(self.symbol)
             target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
@@ -562,6 +566,10 @@ class TradingEngine:
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
+            # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
+            # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
+            risk_skip = decision.note if (decision.target is None and decision.note and target is not None
+                                          and target.weight > 0 and position <= 0) else None
             target = None if short else decision.target
             if decision.note:
                 # WARNING quando la nota cambia (pausa iniziata, stop), INFO quando si ripete a ogni ciclo.
@@ -576,6 +584,10 @@ class TradingEngine:
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
+            elif target is not None and target.weight > 0 and position <= 0 and self._await_cross:
+                skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
+                           "(ENTRY_AFTER_NEW_CROSS)")
+                logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0:
                 sizing = self._size_buy(price, target, position)
                 if sizing.intent is not None:
@@ -594,6 +606,8 @@ class TradingEngine:
                 if skipped is None:
                     order = self.executor.execute(exit_intent(target, position, price))
 
+            if skipped is None and not blocked and risk_skip:
+                skipped = risk_skip
             # `crossover` = evento sull'ultima barra; `action` = ciò che il bot ha fatto davvero.
             signal["crossover"] = signal["action"]
             signal["action"] = order.side if order and order.status == STATUS_FILLED else "HOLD"
@@ -937,6 +951,8 @@ class TradingEngine:
             return False
         self._stop_event = asyncio.Event()
         self.started_at = _now()
+        # ENTRY_AFTER_NEW_CROSS: a ogni avvio (anche la presa della staffetta) si aspetta un incrocio nuovo.
+        self._await_cross = bool(getattr(self.cfg, "entry_after_new_cross", False))
         self._task = asyncio.create_task(self._loop(), name="trading-loop")
         return True
 

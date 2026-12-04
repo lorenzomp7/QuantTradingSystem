@@ -13,7 +13,7 @@ os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
 # una variabile tolta tornerebbe dal .env dello sviluppatore (vuoto = spento). Con STANDBY_PRIMARY_URL
 # impostata main.py creerebbe la staffetta, che sonda la VM in rete.
 for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH", "STANDBY_PRIMARY_URL",
-              "DATA_QUALITY_BLOCK", "RENDER"):
+              "DATA_QUALITY_BLOCK", "RENDER", "ENTRY_AFTER_NEW_CROSS"):
     os.environ[_name] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

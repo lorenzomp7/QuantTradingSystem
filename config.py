@@ -132,6 +132,11 @@ class Settings:
     risk_cooldown_bars: int = field(default_factory=lambda: _env_risk_int("RISK_COOLDOWN_BARS"))
     risk_stop_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_STOP_LOSS_PCT"))
 
+    # Ingresso solo dopo un incrocio nuovo (voce 14, parte codice): con true, dopo un avvio del bot (o la presa
+    # della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si compra a metà di un trend già
+    # iniziato. Spento per predefinito.
+    entry_after_new_cross: bool = field(default_factory=lambda: _env_bool("ENTRY_AFTER_NEW_CROSS", False))
+
     # --- Qualità delle candele (voce 25) --------------------------------------
     # Il controllo (utils/candle_checks.py) gira sempre e va in /api/status["data"]["quality"]; con true gli
     # ordini si sospendono quando le candele hanno errori (prezzi ≤ 0 o non numerici, high < low). Spento
