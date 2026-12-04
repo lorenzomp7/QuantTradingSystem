@@ -4865,3 +4865,40 @@ def test_page_static_bot_equity_empty_says_github_actions(page):
       return s.el("boteq").textContent;
     """)
     assert u == "Nessun ciclo in state/equity.csv: l'andamento compare dopo il primo ciclo del bot su GitHub Actions."
+
+
+@needs_node
+def test_spark_points_center_a_flat_scale():
+    assert run_js("sparkPoints([[5, 5], [5, 5]], 100, 20)") == ["0,10 100,10", "0,10 100,10"]
+    assert run_js("sparkPoints([[1, 2], [2, 3]], 100, 20)") == ["0,16 100,10", "0,10 100,4"]
+
+
+def test_page_bot_equity_flat_lines_stay_distinguishable(page):
+    u = page("""
+      const p = await loaded();
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({})); await p.settle();
+      await p.respond("/api/bot/equity", 200, { symbol: "SPY", initial_capital: 10000, source: "memory", rows: [
+        { timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, data_source: "yahoo" },
+        { timestamp: "2026-12-01T11:00:00", price: 100, equity: 10000, data_source: "yahoo" }] });
+      return p.el("boteq").innerHTML;
+    """)
+    lines = re.findall(r"<polyline ([^>]*)/>", u)
+    assert len(lines) == 2 and all('points="0,80 600,80"' in l for l in lines), "scala piatta: le linee al centro"
+    assert 'stroke="#60a5fa" stroke-width="3"' in lines[0] and 'stroke-dasharray' in lines[1], "il Buy & Hold tratteggiato sopra"
+    assert "le due linee coincidono" in text_of(u)
+
+
+def test_page_wide_study_tables_say_they_scroll(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-grid"); await p.settle();
+      await p.respond("/api/backtest/grid", 200, {json.dumps(GRID)});
+      open("study-multi"); await p.settle();
+      await p.respond("/api/backtest/multi", 200, {json.dumps(MULTI)});
+      return [p.el("study-grid-body").innerHTML, p.el("study-multi-body").innerHTML];
+    """)
+    for h in u:
+        assert '<p class="scroll-hint" aria-hidden="true">Scorri la tabella di lato →</p>' in h
+    assert re.search(r"\.scroll-hint \{ display:none;[^}]*\}\s*@media \(max-width:600px\) \{ \.scroll-hint \{ display:block; \} \}", HTML)

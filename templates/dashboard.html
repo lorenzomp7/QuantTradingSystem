@@ -128,7 +128,10 @@
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
     background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
   /* Griglia delle SMA (voce 15): mappa di calore, il numero c'è sempre oltre al colore; la migliore ha ★. */
-  table.heat td.cell { min-width:64px; } table.heat td.best { outline:2px solid var(--accent); outline-offset:-2px; font-weight:600; }
+  table.heat td.cell { min-width:64px; }
+  /* Tabelle larghe degli studi sul telefono: un segno visibile che scorrono di lato. */
+  .scroll-hint { display:none; font-size:12px; color:var(--muted); margin:4px 0; text-align:right; }
+  @media (max-width:600px) { .scroll-hint { display:block; } } table.heat td.best { outline:2px solid var(--accent); outline-offset:-2px; font-weight:600; }
   /* Andamento del bot (voce 65): due linee in SVG, senza librerie. */
   #boteq svg { width:100%; height:160px; display:block; background:#0b0f14; border-radius:6px; }
   .legend-bot { color:#60a5fa; } .legend-bh { color:#f59e0b; }
@@ -1083,12 +1086,14 @@ function equityView(rows, initial) {
     capitalPct: fin(initial) && initial > 0 ? (last.equity / initial - 1) * 100 : null,
     orders: ok.filter(r => typeof r.order_reason === "string" && r.order_reason).length, bot, bh };
 }
-// Punti di una polilinea SVG (larghezza w, altezza h) per le serie, sulla stessa scala.
+// Punti di una polilinea SVG (larghezza w, altezza h) per le serie, sulla stessa scala. Con una scala piatta (minimo =
+// massimo) le linee stanno a metà altezza, non sul bordo.
 function sparkPoints(series, w, h) {
   const all = series.flat().filter(v => Number.isFinite(v));
-  const lo = Math.min(...all), hi = Math.max(...all), span = hi - lo || 1;
+  const lo = Math.min(...all), hi = Math.max(...all), span = hi - lo;
+  const y = (v) => span > 0 ? h - 4 - (v - lo) / span * (h - 8) : h / 2;
   return series.map(s => s.map((v, i) => `${s.length > 1 ? Math.round(i / (s.length - 1) * w * 10) / 10 : w / 2},` +
-    `${Math.round((h - 4 - (v - lo) / span * (h - 8)) * 10) / 10}`).join(" "));
+    `${Math.round(y(v) * 10) / 10}`).join(" "));
 }
 // Righe di state/equity.csv (bot senza server): intestazione e valori separati da virgole, campi tra virgolette
 // ammessi. Numeri dove servono; vuoto = null.
@@ -1744,9 +1749,11 @@ function drawBotEquity(body) {
     (mockRows ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(mockRows))} cicli su dati ` +
       "simulati, non di mercato: equity e Buy &amp; Hold di quei cicli non dicono nulla del mercato.</span></div>" : "") +
     `<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-label="${esc(summary)}" style="margin-top:10px">` +
-    `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" points="${bhPts}"/>` +
-    `<polyline fill="none" stroke="#60a5fa" stroke-width="2" vector-effect="non-scaling-stroke" points="${botPts}"/></svg>` +
-    `<small style="color:var(--muted)"><span class="legend-bot">blu</span> = equity del bot · <span class="legend-bh">arancio tratteggiato</span> = Buy &amp; Hold dalla prima riga</small>`;
+    // Il bot sotto, più spesso; il Buy & Hold sopra, tratteggiato: se le linee coincidono si vedono tutte e due.
+    `<polyline fill="none" stroke="#60a5fa" stroke-width="3" vector-effect="non-scaling-stroke" points="${botPts}"/>` +
+    `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" points="${bhPts}"/></svg>` +
+    `<small style="color:var(--muted)"><span class="legend-bot">blu</span> = equity del bot · <span class="legend-bh">arancio tratteggiato</span> = Buy &amp; Hold dalla prima riga` +
+    (botPts === bhPts ? " · le due linee coincidono" : "") + `</small>`;
 }
 $("boteq-box").addEventListener("toggle", () => { if ($("boteq-box").open) loadBotEquity(); });
 
@@ -2620,6 +2627,7 @@ $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open)
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
 
+const SCROLL_HINT = '<p class="scroll-hint" aria-hidden="true">Scorri la tabella di lato →</p>';
 // Griglia delle SMA (I10): mappa di calore, una riga per SMA breve e una colonna per SMA lunga; ogni cella ha il valore
 // del criterio scelto (il numero c'è sempre, il colore aiuta), la migliore ha ★. Sotto il Buy & Hold dello stesso periodo.
 function gridHtml(o) {
@@ -2647,7 +2655,7 @@ function gridHtml(o) {
     (best ? `Migliore: ★ SMA ${esc(num(best.short_window))}/${esc(num(best.long_window))} (${esc(num(best.value, digits))}). ` : "Nessuna cella valutabile. ") +
     `Buy &amp; Hold dello stesso periodo: ${esc(num(bhValue, digits))} (rendimento ${esc(signed(bh.total_return_pct, 2))}%).</p>` +
     `<div class="bt-alert"><span class="badge warn">in campione</span><span>${esc(sentence(o.note))}</span></div>`;
-  return head + `<table class="study heat"><thead><tr><th scope="col">Breve \\ Lunga</th>${longs.map(l => `<th scope="col">SMA ${esc(num(l))}</th>`).join("")}</tr></thead>` +
+  return head + SCROLL_HINT + `<table class="study heat"><thead><tr><th scope="col">Breve \\ Lunga</th>${longs.map(l => `<th scope="col">SMA ${esc(num(l))}</th>`).join("")}</tr></thead>` +
     `<tbody>${body}</tbody></table>`;
 }
 // Più simboli (I11): una riga per simbolo con le metriche del backtest, il suo Buy & Hold e lo scarto, la media sotto.
@@ -2668,7 +2676,7 @@ function multiHtml(o) {
   const failed = (typeof o.failed_count === "number" && o.failed_count > 0 ? ` ${num(o.failed_count)} non ${o.failed_count === 1 ? "riuscito" : "riusciti"}.` : "") +
     (typeof o.mock_count === "number" && o.mock_count > 0 ? ` ${num(o.mock_count)} su dati simulati, non di mercato.` : "");
   return `<p class="bt-note">Stesso backtest (motore vettorizzato) su ${esc(num(rows.length))} simboli, candele ${esc(txt(o.interval))}, periodo ${esc(txt(o.period))}.${esc(failed)} ` +
-    `Scarto = rendimento − Buy &amp; Hold dello stesso simbolo. ${esc(sentence(o.note))}</p>` +
+    `Scarto = rendimento − Buy &amp; Hold dello stesso simbolo. ${esc(sentence(o.note))}</p>` + SCROLL_HINT +
     studyTable(["Simbolo", "Dati", "Rendimento %", "Buy & Hold %", "Scarto", "Sharpe", "Max DD %", "Ordini", "Win rate %"],
       [...rows.map(r => line(r || {})), ...(o.average && typeof o.average === "object" ? [line(o.average, true)] : [])]);
 }
