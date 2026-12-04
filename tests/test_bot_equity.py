@@ -156,3 +156,29 @@ def test_endpoint_limit_and_shape():
         body = r.json()
         assert r.status_code == 200 and body["source"] == "memory" and body["symbol"] == main.settings.symbol
         assert client.get("/api/bot/equity", params={"limit": 5001}).status_code == 422
+
+
+def test_old_archive_on_a_read_only_file_says_read_only(tmp_path, monkeypatch):
+    """Archivio del giro 4 che non si può aggiornare (sola lettura): ordini sospesi, e il motivo lo dice."""
+    import core.state_store as ss
+
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 1)
+    eng.state_store.close()
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE old_equity (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, price REAL, cash REAL,
+            equity REAL, position REAL, action TEXT, data_source TEXT, orders_blocked TEXT);
+        INSERT INTO old_equity SELECT id, timestamp, price, cash, equity, position, action, data_source,
+            orders_blocked FROM equity_snapshots;
+        DROP TABLE equity_snapshots;
+        ALTER TABLE old_equity RENAME TO equity_snapshots;
+    """)
+    con.close()
+    real = sqlite3.connect
+    monkeypatch.setattr(ss.sqlite3, "connect",
+                        lambda path, **kw: real(f"file:{path}?mode=ro", uri=True, **kw))
+    again, _ = _engine(monkeypatch, db, k=fetcher.k)
+    assert again.store_block and "in sola lettura" in again.store_block
+    assert "illeggibile" not in again.store_block

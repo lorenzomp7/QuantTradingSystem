@@ -101,6 +101,12 @@ class StateStoreError(RuntimeError):
     """Archivio non apribile, illeggibile o non più quello aperto: ordini sospesi, file intatto."""
 
 
+def _read_only(exc: BaseException) -> bool:
+    """Errore di SQLite per un file (o un disco) in sola lettura."""
+    name = str(getattr(exc, "sqlite_errorname", "") or "")
+    return name.startswith("SQLITE_READONLY") or "readonly database" in str(exc).lower()
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -279,6 +285,11 @@ class StateStore:
             raise
         except sqlite3.Error as exc:
             con.close()
+            if _read_only(exc):
+                # Per esempio un archivio del giro 4 che va aggiornato (colonna order_reason) su un file o un
+                # disco in sola lettura: si legge, ma il bot non potrebbe scriverci.
+                raise StateStoreError(f"archivio {self.name} in sola lettura: il bot deve poterci scrivere "
+                                      f"({self.public(exc)})") from exc
             raise StateStoreError(f"archivio {self.name} illeggibile: {self.public(exc)}") from exc
         self._con = con
 
