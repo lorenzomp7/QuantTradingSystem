@@ -182,3 +182,26 @@ def test_old_archive_on_a_read_only_file_says_read_only(tmp_path, monkeypatch):
     again, _ = _engine(monkeypatch, db, k=fetcher.k)
     assert again.store_block and "in sola lettura" in again.store_block
     assert "illeggibile" not in again.store_block
+
+
+def test_failed_writes_are_filled_from_memory(tmp_path, monkeypatch):
+    """Con scritture fallite l'archivio è indietro: le righe che mancano vengono dalla memoria."""
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 2)
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(eng.state_store, "_insert_equity", broken)
+    _cycles(eng, fetcher, 1)                         # ciclo valido, scrittura fallita
+    assert eng.status()["state_db"]["failed_writes"] == 1
+    out = eng.equity()
+    assert out["source"] == "state_db+memory" and len(out["rows"]) == 3
+    assert out["rows"][-1]["equity"] == eng.broker.get_account()["equity"]
+    assert out["rows"][-1]["timestamp"] == eng.last_signal["evaluated_at"]
+    monkeypatch.undo()
+    _cycles(eng, fetcher, 1)                         # scrittura di nuovo riuscita: il buco resta pieno
+    out = eng.equity()
+    assert len(out["rows"]) == 4 and [r["timestamp"] for r in out["rows"]] == sorted(r["timestamp"] for r in out["rows"])
+    assert eng.equity(2)["rows"] == out["rows"][-2:]

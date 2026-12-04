@@ -3,7 +3,8 @@ Contratti del giro 5 fra server e pagina (I12, I13, I14): forme JSON che la dash
 
 * I12: /api/status["standby"] (solo sul server di riserva) con gate_skips e last_gate_at; /health["standby"]
   resta {active, primary_ok} perché lo legge la sentinella.
-* I13: GET /api/bot/equity?limit= → {"symbol", "initial_capital", "source", "rows": [...]}.
+* I13: GET /api/bot/equity?limit= → {"symbol", "initial_capital", "source", "rows": [...]}; source è
+  "memory", "state_db" o "state_db+memory" (archivio con scritture fallite completato dalla memoria).
 * I14: utils.candle_checks.validate_ohlcv(data, interval, market) → dizionario della qualità delle candele;
   in /api/status["data"]["quality"] con in più block e window (e error se il controllo è fallito).
 """

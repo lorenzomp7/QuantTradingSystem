@@ -352,7 +352,8 @@ async def get_signals(limit: int = Query(50, ge=1, le=200)) -> list[dict]:
 async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
     """
     Andamento del conto del bot (voce 65, contratto I13): una riga per ciclo su dati veri, dalla più vecchia.
-    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), altrimenti "memory" (si azzera al riavvio).
+    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), "state_db+memory" se l'archivio ha scritture
+    fallite completate dalla memoria, altrimenti "memory" (si azzera al riavvio).
     """
     return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
 

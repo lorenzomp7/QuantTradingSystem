@@ -729,7 +729,8 @@ class TradingEngine:
     def equity(self, limit: int = 500) -> dict:
         """
         Storia dell'equity per /api/bot/equity (contratto I13): ultime `limit` righe, dalla più vecchia.
-        {"symbol", "initial_capital", "source": "memory" | "state_db", "rows": [{EQUITY_ROW_FIELDS}]}
+        {"symbol", "initial_capital", "source": "memory" | "state_db" | "state_db+memory", "rows": [{EQUITY_ROW_FIELDS}]}
+        "state_db+memory": archivio con scritture fallite, completato con i cicli in memoria di questo processo.
         """
         limit = max(int(limit), 1)
         source, rows = "memory", None
@@ -744,6 +745,14 @@ class TradingEngine:
                 rows = None
         if rows is None:
             source, rows = "memory", list(self.equity_history)[-limit:]
+        else:
+            # Scritture fallite: l'archivio non ha quei cicli. Si aggiungono dalla memoria del processo, così
+            # l'ultima riga è sempre il conto attuale (source "state_db+memory").
+            stored = {r.get("timestamp") for r in rows}
+            extra = [r for r in self.equity_history if r.get("timestamp") not in stored]
+            if extra:
+                rows = sorted(rows + extra, key=lambda r: str(r.get("timestamp") or ""))[-limit:]
+                source = "state_db+memory"
         return {"symbol": self.symbol,
                 "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
                 "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}

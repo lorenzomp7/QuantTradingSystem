@@ -1266,7 +1266,8 @@ nota delle protezioni (`signals`); la versione dello schema è in `meta`. In `eq
 archivio di prima si aggiunge da sola all'apertura. `GET /api/bot/equity?limit=` (al massimo 5000 righe) restituisce
 `{symbol, initial_capital, source, rows}`: con l'archivio acceso le righe vengono da `equity_snapshots`
 (`source` = `state_db`, sopravvivono al riavvio), altrimenti dalla memoria del processo (`memory`, al massimo
-2000 righe, si azzerano al riavvio). All'avvio il conto si ricarica
+2000 righe, si azzerano al riavvio). Se alcune scritture dell'archivio sono fallite, i cicli che mancano si
+prendono dalla memoria (`state_db+memory`): l'ultima riga è sempre il conto attuale. All'avvio il conto si ricarica
 con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini valgono `FEE_BPS` e
 `SLIPPAGE_BPS` della configurazione).
 
