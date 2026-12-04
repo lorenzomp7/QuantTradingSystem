@@ -13,7 +13,8 @@ Ciò che la risposta di `/api/backtest` dice oltre ai numeri della strategia:
 * `bars` (Piano 19 e 45): candele OHLC e le due medie mobili dalla prima barra
   valutata, per il grafico dei prezzi della dashboard;
 * `costs_breakdown` (giro 5, voce 50): lordo, commissioni, slippage e netto,
-  in valuta e in % del capitale;
+  in valuta e in % del capitale, solo a richiesta (`costs_breakdown=true`: fino a
+  due backtest in più); senza il parametro è None (`null` nel JSON);
 * `monthly_returns` (giro 5, voce 60): rendimento di ogni mese, della strategia
   e del Buy & Hold.
 

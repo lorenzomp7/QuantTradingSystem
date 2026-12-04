@@ -524,6 +524,7 @@ backtest funziona comunque.
 | `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
 | `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`, stop compresi) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0, altrimenti `vectorized` (senza parametri, tutto come prima) |
 | `trade_quantity` (solo `/api/backtest`) | numero finito ≥ 0 (0 = quota della cassa); > 0 con `engine=vectorized` è un 422 | 0; con `engine=events` `TRADE_QUANTITY` del bot (≤ 0 = quota) **solo se simbolo e candele sono quelli del bot** (2 BTC non sono 2 azioni SPY), altrimenti 0; nel sito senza server 0, come `Settings` |
+| `costs_breakdown` (solo `/api/backtest`) | `true` o `false` (come FastAPI: anche `1`/`0`, `yes`/`no`, `on`/`off`; niente spazi ai bordi) | `false`: il campo `costs_breakdown` della risposta è `null`; con `true` lordo, commissioni, slippage e netto (fino a due backtest in più) |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
   BTC-USD a 5 minuti, 252 × 7 per un'azione a 1 ora, 52 per le candele settimanali. Fa
@@ -1034,7 +1035,7 @@ studio, e solo con il motore vettorizzato:
 | `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200) | `train_frac` 0,5–0,9; candidati = coppie con corta < lunga, da 1 a 40 |
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
-| `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400 |
+| `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400; al massimo 40 con stop o quota diversa da 100 |
 | `GET /api/backtest/multi` | `symbols` (obbligatorio, es. `SPY,QQQ,BTC-USD`) | da 1 a 6 simboli, senza ripetizioni; ognuno da 1 a 20 caratteri tra lettere, cifre e `^ = . -` (come i nomi degli snapshot) |
 
 ```bash
