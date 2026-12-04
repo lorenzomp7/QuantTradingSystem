@@ -1,0 +1,51 @@
+# Riserva su Render (piano Free) di QuantTradingSystem, come quella di BoatRadar. Il servizio principale è sulla VM
+# Oracle (deploy-backend.yml): Render lavora solo quando la VM non risponde.
+#
+# Bot a staffetta (core/standby.py): all'avvio è spento (AUTO_START_BOT=false); Render controlla ogni minuto il /health
+# della VM (STANDBY_PRIMARY_URL) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma quando risponde di nuovo
+# da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti). Un avvio a mano su Render con la VM su è
+# rifiutato e un bot acceso qui con la VM su viene fermato al controllo dopo. Il conto paper di Render è suo (in memoria,
+# come quello della VM dopo un riavvio).
+# Durante il guasto la sentinella (sentinella.yml) tiene Render sveglio e la dashboard su Pages passa da sola a Render
+# (tools/config_pages.py). STANDBY_PRIMARY_URL contiene l'IP della VM: non sta qui (repo pubblica), la scrive su Render
+# il workflow «Staffetta del bot su Render» (staffetta-render.yml) dal secret VM_HOST.
+#
+# Creazione (una volta sola): Render → New → Blueprint → repo lorenzomp7/QuantTradingSystem, branch main.
+# Il nome del servizio non va cambiato: con un nome nuovo il Blueprint creerebbe un secondo servizio.
+# CONTROL_API_KEY: non si scrive su Render. Alla creazione Render ne genera una a caso (generateValue), così gli
+# endpoint di controllo sono protetti fin dal primo avvio; poi il workflow «Chiavi su Render» (chiavi-render.yml) la
+# sostituisce con quella del secret di GitHub.
+# Broker fisso a paper: nessun ordine reale.
+services:
+  - type: web
+    name: QuantTradingSystem
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: BROKER
+        value: paper
+      - key: AUTO_START_BOT
+        value: "false"
+      - key: CONTROL_API_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://lorenzomp7.github.io
+      - key: DATA_SOURCE
+        value: yahoo
+      - key: SYMBOL
+        value: BTC-USD
+      - key: DATA_PERIOD
+        value: 5d
+      - key: DATA_INTERVAL
+        value: 5m
+      # /health della VM per la staffetta del bot: sync: false, il Blueprint non lo tocca (staffetta-render.yml)
+      - key: STANDBY_PRIMARY_URL
+        sync: false

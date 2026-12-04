@@ -232,7 +232,7 @@ const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
 // Valori e attributi scritti nell'HTML della pagina (value dei campi, aria-label del canvas).
 const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
-function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined } = {}) {
+function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined, apis = null } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
   const net = { online, confirm: confirmAnswer };
@@ -264,7 +264,7 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     }
     querySelectorAll(sel) { return sel === "time.ago" ? this.times || [] : []; }
   }
-  const doc = { baseURI: "http://pagina.test/", activeElement: null, head: new El("head"),
+  const doc = { baseURI: "http://pagina.test/", activeElement: null, head: new El("head"), hidden: false, addEventListener() {},
     getElementById: (id) => els[id] || (els[id] = new El("div", id)),
     querySelectorAll: () => [], createElement: (tag) => new El(tag) };
   // sessionStorage vero (una mappa), con dentro `saved`; localStorage resta vuoto. window.confirm()
@@ -318,6 +318,7 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     __now: () => now };
   ctx.window = ctx;
   if (staticSite) ctx.QTS_STATIC = { pyodide: "http://pagina.test/pyodide/", actions_url: "" };
+  if (apis) ctx.QTS_APIS = apis;   // più server (config.js in modalità VM): prima la VM, poi Render
   for (const [id, value] of Object.entries(DEFAULTS.values)) doc.getElementById(id).value = value;
   for (const [id, attrs] of Object.entries(DEFAULTS.attrs)) Object.assign(doc.getElementById(id).attrs, attrs);
   for (const id of DEFAULTS.hidden) doc.getElementById(id).hidden = true;
@@ -882,6 +883,88 @@ def test_page_offline_banner(page):
     assert back["offline"] == "" and back["sent"]["/api/status"] == off["sent"]["/api/status"] + 1
 
 
+# ----------------------------------------- Più server: VM Oracle e riserva su Render
+# config.js in modalità VM elenca prima la VM e poi Render (che dorme): la pagina passa a Render solo se la VM
+# è giù davvero (anche /health), torna alla VM quando Render la vede di nuovo su, e i comandi vanno solo al
+# server in uso. Indirizzi finti: nessun IP.
+TWO = ('const APIS = [{ url: "https://vm.test", name: "VM Oracle", sleeps: false }, '
+       '{ url: "https://render.test", name: "Render", sleeps: true }];\n')
+# Prima apertura con la VM giù: stato e log falliscono sulla VM, /health pure; poi risponde Render.
+VM_DOWN = TWO + """
+  const p = makePage({ apis: APIS });
+  await p.settle();
+  await p.fail("vm.test/api/status"); await p.fail("vm.test/health");
+  await p.fail("vm.test/api/logs"); await p.fail("vm.test/health");
+  const waking = p.el("server").textContent;
+"""
+STANDBY = {"active": True, "primary_ok": False, "checks": 5, "takes": 1, "releases": 0}
+
+
+def test_page_command_goes_only_to_the_server_in_use(page):
+    u = page(VM_DOWN + """
+      await p.respond("render.test/api/status", 200, STATUS({ standby: { active: true, primary_ok: false } }));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      p.run('control("start")'); await p.settle();
+      await p.fail("/api/bot/start");
+      return { ...p.look(), urls: p.calls.filter(c => c.url.includes("/api/bot/")).map(c => [c.url, c.opts.method]) };
+    """)
+    assert u["urls"] == [["https://render.test/api/bot/start", "POST"]]
+    assert u["msg"].startswith("Avvia: Comando non inviato")
+
+
+def test_page_503_with_the_vm_alive_does_not_change_server(page):
+    # Uno studio occupato (503 con Retry-After) è un errore della richiesta, non un guasto della VM.
+    u = page(TWO + """
+      const p = makePage({ apis: APIS });
+      await p.settle();
+      const study = p.run('apiGet("/api/backtest/walk-forward", new URLSearchParams({ symbol: "SPY" }), 120000)');
+      await p.settle();
+      await p.respond("vm.test/api/backtest/walk-forward", 503, { detail: "Un altro studio è in corso" });
+      await p.respond("vm.test/health", 200, { status: "ok" });
+      const r = await study;
+      return { r, idx: p.run("apiIdx"), render: p.sentTo("render.test") };
+    """)
+    assert u["r"]["status"] == 503 and u["idx"] == 0 and u["render"] == 0
+
+
+def test_page_two_servers_time_each_attempt_and_a_timeout_with_the_vm_alive_stays(page):
+    u = page(TWO + """
+      const p = makePage({ apis: APIS });
+      await p.settle();
+      const first = p.timers();
+      await p.fireTimers();
+      const health = p.timers();
+      await p.respond("vm.test/health", 200, { status: "ok" });
+      await p.respond("vm.test/health", 200, { status: "ok" });
+      return { ...p.look(), first, health, idx: p.run("apiIdx"), render: p.sentTo("render.test") };
+    """)
+    # sezioni: 15 s per tentativo sulla VM; backtest: 120 s; /health: 12 s
+    assert 15000 in u["first"] and 120000 in u["first"] and 12000 in u["health"]
+    assert u["idx"] == 0 and u["render"] == 0
+    assert u["state"]["status"] == "error" and "nessuna risposta entro 15 secondi" in u["note"]["status"]["text"]
+
+
+def test_page_one_server_keeps_the_section_time_and_never_checks_health(page):
+    u = page("""
+      const p = makePage();
+      await p.settle();
+      const sent = p.calls.find(c => c.url.includes("/api/status"));
+      await p.fail("/api/status");
+      return { ...p.look(), signal: !!sent.opts.signal, health: p.sentTo("/health"), server: p.el("server").hidden };
+    """)
+    assert u["signal"] and u["health"] == 0 and u["server"] is True
+    assert u["state"]["status"] == "error"
+
+
+def test_page_static_site_never_asks_a_server(page):
+    u = page("""
+      const p = makePage({ staticSite: true });
+      await p.settle();
+      return { health: p.sentTo("/health"), api: p.sentTo("/api/"), server: p.el("server").hidden };
+    """)
+    assert u == {"health": 0, "api": 0, "server": True}
+
+
 def test_page_retry_does_not_steal_focus_from_where_the_user_went(page):
     ok, failed = page("""
       const out = [];
@@ -1054,10 +1137,15 @@ def test_markers_and_legend_talk_about_the_execution_bar():
 
 
 def test_every_fetch_goes_through_api_base_or_site_file():
-    calls = re.findall(r"\bfetch\(([^,)]*)", SCRIPT)
-    assert len(calls) == 3, calls
+    # Le fetch della pagina sono quattro: siteFile(), le due strade di fetchT() (senza e con tempo per
+    # tentativo), che ricevono sempre l'indirizzo di un server dell'elenco, e control(), che manda il
+    # comando solo al server in uso. Gli altri controlli su indirizzi e siteFile() sono in
+    # tests/test_api.py::test_dashboard_calls_go_through_the_api_address.
+    calls = re.findall(r"(?<![A-Za-z])fetch\(\s*([^,)]*)", SCRIPT)
+    assert len(calls) == 4, calls
     for arg in calls:
-        assert arg.startswith(("new URL(name", "API_BASE + path", "`${API_BASE}/")), arg
+        assert arg.strip().startswith(("new URL(name", "url", "`${apiBase(")), arg
+    assert SCRIPT.count("fetch(url,") == 2
 
 
 def test_the_two_smoke_scripts_share_the_same_backtest_card_check():

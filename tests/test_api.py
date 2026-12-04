@@ -103,17 +103,28 @@ def test_dashboard_calls_go_through_the_api_address():
     import re
 
     html = (Path(main.__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
-    calls = re.findall(r"fetch\(\s*([^,)]+)", html)
-    assert calls, "nessuna chiamata fetch trovata"
-    # L'unica eccezione è siteFile(): file del sito statico (stato del bot, moduli Python, snapshot).
-    for arg in calls:
-        assert arg.strip().startswith(("API_BASE", "`${API_BASE}", "new URL(name")), \
-            f"fetch senza l'indirizzo dell'API: {arg}"
+    # La regola sulle fetch (quante sono e con quali indirizzi) è in
+    # tests/test_dashboard_page.py::test_every_fetch_goes_through_api_base_or_site_file: l'unica
+    # eccezione all'indirizzo dell'API è siteFile(), per i file del sito statico. fetch(url, …) è
+    # dentro fetchT(), che riceve sempre l'indirizzo di un server dell'elenco (b.url).
+    for arg in re.findall(r"fetchT\(\s*([^,)]+)", html):
+        assert arg.strip().startswith(("b.url", "url")), f"fetchT senza l'indirizzo di un server: {arg}"
     assert html.count("new URL(name, document.baseURI") == 1
     # Pyodide tratta una globale `API` come il proprio runtime e non si avvia: va evitata.
     assert not re.search(r"\b(const|let|var)\s+API\b", html)
     for name in re.findall(r"siteFile\(\s*([^)]+)\)", html):
         assert name.strip().startswith(('"state/', '"py/', '"data/', "name")), f"file del sito inatteso: {name}"
+
+
+def test_tests_run_without_the_standby_relay():
+    # conftest svuota STANDBY_PRIMARY_URL: nessuna staffetta che sondi la VM in rete durante i test,
+    # e /health e /api/status non hanno la chiave standby (la VM non ce l'ha).
+    import os
+
+    assert os.environ["STANDBY_PRIMARY_URL"] == "" and main.relay is None
+    with TestClient(main.app) as client:
+        assert "standby" not in client.get("/health").json()
+        assert "standby" not in client.get("/api/status").json()
 
 
 @pytest.mark.parametrize("path", ["/api/backtest", "/api/backtest/costs", "/api/data-health"])

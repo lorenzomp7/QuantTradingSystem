@@ -136,6 +136,15 @@ class Settings:
     # File SQLite con conto, ordini, equity e segnali del bot. Vuoto = spento (stato solo in memoria).
     state_db_path: str = field(default_factory=lambda: os.getenv("STATE_DB_PATH", "").strip())
 
+    # --- Staffetta (solo sul server di riserva, Render) --------------------
+    # /health della VM Oracle: se impostato (e AUTO_START_BOT=false) il bot parte qui solo quando la VM non
+    # risponde da STANDBY_DOWN_SECONDS e si ferma quando risponde di nuovo da STANDBY_UP_SECONDS (core/standby.py).
+    # Contiene l'IP della VM: lo scrive su Render il workflow staffetta-render.yml dal secret VM_HOST.
+    standby_primary_url: str = field(default_factory=lambda: os.getenv("STANDBY_PRIMARY_URL", "").strip())
+    standby_check_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_CHECK_SECONDS", ""))
+    standby_down_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_DOWN_SECONDS", ""))
+    standby_up_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_UP_SECONDS", ""))
+
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
     # separate da virgola. Vuoto = solo la dashboard servita dallo stesso server.

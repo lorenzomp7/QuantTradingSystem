@@ -1045,7 +1045,7 @@ Verifica prima del push che `.env` **non** compaia in `git status`
 
 ### 2a. Deploy gratuito senza server: GitHub Pages + GitHub Actions
 
-È la modalità attiva finché nel repo non ci sono le variabili `VM_HOST` o `API_HOST`.
+È la modalità attiva finché nel repo non ci sono le variabili `USA_VM` (= `true`) o `API_HOST`.
 Costo: 0 € (repo pubblico: minuti di Actions e Pages gratuiti).
 
 - **Bot** → ogni ora (minuto 17) il workflow `pages.yml` esegue un ciclo (`tools/bot_once.py`,
@@ -1138,11 +1138,12 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
 
    | Tipo | Nome | Valore |
    |---|---|---|
-   | Variable | `VM_HOST` | IP pubblico della VM |
+   | Secret | `VM_HOST` | IP pubblico della VM (secret e non variabile: GitHub lo nasconde nei log) |
    | Secret | `VM_SSH_KEY` | chiave privata SSH della VM |
    | Secret | `CONTROL_API_KEY` | chiave per start/stop/run-once, es. `openssl rand -hex 24` |
    | Variable | `SYMBOL`, `DATA_INTERVAL`, `DATA_PERIOD` | facoltative (di base `BTC-USD`, `5m`, `5d`) |
    | Variable | `API_HOST` | facoltativa: dominio tuo per l'API |
+   | Variable | `USA_VM` | `true` quando il deploy sulla VM risponde: la dashboard su Pages passa all'API sulla VM |
    | Variable | `CORS_ORIGINS` | facoltativa, di base `https://lorenzomp7.github.io` |
 
 3. **Settings → Pages → Source: GitHub Actions**.
@@ -1151,8 +1152,35 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
    su Pages la usa in automatico; la dashboard resta disponibile anche all'indirizzo dell'API.
 5. Nella dashboard inserisci `CONTROL_API_KEY` in alto a destra per avviare/fermare il bot.
 
-Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST` impostata
-`pages.yml` collega la pagina alla VM e non esegue più il bot su Actions.
+Dai push successivi su `main` i due workflow si aggiornano da soli. Con `USA_VM` = `true`
+`pages.yml` collega la pagina alla VM (indirizzo dal secret `VM_HOST`) e non esegue più il bot su Actions.
+
+### 2c. Riserva su Render
+
+`render.yaml` descrive un servizio Render Free (`QuantTradingSystem`, https://quanttradingsystem.onrender.com)
+con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRadar:
+
+- **Dashboard:** in modalità VM `config.js` elenca prima la VM e poi Render (`tools/config_pages.py`). Se la VM
+  non risponde davvero (anche `/health` giù; senza rete sul telefono non cambia) la pagina passa da sola a Render
+  (mentre Render si sveglia, fino a un minuto, lo dice in alto); da Render riprova la VM ogni 5 minuti, quando la
+  riapri e appena Render la vede di nuovo su, e ci torna.
+- **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
+  il `/health` della VM (`STANDBY_PRIMARY_URL`) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma
+  quando la VM risponde di nuovo da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti).
+  Con la VM su, «Avvia» su Render risponde 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di
+  Render è suo. Se la VM gira ma il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
+  `/health` e `/api/status` di Render mostrano `standby` (attiva, VM vista su o giù), mai l'indirizzo della VM.
+  L'archivio `STATE_DB_PATH` non va acceso su Render: il disco di Render Free è effimero e si azzera a ogni
+  deploy o riavvio.
+- **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe):
+  controlla la VM ogni 3 minuti e, se è giù, sveglia Render e lo tiene sveglio finché la VM non torna; apre una
+  issue durante il guasto e la chiude dopo. È solo di questo progetto: non dipende da quella di BoatRadar.
+
+Si crea una volta da Render → New → Blueprint → questa repo. Le variabili con segreti o con l'IP della VM non si
+scrivono su Render a mano: *Chiavi su Render* (`chiavi-render.yml`) copia `CONTROL_API_KEY` dal secret di GitHub
+e *Staffetta del bot su Render* (`staffetta-render.yml`) scrive `STANDBY_PRIMARY_URL` dal secret `VM_HOST`
+(servono il secret `RENDER_API_KEY`, e id e nome del servizio nei due workflow). Costo: 0 € (Render Free, minuti
+di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consumano solo durante i guasti.
 
 ### Variabili d'ambiente
 
@@ -1160,6 +1188,8 @@ Dai push successivi su `main` i due workflow si aggiornano da soli. Con `VM_HOST
 |---|---|---|---|
 | `CONTROL_API_KEY` | **sì (prod)** | — | Protegge start/stop/run-once. Senza, chiunque può controllare il bot |
 | `CORS_ORIGINS` | no | `https://lorenzomp7.github.io` | Origini (separate da virgola) da cui il browser può chiamare l'API |
+| `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
+| `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
 | `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
@@ -1232,7 +1262,7 @@ con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini
   deploy/riavvio del container. Per conservarli c'è l'archivio facoltativo
   `STATE_DB_PATH` (vedi sopra), che sulla VM richiede la variabile e un volume in
   `deploy/compose.yml`, da aggiungere solo su richiesta dell'utente.
-- **Log**: sulla VM `sudo docker logs -f quant-trading-system`, oppure `/api/logs`.
+- **Log**: sulla VM `sudo docker logs -f quanttradingsystem`, oppure `/api/logs`.
 - **Yahoo Finance** può limitare le richieste da IP cloud: in quel caso il
   sistema passa automaticamente ai dati mock e lo segnala nei log e in
   `last_data_source_used` dello stato.
