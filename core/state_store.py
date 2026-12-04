@@ -178,11 +178,18 @@ class StateStore:
         self.warning: str | None = None          # avviso che non sospende gli ordini
 
     def public(self, exc: BaseException | str) -> str:
-        """Testo per /api/status: il percorso completo diventa il nome del file."""
+        """
+        Testo per /api/status: il percorso dell'archivio (com'è scritto o assoluto) diventa il nome del
+        file e la sua cartella seguita dal separatore sparisce. La cartella da sola non si tocca mai: con
+        `./bot.db` sparirebbero tutti i punti, con `data/bot.db` «database» diventerebbe «base».
+        """
         text = str(exc)
+        for whole in sorted({os.path.abspath(self.path), self.path}, key=len, reverse=True):
+            text = text.replace(whole, self.name)
         folder = os.path.dirname(self.path)
-        text = text.replace(self.path, self.name)
-        return text.replace(folder + os.sep, "").replace(folder, "") if folder else text
+        if folder not in ("", "."):
+            text = text.replace(folder + os.sep, "")
+        return text
 
     # ------------------------------------------------------------ Apertura
     def open(self) -> None:

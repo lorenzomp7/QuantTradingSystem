@@ -486,3 +486,55 @@ def test_lock_left_without_its_archive_is_reported_but_not_blocking(tmp_path, mo
     # Primo avvio vero (nessun lock): nessun avviso.
     fresh, _ = _engine(tmp_path / "nuovo.db", monkeypatch)
     assert fresh.status()["state_db"]["warning"] is None
+
+
+# ------------------------------------- Percorsi relativi nei messaggi (revisione dell'integrazione)
+# public() toglie dal messaggio solo il percorso dell'archivio (com'è scritto, assoluto o la sua cartella
+# con il separatore), mai la cartella da sola: con STATE_DB_PATH=./bot.db (l'esempio di .env.example)
+# sparivano tutti i punti, con data/bot.db «database» diventava «base».
+@pytest.mark.parametrize("rel", ["./bot.db", "data/bot.db"])
+def test_relative_path_second_engine_message_is_intact(tmp_path, monkeypatch, rel):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    first, _ = _engine(rel, monkeypatch)
+    second, _ = _engine(rel, monkeypatch)
+    st = second.status()["state_db"]
+    assert "archivio bot.db già in uso da un altro processo" in st["suspended"], st["suspended"]
+    assert "botdb" not in st["suspended"]
+    first.state_store.close()
+
+
+@pytest.mark.parametrize("rel", ["./bot.db", "data/bot.db"])
+def test_relative_path_empty_file_message_is_intact(tmp_path, monkeypatch, rel):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / rel).write_bytes(b"")
+    eng, _ = _engine(rel, monkeypatch)
+    st = eng.status()["state_db"]
+    assert "il file bot.db esiste ma è vuoto (0 byte)" in st["suspended"], st["suspended"]
+
+
+@pytest.mark.parametrize("rel", ["./bot.db", "data/bot.db"])
+def test_relative_path_keeps_the_word_database(tmp_path, monkeypatch, rel):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / rel).write_bytes(b"questo non e' un database sqlite" * 50)
+    eng, _ = _engine(rel, monkeypatch)
+    st = eng.status()["state_db"]
+    assert "file is not a database" in st["suspended"], st["suspended"]
+
+
+def test_public_replaces_only_the_whole_path(tmp_path, monkeypatch):
+    import os
+
+    from core.state_store import StateStore
+
+    monkeypatch.chdir(tmp_path)
+    store = StateStore("data/bot.db")
+    full = os.path.abspath("data/bot.db")
+    assert store.public(f"unable to open {full}: database disk image is malformed") == \
+        "unable to open bot.db: database disk image is malformed"
+    assert store.public("errore in data/bot.db-journal e in data/altro") == "errore in bot.db-journal e in altro"
+    assert store.public("metadata del database") == "metadata del database"
+    assert StateStore("./bot.db").public("v1.2 di ./bot.db: database.") == "v1.2 di bot.db: database."
+    assert StateStore("bot.db").public("x.y bot.db") == "x.y bot.db"
