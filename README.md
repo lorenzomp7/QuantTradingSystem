@@ -197,6 +197,33 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   ultimi 500» (`events_total`, `events_truncated`). Come per il backtest, una
   risposta superata (nuovo backtest, nuovo calcolo) si scarta. Gli endpoint e `web/studies.py` sono del
   branch degli studi: senza quel modulo il sito senza server lo dice nel riquadro.
+- **Griglia delle SMA** (giro 5, voce 15; riquadro tra gli studi, `/api/backtest/grid` o `web/studies.py`
+  nel browser): SMA brevi e lunghe (virgole; controllate nel browser con i limiti dell'API: al massimo 400
+  coppie breve < lunga) e criterio (Sharpe, rendimento, CAGR o max drawdown). Una **mappa di calore**: una
+  riga per breve, una colonna per lunga, il valore scritto in ogni cella e il colore da rosso (peggiore) a
+  verde (migliore); la migliore ha ★, le celle senza dati «—», le coppie non valide «·». Sotto, il Buy & Hold
+  dello stesso periodo e l'avviso «in campione»: la scelta va verificata in «Training e test». Con
+  `max_drawdown` la cella migliore è quella con il **drawdown meno profondo**, che tende a premiare le celle
+  con pochi trade (meno tempo investito): non è la più redditizia.
+- **Più simboli** (giro 5, voce 18; `/api/backtest/multi` o `studies.multi` nel browser): da 1 a 6 simboli,
+  una riga per simbolo con fonte dei dati, rendimento, Buy & Hold dello stesso simbolo, scarto, Sharpe, max
+  DD, ordini e win rate, e la riga «media» (media semplice, non un portafoglio). Un simbolo che fallisce ha
+  la sua riga d'errore e non ferma gli altri. Nel sito senza server ogni simbolo passa da
+  `static_api.snapshot_name` prima di cercare `data/<SIMBOLO>.csv` (un simbolo con caratteri non ammessi non
+  diventa un percorso e usa la serie mock); `data_as_of` per riga lo aggiunge la pagina.
+- **Qualità delle candele e riscaldamento** (giro 5, contratti I14 e I8): nelle «Ipotesi del backtest» la riga
+  «Qualità delle candele» (`assumptions.candle_quality`, `utils/candle_checks.py`: errori per prezzi ≤ 0 o
+  high < low, avvisi per buchi e volume a zero, «nessun problema su 504 candele» altrimenti) e la riga
+  «Riscaldamento degli indicatori» (`warmup`, da quando ogni indicatore è definito; uguale nei due motori). Nel
+  sito senza server `utils/candle_checks.py` è in `OPTIONAL_PY_FILES`: senza, la riga non c'è. Nello «Stato del
+  bot» la riga «Qualità candele» compare quando il bot scrive `data.quality`. La riga «Staffetta» dice anche
+  fra quanto parte il bot (`take_in_seconds`), lo stop a mano (`manual_stop`) e gli ordini non partiti perché
+  la VM rispondeva (`gate_skips`, con l'ultimo).
+- **Andamento del bot** (giro 5, voce 65; riquadro chiuso sopra il backtest): aperto, legge
+  `/api/bot/equity?limit=1000` (nel sito senza server `state/equity.csv`) e mostra cicli, periodo, rendimento
+  del bot contro il **Buy & Hold dal prezzo della prima riga** (senza costi), dal capitale iniziale se l'API
+  lo dà, e un grafico SVG con le due linee. Si aggiorna con la pagina solo finché è aperto; un errore lascia i
+  dati di prima con l'avviso.
 - **Librerie dal CDN** (Piano 66): Chart.js 4.4.1 e Lightweight Charts 5.3.0 da jsDelivr (`/npm/`, i
   file dei pacchetti npm così come sono), con versione esatta, `integrity` sha384 e
   `crossorigin="anonymous"`: un file diverso non viene eseguito, e la pagina lo dice («Grafico

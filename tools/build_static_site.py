@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PY_FILES = [
     "strategy/__init__.py", "strategy/quant_model.py", "strategy/metrics.py", "strategy/research.py",
     "strategy/indicators.py", "strategy/rsi_macd.py",
+    "strategy/optimization.py",          # griglia SMA di web/studies.py (giro 5, I10): senza, studies.grid fallisce
     "utils/__init__.py", "utils/data_fetcher.py", "utils/logger.py",
     "backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
     "execution/__init__.py", "execution/broker.py", "execution/reconcile.py",
@@ -37,7 +38,8 @@ PY_FILES = [
 # Moduli che possono mancare (arrivano con un altro branch): entrano in PY_FILES, e quindi nel sito e
 # nel manifesto, solo se ci sono; senza, la pagina dice che quella funzione non è disponibile.
 # Ogni altro file mancante è un errore della costruzione.
-OPTIONAL_PY_FILES = ["web/studies.py"]
+# utils/candle_checks.py (qualità delle candele nelle ipotesi del backtest, contratto I14): senza, l'ipotesi è vuota.
+OPTIONAL_PY_FILES = ["web/studies.py", "utils/candle_checks.py"]
 PY_FILES += [rel for rel in OPTIONAL_PY_FILES if (ROOT / rel).is_file()]
 PYODIDE_PACKAGES = ["numpy", "pandas"]
 PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"

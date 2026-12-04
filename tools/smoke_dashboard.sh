@@ -290,8 +290,13 @@ assert g["assumptions"]["shown"] == bool(a) and not g["assumptions"]["open"], g[
 if a:
     f = g["assumptions"]["fields"]
     # (l'ordine delle righe lo provano i test della pagina: qui il JSON arriva con le chiavi in ordine alfabetico)
+    # Giro 5: qualità delle candele (I14) e riscaldamento degli indicatori (I8), se la risposta li ha.
     assert set(f) == {"data_source", "period", "data_start", "execution", "fee_bps", "slippage_bps", "sizing", "stops",
-                      "annualization", "initial_capital", "engine", "dataset_sha256"}, sorted(f)
+                      "annualization", "initial_capital", "engine", "dataset_sha256"} | \
+        ({"candle_quality"} if a.get("candle_quality") else set()) | ({"warmup"} if body.get("warmup") else set()), sorted(f)
+    if a.get("candle_quality"):
+        q = a["candle_quality"]
+        assert ("nessun problema" in f["candle_quality"]) == (not q["errors"] and not q["warnings"]), f["candle_quality"]
     assert re.fullmatch(r"[0-9a-f]{64}", a["dataset_sha256"]) and re.match(r"[0-9a-f]{64} · [\d.]+ barre$", f["dataset_sha256"]), f
     # L'impronta è dei byte dei dati: con dati veri (snapshot, Yahoo) è la stessa nel browser e nel Python
     # locale; la serie mock generata da Pyodide può differire all'ultima cifra (libm di WebAssembly).

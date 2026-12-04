@@ -125,6 +125,11 @@
   .badge.on { background:rgba(34,197,94,.15); color:var(--green); }
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
     background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
+  /* Griglia delle SMA (voce 15): mappa di calore, il numero c'è sempre oltre al colore; la migliore ha ★. */
+  table.heat td.cell { min-width:64px; } table.heat td.best { outline:2px solid var(--accent); outline-offset:-2px; font-weight:600; }
+  /* Andamento del bot (voce 65): due linee in SVG, senza librerie. */
+  #boteq svg { width:100%; height:160px; display:block; background:#0b0f14; border-radius:6px; }
+  .legend-bot { color:#60a5fa; } .legend-bh { color:#f59e0b; }
   #server { background:rgba(59,130,246,.15); color:var(--accent); font-weight:500; }
   #server.backup { background:rgba(245,158,11,.15); color:#f59e0b; }
 </style>
@@ -155,6 +160,14 @@
     <h2>Account (paper)</h2>
     <div class="kv" id="account" tabindex="-1"><span>Caricamento…</span></div>
     <div class="note" id="account-note" hidden></div>
+  </section>
+
+  <section class="card wide">
+    <details id="boteq-box" class="fold">
+      <summary id="boteq-summary"><h2>Andamento del bot</h2></summary>
+      <div class="bt-note" id="boteq-note" style="margin:0 0 8px;">Equity del conto paper del bot a ogni ciclo, contro il Buy &amp; Hold dal prezzo della prima riga (senza costi). Si carica quando apri il riquadro.</div>
+      <div id="boteq" tabindex="-1"><small>—</small></div>
+    </details>
   </section>
 
   <section class="card wide">
@@ -253,6 +266,20 @@
       <summary><h2>Studio del segnale</h2></summary>
       <div class="row study-controls"><label>Orizzonti (barre, separati da virgole)<input id="sig-horizons" type="text" inputmode="numeric" autocomplete="off" value="1,5,20"></label></div>
       <div id="study-signal-body" class="scroll" tabindex="0" role="region" aria-label="Studio del segnale"><small>—</small></div>
+    </details>
+    <details id="study-grid" class="fold study">
+      <summary><h2>Griglia delle SMA (in campione)</h2></summary>
+      <div class="row study-controls">
+        <label>Criterio<select id="grid-metric"><option value="sharpe">Sharpe</option><option value="total_return">Rendimento %</option><option value="cagr">CAGR %</option><option value="max_drawdown">Max drawdown % (meno profondo)</option></select></label>
+        <label>SMA brevi (separate da virgole)<input id="grid-short" type="text" inputmode="numeric" autocomplete="off" value="5,10,20,30,50"></label>
+        <label>SMA lunghe (separate da virgole)<input id="grid-long" type="text" inputmode="numeric" autocomplete="off" value="50,100,150,200"></label>
+      </div>
+      <div id="study-grid-body" class="scroll" tabindex="0" role="region" aria-label="Griglia delle SMA"><small>—</small></div>
+    </details>
+    <details id="study-multi" class="fold study">
+      <summary><h2>Più simboli</h2></summary>
+      <div class="row study-controls"><label>Simboli (da 1 a 6, separati da virgole)<input id="multi-symbols" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value="SPY,QQQ,BTC-USD"></label></div>
+      <div id="study-multi-body" class="scroll" tabindex="0" role="region" aria-label="Più simboli"><small>—</small></div>
     </details>
   </section>
 
@@ -595,7 +622,7 @@ function benchCompare(value, bench, digits, mode = "higher") {
 
 // Ipotesi del backtest (`assumptions` della risposta, Piano 20 e 24) come righe [campo, etichetta, testo].
 // Solo testo: chi le mostra lo passa da esc(). Un campo mancante si scrive «—».
-function assumptionRows(a, asOf) {
+function assumptionRows(a, asOf, warm = null) {
   if (!a || typeof a !== "object") return [];
   const isNum = (v) => typeof v === "number" && Number.isFinite(v);
   const utc = timeKind(a.period_end) === "utc" ? " (ora UTC)" : "";
@@ -626,6 +653,9 @@ function assumptionRows(a, asOf) {
     ["initial_capital", "Capitale iniziale", num(a.initial_capital)],
     ["engine", "Motore", engineText(a.engine)],
     ["dataset_sha256", "Impronta dei dati (SHA-256)", `${txt(a.dataset_sha256)}` + (isNum(a.dataset_rows) ? ` · ${num(a.dataset_rows)} barre` : "")],
+    // Giro 5: righe solo se la risposta le ha (contratti I14 e I8).
+    ...(qualityText(a.candle_quality) ? [["candle_quality", "Qualità delle candele", qualityText(a.candle_quality)]] : []),
+    ...(warmupText(warm) ? [["warmup", "Riscaldamento degli indicatori", warmupText(warm)]] : []),
   ];
 }
 
@@ -865,12 +895,43 @@ function archiveText(db) {
 // Staffetta del server di riserva (/api/status["standby"], solo su Render): null se assente (VM o versione
 // precedente), altrimenti chi ha il bot in questo momento. In attesa con la VM che non risponde (primary_ok false) la
 // staffetta sta contando: il bot parte qui quando la VM resta giù per down_seconds.
+// Dal giro 5 (contratto I12) anche: fra quanto parte (take_in_seconds), stop a mano (manual_stop) e ordini non partiti
+// perché la VM rispondeva (gate_skips, last_gate_at). Le chiavi che mancano (versione precedente) non si dicono.
 function standbyText(sb) {
   if (!sb || typeof sb !== "object") return null;
-  if (sb.active === true) return "bot su questo server di riserva: la VM non risponde";
-  return sb.primary_ok === false ? "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti"
-                                 : "riserva in attesa: il bot è sulla VM";
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const mins = (sec) => { const m = Math.max(1, Math.ceil(sec / 60)); return m === 1 ? "1 minuto" : `${m} minuti`; };
+  let text = sb.active === true ? "bot su questo server di riserva: la VM non risponde"
+    : sb.primary_ok === false ? "riserva in attesa: la VM non risponde, il bot parte qui " +
+        (isNum(sb.take_in_seconds) && sb.take_in_seconds >= 0 ? `tra circa ${mins(sb.take_in_seconds)}` : "dopo pochi minuti")
+    : "riserva in attesa: il bot è sulla VM";
+  if (sb.manual_stop === true) text += "; fermato a mano: la staffetta non lo riavvia finché non premi Avvia o torna la VM";
+  if (isNum(sb.gate_skips) && sb.gate_skips > 0) text += `; ordini non partiti perché la VM rispondeva: ${num(sb.gate_skips)}` +
+    (typeof sb.last_gate_at === "string" && sb.last_gate_at ? ` (ultimo ${when(sb.last_gate_at)})` : "");
+  return text;
 }
+// Qualità delle candele (contratto I14, `validate_ohlcv`): «nessun problema su 504 candele» oppure errori e avvisi
+// del server così come sono; null se il controllo non c'è (API più vecchia, modulo mancante nel sito senza server).
+function qualityText(q) {
+  if (!q || typeof q !== "object") return null;
+  const list = (v) => Array.isArray(v) ? v.filter(x => typeof x === "string" && x) : [];
+  const errors = list(q.errors), warnings = list(q.warnings);
+  const bars = typeof q.bars === "number" && Number.isFinite(q.bars) ? ` su ${num(q.bars)} candele` : "";
+  if (!errors.length && !warnings.length) return q.ok === false ? `problemi${bars}` : `nessun problema${bars}`;
+  return [errors.length ? `errori: ${errors.join("; ")}` : "", warnings.length ? `avvisi: ${warnings.join("; ")}` : ""]
+    .filter(Boolean).join(" · ") + (q.ok === false ? " (dati sbagliati)" : "");
+}
+// Riscaldamento degli indicatori (contratto I8, `warmup` della risposta): da quando ogni indicatore è definito e da
+// quando lo sono tutti; null se manca.
+function warmupText(w) {
+  if (!w || typeof w !== "object" || !w.indicators || typeof w.indicators !== "object") return null;
+  const items = Object.entries(w.indicators).filter(([, v]) => v && typeof v === "object");
+  if (!items.length) return "nessun indicatore da calcolare";
+  const one = ([name, v]) => v.first_valid_time === null || v.first_valid_time === undefined ? `${name} mai pronto`
+    : `${name} pronto dal ${when(v.first_valid_time)}` + (typeof v.nan_bars === "number" && v.nan_bars > 0 ? ` (${num(v.nan_bars)} barre vuote)` : "");
+  return items.map(one).join(" · ") + (w.ready_bar === null ? "; non tutti gli indicatori sono mai pronti" : "");
+}
+
 // Dettaglio dei costi del backtest (`costs_breakdown`, voce 50): righe [voce, valuta, % del capitale, classe] con
 // lordo, commissioni, slippage e netto; null se la risposta non lo ha (API più vecchia) o un numero manca. Un costo
 // toglie: si scrive con il meno davanti (uno slippage che, con gli stop, ha fatto guadagnare ha il più).
@@ -941,6 +1002,80 @@ function monthlyGrid(rows) {
   }
   return [...years.values()].sort((a, b) => a.year - b.year).map(e => ({ year: e.year, strat: e.strat, bench: e.bench,
     total: cell(e.cs === null ? null : (e.cs - 1) * 100), benchTotal: cell(e.cb === null ? null : (e.cb - 1) * 100) }));
+}
+// Liste di finestre della griglia (voce 15), con le regole dell'API: interi separati da virgole, senza ripetizioni,
+// brevi 1–400 e lunghe 2–500, almeno una coppia breve < lunga e al massimo 400. { value } oppure { error, field }.
+function checkGrid(shortText, longText) {
+  const read = (text, name, lo, hi, field) => {
+    const t = typeof text === "string" ? text.replace(/\s+/g, "") : "";
+    if (!/^\d+(,\d+)*$/.test(t)) return { error: `${name}: scrivi numeri interi separati da virgole.`, field };
+    const v = t.split(",").map(Number);
+    if (v.some(x => x < lo || x > hi)) return { error: `${name}: ogni valore tra ${lo} e ${hi}.`, field };
+    if (new Set(v).size !== v.length) return { error: `${name}: senza ripetizioni.`, field };
+    return { t, v };
+  };
+  const a = read(shortText, "SMA brevi", 1, 400, "grid-short"); if (a.error) return a;
+  const b = read(longText, "SMA lunghe", 2, 500, "grid-long"); if (b.error) return b;
+  const pairs = a.v.reduce((n, x) => n + b.v.filter(y => x < y).length, 0);
+  if (!pairs) return { error: "Griglia: serve almeno una coppia con la SMA breve minore della lunga.", field: "grid-short" };
+  if (pairs > 400) return { error: `Griglia: ${num(pairs)} coppie, al massimo 400: togli qualche finestra.`, field: "grid-short" };
+  return { value: { short_windows: a.t, long_windows: b.t } };
+}
+// Simboli dello studio «Più simboli» (voce 18): da 1 a 6, da 1 a 20 caratteri, senza ripetizioni. { value } o { error }.
+function checkSymbols(text) {
+  const parts = (typeof text === "string" ? text : "").split(",").map(x => x.trim());
+  if (parts.length === 1 && !parts[0]) return { error: "Simboli: scrivine da 1 a 6, separati da virgole (es. SPY,QQQ)." };
+  if (parts.some(x => !x)) return { error: "Simboli: niente voci vuote tra le virgole." };
+  if (parts.length > 6) return { error: `Simboli: al massimo 6 (ora ${parts.length}).` };
+  if (parts.some(x => x.length > 20)) return { error: "Simboli: ognuno da 1 a 20 caratteri." };
+  if (new Set(parts.map(x => x.toUpperCase())).size !== parts.length) return { error: "Simboli: senza ripetizioni." };
+  return { value: parts.join(",") };
+}
+// Colore di una cella della mappa di calore: da rosso (peggiore) a verde (migliore) secondo la posizione del valore
+// tra il minimo e il massimo della griglia (più alto = meglio, anche per il drawdown). "" se manca o se è tutto uguale.
+function heatColor(v, lo, hi) {
+  if (typeof v !== "number" || !Number.isFinite(v) || !(hi > lo)) return "";
+  const t = (v - lo) / (hi - lo), a = Math.round(Math.abs(t - 0.5) * 2 * 45) / 100;
+  return a ? `background:rgba(${t >= 0.5 ? "34,197,94" : "239,68,68"},${a})` : "";
+}
+const GRID_METRIC_TEXT = { sharpe: ["Sharpe", 3], total_return: ["Rendimento %", 2], cagr: ["CAGR %", 2], max_drawdown: ["Max DD %", 2] };
+// Analisi del conto del bot (I13, o state/equity.csv): righe con equity e prezzo validi; Buy & Hold dalla prima riga
+// (equity iniziale × prezzo / primo prezzo, senza costi). null se le righe valide sono meno di una.
+function equityView(rows, initial) {
+  const fin = (v) => typeof v === "number" && Number.isFinite(v);
+  const ok = (Array.isArray(rows) ? rows : []).filter(r => r && fin(r.equity) && fin(r.price) && r.price > 0);
+  if (!ok.length) return null;
+  const e0 = ok[0].equity, p0 = ok[0].price, last = ok[ok.length - 1];
+  const bot = ok.map(r => r.equity), bh = ok.map(r => e0 * r.price / p0);
+  return { rows: ok.length, from: ok[0].timestamp, to: last.timestamp, first: e0, last: last.equity,
+    botPct: e0 > 0 ? (last.equity / e0 - 1) * 100 : null, bhPct: (last.price / p0 - 1) * 100,
+    capitalPct: fin(initial) && initial > 0 ? (last.equity / initial - 1) * 100 : null,
+    orders: ok.filter(r => typeof r.order_reason === "string" && r.order_reason).length, bot, bh };
+}
+// Punti di una polilinea SVG (larghezza w, altezza h) per le serie, sulla stessa scala.
+function sparkPoints(series, w, h) {
+  const all = series.flat().filter(v => Number.isFinite(v));
+  const lo = Math.min(...all), hi = Math.max(...all), span = hi - lo || 1;
+  return series.map(s => s.map((v, i) => `${s.length > 1 ? Math.round(i / (s.length - 1) * w * 10) / 10 : w / 2},` +
+    `${Math.round((h - 4 - (v - lo) / span * (h - 8)) * 10) / 10}`).join(" "));
+}
+// Righe di state/equity.csv (bot senza server): intestazione e valori separati da virgole, campi tra virgolette
+// ammessi. Numeri dove servono; vuoto = null.
+function parseEquityCsv(text) {
+  const lines = String(text || "").split(/\r?\n/).filter(l => l.trim());
+  if (!lines.length) return [];
+  const split = (line) => { const out = []; let cur = "", q = false;
+    for (let i = 0; i < line.length; i++) { const c = line[i];
+      if (q) { if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
+      else if (c === '"') q = true; else if (c === ",") { out.push(cur); cur = ""; } else cur += c; }
+    out.push(cur); return out; };
+  const head = split(lines[0]).map(h => h.trim());
+  const numeric = new Set(["price", "cash", "equity", "position"]);
+  return lines.slice(1).map(l => { const v = split(l), r = {};
+    head.forEach((h, i) => { const x = (v[i] ?? "").trim();
+      r[h] = x === "" ? null : numeric.has(h) ? (Number.isFinite(Number(x)) ? Number(x) : null)
+        : h === "orders_blocked" ? (/^(true|1)$/i.test(x) ? true : /^(false|0)$/i.test(x) ? false : x) : x; });
+    return r; });
 }
 // --- funzioni pure: fine ---
 
@@ -1213,14 +1348,40 @@ async function staticGet(path, q, ms = 0) {
     // In ordine cronologico, come /api/logs (loadLogs() li inverte per mostrare prima i più recenti).
     return { ok: true, status: 200, body: logs.slice(-Number(q.get("limit") || 100)) };
   }, ms);
+  // Andamento del bot (I13) senza server: state/equity.csv scritto da tools/bot_once.py, nella forma di /api/bot/equity.
+  if (path === "/api/bot/equity") return request(async (signal) => {
+    const r = await siteFile("state/equity.csv", signal);
+    if (r.status === 404) return { ok: true, status: 200, body: { symbol: null, initial_capital: null, source: "equity.csv", rows: [] } };
+    if (!r.ok) return { ok: false, status: r.status, body: {} };
+    const rows = parseEquityCsv(await r.text());
+    return { ok: true, status: 200, body: { symbol: lastStatus && lastStatus.symbol || null, initial_capital: null, source: "equity.csv",
+                                            rows: rows.slice(-Number(q.get("limit") || 1000)) } };
+  }, ms);
   const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs" }[path];
-  const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study" }[path];
+  const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study",
+                  "/api/backtest/grid": "grid", "/api/backtest/multi": "multi" }[path];
   if (!fn && !study) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
   const ctx = await loadPython();
   if (study && !ctx.studies) return { ok: false, status: 404, body: { detail: `studio non disponibile senza server: ${ctx.studiesWhy || "modulo mancante"}` } };
+  // Griglia e più simboli sono del giro 5: un sito costruito con web/studies.py del giro 4 non li ha.
+  if (study && !ctx.studies[study]) return { ok: false, status: 404, body: { detail: "studio non disponibile senza server: questa versione del sito non lo ha" } };
   const params = Object.fromEntries(q.entries());
-  const snap = await snapshotFor(ctx, params.symbol || "");
   try {
+    if (study === "multi") {
+      // Uno snapshot per simbolo (quelli che non ce l'hanno usano la serie mock, e la riga lo dice in data_source).
+      // snapshotFor passa ogni simbolo da static_api.snapshot_name prima di costruire data/<SIM>.csv: un simbolo con
+      // caratteri non ammessi («../x») non diventa mai un percorso, e quel simbolo usa la serie mock.
+      const symbols = JSON.parse(ctx.json.dumps(ctx.studies.multi_symbols(ctx.py.toPy(params))));
+      const texts = {}, info = {};
+      for (const sym of symbols) { const snap = await snapshotFor(ctx, sym); texts[sym] = snap.csv ?? null; info[sym] = snap.info; }
+      const out = JSON.parse(ctx.json.dumps(ctx.studies.multi(ctx.py.toPy(params), ctx.py.toPy(texts))));
+      for (const row of Array.isArray(out.rows) ? out.rows : []) {
+        const i = row && info[row.symbol];
+        if (i && texts[row.symbol] && row.data_source === "snapshot") row.data_as_of = i.last;
+      }
+      return { ok: true, status: 200, body: out };
+    }
+    const snap = await snapshotFor(ctx, params.symbol || "");
     const out = JSON.parse(ctx.json.dumps(study ? ctx.studies[study](ctx.py.toPy(params), snap.csv) : ctx.api[fn](ctx.py.toPy(params), snap.csv)));
     // La data dello snapshot vale solo se il calcolo l'ha usato (con candele non giornaliere usa la serie mock).
     if (snap.info && snap.csv && out.data_source === "snapshot") out.data_as_of = snap.info.last;
@@ -1414,6 +1575,8 @@ function drawStatus(s) {
     // Un BUY dovuto ma non inviato, con il motivo; la riga non c'è se non è successo (o lo stato è di una versione precedente).
     ...(typeof sig.skipped === "string" && sig.skipped ? { "Ultimo ordine saltato": sig.skipped } : {}),
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
+    // Qualità delle ultime candele (voce 25, I14 in status.data.quality): la riga c'è solo se il bot la scrive.
+    ...(qualityText(s.data && s.data.quality) ? { "Qualità candele": qualityText(s.data.quality) } : {}),
     // Protezioni (voce 23, I3): una riga sempre; la nota dell'ultimo ciclo solo se c'è (risk_note assente = null).
     Protezioni: riskText(s.risk),
     ...(typeof sig.risk_note === "string" && sig.risk_note ? { "Nota delle protezioni": sig.risk_note } : {}),
@@ -1496,6 +1659,55 @@ function loadLogs(force = false) {
   }, force);
 }
 
+// Andamento del bot (voce 65): /api/bot/equity (I13) o state/equity.csv, solo con il riquadro aperto; poi a ogni
+// aggiornamento finché resta aperto. Una richiesta alla volta; una risposta superata si scarta.
+let boteqSeq = 0, boteqPending = null;
+function loadBotEquity() {
+  if (boteqPending) return boteqPending;
+  const seq = ++boteqSeq, box = $("boteq");
+  if (!box.dataset.loaded) box.textContent = "Caricamento…";
+  boteqPending = (async () => {
+    let text = null, body = null;
+    try {
+      const r = await apiGet("/api/bot/equity", new URLSearchParams({ limit: 1000 }), SECTION_TIMEOUT_MS);
+      if (!r.ok) text = r.status === 404 ? "Andamento non disponibile: il server non ha ancora /api/bot/equity."
+                                         : `Andamento non disponibile (errore ${r.status}).`;
+      else body = r.body;
+    } catch (e) { text = `Andamento non disponibile (${errorText(e, navigator.onLine !== false)}).`; }
+    if (seq !== boteqSeq) return;
+    if (text === null) { try { drawBotEquity(body); box.dataset.loaded = "1"; return; } catch (e) { text = "Andamento non disponibile: risposta non valida."; } }
+    if (box.dataset.loaded) { $("boteq-note").dataset.error = text; drawBotEquityNote(); } else box.textContent = text;
+  })().finally(() => { boteqPending = null; });
+  return boteqPending;
+}
+function drawBotEquityNote(extra = "") {
+  const note = $("boteq-note"), err = note.dataset.error || "";
+  note.textContent = (err ? err + " Dati mostrati: quelli di prima. " : "") + (extra || note.dataset.base || "");
+}
+function drawBotEquity(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.rows)) throw new Error("forma");
+  const v = equityView(body.rows, body.initial_capital), box = $("boteq"), note = $("boteq-note");
+  note.dataset.error = "";
+  const source = body.source === "state_db" ? "dall'archivio" : body.source === "memory" ? "dalla memoria del server (si azzera al riavvio)"
+    : body.source === "equity.csv" ? "da state/equity.csv del bot su GitHub Actions" : "";
+  note.dataset.base = `Equity del conto paper del bot a ogni ciclo su dati veri${source ? `, ${source}` : ""}, contro il Buy & Hold dal prezzo della prima riga (senza costi).`;
+  drawBotEquityNote();
+  if (!v) { box.textContent = "Nessun ciclo registrato: l'andamento compare dopo il primo ciclo del bot su dati veri."; return; }
+  const [botPts, bhPts] = sparkPoints([v.bot, v.bh], 600, 160);
+  const summary = `${num(v.rows)} cicli dal ${when(v.from)} al ${when(v.to)}: bot ${signed(v.botPct, 2)}% contro Buy & Hold ${signed(v.bhPct, 2)}%` +
+    (v.capitalPct !== null ? ` (dal capitale iniziale ${signed(v.capitalPct, 2)}%)` : "") + `; equity da ${num(v.first, 2)} a ${num(v.last, 2)}.`;
+  box.innerHTML = `<div class="kv"><span>Cicli</span><span>${esc(num(v.rows))}</span><span>Periodo</span><span>dal ${esc(when(v.from))} al ${esc(when(v.to))}</span>` +
+    `<span>Bot</span><span${tone(v.botPct)}>${esc(signed(v.botPct, 2))}% (equity da ${esc(num(v.first, 2))} a ${esc(num(v.last, 2))})</span>` +
+    `<span>Buy &amp; Hold</span><span${tone(v.bhPct)}>${esc(signed(v.bhPct, 2))}%</span>` +
+    (v.capitalPct !== null ? `<span>Dal capitale iniziale</span><span${tone(v.capitalPct)}>${esc(signed(v.capitalPct, 2))}%</span>` : "") +
+    (v.orders ? `<span>Ordini con un motivo</span><span>${esc(num(v.orders))}</span>` : "") + `</div>` +
+    `<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-label="${esc(summary)}" style="margin-top:10px">` +
+    `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" points="${bhPts}"/>` +
+    `<polyline fill="none" stroke="#60a5fa" stroke-width="2" vector-effect="non-scaling-stroke" points="${botPts}"/></svg>` +
+    `<small style="color:var(--muted)"><span class="legend-bot">blu</span> = equity del bot · <span class="legend-bh">arancio tratteggiato</span> = Buy &amp; Hold dalla prima riga</small>`;
+}
+$("boteq-box").addEventListener("toggle", () => { if ($("boteq-box").open) loadBotEquity(); });
+
 RETRY.status = RETRY.account = () => loadBot(true);
 RETRY.logs = () => loadLogs(true);
 
@@ -1504,7 +1716,7 @@ RETRY.logs = () => loadLogs(true);
 function refresh(force = false) {
   tickTimes();
   if (lastStatus) drawLate(lastStatus);
-  return Promise.all([loadBot(force === true), loadLogs(force === true)]);
+  return Promise.all([loadBot(force === true), loadLogs(force === true), $("boteq-box").open ? loadBotEquity() : null]);
 }
 
 // Avviso in alto quando il browser dice di essere offline; al ritorno della rete sparisce
@@ -1954,7 +2166,7 @@ $("bt-costs-more").addEventListener("click", () => {
 // stato calcolato il risultato, e l'impronta dei dati. Una risposta senza `assumptions` (API più
 // vecchia) non lo mostra.
 function drawAssumptions(body) {
-  const rows = assumptionRows(body.assumptions, body.data_as_of);
+  const rows = assumptionRows(body.assumptions, body.data_as_of, body.warmup);
   $("bt-assumptions").hidden = !rows.length;
   $("bt-assumptions-body").innerHTML = rows.map(([field, label, value]) =>
     `<span>${esc(label)}</span><span data-field="${esc(field)}">${field === "dataset_sha256" ? hashMarkup(value) : esc(value)}</span>`).join("");
@@ -2221,7 +2433,17 @@ const STUDIES = {
         html: (o) => monteCarloHtml(o, studyEngine()), after: drawMcBand },
   signal: { title: "Studio del segnale", box: "study-signal", body: "study-signal-body", path: "/api/backtest/signal-study", field: "sig-horizons",
             check: () => checkHorizons($("sig-horizons").value), extra: () => ({ horizons: checkHorizons($("sig-horizons").value).value }), html: signalHtml },
+  // Giro 5: griglia SMA in campione (voce 15, I10) e stesso backtest su più simboli (voce 18, I11).
+  grid: { title: "Griglia delle SMA", box: "study-grid", body: "study-grid-body", path: "/api/backtest/grid", fields: ["grid-short", "grid-long"],
+          check: () => checkGrid($("grid-short").value, $("grid-long").value),
+          extra: () => ({ ...checkGrid($("grid-short").value, $("grid-long").value).value, metric: $("grid-metric").value || "sharpe" }), html: gridHtml,
+          errField: (d) => /long_windows/.test(d) ? "grid-long" : /short_windows|cell/i.test(d) ? "grid-short" : null },
+  multi: { title: "Più simboli", box: "study-multi", body: "study-multi-body", path: "/api/backtest/multi", fields: ["multi-symbols"],
+           check: () => checkSymbols($("multi-symbols").value), extra: () => ({ symbols: checkSymbols($("multi-symbols").value).value }), html: multiHtml,
+           errField: (d) => /symbols/.test(d) ? "multi-symbols" : null },
 };
+// Campi di uno studio segnati quando il valore è sbagliato: `fields`, o il solo `field`.
+const studyFields = (st) => st.fields || (st.field ? [st.field] : []);
 // Gli studi aperti si calcolano uno alla volta (studyChain): sul server ogni studio occupa la VM e uno in più
 // riceverebbe 503. Uno studio finito in errore non è «fatto»: si ricalcola alla prossima apertura, o con «Riprova»;
 // con il 503 (server occupato) si riprova da solo una volta dopo STUDY_RETRY_MS.
@@ -2234,7 +2456,7 @@ function resetStudies() {
   for (const [name, st] of Object.entries(STUDIES)) {
     studySeq[name] = (studySeq[name] || 0) + 1; studyDone[name] = null; studyQueued[name] = null;
     $(st.body).textContent = "—"; $(st.box).setAttribute("aria-busy", "false");
-    if (st.field) $(st.field).removeAttribute("aria-invalid");
+    for (const id of studyFields(st)) $(id).removeAttribute("aria-invalid");
   }
 }
 // Errore nel riquadro, come testo, con «Riprova».
@@ -2252,8 +2474,8 @@ function studyError(name, text) {
 function queueStudy(name, retried = false) {
   const st = STUDIES[name], body = $(st.body);
   if (!studyQuery) { body.textContent = "Esegui prima un backtest: lo studio usa i suoi parametri."; return Promise.resolve(); }
-  const bad = st.check ? st.check().error : null;
-  if (st.field) { if (bad) $(st.field).setAttribute("aria-invalid", "true"); else $(st.field).removeAttribute("aria-invalid"); }
+  const res = st.check ? st.check() : null, bad = res ? res.error : null, wrong = bad ? (res.field || st.field || studyFields(st)[0]) : null;
+  for (const id of studyFields(st)) { if (id === wrong) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid"); }
   if (bad) { studyDone[name] = null; body.textContent = `Errore: ${bad}`; return Promise.resolve(); }
   const seq = studySeq[name] = (studySeq[name] || 0) + 1, bt = btSeq;
   studyQueued[name] = bt;
@@ -2283,6 +2505,8 @@ async function runStudy(name, seq, bt, retried) {
     }
     const detail = detailText(r.body && r.body.detail, r.status);
     if (st.field && /horizons/.test(detail)) $(st.field).setAttribute("aria-invalid", "true");
+    const wrongField = st.errField ? st.errField(detail) : null;
+    if (wrongField) $(wrongField).setAttribute("aria-invalid", "true");
     return studyError(name, `Errore: ${detail}`);
   }
   try {
@@ -2300,6 +2524,56 @@ for (const [name, st] of Object.entries(STUDIES)) {
 }
 $("mc-method").addEventListener("change", () => { if ($("study-mc").open) queueStudy("mc"); });
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
+for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
+$("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
+
+// Griglia delle SMA (I10): mappa di calore, una riga per SMA breve e una colonna per SMA lunga; ogni cella ha il valore
+// del criterio scelto (il numero c'è sempre, il colore aiuta), la migliore ha ★. Sotto il Buy & Hold dello stesso periodo.
+function gridHtml(o) {
+  const [label, digits] = GRID_METRIC_TEXT[o.metric] || [txt(o.metric_key), 2];
+  const cells = Array.isArray(o.cells) ? o.cells : [];
+  const shorts = Array.isArray(o.short_windows) ? o.short_windows : [], longs = Array.isArray(o.long_windows) ? o.long_windows : [];
+  const vals = cells.map(c => c && c.value).filter(v => typeof v === "number" && Number.isFinite(v));
+  const lo = Math.min(...vals), hi = Math.max(...vals), best = o.best || null;
+  const at = (s, l) => cells.find(c => c && c.short_window === s && c.long_window === l);
+  const body = shorts.map(s => `<tr><th scope="row">SMA ${esc(num(s))}</th>` + longs.map(l => {
+    const c = at(s, l);
+    if (!c) return `<td class="cell" title="breve non minore della lunga">·</td>`;
+    if (typeof c.value !== "number" || !Number.isFinite(c.value))
+      return `<td class="cell" title="SMA ${esc(num(s))}/${esc(num(l))}: dati insufficienti per la SMA lunga">—</td>`;
+    const isBest = best && best.short_window === s && best.long_window === l;
+    const tip = `SMA ${num(s)}/${num(l)}: rendimento ${signed(c.total_return_pct, 2)}%, Sharpe ${num(c.sharpe_ratio, 3)}, max DD ${num(c.max_drawdown_pct, 2)}%, ${num(c.num_trades)} ordini`;
+    const style = heatColor(c.value, lo, hi);
+    return `<td class="cell${isBest ? " best" : ""}"${style ? ` style="${style}"` : ""} title="${esc(tip)}">${isBest ? "★ " : ""}${esc(num(c.value, digits))}</td>`;
+  }).join("") + "</tr>").join("");
+  const bh = o.buy_and_hold && typeof o.buy_and_hold === "object" ? o.buy_and_hold : {};
+  const bhValue = { sharpe: bh.sharpe_ratio, total_return: bh.total_return_pct, cagr: bh.cagr_pct, max_drawdown: bh.max_drawdown_pct }[o.metric];
+  const head = `<p class="bt-note">Criterio: ${esc(label)}, più alto = meglio. ${esc(num(o.evaluated_count))} celle valutate su ${esc(num(o.cells_count))}, ` +
+    `dal ${esc(when(o.start))} al ${esc(when(o.end))} (${esc(num(o.bars))} barre, tutte dallo stesso inizio). ` +
+    (best ? `Migliore: ★ SMA ${esc(num(best.short_window))}/${esc(num(best.long_window))} (${esc(num(best.value, digits))}). ` : "Nessuna cella valutabile. ") +
+    `Buy &amp; Hold dello stesso periodo: ${esc(num(bhValue, digits))} (rendimento ${esc(signed(bh.total_return_pct, 2))}%).</p>` +
+    `<div class="bt-alert"><span class="badge warn">in campione</span><span>${esc(sentence(o.note))}</span></div>`;
+  return head + `<table class="study heat"><thead><tr><th scope="col">Breve \\ Lunga</th>${longs.map(l => `<th scope="col">SMA ${esc(num(l))}</th>`).join("")}</tr></thead>` +
+    `<tbody>${body}</tbody></table>`;
+}
+// Più simboli (I11): una riga per simbolo con le metriche del backtest, il suo Buy & Hold e lo scarto, la media sotto.
+function multiHtml(o) {
+  const rows = Array.isArray(o.rows) ? o.rows : [];
+  const line = (r, avg = false) => {
+    if (!avg && r.error) return `<tr><th scope="row">${esc(txt(r.symbol))}</th><td colspan="8" style="text-align:left">Errore: ${esc(r.error)}</td></tr>`;
+    const bh = r.buy_and_hold && typeof r.buy_and_hold === "object" ? r.buy_and_hold.total_return_pct : r.buy_and_hold_return_pct;
+    return `<tr${avg ? ' class="chosen"' : ""}><th scope="row">${esc(avg ? `media (${num(r.count)})` : txt(r.symbol))}</th>` +
+      `<td>${esc(avg ? "—" : txt(r.data_source))}</td><td${tone(r.total_return_pct)}>${esc(signed(r.total_return_pct, 2))}</td>` +
+      `<td${tone(bh)}>${esc(signed(bh, 2))}</td><td${tone(r.excess_return_pct)}>${esc(signed(r.excess_return_pct, 2))}</td>` +
+      `<td>${esc(num(r.sharpe_ratio, 3))}</td><td>${esc(num(r.max_drawdown_pct, 2))}</td><td>${esc(num(r.num_trades, avg ? 2 : undefined))}</td>` +
+      `<td>${esc(num(r.win_rate_pct, 2))}</td></tr>`;
+  };
+  const failed = typeof o.failed_count === "number" && o.failed_count > 0 ? ` ${num(o.failed_count)} non ${o.failed_count === 1 ? "riuscito" : "riusciti"}.` : "";
+  return `<p class="bt-note">Stesso backtest (motore vettorizzato) su ${esc(num(rows.length))} simboli, candele ${esc(txt(o.interval))}, periodo ${esc(txt(o.period))}.${esc(failed)} ` +
+    `Scarto = rendimento − Buy &amp; Hold dello stesso simbolo. ${esc(sentence(o.note))}</p>` +
+    studyTable(["Simbolo", "Dati", "Rendimento %", "Buy & Hold %", "Scarto", "Sharpe", "Max DD %", "Ordini", "Win rate %"],
+      [...rows.map(r => line(r || {})), ...(o.average && typeof o.average === "object" ? [line(o.average, true)] : [])]);
+}
 // Banda p5–p95 del Monte Carlo sul grafico dell'equity (Chart.js), sostituita a ogni nuovo calcolo. Solo se il
 // backtest sopra è vettorizzato: gli studi lo sono, e la curva del motore a eventi è un'altra.
 function drawMcBand(o) {

@@ -370,12 +370,46 @@ def test_build_ships_the_event_backtest_modules(tmp_path):
     for f in ("backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
               "execution/__init__.py", "execution/broker.py", "execution/reconcile.py"):
         assert f in files and (out / "py" / f).is_file(), f
-    # web/studies.py (studi del giro 4) va nel manifesto solo se c'è: la pagina scarica ogni file elencato.
+    # web/studies.py (studi del giro 4) e utils/candle_checks.py (qualità delle candele, giro 5) vanno nel
+    # manifesto solo se ci sono: la pagina scarica ogni file elencato.
     root = build_static_site.ROOT
-    assert ("web/studies.py" in files) == (root / "web" / "studies.py").is_file()
+    for rel in ("web/studies.py", "utils/candle_checks.py"):
+        assert rel in build_static_site.OPTIONAL_PY_FILES
+        assert (rel in files) == (root / rel).is_file(), rel
 
 
 def test_build_refuses_a_missing_required_module(tmp_path, monkeypatch):
     monkeypatch.setattr(build_static_site, "PY_FILES", [*build_static_site.PY_FILES, "web/non_esiste.py"])
     with pytest.raises(FileNotFoundError):
         build_static_site.main(["--out", str(tmp_path / "_site")])
+
+
+# ------------------------------------- Sito costruito: studi del giro 5 con i soli moduli del sito
+def test_built_site_runs_grid_and_multi_with_only_its_own_modules(tmp_path):
+    # Come nel browser: solo i file di site/py nel path (python -I, cartella di lavoro vuota), niente repo.
+    import subprocess
+    import sys
+
+    out = tmp_path / "_site"
+    assert build_static_site.main(["--out", str(out)]) == 0
+    files = json.loads((out / "py" / "manifest.json").read_text())["files"]
+    for rel in ("strategy/optimization.py", "utils/candle_checks.py", "web/studies.py"):
+        assert rel in files, rel
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['config'] = None\n"
+        "from web import static_api, studies\n"
+        "q = {'symbol': 'SPY', 'period': '2y', 'short_window': '10', 'long_window': '30'}\n"
+        "g = studies.grid({**q, 'short_windows': '5,10', 'long_windows': '30,50'}, None)\n"
+        "assert g['cells_count'] == 4 and g['best'] is not None, g\n"
+        "m = studies.multi({**q, 'symbols': 'SPY,QQQ'}, {'SPY': None, 'QQQ': None})\n"
+        "assert [r['symbol'] for r in m['rows']] == ['SPY', 'QQQ'] and m['failed_count'] == 0, m\n"
+        "b = static_api.backtest(q, None)\n"
+        "assert b['assumptions']['candle_quality']['ok'] is True\n"
+        "assert all(not f.startswith(sys.argv[2]) for f in (getattr(v, '__file__', '') or '' for v in sys.modules.values()))\n"
+        "print('ok')\n"
+    )
+    work = tmp_path / "vuota"
+    work.mkdir()
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(out / "py"), str(build_static_site.ROOT)],
+                       cwd=work, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr[-2000:]

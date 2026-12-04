@@ -636,7 +636,7 @@ def test_symbol_spaces_are_handled_the_same_way(symbol, status):
 # ------------------------------------------- Ipotesi del backtest e impronta dei dati (Piano 20 e 24)
 ASSUMPTION_KEYS = {"data_source", "data_warning", "period_start", "period_end", "data_start", "warmup_bars", "bars",
                    "execution", "fee_bps", "slippage_bps", "sizing", "stops", "annualization", "initial_capital",
-                   "engine", "dataset_sha256", "dataset_rows"}
+                   "engine", "dataset_sha256", "dataset_rows", "candle_quality"}
 
 
 def _hand_ohlcv(unit: str = "ns") -> pd.DataFrame:
@@ -1106,3 +1106,33 @@ def test_monthly_returns_by_hand():
     assert monthly_returns(pd.Series([1.0, 2.0]), 1.0) == [] and monthly_returns(eq.iloc[:0], 1.0) == []
     gone = monthly_returns(pd.Series([0.0, 5.0], index=pd.DatetimeIndex(["2025-01-31", "2025-02-28"])), 10.0)
     assert gone[0]["return_pct"] == -100.0 and gone[1]["return_pct"] is None
+
+
+# ------------------------------------- Qualità delle candele nelle ipotesi (giro 5, contratto I14)
+def test_assumptions_carry_the_candle_quality_of_the_data_used():
+    from utils.candle_checks import validate_ohlcv
+
+    body = client_get_backtest({**EVENT_Q})
+    q, a = body["assumptions"]["candle_quality"], body["assumptions"]
+    data = generate_mock_ohlcv("SPY", "2y", "1d")
+    assert q == validate_ohlcv(data, "1d", "stocks") and q["bars"] == a["dataset_rows"]
+    assert q["ok"] is True and q["errors"] == [] and q["market"] == "stocks" and q["interval"] == "1d"
+    btc = client_get_backtest({**EVENT_Q, "symbol": "BTC-USD", "engine": "events"})["assumptions"]["candle_quality"]
+    assert btc["market"] == "crypto"
+    assert static_api.backtest({**EVENT_Q, "symbol": "BTC-USD", "engine": "events"}, None)["assumptions"]["candle_quality"] == btc
+
+
+def test_candle_quality_reports_bad_candles_and_survives_without_the_module(monkeypatch):
+    import sys
+
+    from web.report import candle_quality
+
+    data = _hand_ohlcv()
+    data.iloc[2, data.columns.get_loc("high")] = 1.0                       # high < low
+    q = candle_quality(data, "1d", "SPY")
+    assert q["ok"] is False and q["high_below_low"] == 1 and q["errors"]
+    # Senza intervallo, con un intervallo che il controllo non conosce o senza il modulo (sito costruito
+    # senza utils/candle_checks.py): nessun controllo, None, e il backtest va avanti.
+    assert candle_quality(data, None, "SPY") is None and candle_quality(data, "boh", "SPY") is None
+    monkeypatch.setitem(sys.modules, "utils.candle_checks", None)
+    assert candle_quality(data, "1d", "SPY") is None

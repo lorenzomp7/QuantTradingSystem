@@ -37,7 +37,7 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 
-from strategy.metrics import time_formatter, trade_confidence
+from strategy.metrics import infer_market, time_formatter, trade_confidence
 from strategy.quant_model import BacktestResult, BaseStrategy, compute_metrics
 
 OHLCV = ("open", "high", "low", "close", "volume")
@@ -87,6 +87,25 @@ def dataset_sha256(data: pd.DataFrame) -> str:
     return h.hexdigest()
 
 
+def candle_quality(data: pd.DataFrame, interval: str | None, symbol: str | None) -> dict | None:
+    """
+    Qualità delle candele dei dati del backtest (contratto I14, `utils.candle_checks.validate_ohlcv`) con il
+    mercato del simbolo (`infer_market`): prezzi ≤ 0 o non numerici e high < low sono errori, buchi e volume
+    a zero avvisi. None senza intervallo, con un intervallo che il controllo non conosce o senza il modulo
+    (un sito senza server costruito senza `utils/candle_checks.py`, che è in OPTIONAL_PY_FILES).
+    """
+    try:
+        from utils.candle_checks import validate_ohlcv   # qui: il modulo può mancare nel sito senza server
+    except ImportError:
+        return None
+    if not interval:
+        return None
+    try:
+        return validate_ohlcv(data, str(interval), infer_market(str(symbol or "")))
+    except ValueError:
+        return None
+
+
 def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame,
                          engine: str = ENGINE) -> dict:
     """
@@ -98,7 +117,8 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
     quantità fissa (`trade_quantity`, 0 = quota della cassa), che quel motore modella.
 
     `data_warning` è vero quando i dati sono la serie simulata (`mock`),
-    chiesta o usata come ripiego perché Yahoo non risponde.
+    chiesta o usata come ripiego perché Yahoo non risponde. `candle_quality` è il controllo
+    delle candele di `data` (`candle_quality`, contratto I14; None se non si può fare).
     """
     m = result.metrics
     p = m.get("params", {})
@@ -124,6 +144,7 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
         "engine": engine,
         "dataset_sha256": dataset_sha256(data),
         "dataset_rows": int(len(data)),
+        "candle_quality": candle_quality(data, tail.get("interval"), tail.get("symbol")),
     }
 
 

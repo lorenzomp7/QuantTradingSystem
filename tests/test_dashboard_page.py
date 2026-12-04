@@ -4350,3 +4350,249 @@ def test_page_overall_limit_aborts_without_health_check_or_server_change(page):
     assert u["overall"] == 15000 + 2 * 12000 + 150000
     assert u["r"] == {"kind": "timeout", "msg": f"nessuna risposta entro {u['overall'] // 1000} secondi"}
     assert u["health"] == 0 and u["render"] == 0 and u["idx"] == 0 and u["aborted"] == [True]
+
+
+# ------------------------------------------- Contratti del giro 5 nella pagina (I8, I10–I14)
+@needs_node
+def test_standby_text_with_the_round_five_keys():
+    got = run_js("""[
+      standbyText({ active: false, primary_ok: false, take_in_seconds: 95 }),
+      standbyText({ active: false, primary_ok: false, take_in_seconds: 20 }),
+      standbyText({ active: false, primary_ok: false, take_in_seconds: null }),
+      standbyText({ active: true, primary_ok: false, manual_stop: true }),
+      standbyText({ active: false, primary_ok: true, gate_skips: 3, last_gate_at: "2026-12-04T10:00:00" }),
+      standbyText({ active: false, primary_ok: true, gate_skips: 0, last_gate_at: null, manual_stop: false })]""")
+    assert got == [
+        "riserva in attesa: la VM non risponde, il bot parte qui tra circa 2 minuti",
+        "riserva in attesa: la VM non risponde, il bot parte qui tra circa 1 minuto",
+        "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti",
+        "bot su questo server di riserva: la VM non risponde; fermato a mano: la staffetta non lo riavvia finché non premi Avvia o torna la VM",
+        "riserva in attesa: il bot è sulla VM; ordini non partiti perché la VM rispondeva: 3 (ultimo 2026-12-04 10:00)",
+        "riserva in attesa: il bot è sulla VM"]
+
+
+@needs_node
+def test_quality_and_warmup_texts():
+    got = run_js("""[
+      qualityText({ ok: true, bars: 504, errors: [], warnings: [] }),
+      qualityText({ ok: false, bars: 50, errors: ["1 candele con high < low (prima: 2025-01-02)"], warnings: ["2 buchi nella serie"] }),
+      qualityText({ ok: true, bars: 50, errors: [], warnings: ["3 candele con volume 0"] }),
+      qualityText(null), qualityText("x"),
+      warmupText({ indicators: { sma_short: { nan_bars: 9, first_valid: 9, first_valid_time: "2025-01-14" },
+                                 sma_long: { nan_bars: 29, first_valid: 29, first_valid_time: "2025-02-11" } }, ready_bar: 29 }),
+      warmupText({ indicators: { rsi: { nan_bars: 60, first_valid: null, first_valid_time: null } }, ready_bar: null }),
+      warmupText({ indicators: {}, ready_bar: 0 }), warmupText(undefined)]""")
+    assert got == ["nessun problema su 504 candele",
+                   "errori: 1 candele con high < low (prima: 2025-01-02) · avvisi: 2 buchi nella serie (dati sbagliati)",
+                   "avvisi: 3 candele con volume 0", None, None,
+                   "sma_short pronto dal 2025-01-14 (9 barre vuote) · sma_long pronto dal 2025-02-11 (29 barre vuote)",
+                   "rsi mai pronto; non tutti gli indicatori sono mai pronti", "nessun indicatore da calcolare", None]
+
+
+@needs_node
+def test_grid_and_symbol_checks_follow_the_api_limits():
+    got = run_js("""[checkGrid("5, 10,20", "50,100"), checkGrid("5,x", "50"), checkGrid("5", "1"), checkGrid("5,5", "50"),
+      checkGrid("60", "50"), checkGrid(Array.from({ length: 21 }, (_, i) => i + 1).join(","), Array.from({ length: 20 }, (_, i) => i + 30).join(",")),
+      checkSymbols(" spy, QQQ "), checkSymbols(""), checkSymbols("SPY,,QQQ"), checkSymbols("A,B,C,D,E,F,G"), checkSymbols("SPY,spy"),
+      checkSymbols("X".repeat(21))]""")
+    assert got[0] == {"value": {"short_windows": "5,10,20", "long_windows": "50,100"}}
+    assert got[1]["field"] == "grid-short" and "interi" in got[1]["error"]
+    assert got[2]["field"] == "grid-long" and "tra 2 e 500" in got[2]["error"]
+    assert "ripetizioni" in got[3]["error"] and "almeno una coppia" in got[4]["error"]
+    assert "420 coppie, al massimo 400" in got[5]["error"]
+    assert got[6] == {"value": "spy,QQQ"}
+    assert all("error" in g for g in got[7:]), got[7:]
+
+
+@needs_node
+def test_heat_colors_equity_view_and_equity_csv():
+    got = run_js("""[heatColor(1, 0, 1), heatColor(0, 0, 1), heatColor(0.5, 0, 1), heatColor(null, 0, 1), heatColor(3, 3, 3),
+      equityView([{ timestamp: "a", price: 100, equity: 10000 }, { timestamp: "b", price: null, equity: 1 },
+                  { timestamp: "c", price: 110, equity: 10500, order_reason: "risk_stop_loss" }], 9000),
+      equityView([], 1), parseEquityCsv('timestamp,price,cash,equity,position,action,data_source,orders_blocked,order_reason\\n' +
+        '2026-12-01T10:00:00,100.5,10000,10000,0,HOLD,yahoo,False,\\n2026-12-01T11:00:00,"101,5",0,10100,9.9,BUY,yahoo,True,"x ""b"" y"\\n'),
+      sparkPoints([[1, 2], [2, 3]], 100, 20)]""")
+    assert got[:5] == ["background:rgba(34,197,94,0.45)", "background:rgba(239,68,68,0.45)", "", "", ""]
+    v = got[5]
+    assert {k: v[k] for k in ("rows", "from", "to", "first", "last", "orders")} == \
+        {"rows": 2, "from": "a", "to": "c", "first": 10000, "last": 10500, "orders": 1}
+    assert v["bh"] == [10000, 11000] and abs(v["botPct"] - 5) < 1e-9 and abs(v["bhPct"] - 10) < 1e-9
+    assert abs(v["capitalPct"] - (10500 / 9000 - 1) * 100) < 1e-9 and got[6] is None
+    rows = got[7]
+    assert rows[0] == {"timestamp": "2026-12-01T10:00:00", "price": 100.5, "cash": 10000, "equity": 10000, "position": 0,
+                       "action": "HOLD", "data_source": "yahoo", "orders_blocked": False, "order_reason": None}
+    assert rows[1]["price"] is None and rows[1]["orders_blocked"] is True and rows[1]["order_reason"] == 'x "b" y'
+    assert got[8] == ["0,16 100,10", "0,10 100,4"]
+
+
+def test_page_assumptions_show_candle_quality_and_warmup(page):
+    u = page(f"""
+      const p = await loaded();
+      const a = {{ ...{json.dumps(ASSUMPTIONS)}, candle_quality: {{ ok: true, bars: 504, errors: [], warnings: ["2 buchi nella serie"] }} }};
+      return p.backtested(BT({{}}, {{ assumptions: a, warmup: {{ indicators: {{ sma_short: {{ nan_bars: 19, first_valid: 19,
+        first_valid_time: "2025-01-22" }} }}, ready_bar: 19 }} }}));
+    """)
+    rows = dict(re.findall(r'<span data-field="([\w_]+)">(.*?)</span>', u["bt-assumptions-body"]["html"]))
+    assert rows["candle_quality"] == "avvisi: 2 buchi nella serie"
+    assert rows["warmup"] == "sma_short pronto dal 2025-01-22 (19 barre vuote)"
+    assert list(rows)[-2:] == ["candle_quality", "warmup"]
+
+
+def test_page_bot_status_shows_the_candle_quality_and_the_gate(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ data: { quality: { ok: false, bars: 120, errors: ["1 candele con high < low"], warnings: [] } } }));
+      return p.look().status;
+    """)
+    assert "Qualità candeleerrori: 1 candele con high < low (dati sbagliati)" in html.unescape(u)
+
+
+GRID = {"metric": "sharpe", "metric_key": "sharpe_ratio", "short_windows": [5, 10, 60], "long_windows": [50, 100],
+        "cells_count": 5, "evaluated_count": 5,
+        "cells": [{"short_window": 5, "long_window": 50, "total_return_pct": 3.1, "cagr_pct": 1.5, "sharpe_ratio": 0.2,
+                   "max_drawdown_pct": -9.0, "num_trades": 12, "value": 0.2},
+                  {"short_window": 5, "long_window": 100, "total_return_pct": 8.0, "cagr_pct": 4.0, "sharpe_ratio": 0.9,
+                   "max_drawdown_pct": -7.0, "num_trades": 6, "value": 0.9},
+                  {"short_window": 10, "long_window": 50, "total_return_pct": -2.0, "cagr_pct": -1.0, "sharpe_ratio": -0.1,
+                   "max_drawdown_pct": -12.0, "num_trades": 10, "value": -0.1},
+                  {"short_window": 10, "long_window": 100, "total_return_pct": 1.0, "cagr_pct": 0.5, "sharpe_ratio": 0.1,
+                   "max_drawdown_pct": -8.0, "num_trades": 4, "value": 0.1},
+                  {"short_window": 60, "long_window": 100, "total_return_pct": None, "cagr_pct": None, "sharpe_ratio": None,
+                   "max_drawdown_pct": None, "num_trades": None, "value": None}],
+        "best": {"short_window": 5, "long_window": 100, "value": 0.9}, "start": "2025-03-03", "end": "2026-11-27", "bars": 400,
+        "bars_per_year": 252, "buy_and_hold": {"total_return_pct": 13.96, "cagr_pct": 7.0, "annual_volatility_pct": 15.0,
+                                               "sharpe_ratio": 0.55, "max_drawdown_pct": -20.5},
+        "params": {}, "note": 'scelta in campione: verificala in "Training e test"', "symbol": "SPY", "interval": "1d",
+        "period": "2y", "data_source": "mock"}
+MULTI = {"symbols": ["SPY", "XXX"], "failed_count": 1, "params": {}, "interval": "1d", "period": "2y",
+         "note": "media semplice delle righe riuscite: la media non è un portafoglio",
+         "rows": [{"symbol": "SPY", "data_source": "mock", "error": None, "total_return_pct": 1.06, "sharpe_ratio": 0.112,
+                   "max_drawdown_pct": -14.48, "num_trades": 9, "win_rate_pct": 25.0,
+                   "buy_and_hold": {"total_return_pct": 13.96}, "excess_return_pct": -12.9},
+                  {"symbol": "XXX", "data_source": None, "error": "Dati insufficienti <b>", "total_return_pct": None,
+                   "buy_and_hold": None, "excess_return_pct": None}],
+         "average": {"symbol": "media", "count": 1, "total_return_pct": 1.06, "sharpe_ratio": 0.112, "max_drawdown_pct": -14.48,
+                     "num_trades": 9.0, "win_rate_pct": 25.0, "buy_and_hold": {"total_return_pct": 13.96}, "excess_return_pct": -12.9}}
+
+
+def test_page_grid_study_draws_a_heat_map(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      p.el("grid-short").value = "5,10,60"; p.el("grid-long").value = "50,100"; p.el("grid-metric").value = "sharpe";
+      open("study-grid"); await p.settle();
+      const q = p.query("/api/backtest/grid");
+      await p.respond("/api/backtest/grid", 200, {json.dumps(GRID)});
+      const html = p.el("study-grid-body").innerHTML;
+      // Valore sbagliato: nessuna richiesta, il campo segnato.
+      p.el("grid-long").value = "50,50"; p.change("grid-long", "50,50"); await p.settle();
+      return {{ q, html, sent: p.sentTo("/api/backtest/grid"), invalid: p.el("grid-long").getAttribute("aria-invalid"),
+               error: p.el("study-grid-body").textContent }};
+    """)
+    assert u["q"] == {**FIRST_QUERY, "short_windows": "5,10,60", "long_windows": "50,100", "metric": "sharpe"}
+    h = u["html"]
+    assert '<td class="cell best" style="background:rgba(34,197,94,0.45)" title="SMA 5/100: rendimento +8,00%, Sharpe 0,900, max DD -7,00%, 6 ordini">★ 0,900</td>' in h
+    assert 'style="background:rgba(239,68,68,0.45)"' in h and "-0,100" in h
+    assert '<td class="cell" title="SMA 60/100: dati insufficienti per la SMA lunga">—</td>' in h, "cella senza dati: trattino, senza colore"
+    assert h.count('title="breve non minore della lunga">·</td>') == 1     # 60/50
+    t = text_of(h)
+    assert "Migliore: ★ SMA 5/100 (0,900)" in t and "Buy &amp; Hold dello stesso periodo: 0,550" in t
+    assert "in campione" in t and "Scelta in campione: verificala in &quot;Training e test&quot;." in t
+    assert u["sent"] == 1 and u["invalid"] == "true" and "SMA lunghe: senza ripetizioni." in u["error"]
+
+
+def test_page_multi_study_has_one_row_per_symbol_and_the_average(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("multi-symbols").value = "SPY, XXX";
+      p.el("study-multi").open = true; p.el("study-multi").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      const q = p.query("/api/backtest/multi");
+      await p.respond("/api/backtest/multi", 200, {json.dumps(MULTI)});
+      return {{ q, html: p.el("study-multi-body").innerHTML }};
+    """)
+    assert u["q"] == {**FIRST_QUERY, "symbols": "SPY,XXX"}
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", u["html"]).group(0))
+    assert [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[0])] == \
+        ["SPY", "mock", "+1,06", "+13,96", "-12,90", "0,112", "-14,48", "9", "25,00"]
+    assert "Errore: Dati insufficienti &lt;b&gt;" in rows[1] and "<b>" not in rows[1]
+    assert 'class="chosen"' in rows[2] and "media (1)" in rows[2] and "9,00" in rows[2]
+    assert "1 non riuscito." in text_of(u["html"])
+
+
+def test_page_static_multi_loads_one_snapshot_per_symbol(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: (sym) => sym + ".csv" },
+        studies: { multi_symbols: (params) => params.symbols.split(",").map(x => x.trim().toUpperCase()),
+                   multi: (params, texts) => ({ seen: texts, rows: Object.keys(texts).map(k => ({ symbol: k, data_source: texts[k] ? "snapshot" : "mock" })) }) },
+        index: { symbols: { SPY: { file: "SPY.csv", last: "2026-12-03" } } } })`);
+      const got = s.run('staticGet("/api/backtest/multi", new URLSearchParams({ symbol: "SPY", symbols: "spy,QQQ" }))');
+      await s.settle();
+      const call = s.calls.find(c => c.url.includes("data/SPY.csv"));
+      if (call) { call.done = true; call.resolve({ ok: true, status: 200, text: async () => "csv di SPY" }); }
+      await s.settle();
+      return await got;
+    """)
+    assert u["status"] == 200, u
+    assert u["body"]["seen"] == {"SPY": "csv di SPY", "QQQ": None}, "uno snapshot per simbolo; senza snapshot null (serie mock)"
+    assert u["body"]["rows"] == [{"symbol": "SPY", "data_source": "snapshot", "data_as_of": "2026-12-03"},
+                                 {"symbol": "QQQ", "data_source": "mock"}]
+
+
+def test_page_bot_equity_loads_only_when_opened_and_refreshes_while_open(page):
+    u = page("""
+      const p = await loaded();
+      await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      const closed = p.sentTo("/api/bot/equity");
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({})); await p.settle();
+      const q = p.query("/api/bot/equity");
+      await p.respond("/api/bot/equity", 200, { symbol: "SPY", initial_capital: 10000, source: "memory", rows: [
+        { timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, cash: 10000, position: 0, action: "HOLD" },
+        { timestamp: "2026-12-01T11:00:00", price: 102, equity: 10100, cash: 0, position: 99, action: "BUY", order_reason: null }] });
+      const html = p.el("boteq").innerHTML, note = p.el("boteq-note").textContent;
+      await p.tick();
+      const again = p.sentTo("/api/bot/equity");
+      await p.respond("/api/bot/equity", 500, {});
+      return { closed, q, html, note, again, kept: p.el("boteq").innerHTML === html, after: p.el("boteq-note").textContent };
+    """)
+    assert u["closed"] == 0 and u["q"] == {"limit": "1000"} and u["again"] == 2
+    t = text_of(u["html"])
+    assert "Bot +1,00% (equity da 10.000,00 a 10.100,00)" in re.sub(r"\s+", " ", t).replace("Bot ", "Bot ")
+    assert "Buy &amp; Hold +2,00%" in re.sub(r"\s+", " ", t) and "Dal capitale iniziale +1,00%" in re.sub(r"\s+", " ", t)
+    assert '<svg viewBox="0 0 600 160"' in u["html"] and 'role="img" aria-label="2 cicli dal 2026-12-01 10:00' in u["html"]
+    assert "dalla memoria del server" in u["note"]
+    assert u["kept"] and u["after"].startswith("Andamento non disponibile (errore 500). Dati mostrati: quelli di prima.")
+
+
+def test_page_static_bot_equity_reads_the_csv(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      const got = s.run('staticGet("/api/bot/equity", new URLSearchParams({ limit: 1 }))');
+      await s.settle();
+      const call = s.calls.find(c => c.url.includes("state/equity.csv"));
+      call.done = true;
+      call.resolve({ ok: true, status: 200, text: async () => "timestamp,price,equity\\n2026-12-01,100,10000\\n2026-12-02,101,10050\\n" });
+      return got;
+    """)
+    assert u["status"] == 200 and u["body"]["source"] == "equity.csv"
+    assert u["body"]["rows"] == [{"timestamp": "2026-12-02", "price": 101, "equity": 10050}]
+
+
+def test_page_static_multi_never_builds_a_path_from_an_unchecked_symbol(page):
+    # I simboli di studies.multi_symbols passano da static_api.snapshot_name (che rifiuta «../X») prima di data/<SIM>.csv.
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: (sym) => { if (!/^[A-Z0-9^=.-]{1,20}$/.test(sym) || sym.includes("..")) throw new Error("Simbolo non valido"); return sym + ".csv"; } },
+        studies: { multi_symbols: (params) => params.symbols.split(",").map(x => x.trim().toUpperCase()),
+                   multi: (params, texts) => ({ seen: texts, rows: [] }) },
+        index: { symbols: { "../X": { file: "../X.csv", last: "2026-12-03" } } } })`);
+      const got = await s.run('staticGet("/api/backtest/multi", new URLSearchParams({ symbol: "SPY", symbols: "../x,QQQ" }))');
+      return { got, urls: s.calls.map(c => c.url) };
+    """)
+    assert u["got"]["body"]["seen"] == {"../X": None, "QQQ": None}
+    assert not any("data/" in url for url in u["urls"]), u["urls"]
+    snap = function_body("snapshotFor")
+    assert snap.index("ctx.api.snapshot_name(symbol)") < snap.index('siteFile("data/" + name)')
