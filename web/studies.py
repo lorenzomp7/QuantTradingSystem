@@ -143,6 +143,7 @@ MULTI_AVG_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "sharpe_ratio": 3, "ma
                     "num_trades": 2, "win_rate_pct": 2, "exposure_pct": 2, "buy_and_hold_return_pct": 2}
 BH_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "annual_volatility_pct": 2, "sharpe_ratio": 3,
              "max_drawdown_pct": 2}
+MULTI_UNEXPECTED_ERROR = "errore inatteso nel caricamento o nel calcolo di questo simbolo"
 MULTI_NOTE = ("media semplice delle righe riuscite: ogni simbolo ha il suo periodo, i suoi dati e il suo "
               "Buy & Hold; la media non è un portafoglio. Le righe con dati simulati (mock) restano fuori "
               "dalla media se almeno un simbolo ha dati veri")
@@ -516,10 +517,14 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
 
 
 def _error_text(exc: Exception) -> str:
-    """Testo dell'errore di un simbolo: come i 422 per ValueError, con il nome del tipo per gli altri (come i 502)."""
+    """
+    Testo dell'errore di un simbolo nella risposta (pubblica): il messaggio per un ValueError (dati
+    insufficienti, CSV non valido: come i 422); per gli altri solo il tipo e un testo generico, senza
+    `str(exc)`, che potrebbe contenere percorsi o indirizzi. Il dettaglio va nel log del server (`on_error`).
+    """
     if isinstance(exc, ValueError):
         return str(exc)[:300]
-    return f"{type(exc).__name__}: {str(exc)[:200]}"
+    return f"{type(exc).__name__}: {MULTI_UNEXPECTED_ERROR}"
 
 
 def _mean(values, digits: int):
@@ -527,7 +532,7 @@ def _mean(values, digits: int):
     return round(sum(vals) / len(vals), digits) if vals else None
 
 
-def run_multi(params: StrategyParams, options: dict, load) -> dict:
+def run_multi(params: StrategyParams, options: dict, load, on_error=None) -> dict:
     """
     Stesso backtest su più simboli (voce 18, contratto I11): una riga per simbolo, nell'ordine
     chiesto, con le metriche del backtest vettorizzato (le stesse di /api/backtest per quel simbolo),
@@ -539,6 +544,8 @@ def run_multi(params: StrategyParams, options: dict, load) -> dict:
     ripiego), come in `web.report.backtest_assumptions`; `mock_count` le conta. `average` è la media
     semplice delle righe riuscite con dati veri; solo se sono tutte simulate le usa tutte
     (`mock_excluded` dice quante ne ha lasciate fuori); null se nessuna riga è riuscita.
+    `on_error(simbolo, eccezione)`, se c'è, si chiama dentro l'`except` per ogni errore che non è un
+    ValueError: il server lo usa per registrare il traceback (`logger.exception`).
     """
     from web.report import benchmark_metrics
 
@@ -552,6 +559,8 @@ def run_multi(params: StrategyParams, options: dict, load) -> dict:
                    **{k: m[k] for k in MULTI_ROW_METRICS}, "buy_and_hold": bh,
                    "excess_return_pct": round(float(m["total_return_pct"]) - float(bh["total_return_pct"]), 2)}
         except Exception as exc:  # noqa: BLE001 — un simbolo che fallisce non ferma gli altri
+            if on_error is not None and not isinstance(exc, ValueError):
+                on_error(symbol, exc)
             row = {"symbol": symbol.upper(), "data_source": None, "data_warning": None, "error": _error_text(exc),
                    **{k: None for k in MULTI_ROW_METRICS}, "buy_and_hold": None, "excess_return_pct": None}
         rows.append(row)

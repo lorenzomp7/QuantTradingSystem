@@ -543,8 +543,12 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
         check_bar_count(len(data), req.period, req.interval)
         return data, backtest_bars_per_year(symbol, req.interval, info.source), info.source
 
+    def _log_symbol_error(symbol: str, exc: Exception) -> None:
+        # Nella risposta solo il tipo dell'errore; il dettaglio con il traceback resta nel log del server.
+        logger.exception("Backtest su più simboli: %s non riuscito", symbol)
+
     def _work() -> dict:
-        out = studies.run_multi(req.params, options, load)
+        out = studies.run_multi(req.params, options, load, on_error=_log_symbol_error)
         out.update({"interval": req.interval, "period": req.period})
         return out
 

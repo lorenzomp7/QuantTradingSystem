@@ -2,6 +2,7 @@
 
 import ast
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -730,10 +731,15 @@ def test_multi_symbol_that_breaks_the_source_does_not_stop_the_others(monkeypatc
         return real(symbol, *args, **kwargs)
 
     monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", flaky)
+    seen = []
+    monkeypatch.setattr(main.logger, "exception", lambda msg, *a, **k: seen.append((msg % a, sys.exc_info()[1])))
     r = _api(ENDPOINTS["multi"], {**BASE, "symbols": "SPY,QQQ,BTC-USD"})
     assert r.status_code == 200, r.text
     rows = r.json()["rows"]
-    assert rows[1]["error"] == "RuntimeError: Yahoo non risponde" and rows[1]["total_return_pct"] is None
+    # Nella risposta pubblica solo il tipo e un testo generico; il dettaglio va nel log del server.
+    assert rows[1]["error"] == "RuntimeError: " + studies.MULTI_UNEXPECTED_ERROR and rows[1]["total_return_pct"] is None
+    assert "Yahoo" not in r.text
+    assert len(seen) == 1 and "QQQ" in seen[0][0] and str(seen[0][1]) == "Yahoo non risponde"
     assert rows[0]["error"] is None and rows[2]["error"] is None
     assert r.json()["failed_count"] == 1 and r.json()["average"]["count"] == 2
     assert not main._STUDY_GATE.locked()
@@ -965,3 +971,25 @@ def test_multi_accepts_the_symbols_the_snapshots_accept():
     assert studies.multi_symbols({"symbols": ",".join(syms)}) == [s.upper() for s in syms]
     for s in syms:
         snapshot_name(s)                                  # la stessa regola, nessun errore
+
+
+
+def test_multi_unexpected_error_text_is_generic_and_on_error_sees_the_exception():
+    from strategy.quant_model import StrategyParams
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    def load(symbol):
+        if symbol == "QQQ":
+            raise KeyError("/percorso/segreto")
+        if symbol == "AAPL":
+            raise ValueError("Dati insufficienti: servono almeno 50 barre, ricevute 3.")
+        return generate_mock_ohlcv(symbol, "2y", "1d"), 252, "mock"
+
+    seen = []
+    out = studies.run_multi(StrategyParams(), {"symbols": ("SPY", "QQQ", "AAPL")}, load,
+                            on_error=lambda sym, exc: seen.append((sym, type(exc).__name__)))
+    errors = [r["error"] for r in out["rows"]]
+    assert errors[0] is None and errors[1] == "KeyError: " + studies.MULTI_UNEXPECTED_ERROR
+    assert "segreto" not in json.dumps(out)
+    assert errors[2] == "Dati insufficienti: servono almeno 50 barre, ricevute 3."     # ValueError: il testo resta
+    assert seen == [("QQQ", "KeyError")]                                             # solo gli errori inattesi
