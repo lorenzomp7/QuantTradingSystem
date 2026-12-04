@@ -19,6 +19,7 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, bande     (503 se occupato)
     GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
     GET  /api/backtest/grid          -> griglia SMA in campione (≤ 400 celle) e Buy & Hold  (503 se occupato)
+    GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
@@ -462,19 +463,24 @@ async def _run_study(req: BacktestRequest, request: Request, parse, study, what:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    def _job() -> dict:
-        if not _STUDY_GATE.acquire(blocking=False):
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STUDY_BUSY_DETAIL,
-                                headers={"Retry-After": "5"})
-        try:
-            data, bpy, tail = req.load()
-            out = study(req.params, data, bpy, options)
-            out.update(tail)
-            return out
-        finally:
-            _STUDY_GATE.release()
+    def _work() -> dict:
+        data, bpy, tail = req.load()
+        out = study(req.params, data, bpy, options)
+        out.update(tail)
+        return out
 
-    return await run_job(_job, what)
+    return await run_job(lambda: _gated(_work), what)
+
+
+def _gated(work):
+    """Esegue `work` (nel thread del calcolo) solo se nessun altro studio è in corso; altrimenti 503."""
+    if not _STUDY_GATE.acquire(blocking=False):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STUDY_BUSY_DETAIL,
+                            headers={"Retry-After": "5"})
+    try:
+        return work()
+    finally:
+        _STUDY_GATE.release()
 
 
 @app.get("/api/backtest/holdout", tags=["strategy"])
@@ -516,6 +522,33 @@ async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> d
     da verificare in «Training e test» (/api/backtest/holdout).
     """
     return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
+
+
+@app.get("/api/backtest/multi", tags=["strategy"])
+async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Stesso backtest su più simboli (voce 18, contratto I11): `symbols` (1–6, separati da virgole) con i
+    parametri del backtest (`symbol` non conta). Una riga per simbolo con le metriche di /api/backtest, il
+    suo Buy & Hold e lo scarto, più la media semplice; un simbolo che fallisce ha `error` e non ferma gli altri.
+    """
+    try:
+        raw = studies.check_query(studies.query_items(request.query_params.multi_items()))
+        options = studies.parse_multi_options(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def load(symbol: str):
+        # Come BacktestRequest.load, per ogni simbolo: stessi dati, controllo delle barre e annualizzazione.
+        data, info = engine.fetcher.get_ohlcv_with_info(symbol, req.period, req.interval)
+        check_bar_count(len(data), req.period, req.interval)
+        return data, backtest_bars_per_year(symbol, req.interval, info.source), info.source
+
+    def _work() -> dict:
+        out = studies.run_multi(req.params, options, load)
+        out.update({"interval": req.interval, "period": req.period})
+        return out
+
+    return await run_job(lambda: _gated(_work), "Backtest su più simboli")
 
 
 @app.get("/api/data-health", tags=["system"])

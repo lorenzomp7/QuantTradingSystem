@@ -13,7 +13,8 @@ from web import studies
 
 BASE = {"symbol": "SPY", "period": "5y", "short_window": "10", "long_window": "30"}
 ENDPOINTS = {"holdout": "/api/backtest/holdout", "monte_carlo": "/api/backtest/monte-carlo",
-             "signal_study": "/api/backtest/signal-study", "grid": "/api/backtest/grid"}
+             "signal_study": "/api/backtest/signal-study", "grid": "/api/backtest/grid",
+             "multi": "/api/backtest/multi"}
 
 
 def _dump(obj) -> str:
@@ -678,3 +679,94 @@ def test_grid_is_public_like_the_studies():
     # conftest imposta CONTROL_API_KEY: senza X-API-Key la griglia risponde lo stesso (lettura pubblica).
     assert main.settings.control_api_key
     assert _api(ENDPOINTS["grid"], BASE).status_code == 200
+
+
+# ------------------------------------------------------------ GET /api/backtest/multi (B2)
+MULTI_PARITY = [
+    {"symbols": "SPY"},
+    {"symbols": "SPY, qqq ,BTC-USD,ETH-USD,AAPL,MSFT"},
+    {"symbols": "SPY,BTC-USD", "execution": "close", "fee_bps": "9", "position_size_pct": "70"},
+    {"symbols": "SPY,BTC-USD", "period": "1y", "short_window": "10", "long_window": "300"},   # SPY fallisce
+    {"symbols": "BTC-USD,SPY", "interval": "1h", "period": "60d", "stop_loss_pct": "3"},
+]
+
+
+@pytest.mark.parametrize("extra", MULTI_PARITY)
+def test_multi_api_and_static_give_byte_identical_json(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 200, r.text
+    mine = studies.multi(q, None)
+    assert _dump(r.json()) == _dump(mine)
+    _python_types_only(mine)
+
+
+def test_multi_rows_equal_api_backtest_of_each_symbol():
+    import main
+
+    q = {**BASE, "symbols": "SPY,qqq,BTC-USD", "fee_bps": "6"}
+    with TestClient(main.app) as client:
+        out = client.get(ENDPOINTS["multi"], params=q).json()
+        for row, sym in zip(out["rows"], ["SPY", "qqq", "BTC-USD"]):
+            single = client.get("/api/backtest", params={**q, "symbol": sym}).json()
+            assert row["symbol"] == single["symbol"] and row["data_source"] == single["data_source"]
+            assert {k: row[k] for k in studies.MULTI_ROW_METRICS} == \
+                {k: single["metrics"][k] for k in studies.MULTI_ROW_METRICS}
+            assert row["buy_and_hold"] == single["benchmark_metrics"]
+    assert out["average"]["count"] == 3 and out["failed_count"] == 0
+
+
+def test_multi_symbol_that_breaks_the_source_does_not_stop_the_others(monkeypatch):
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def flaky(symbol, *args, **kwargs):
+        if symbol.upper() == "QQQ":
+            raise RuntimeError("Yahoo non risponde")
+        return real(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", flaky)
+    r = _api(ENDPOINTS["multi"], {**BASE, "symbols": "SPY,QQQ,BTC-USD"})
+    assert r.status_code == 200, r.text
+    rows = r.json()["rows"]
+    assert rows[1]["error"] == "RuntimeError: Yahoo non risponde" and rows[1]["total_return_pct"] is None
+    assert rows[0]["error"] is None and rows[2]["error"] is None
+    assert r.json()["failed_count"] == 1 and r.json()["average"]["count"] == 2
+    assert not main._STUDY_GATE.locked()
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"symbols": ""},
+    {"symbols": "SPY,,QQQ"},
+    {"symbols": "A,B,C,D,E,F,G"},
+    {"symbols": "SPY,spy"},
+    {"symbols": "X" * 21},
+    {"symbols": "S" * 400},
+    {"symbol": "SPY", "simbols": "SPY"},
+])
+def test_multi_api_and_static_reject_with_the_same_text(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.multi(q, None)
+    assert r.json()["detail"] == str(exc.value)
+
+
+def test_multi_waits_for_the_study_gate():
+    import main
+
+    q = {**BASE, "symbols": "SPY,QQQ"}
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            r = client.get(ENDPOINTS["multi"], params=q)
+            assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+            assert r.headers["retry-after"] == "5"
+            assert client.get(ENDPOINTS["multi"], params=BASE).status_code == 422     # symbols manca
+    finally:
+        main._STUDY_GATE.release()
+    assert _api(ENDPOINTS["multi"], q).status_code == 200
+    assert not main._STUDY_GATE.locked()

@@ -437,7 +437,8 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
     from dataclasses import replace
 
     from strategy.optimization import sma_grid_in_blocks, sma_grid_start
-    from web.report import benchmark_metrics          # qui: `web` non è un import di modulo di studies
+    # Import locali: `web` e `dataclasses` non sono import di modulo di studies (Pyodide).
+    from web.report import benchmark_metrics
 
     shorts, longs, metric = options["short_windows"], options["long_windows"], options["metric"]
     key = GRID_METRICS[metric]
@@ -505,7 +506,7 @@ def run_multi(params: StrategyParams, options: dict, load) -> dict:
             row = {"symbol": symbol.upper(), "data_source": source, "error": None,
                    **{k: m[k] for k in MULTI_ROW_METRICS}, "buy_and_hold": bh,
                    "excess_return_pct": round(float(m["total_return_pct"]) - float(bh["total_return_pct"]), 2)}
-        except Exception as exc:                       # un simbolo non ferma gli altri
+        except Exception as exc:  # noqa: BLE001 — un simbolo che fallisce non ferma gli altri
             row = {"symbol": symbol.upper(), "data_source": None, "error": _error_text(exc),
                    **{k: None for k in MULTI_ROW_METRICS}, "buy_and_hold": None, "excess_return_pct": None}
         rows.append(row)

@@ -953,12 +953,14 @@ studio, e solo con il motore vettorizzato:
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
 | `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400 |
+| `GET /api/backtest/multi` | `symbols` (obbligatorio, es. `SPY,QQQ,BTC-USD`) | da 1 a 6 simboli, senza ripetizioni |
 
 ```bash
 curl "http://localhost:10000/api/backtest/holdout?symbol=SPY&period=5y&objective=sharpe&short_windows=5,20&long_windows=50,100"
 curl "http://localhost:10000/api/backtest/monte-carlo?symbol=SPY&period=5y&n=500&method=bootstrap"
 curl "http://localhost:10000/api/backtest/signal-study?symbol=SPY&period=5y&horizons=1,5,20"
 curl "http://localhost:10000/api/backtest/grid?symbol=SPY&period=5y&short_windows=5,10,20&long_windows=50,100&metric=sharpe"
+curl "http://localhost:10000/api/backtest/multi?symbols=SPY,QQQ,BTC-USD&period=5y&short_window=20&long_window=50"
 ```
 
 La risposta è il risultato della funzione di `research.py` (solo tipi JSON: valori non finiti come
@@ -989,6 +991,17 @@ cella coincide con `/api/backtest` delle stesse finestre quando la sua lunga è 
 griglia, altrimenti con il backtest dallo stesso `start`. Oltre 400 celle: 422. Stesse regole degli
 studi (un calcolo alla volta, 503 con `Retry-After`, lettura pubblica) e stessa funzione nel sito
 statico (`web.studies.grid`).
+
+**Più simboli (voce 18, contratto I11).** `/api/backtest/multi?symbols=SPY,QQQ` esegue lo stesso
+backtest vettorizzato (stessi parametri, `symbol` non conta) su ogni simbolo: una riga per simbolo
+con le metriche di `/api/backtest` per quel simbolo, il suo Buy & Hold (`buy_and_hold`, stesso
+periodo, capitale e commissione d'ingresso) e `excess_return_pct`, più la riga `average` (media
+semplice delle righe riuscite: ogni simbolo ha il suo periodo e i suoi dati, non è un portafoglio).
+Un simbolo che fallisce (dati insufficienti, Yahoo che non risponde) ha `error` e le altre chiavi
+`null`, e non ferma gli altri. Nel sito statico `web.studies.multi(params, {simbolo: csv})` usa lo
+snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD
+ed ETH-USD, `SNAPSHOT_SYMBOLS`) e la serie mock per gli altri o con candele non giornaliere;
+`web.studies.multi_symbols(params)` dice quali snapshot caricare.
 
 ### App di riferimento analizzate con REA
 
