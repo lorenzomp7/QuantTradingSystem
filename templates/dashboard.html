@@ -1027,11 +1027,21 @@ function checkGrid(shortText, longText, slow = false) {
   const pairs = a.v.reduce((n, x) => n + b.v.filter(y => x < y).length, 0);
   if (!pairs) return { error: "Griglia: serve almeno una coppia con la SMA breve minore della lunga.", field: "grid-short" };
   if (pairs > 400) return { error: `Griglia: ${num(pairs)} coppie, al massimo 400: togli qualche finestra.`, field: "grid-short" };
-  if (slow && pairs > GRID_SLOW_CELLS) return { field: "grid-short", error: "Griglia troppo lenta: con position_size_pct diverso da 100 " +
+  if (slow && pairs > GRID_SLOW_CELLS) return { field: "grid-short", error: userNames("Griglia troppo lenta: con position_size_pct diverso da 100 " +
     "o con stop_loss_pct, take_profit_pct o trailing_pct ogni cella è un backtest a sé, quindi al massimo " +
     `${GRID_SLOW_CELLS} celle (al massimo ${GRID_SLOW_CELLS} celle e 800000 celle × barre); richieste ${pairs} celle. ` +
-    "Riduci short_windows o long_windows, oppure togli quota e uscite." };
+    "Riduci short_windows o long_windows, oppure togli quota e uscite.") };
   return { value: { short_windows: a.t, long_windows: b.t } };
+}
+// Nei testi per chi usa la pagina i parametri si chiamano come nel modulo: i messaggi dell'API (uguali per la parità
+// con il sito senza server) dicono i nomi della query, e la pagina li traduce.
+const USER_NAMES = [["position_size_pct", "«Quota investita»"], ["stop_loss_pct", "«Stop loss»"], ["take_profit_pct", "«Take profit»"],
+  ["trailing_pct", "«Trailing stop»"], ["short_windows", "«SMA brevi»"], ["long_windows", "«SMA lunghe»"], ["symbols", "«Simboli»"],
+  ["horizons", "«Orizzonti»"]];
+function userNames(text) {
+  let out = String(text);
+  for (const [k, v] of USER_NAMES) out = out.replace(new RegExp(`\\b${k}\\b`, "g"), v);
+  return out.replace(/«Quota investita» diverso/g, "«Quota investita» diversa");
 }
 // Simboli dello studio «Più simboli» (voce 18): da 1 a 6, da 1 a 20 caratteri, senza ripetizioni. { value } o { error }.
 function checkSymbols(text) {
@@ -2490,7 +2500,7 @@ const STUDIES = {
   grid: { title: "Griglia delle SMA", box: "study-grid", body: "study-grid-body", path: "/api/backtest/grid", fields: ["grid-short", "grid-long"],
           check: () => checkGrid($("grid-short").value, $("grid-long").value, slowGrid()),
           extra: () => ({ ...checkGrid($("grid-short").value, $("grid-long").value).value, metric: $("grid-metric").value || "sharpe" }), html: gridHtml,
-          errField: (d) => /long_windows/.test(d) ? "grid-long" : /short_windows|cell/i.test(d) ? "grid-short" : null },
+          errField: (d) => /troppo lenta|celle|cell/i.test(d) ? "grid-short" : /long_windows/.test(d) ? "grid-long" : /short_windows/.test(d) ? "grid-short" : null },
   multi: { title: "Più simboli", box: "study-multi", body: "study-multi-body", path: "/api/backtest/multi", fields: ["multi-symbols"],
            check: () => checkSymbols($("multi-symbols").value), extra: () => ({ symbols: checkSymbols($("multi-symbols").value).value }), html: multiHtml,
            errField: (d) => /symbols/.test(d) ? "multi-symbols" : null },
@@ -2516,11 +2526,13 @@ function resetStudies() {
   }
 }
 // Errore nel riquadro, come testo, con «Riprova».
-function studyError(name, text) {
+// `retry` false (un 422, cioè parametri rifiutati): niente «Riprova», che rimanderebbe la stessa richiesta.
+function studyError(name, text, retry = true) {
   const st = STUDIES[name], body = $(st.body);
   body.textContent = "";
   const msg = document.createElement("span");
   msg.textContent = text + " ";
+  if (!retry) { body.append(msg); return; }
   const button = document.createElement("button");
   button.type = "button"; button.className = "secondary"; button.textContent = "Riprova";
   button.setAttribute("aria-label", `Riprova: ${st.title}`);
@@ -2568,10 +2580,12 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
       setTimeout(() => { if (current() && $(st.box).open) queueStudy(name, true); }, STUDY_RETRY_MS);
       return;
     }
-    const detail = detailText(r.body && r.body.detail, r.status);
-    if (st.field && /horizons/.test(detail)) $(st.field).setAttribute("aria-invalid", "true");
-    const wrongField = st.errField ? st.errField(detail) : null;
+    const raw = detailText(r.body && r.body.detail, r.status), detail = userNames(raw);
+    let wrongField = st.field && /horizons/.test(raw) ? st.field : st.errField ? st.errField(raw) : null;
     if (wrongField) $(wrongField).setAttribute("aria-invalid", "true");
+    // Un 422 è un valore rifiutato: si corregge (il campo segnato fa ripartire lo studio quando cambia), non si riprova.
+    if (r.status === 422) return studyError(name, `Errore: ${detail} ` + (wrongField ? "Correggi il campo segnato: lo studio riparte da solo."
+      : "Correggi i parametri del backtest ed eseguilo di nuovo."), false);
     return studyError(name, `Errore: ${detail}`);
   }
   try {

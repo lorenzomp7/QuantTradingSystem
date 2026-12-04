@@ -3736,14 +3736,15 @@ def test_study_errors_are_said_in_the_panel_with_a_retry_and_on_the_right_field(
       p.el("sig-horizons").value = "1,2,3,4,5,6"; open("study-signal"); await p.settle();
       const local = {{ text: p.el("study-signal-body").textContent, invalid: p.el("sig-horizons").getAttribute("aria-invalid"),
                       sent: p.sentTo("/api/backtest/signal-study") }};
-      // Un 422 del server sugli orizzonti segna lo stesso campo; il riquadro ha «Riprova» e lo studio non è «fatto».
+      // Un 422 del server sugli orizzonti segna lo stesso campo; niente «Riprova» (rimanderebbe la stessa richiesta):
+      // si corregge il campo e lo studio riparte. Lo studio non è «fatto».
       p.el("sig-horizons").value = "1, 5"; p.change("sig-horizons", "1, 5"); await p.settle();
       const fixed = p.el("sig-horizons").getAttribute("aria-invalid");
       await p.respond("/api/backtest/signal-study", 422, {{ detail: "horizons: ogni valore deve essere tra 1 e 250" }});
       const body = p.el("study-signal-body");
       const server = {{ text: body.textContent, invalid: p.el("sig-horizons").getAttribute("aria-invalid"),
                        button: body.querySelector("button") && body.querySelector("button").attrs["aria-label"] }};
-      body.querySelector("button").click(); await p.settle();
+      p.change("sig-horizons", "1, 5"); await p.settle();
       const retried = p.open("/api/backtest/signal-study").length;
       await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
       // Chiuso e riaperto dopo un errore: si ricalcola (non era «fatto»).
@@ -3755,8 +3756,8 @@ def test_study_errors_are_said_in_the_panel_with_a_retry_and_on_the_right_field(
     """)
     assert u["local"] == {"text": "Errore: Orizzonti: al massimo 5 valori (ora 6).", "invalid": "true", "sent": 0}
     assert u["fixed"] is None, "corretto il campo, il segno se ne va"
-    assert u["server"] == {"text": "Errore: horizons: ogni valore deve essere tra 1 e 250 Riprova", "invalid": "true",
-                           "button": "Riprova: Studio del segnale"}
+    assert u["server"] == {"text": "Errore: «Orizzonti»: ogni valore deve essere tra 1 e 250 Correggi il campo segnato: lo studio "
+                                   "riparte da solo. ", "invalid": "true", "button": None}
     assert u["retried"] == 1 and u["ok"] and u["again"] == 1
 
 
@@ -4698,9 +4699,10 @@ def test_check_grid_applies_the_slow_limit_like_the_api():
     got = run_js(f'[checkGrid("{shorts}", "{longs}"), checkGrid("{shorts}", "{longs}", true), checkGrid("5,10", "50,100", true)]')
     assert "value" in got[0] and got[2] == {"value": {"short_windows": "5,10", "long_windows": "50,100"}}
     assert got[1]["field"] == "grid-short"
-    assert got[1]["error"] == ("Griglia troppo lenta: con position_size_pct diverso da 100 o con stop_loss_pct, take_profit_pct "
-                               "o trailing_pct ogni cella è un backtest a sé, quindi al massimo 40 celle (al massimo 40 celle "
-                               "e 800000 celle × barre); richieste 42 celle. Riduci short_windows o long_windows, oppure togli "
+    # Il testo dell'API, con i nomi del modulo al posto di quelli della query.
+    assert got[1]["error"] == ("Griglia troppo lenta: con «Quota investita» diversa da 100 o con «Stop loss», «Take profit» "
+                               "o «Trailing stop» ogni cella è un backtest a sé, quindi al massimo 40 celle (al massimo 40 celle "
+                               "e 800000 celle × barre); richieste 42 celle. Riduci «SMA brevi» o «SMA lunghe», oppure togli "
                                "quota e uscite.")
 
 
@@ -4786,3 +4788,37 @@ def test_page_cost_detail_on_different_data_is_refused(page):
     assert u["changed"]["text"] == "Dettaglio dei costi non disponibile: dati cambiati: rifai il backtest."
     assert "lordo" not in u["changed"]["tile"]
     assert "Commissioni (7 bps)" in u["same"]
+
+
+# ------------------------------------- Rifiniture dopo l'integrazione (QA del giro 5)
+def test_page_study_validation_error_has_no_retry_and_uses_the_form_names(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-grid"); await p.settle();
+      await p.respond("/api/backtest/grid", 422, {{ detail: "Griglia troppo lenta: con position_size_pct diverso da 100 o con stop_loss_pct, take_profit_pct o trailing_pct ogni cella è un backtest a sé; riduci short_windows o long_windows" }});
+      const grid = {{ text: p.el("study-grid-body").textContent, button: !!p.el("study-grid-body").querySelector("button"),
+                     invalid: p.el("grid-short").getAttribute("aria-invalid") }};
+      open("study-multi"); await p.settle();
+      await p.respond("/api/backtest/multi", 500, {{ detail: "symbols: guasto" }});
+      const multi = {{ text: p.el("study-multi-body").textContent, button: !!p.el("study-multi-body").querySelector("button") }};
+      return {{ grid, multi }};
+    """)
+    g = u["grid"]
+    assert not g["button"], "un 422 non si riprova uguale: si corregge il campo"
+    assert g["text"].startswith("Errore: Griglia troppo lenta: con «Quota investita» diversa da 100 o con «Stop loss», «Take profit» o «Trailing stop»")
+    assert "«SMA brevi» o «SMA lunghe»" in g["text"] and "position_size_pct" not in g["text"]
+    assert "Correggi" in g["text"] and g["invalid"] == "true"
+    assert u["multi"]["button"] and u["multi"]["text"].startswith("Errore: «Simboli»: guasto"), "un 500 si può riprovare"
+
+
+@needs_node
+def test_user_names_replace_the_api_parameter_names():
+    got = run_js('[userNames("short_windows: ogni valore"), userNames("symbols non deve avere ripetizioni"), '
+                 'userNames("position_size_pct deve essere"), userNames("long_windows e trailing_pct"), userNames("nulla da cambiare")]')
+    assert got == ["«SMA brevi»: ogni valore", "«Simboli» non deve avere ripetizioni", "«Quota investita» deve essere",
+                   "«SMA lunghe» e «Trailing stop»", "nulla da cambiare"]
+    slow = run_js('checkGrid("5,10,20,30,50,60,70", "100,200,300,400,450,500", true).error')
+    assert slow.startswith("Griglia troppo lenta: con «Quota investita» diversa da 100 o con «Stop loss», «Take profit» o «Trailing stop»")
+    assert "Riduci «SMA brevi» o «SMA lunghe», oppure togli quota e uscite." in slow
