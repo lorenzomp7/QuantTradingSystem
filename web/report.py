@@ -28,6 +28,7 @@ Lavora sul risultato del backtest e sui dati, non sul JSON già arrotondato.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import numbers
@@ -232,7 +233,7 @@ def event_to_dict(ev, index: pd.Index | None = None) -> dict:
     """
     Risultato del backtest a eventi (`EventBacktestResult`) nel formato di
     `BacktestResult.to_dict`: stesse chiavi (`metrics`, `equity_curve`, `trades`,
-    `round_trips`) e stessi arrotondamenti, più `rejected` e `skipped`. Gli ordini
+    `round_trips`, `warmup`) e stessi arrotondamenti, più `rejected` e `skipped`. Gli ordini
     portano quantità, commissione e motivo ma **non** `order_id`: sono uuid casuali,
     e due backtest uguali (API e sito senza server) devono dare lo stesso JSON.
     `in_market` è la posizione detenuta quando l'equity della barra si registra. Di `rejected`
@@ -270,6 +271,8 @@ def event_to_dict(ev, index: pd.Index | None = None) -> dict:
         "rejected_total": int(len(ev.rejected)),
         "skipped": orders(ev.skipped.iloc[:LISTED_ORDERS], ("side", "price", "quantity", "reason")),
         "skipped_total": int(len(ev.skipped)),
+        # Riscaldamento degli indicatori (contratto I8), come `to_dict()["warmup"]` del vettorizzato (una copia).
+        **({"warmup": copy.deepcopy(ev.warmup)} if getattr(ev, "warmup", None) is not None else {}),
     }
 
 
