@@ -16,6 +16,9 @@ Tabelle (versione 1, in `meta`):
   scrittura non è riuscita non perde i suoi ordini.
 * `equity_snapshots`: una riga per ciclo su dati veri (come `equity.csv` del bot senza VM); le
   righe più vecchie di `EQUITY_KEEP_DAYS` giorni si cancellano (una volta ogni `PRUNE_EVERY` scritture).
+  `order_reason` (giro 5) è il motivo di un ordine eseguito che non viene dal segnale (`risk_stop_loss`):
+  in un archivio di prima la colonna si aggiunge all'apertura (vuota nelle righe vecchie). Si legge con
+  `equity_rows` (GET /api/bot/equity).
 * `signals`: una riga solo quando cambiano chiave del segnale, azione, ordini sospesi o nota
   delle protezioni (sulla VM, un ciclo al minuto, è circa una riga per candela).
 
@@ -82,7 +85,7 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS equity_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp TEXT, price REAL, cash REAL, equity REAL, position REAL, action TEXT,
-        data_source TEXT, orders_blocked TEXT)""",
+        data_source TEXT, orders_blocked TEXT, order_reason TEXT)""",
     "CREATE INDEX IF NOT EXISTS equity_snapshots_timestamp ON equity_snapshots (timestamp)",
     """CREATE TABLE IF NOT EXISTS signals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,6 +93,8 @@ _SCHEMA = (
         risk_note TEXT, payload TEXT NOT NULL)""",
 )
 _HISTORY_TABLES = ("orders", "equity_snapshots", "signals")
+EQUITY_COLUMNS = ("timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked",
+                  "order_reason")
 
 
 class StateStoreError(RuntimeError):
@@ -264,6 +269,11 @@ class StateStore:
                 con.execute("INSERT INTO meta (key, value) VALUES ('version', ?)", (str(SCHEMA_VERSION),))
                 con.execute("COMMIT")
                 self._created = not existed
+            elif "equity_snapshots" in tables:
+                # Archivio del giro 4: colonna order_reason aggiunta (vuota nelle righe di prima).
+                columns = {r[1] for r in con.execute("PRAGMA table_info(equity_snapshots)")}
+                if "order_reason" not in columns:
+                    con.execute("ALTER TABLE equity_snapshots ADD COLUMN order_reason TEXT")
         except StateStoreError:
             con.close()
             raise
@@ -455,11 +465,27 @@ class StateStore:
     @staticmethod
     def _insert_equity(con, signal: dict, account: dict, symbol: str) -> None:
         position = (account.get("positions") or {}).get(symbol, 0)
+        order = signal.get("order") or {}
+        # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore), come equity.csv.
+        reason = order.get("reason") if order.get("status") == "filled" else None
         con.execute(
             "INSERT INTO equity_snapshots (timestamp, price, cash, equity, position, action, data_source, "
-            "orders_blocked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "orders_blocked, order_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (signal.get("evaluated_at"), signal.get("close"), account.get("cash"), account.get("equity"), position,
-             signal.get("action"), signal.get("data_source"), signal.get("orders_blocked")))
+             signal.get("action"), signal.get("data_source"), signal.get("orders_blocked"), reason))
+
+    def equity_rows(self, limit: int) -> list[dict]:
+        """Ultime `limit` righe di equity_snapshots, dalla più vecchia (StateStoreError se non si legge)."""
+        if self._con is None:
+            raise StateStoreError("archivio non aperto")
+        try:
+            with self._lock:
+                rows = self._con.execute(
+                    f"SELECT {', '.join(EQUITY_COLUMNS)} FROM equity_snapshots ORDER BY id DESC LIMIT ?",
+                    (max(int(limit), 1),)).fetchall()
+        except sqlite3.Error as exc:
+            raise StateStoreError(f"archivio {self.name} illeggibile: {self.public(exc)}") from exc
+        return [dict(zip(EQUITY_COLUMNS, r)) for r in reversed(rows)]
 
     @staticmethod
     def _insert_signal(con, signal: dict) -> None:

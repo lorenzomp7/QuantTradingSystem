@@ -659,10 +659,21 @@ class TradingEngine:
         {"symbol", "initial_capital", "source": "memory" | "state_db", "rows": [{EQUITY_ROW_FIELDS}]}
         """
         limit = max(int(limit), 1)
-        rows = list(self.equity_history)[-limit:]
+        source, rows = "memory", None
+        store = self.state_store
+        if store is not None and not store.suspended:
+            # Archivio acceso: la storia sopravvive ai riavvii. Se non si legge, quella in memoria.
+            try:
+                rows, source = store.equity_rows(limit), "state_db"
+            except Exception as exc:
+                logger.warning("Archivio %s: storia dell'equity non leggibile (%s), uso quella in memoria",
+                               store.name, type(exc).__name__)
+                rows = None
+        if rows is None:
+            source, rows = "memory", list(self.equity_history)[-limit:]
         return {"symbol": self.symbol,
                 "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
-                "source": "memory", "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
+                "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
 
     def _risk_context(self, info, price: float, position, closed) -> RiskContext:
         """
