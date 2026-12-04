@@ -229,6 +229,27 @@ def _fixed_quantity(value) -> float:
     return qty if math.isfinite(qty) and qty > 0 else 0.0
 
 
+# Storia dell'equity del bot (voce 65, contratto I13): stesse colonne di equity.csv del bot senza VM
+# (tools/bot_once.py, EQUITY_FIELDS più order_reason). In memoria al massimo EQUITY_HISTORY_MAX righe;
+# con l'archivio acceso si legge da equity_snapshots.
+EQUITY_ROW_FIELDS = ("timestamp", "price", "cash", "equity", "position", "action", "data_source",
+                     "orders_blocked", "order_reason")
+EQUITY_HISTORY_MAX = 2_000
+
+
+def equity_row(signal: dict, account: dict, symbol: str) -> dict:
+    """Riga di equity di un ciclo: conto dopo il ciclo, azione e motivo dell'ordine eseguito (se c'è)."""
+    order = signal.get("order") or {}
+    return {
+        "timestamp": signal.get("evaluated_at"), "price": signal.get("close"), "cash": account.get("cash"),
+        "equity": account.get("equity"), "position": (account.get("positions") or {}).get(symbol, 0),
+        "action": signal.get("action"), "data_source": signal.get("data_source"),
+        "orders_blocked": signal.get("orders_blocked"),
+        # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore), come bot_once.
+        "order_reason": order.get("reason") if order.get("status") == STATUS_FILLED else None,
+    }
+
+
 class CycleBusy(RuntimeError):
     """Un ciclo è già in esecuzione: nessun effetto, si può riprovare (l'API risponde 409)."""
 
@@ -302,6 +323,8 @@ class TradingEngine:
         if hasattr(self.fetcher, "pin"):
             self.fetcher.pin(self.symbol, cfg.data_period, cfg.data_interval)
         self.signal_history: deque[dict] = deque(maxlen=200)
+        # Una riga per ciclo su dati veri (non con la serie mock di ripiego): /api/bot/equity.
+        self.equity_history: deque[dict] = deque(maxlen=EQUITY_HISTORY_MAX)
         path = str(getattr(cfg, "state_db_path", "") or "").strip()
         if path and broker is None:
             # Un broker passato da fuori (tools/bot_once.py, prove) ha il suo stato altrove.
@@ -579,6 +602,7 @@ class TradingEngine:
             self.last_error = None
             self.cycles += 1
             self._archive(signal, info)
+            self._record_equity(signal, info)
             logger.info(
                 "Ciclo #%d %s: close=%.2f signal=%s action=%s order=%s",
                 self.cycles, self.symbol, price, signal["signal"], signal["action"],
@@ -591,6 +615,27 @@ class TradingEngine:
             raise
         finally:
             self._cycle_lock.release()
+
+    def _record_equity(self, signal: dict, info) -> None:
+        """Riga di equity del ciclo, solo su dati veri: con la serie mock di ripiego il prezzo è finto."""
+        if getattr(info, "fallback", False):
+            return
+        try:
+            account = self.broker.get_account()
+        except NotImplementedError:          # broker segnaposto: niente conto, niente riga
+            return
+        self.equity_history.append(equity_row(signal, account, self.symbol))
+
+    def equity(self, limit: int = 500) -> dict:
+        """
+        Storia dell'equity per /api/bot/equity (contratto I13): ultime `limit` righe, dalla più vecchia.
+        {"symbol", "initial_capital", "source": "memory" | "state_db", "rows": [{EQUITY_ROW_FIELDS}]}
+        """
+        limit = max(int(limit), 1)
+        rows = list(self.equity_history)[-limit:]
+        return {"symbol": self.symbol,
+                "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
+                "source": "memory", "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
 
     def _risk_context(self, info, price: float, position, closed) -> RiskContext:
         """

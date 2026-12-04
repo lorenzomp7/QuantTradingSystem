@@ -12,6 +12,7 @@ Avvia un server FastAPI che espone:
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
+    GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot;
                                  engine=events: backtest a eventi con il PaperBroker)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
@@ -311,6 +312,15 @@ async def run_once(idempotency_key: str | None = Header(default=None, alias="Ide
 @app.get("/api/signals", tags=["bot"])
 async def get_signals(limit: int = Query(50, ge=1, le=200)) -> list[dict]:
     return list(engine.signal_history)[-limit:]
+
+
+@app.get("/api/bot/equity", tags=["bot"])
+async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
+    """
+    Andamento del conto del bot (voce 65, contratto I13): una riga per ciclo su dati veri, dalla più vecchia.
+    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), altrimenti "memory" (si azzera al riavvio).
+    """
+    return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
 
 
 class BacktestRequest:
