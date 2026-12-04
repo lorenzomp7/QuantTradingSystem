@@ -671,14 +671,24 @@ js '(() => { document.getElementById("bt-advanced").open = false; return backtes
 js '(() => { window.__s503 = 0; const real = window.fetch;
   window.fetch = async (u, o) => { const r = await real(u, o); if (/\/api\/backtest\/(holdout|monte-carlo|signal-study)/.test(String(u)) && r.status === 503) window.__s503++; return r; };
   return true; })()' >/dev/null
-# Due cicli sfalsati di studi pesanti (Monte Carlo con 2000 scenari su ~3000 trade) per circa 3 s: il server è sempre
-# occupato in quella finestra; il nuovo tentativo della pagina, 5 s dopo, lo trova libero.
+# Due cicli sfalsati di studi pesanti (Monte Carlo con 2000 scenari su ~3000 trade) tengono il server sempre occupato
+# finché la pagina non ha ricevuto almeno un 503 (window.__s503), al più 30 s: una finestra fissa di pochi secondi
+# poteva chiudersi prima che la pagina chiedesse il primo studio. Il nuovo tentativo della pagina, 5 s dopo, trova
+# il server libero.
 HEAVY="$API_URL/api/backtest/monte-carlo?symbol=BTC-USD&interval=5m&period=60d&n=2000&method=bootstrap&short_window=2&long_window=3"
-busy_loop() { local end=$((SECONDS + 3)); while (( SECONDS < end )); do curl -s -o /dev/null --max-time 60 "$HEAVY"; done; }
+BUSY_STOP="$OUT_DIR/busy.stop"
+rm -f "$BUSY_STOP"
+busy_loop() { local end=$((SECONDS + 30)); while (( SECONDS < end )) && [[ ! -e "$BUSY_STOP" ]]; do curl -s -o /dev/null --max-time 60 "$HEAVY"; done; }
 busy_loop & HEAVY_PID=$!
 sleep 0.1; busy_loop & HEAVY_PID2=$!
 sleep 0.4
-js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = true; return backtest().then(() => true); })()' >/dev/null
+js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = true; backtest(); return true; })()' >/dev/null
+busy_end=$((SECONDS + 30))
+while (( SECONDS < busy_end )); do
+  [[ "$(js 'window.__s503')" -ge 1 ]] 2>/dev/null && break
+  sleep 0.25
+done
+touch "$BUSY_STOP"
 AGENT_BROWSER_DEFAULT_TIMEOUT=240000 ab wait --fn '["study-holdout","study-mc","study-signal"].every(id => { const b = document.getElementById(id + "-body"); return document.getElementById(id).getAttribute("aria-busy") !== "true" && (!!b.querySelector("table") || /Errore/.test(b.textContent)); })' >/dev/null || fail "studi: i riquadri non finiscono: $(js "$STUDY_LOOK")"
 wait "$HEAVY_PID" "$HEAVY_PID2" 2>/dev/null || true
 study="$(js "$STUDY_LOOK")"
