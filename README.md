@@ -988,7 +988,11 @@ periodo e capitale e la nota «scelta in campione: verificala in "Training e tes
 è scelta guardando tutti i dati, quindi va verificata con l'holdout o il walk-forward. Tutte le celle
 partono dallo stesso inizio (`start`, fine del riscaldamento della finestra lunga più grande): una
 cella coincide con `/api/backtest` delle stesse finestre quando la sua lunga è la più grande della
-griglia, altrimenti con il backtest dallo stesso `start`. Oltre 400 celle: 422. Stesse regole degli
+griglia, altrimenti con il backtest dallo stesso `start`. Oltre 400 celle: 422. Con quota investita
+diversa da 100% o con stop, take profit o trailing ogni cella è un backtest a sé: al massimo 40 celle
+e 800 000 celle × barre, altrimenti 422. Una finestra lunga che lascerebbe meno di 30 barre valutate
+non entra nel calcolo (le sue celle sono `null`). Con `metric=max_drawdown` una cella senza trade
+(drawdown 0) vince sempre: guarda anche `num_trades`. Stesse regole degli
 studi (un calcolo alla volta, 503 con `Retry-After`, lettura pubblica) e stessa funzione nel sito
 statico (`web.studies.grid`).
 
@@ -1006,7 +1010,9 @@ Un simbolo che fallisce (dati insufficienti, Yahoo che non risponde) ha `error` 
 tipo e un testo generico (il dettaglio con il traceback è nel log del server). Nel sito statico `web.studies.multi(params, {simbolo: csv})` usa lo
 snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD
 ed ETH-USD, `SNAPSHOT_SYMBOLS`) e la serie mock per gli altri o con candele non giornaliere;
-`web.studies.multi_symbols(params)` dice quali snapshot caricare.
+`web.studies.multi_symbols(params)` dice quali snapshot caricare. Sul server i dati dei simboli si
+scaricano dentro la coda degli studi: finché arrivano tutti (fino a 6 richieste a Yahoo) gli altri
+studi ricevono 503.
 
 ### App di riferimento analizzate con REA
 

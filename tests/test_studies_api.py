@@ -1012,3 +1012,15 @@ def test_metrics_is_rejected_with_a_hint_to_metric(study):
     q = {**BASE, "metrics": "sharpe", "symbols": "SPY"}
     detail = _both_reject(study, q, q)
     assert detail == "Parametro sconosciuto 'metrics': forse 'metric'?"
+
+
+def test_grid_lists_are_limited_by_text_length_and_cells_not_by_count():
+    # Con 300 caratteri al massimo una lista ha circa 100 valori: il limite che conta sono le 400 celle.
+    shorts = ",".join(map(str, range(1, 101)))                          # 291 caratteri, 100 valori
+    assert len(shorts) <= studies.MAX_TEXT
+    with pytest.raises(ValueError, match="Troppe celle: 500 coppie"):
+        studies.parse_grid_options({"short_windows": shorts, "long_windows": "101,102,103,104,105"})
+    with pytest.raises(ValueError, match="troppo lungo"):
+        studies.parse_grid_options({"short_windows": shorts + ",101,102,103"})
+    assert len(studies.parse_grid_options({"short_windows": shorts, "long_windows": "101,102,103,104"})["pairs"]) \
+        == 400

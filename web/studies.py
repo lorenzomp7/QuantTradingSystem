@@ -251,8 +251,9 @@ def _bool(raw: dict, name: str, default: bool) -> bool:
     raise ValueError(f"{name} deve essere true o false, ricevuto {_echo(text)}")
 
 
-def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int, max_len: int) -> tuple[int, ...]:
-    """Interi separati da virgole, ognuno in [lo, hi], senza ripetizioni, al massimo `max_len`."""
+def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int,
+              max_len: int | None) -> tuple[int, ...]:
+    """Interi separati da virgole, ognuno in [lo, hi], senza ripetizioni, al massimo `max_len` (None: nessun limite)."""
     text = _text(raw, name)
     if text is None:
         return default
@@ -260,7 +261,7 @@ def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int, 
     if not text or any(not _INT.fullmatch(p) for p in parts):
         raise ValueError(f"{name}: interi separati da virgole, ricevuto {_echo(text)}")
     values = tuple(int(p) for p in parts)
-    if len(values) > max_len:
+    if max_len is not None and len(values) > max_len:
         raise ValueError(f"{name}: al massimo {max_len} valori, ricevuti {len(values)}")
     if any(not lo <= v <= hi for v in values):
         raise ValueError(f"{name}: ogni valore deve essere tra {lo} e {hi}, ricevuto {_echo(text)}")
@@ -329,8 +330,10 @@ def parse_grid_options(raw: dict) -> dict:
     max_drawdown; predefinito sharpe), il valore della cella e il criterio della migliore. Le
     celle sono le coppie con corta < lunga, nell'ordine delle liste: almeno 1, al massimo 400.
     """
-    shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, GRID_MAX_CELLS)
-    longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, GRID_MAX_CELLS)
+    # Nessun limite sul numero di valori: con 300 caratteri una lista ne ha circa 100, e il limite che
+    # conta è quello delle celle (400).
+    shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, None)
+    longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, None)
     pairs = [(s, lw) for s in shorts for lw in longs if s < lw]
     if not pairs:
         raise ValueError("Nessuna cella: serve almeno una coppia con finestra corta < lunga "
