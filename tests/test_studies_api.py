@@ -770,3 +770,58 @@ def test_multi_waits_for_the_study_gate():
         main._STUDY_GATE.release()
     assert _api(ENDPOINTS["multi"], q).status_code == 200
     assert not main._STUDY_GATE.locked()
+
+
+# ------------------------------------------------- Revisione del giro 5: moduli del sito statico
+# Moduli del progetto che web/studies.py può importare solo sul server (nessuno, per ora): se un giorno
+# servisse, va scritto qui con il motivo, e il sito statico non deve arrivare a quella riga.
+STUDIES_SERVER_ONLY: set[str] = set()
+_PROJECT_PACKAGES = ("strategy", "web", "utils", "core", "backtest", "execution")
+
+
+def _module_imports(path: Path) -> set[str]:
+    """Tutti i moduli importati dal file, anche dentro le funzioni (import locali), come nomi puntati."""
+    out = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            out |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            out.add(node.module)
+            # `from web import studies`: `web.studies` è un modulo, non un nome di web/__init__.py.
+            out |= {f"{node.module}.{a.name}" for a in node.names}
+    return out
+
+
+def _module_file(root: Path, module: str) -> str | None:
+    rel = module.replace(".", "/")
+    if (root / f"{rel}.py").is_file():
+        return f"{rel}.py"
+    if (root / rel / "__init__.py").is_file():
+        return f"{rel}/__init__.py"
+    return None                                  # un nome dentro un modulo (es. strategy.research.monte_carlo)
+
+
+def test_every_project_module_reached_by_studies_is_in_the_static_site():
+    # Il sito statico carica solo PY_FILES: un import di strategy.*, web.* o utils.* (anche dentro una
+    # funzione, anche indiretto) che manca lì rompe la funzione nel browser con ModuleNotFoundError.
+    from tools import build_static_site
+
+    root = Path(build_static_site.ROOT)
+    site = set(build_static_site.PY_FILES) | set(build_static_site.OPTIONAL_PY_FILES)
+    todo, seen, missing = ["web/studies.py"], set(), []
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        for module in _module_imports(root / rel):
+            if not module.startswith(_PROJECT_PACKAGES) or module in STUDIES_SERVER_ONLY:
+                continue
+            target = _module_file(root, module)
+            if target is None:
+                continue
+            if target not in site:
+                missing.append((rel, module))
+            else:
+                todo.append(target)
+    assert not missing, missing
