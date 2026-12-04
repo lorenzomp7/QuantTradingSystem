@@ -53,7 +53,9 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
+from strategy.metrics import infer_market
 from utils import data_fetcher as _data_fetcher
+from utils.candle_checks import validate_ohlcv
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
@@ -303,6 +305,8 @@ class TradingEngine:
         # Ultima valutazione: {"key", "raw", "evaluator"}. Stessa chiave -> stesso segnale (punto 12).
         self._signal_cache: dict | None = None
         self._short_data: str | None = None      # «dati insufficienti» dell'ultimo ciclo, per /api/status
+        self._quality: dict | None = None        # qualità delle candele dell'ultimo ciclo (voce 25)
+        self._quality_note: str | None = None
         # Barre minime che generate_signals accetta (signal_min_bars del backtest a eventi), misurate
         # una volta sui primi dati che bastano: (strategia e parametri, numero).
         self._min_bars: tuple[str, int] | None = None
@@ -524,6 +528,8 @@ class TradingEngine:
             # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
             # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
             closed, short = self.data_readiness(data, info)
+            quality = self.candle_quality(data)
+            quality_block = self.quality_block(quality)
             if not short:
                 signal_key = self._signal_key(closed, info)
                 try:
@@ -555,7 +561,7 @@ class TradingEngine:
             # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
-            blocked = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
+            blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
             target = None if short else decision.target
             if decision.note:
                 # WARNING quando la nota cambia (pausa iniziata, stop), INFO quando si ripete a ogni ciclo.
@@ -565,6 +571,7 @@ class TradingEngine:
             # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
             self.last_data_info = info
             self._short_data = short
+            self._quality = quality
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
@@ -621,6 +628,35 @@ class TradingEngine:
             raise
         finally:
             self._cycle_lock.release()
+
+    # ------------------------------------------------ Qualità delle candele (voce 25)
+    def candle_quality(self, data) -> dict:
+        """
+        `validate_ohlcv` sui dati scaricati (contratto I14) più `block` (DATA_QUALITY_BLOCK). Un controllo
+        che fallisce non ferma il ciclo né sospende gli ordini: `ok` None e `error` col motivo.
+        """
+        block = bool(getattr(self.cfg, "data_quality_block", False))
+        try:
+            out = validate_ohlcv(data, self.cfg.data_interval, infer_market(self.symbol))
+        except Exception as exc:
+            logger.error("Controllo della qualità delle candele non riuscito: %s: %s", type(exc).__name__, exc)
+            return {"ok": None, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "block": block}
+        out["block"] = block
+        note = "; ".join(out["errors"]) or None
+        if note:
+            # WARNING quando il problema cambia, INFO quando si ripete a ogni ciclo (come le protezioni).
+            level = logger.warning if note != self._quality_note else logger.info
+            level("Candele di %s non valide: %s%s", self.symbol, note,
+                  " (ordini sospesi: DATA_QUALITY_BLOCK)" if block else "")
+        self._quality_note = note
+        return out
+
+    @staticmethod
+    def quality_block(quality: dict | None) -> str | None:
+        """Motivo per sospendere gli ordini: solo con DATA_QUALITY_BLOCK e solo per gli errori."""
+        if not quality or not quality.get("block") or quality.get("ok") is not False:
+            return None
+        return f"candele non valide: {'; '.join(quality.get('errors') or [])}: nessun ordine (DATA_QUALITY_BLOCK)"
 
     def _gate_reason(self) -> str | None:
         """
@@ -850,9 +886,11 @@ class TradingEngine:
             out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
         except Exception as exc:
             out["orders_blocked"] = f"controllo non disponibile: {type(exc).__name__}: {exc}"
-        if self._short_data or self._store_block:  # candele insufficienti, archivio illeggibile
+        out["quality"] = self._quality
+        quality_block = self.quality_block(self._quality)
+        if self._short_data or self._store_block or quality_block:  # candele insufficienti o non valide, archivio
             out["orders_blocked"] = "; ".join(
-                r for r in (self._short_data, self._store_block, out["orders_blocked"]) if r)
+                r for r in (self._short_data, self._store_block, quality_block, out["orders_blocked"]) if r)
         return out
 
     def _cash(self) -> float | None:

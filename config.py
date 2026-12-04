@@ -132,6 +132,12 @@ class Settings:
     risk_cooldown_bars: int = field(default_factory=lambda: _env_risk_int("RISK_COOLDOWN_BARS"))
     risk_stop_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_STOP_LOSS_PCT"))
 
+    # --- Qualità delle candele (voce 25) --------------------------------------
+    # Il controllo (utils/candle_checks.py) gira sempre e va in /api/status["data"]["quality"]; con true gli
+    # ordini si sospendono quando le candele hanno errori (prezzi ≤ 0 o non numerici, high < low). Spento
+    # per predefinito: buchi e volume a zero restano comunque solo avvisi.
+    data_quality_block: bool = field(default_factory=lambda: _env_bool("DATA_QUALITY_BLOCK", False))
+
     # --- Archivio facoltativo (voce 14) -------------------------------------
     # File SQLite con conto, ordini, equity e segnali del bot. Vuoto = spento (stato solo in memoria).
     state_db_path: str = field(default_factory=lambda: os.getenv("STATE_DB_PATH", "").strip())
