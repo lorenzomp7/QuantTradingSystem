@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import math
 import numbers
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -251,6 +252,61 @@ def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
     return engine, float(trade_quantity)
 
 
+COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commissioni né slippage; "
+                "commissioni = lordo − stesso backtest con le sole commissioni; slippage = il resto fino al netto. "
+                "Con gli stop i costi possono cambiare le uscite, e la scomposizione ne tiene conto.")
+
+
+def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, result,
+                    engine: str = ENGINE, trade_quantity: float = 0.0, symbol: str = "ASSET") -> dict:
+    """
+    Quanto del risultato se ne va in commissioni e quanto in slippage (voce 50), in valuta e in %
+    del capitale iniziale. `result` è il backtest con i costi veri (il netto); lo stesso backtest,
+    con lo stesso motore, si rifà senza costi (il lordo) e con le sole commissioni. Così, per
+    costruzione, lordo − commissioni − slippage = netto (a meno degli errori di arrotondamento
+    dei float, sotto 1e-9 relativo). Commissioni e slippage sono positivi quando tolgono.
+
+    Senza slippage il backtest con le sole commissioni è `result` stesso, e senza costi anche il
+    lordo: nessun backtest in più. I numeri non sono arrotondati, perché la somma torni.
+    """
+    p = strategy.params
+    capital = float(p.initial_capital)
+    fee, slip = float(p.fee_bps), float(getattr(p, "slippage_bps", 0.0))
+
+    def final(r) -> float:
+        return float(r.equity_curve.iloc[-1]) if len(r.equity_curve) else capital
+
+    def variant(fee_bps: float, slippage_bps: float) -> float:
+        other = type(strategy)(replace(p, fee_bps=fee_bps, slippage_bps=slippage_bps))
+        return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol))
+
+    net = final(result)
+    fees_only = net if slip == 0 else variant(fee, 0.0)
+    gross = fees_only if fee == 0 else variant(0.0, 0.0)
+    pnl = {"gross_pnl": gross - capital, "fees": gross - fees_only, "slippage": fees_only - net, "net_pnl": net - capital}
+    pct = {"gross_return_pct": "gross_pnl", "fees_pct": "fees", "slippage_pct": "slippage", "net_return_pct": "net_pnl"}
+    return {"method": COSTS_METHOD, "initial_capital": capital, "fee_bps": fee, "slippage_bps": slip,
+            **{k: float(v) + 0.0 for k, v in pnl.items()},
+            **{k: float(pnl[src] / capital * 100) + 0.0 for k, src in pct.items()}}
+
+
+def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, engine: str,
+               trade_quantity: float = 0.0, symbol: str = "ASSET"):
+    """
+    Un backtest con il motore già controllato da `check_engine`: `vectorized` (`BaseStrategy.backtest`) o
+    `events` (`run_event_backtest` con `strict=False`, la quantità fissa `trade_quantity`, il simbolo
+    `symbol` nei motivi degli ordini e senza log degli ordini, `quiet_orders`).
+    """
+    if engine != "events":
+        return strategy.backtest(data, bars_per_year=bars_per_year)
+    from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
+    from execution.broker import quiet_orders
+
+    with quiet_orders():
+        return run_event_backtest(strategy, data, symbol=symbol, trade_quantity=trade_quantity,
+                                  bars_per_year=bars_per_year, strict=False)
+
+
 def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
                       engine: str = "auto", trade_quantity: float = 0.0) -> dict:
     """
@@ -262,25 +318,25 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     il broker del backtest non deve riempire il registro del bot.
     """
     engine, trade_quantity = check_engine(engine, trade_quantity)
-    if engine == "events":
-        from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
-        from execution.broker import quiet_orders
-
-        with quiet_orders():
-            result = run_event_backtest(strategy, data, symbol=str(tail.get("symbol") or "ASSET"),
-                                        trade_quantity=trade_quantity, bars_per_year=bars_per_year, strict=False)
-        out = event_to_dict(result, data.index)
-    else:
-        result = strategy.backtest(data, bars_per_year=bars_per_year)
-        out = result.to_dict()
+    symbol = str(tail.get("symbol") or "ASSET")
+    result = run_engine(strategy, data, bars_per_year, engine, trade_quantity, symbol)
+    out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
-    out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy))
+    out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
+                      trade_quantity=trade_quantity))
     return out
 
 
 def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
-           strategy: BaseStrategy | None = None) -> dict:
-    """I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server)."""
-    return {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
-            "benchmark_metrics": benchmark_metrics(result),
-            "bars": price_bars(result, data, strategy)}
+           strategy: BaseStrategy | None = None, trade_quantity: float = 0.0) -> dict:
+    """
+    I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server). Il dettaglio
+    dei costi (`costs_breakdown`) c'è solo con la strategia, che serve a rifare il backtest senza costi.
+    """
+    out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
+           "benchmark_metrics": benchmark_metrics(result),
+           "bars": price_bars(result, data, strategy)}
+    if strategy is not None:
+        out["costs_breakdown"] = costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
+                                                 str(tail.get("symbol") or "ASSET"))
+    return out

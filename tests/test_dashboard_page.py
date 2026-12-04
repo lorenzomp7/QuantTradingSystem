@@ -4071,3 +4071,54 @@ def test_static_python_errors_lose_their_class_name_like_the_api(page):
     """)
     assert u == ["Dati insufficienti: servono almeno 50 barre, ricevute 1.", "fee_bps deve essere tra 0 e 500", "boh",
                  "Stop: livello: 3"]
+
+
+# ------------------------------------------------- Dettaglio dei costi (giro 5, voce 50)
+CB = ('{ method: "Scomposizione in sequenza", initial_capital: 10000, fee_bps: 7, slippage_bps: 3, gross_pnl: 310.4, '
+      'fees: 140.25, slippage: 64.15, net_pnl: 106.0, gross_return_pct: 3.104, fees_pct: 1.4025, slippage_pct: 0.6415, '
+      'net_return_pct: 1.06 }')
+
+
+@needs_node
+def test_cost_rows_say_gross_fees_slippage_and_net():
+    rows = run_js(f"costRows({CB})")
+    assert rows == [["Lordo, senza costi", "+310,40", "+3,10", "pos"], ["Commissioni (7 bps)", "-140,25", "-1,40", "neg"],
+                    ["Slippage (3 bps)", "-64,15", "-0,64", "neg"], ["Netto", "+106,00", "+1,06", "pos"]]
+    # Senza slippage la riga resta, a zero e senza colore; una risposta senza dettaglio (API più vecchia) non ne ha.
+    zero = run_js(f"costRows({{ ...{CB}, slippage: 0, slippage_pct: 0 }})[2]")
+    assert zero == ["Slippage (3 bps)", "0,00", "0,00", ""]
+    assert run_js(f'[costRows(null), costRows({{}}), costRows({{ ...{CB}, fees: null }}), costRows({{ ...{CB}, net_pnl: "1" }})]') == [None] * 4
+
+
+def test_page_shows_the_net_return_and_the_cost_detail_on_request(page):
+    first, opened, kept, old_api = page(f"""
+      const p = await loaded();
+      const cb = {CB};
+      const look = () => ({{ ...p.bt(), more: {{ text: p.el("bt-costs-more").textContent, hidden: p.el("bt-costs-more").hidden,
+        expanded: p.el("bt-costs-more").getAttribute("aria-expanded") }},
+        detail: {{ hidden: p.el("bt-costs-detail").hidden, html: p.el("bt-costs-detail").innerHTML }} }});
+      await p.backtested(BT({{}}, {{ costs_breakdown: cb }}));
+      const first = look();
+      p.el("bt-costs-more").click();
+      const opened = look();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT({{}}, {{ costs_breakdown: cb }}));
+      const kept = look();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT());
+      return [first, opened, kept, look()];
+    """)
+    # Rendimento netto in evidenza, con il lordo sotto; il dettaglio è chiuso finché non lo si chiede.
+    assert tiles(first)["Rendimento %"] == ["1,06", "netto dei costi · lordo +3,10%"]
+    assert first["more"] == {"text": "Mostra dettaglio costi", "hidden": False, "expanded": "false"} and first["detail"]["hidden"]
+    assert opened["more"] == {"text": "Nascondi dettaglio costi", "hidden": False, "expanded": "true"}
+    assert not opened["detail"]["hidden"]
+    cells = [text_of(c).strip() for c in re.findall(r"<td[^>]*>.*?</td>", opened["detail"]["html"])]
+    assert cells == ["Lordo, senza costi", "+310,40", "+3,10%", "Commissioni (7 bps)", "-140,25", "-1,40%",
+                     "Slippage (3 bps)", "-64,15", "-0,64%", "Netto", "+106,00", "+1,06%"]
+    assert "Capitale 10.000,00" in opened["detail"]["html"] and "Scomposizione in sequenza" in opened["detail"]["html"]
+    assert '<tr class="net">' in opened["detail"]["html"]
+    assert kept["more"]["expanded"] == "true" and not kept["detail"]["hidden"], "aperto, resta aperto al backtest dopo"
+    # Risposta senza costs_breakdown: niente pulsante, niente riquadro, il rendimento non dice «netto».
+    assert old_api["more"]["hidden"] and old_api["detail"]["hidden"] and tiles(old_api)["Rendimento %"] == ["1,06", ""]
+    assert re.search(r'<button id="bt-costs-more"[^>]*aria-controls="bt-costs-detail"', HTML)

@@ -55,6 +55,9 @@
   .badge.danger { background:rgba(239,68,68,.2); color:#fecaca; }
   /* Confronto con il Buy & Hold sotto ogni metrica (Piano 51): colore e parola. */
   .metric .vs { display:block; font-size:12px; margin-top:2px; }
+  /* Dettaglio dei costi (voce 50): lordo, commissioni, slippage e netto, sotto le metriche. */
+  #bt-costs-detail { margin:8px 0 0; } #bt-costs-detail table { margin-bottom:4px; } #bt-costs-detail th:first-child, #bt-costs-detail td:first-child { text-align:left; }
+  #bt-costs-detail tr.net td { font-weight:600; } #bt-costs-more:focus-visible, #bt-costs-detail:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   .metric .vs.better { color:#22c55e; } .metric .vs.worse { color:#f87171; } .metric .vs.equal { color:var(--muted); }
   /* Ipotesi del backtest (Piano 20): l'impronta lunga va a capo invece di allargare la pagina. */
   #bt-assumptions-body { margin-top:8px; } #bt-assumptions-body code { word-break:break-all; font-size:12px; }
@@ -187,6 +190,8 @@
     <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
     <button id="metrics-more" type="button" class="secondary" aria-controls="metrics" aria-expanded="false" hidden></button>
+    <button id="bt-costs-more" type="button" class="secondary" aria-controls="bt-costs-detail" aria-expanded="false" hidden>Mostra dettaglio costi</button>
+    <div id="bt-costs-detail" class="scroll" tabindex="0" role="region" aria-label="Dettaglio dei costi" hidden></div>
     <div class="bt-note" id="bt-bench-note" hidden>Confronti con il Buy &amp; Hold sul periodo testato.</div>
     <div class="bt-alert" id="bt-sample" hidden></div>
     <details id="bt-assumptions" class="more" hidden>
@@ -844,6 +849,19 @@ function archiveText(db) {
 function standbyText(sb) {
   if (!sb || typeof sb !== "object") return null;
   return sb.active === true ? "bot su questo server di riserva: la VM non risponde" : "riserva in attesa: il bot è sulla VM";
+}
+// Dettaglio dei costi del backtest (`costs_breakdown`, voce 50): righe [voce, valuta, % del capitale, classe] con
+// lordo, commissioni, slippage e netto; null se la risposta non lo ha (API più vecchia) o un numero manca. Un costo
+// toglie: si scrive con il meno davanti (uno slippage che, con gli stop, ha fatto guadagnare ha il più).
+const COST_FIELDS = ["gross_pnl", "fees", "slippage", "net_pnl", "gross_return_pct", "fees_pct", "slippage_pct", "net_return_pct"];
+function costRows(cb) {
+  if (!cb || typeof cb !== "object" || !COST_FIELDS.every(k => typeof cb[k] === "number" && Number.isFinite(cb[k]))) return null;
+  const sign = (v) => { const r = shown(v, 2); return !r ? "" : r > 0 ? "pos" : "neg"; };
+  const bps = (v) => typeof v === "number" && Number.isFinite(v) ? ` (${num(v)} bps)` : "";
+  return [["Lordo, senza costi", signed(cb.gross_pnl, 2), signed(cb.gross_return_pct, 2), sign(cb.gross_pnl)],
+          ["Commissioni" + bps(cb.fee_bps), signed(-cb.fees, 2), signed(-cb.fees_pct, 2), sign(-cb.fees)],
+          ["Slippage" + bps(cb.slippage_bps), signed(-cb.slippage, 2), signed(-cb.slippage_pct, 2), sign(-cb.slippage)],
+          ["Netto", signed(cb.net_pnl, 2), signed(cb.net_return_pct, 2), sign(cb.net_pnl)]];
 }
 // --- funzioni pure: fine ---
 
@@ -1547,7 +1565,8 @@ const CHART_LABEL = $("chart").getAttribute("aria-label");
 let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
   for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-pending", "bt-sample", "trades-more",
-                    "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note"]) $(id).hidden = true;
+                    "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note", "bt-costs-more",
+                    "bt-costs-detail"]) $(id).hidden = true;
   clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
@@ -1778,7 +1797,10 @@ function drawMetrics(body) {
   const bm = body.benchmark_metrics && typeof body.benchmark_metrics === "object" ? body.benchmark_metrics : null;
   const vs = (field, digits, mode) => bm ? benchCompare(m[field], bm[field], digits, mode) : null;
   // [etichetta, valore, testo sotto, confronto, principale]
-  const show = [["Rendimento %", num(m.total_return_pct, 2), "", vs("total_return_pct", 2), true],
+  // Il rendimento è netto di commissioni e slippage: con il dettaglio dei costi lo si dice, con il lordo accanto.
+  const cb = costRows(body.costs_breakdown) ? body.costs_breakdown : null;
+  const net = cb ? `netto dei costi · lordo ${signed(cb.gross_return_pct, 2)}%` : "";
+  const show = [["Rendimento %", num(m.total_return_pct, 2), net, vs("total_return_pct", 2), true],
     ["Buy&Hold %", num(m.buy_and_hold_return_pct, 2), "", null, true],
     ["Max DD %", num(m.max_drawdown_pct, 2), "", vs("max_drawdown_pct", 2, "drawdown"), true],
     ["Trade", closed === null ? "—" : num(closed + open), split.filter(Boolean).join(", "), null, true],
@@ -1797,10 +1819,32 @@ function drawMetrics(body) {
   more.setAttribute("aria-expanded", String(showAllMetrics));
   more.hidden = false;
   $("bt-bench-note").hidden = !bm;
+  drawCostDetail(body);
 }
 $("metrics-more").addEventListener("click", () => {
   showAllMetrics = !showAllMetrics;
   if (lastMetricsBody) drawMetrics(lastMetricsBody);
+});
+// «Mostra dettaglio costi» (voce 50): tabella con lordo, commissioni, slippage e netto, in valuta e in % del
+// capitale. Chiusa all'apertura della pagina; aperta, resta aperta per i backtest dopo.
+let showCostDetail = false;
+function drawCostDetail(body) {
+  const rows = costRows(body.costs_breakdown), more = $("bt-costs-more"), box = $("bt-costs-detail");
+  more.hidden = !rows;
+  if (!rows) { box.hidden = true; box.textContent = ""; return; }
+  const cb = body.costs_breakdown;
+  more.textContent = showCostDetail ? "Nascondi dettaglio costi" : "Mostra dettaglio costi";
+  more.setAttribute("aria-expanded", String(showCostDetail));
+  box.hidden = !showCostDetail;
+  box.innerHTML = `<table class="costs"><thead><tr><th scope="col">Voce</th><th scope="col">Valuta</th><th scope="col">% del capitale</th></tr></thead><tbody>` +
+    rows.map(([label, money, pct, cls], i) => `<tr${i === rows.length - 1 ? ' class="net"' : ""}><td>${esc(label)}</td>` +
+      `<td${cls ? ` class="${cls}"` : ""}>${esc(money)}</td><td${cls ? ` class="${cls}"` : ""}>${esc(pct)}%</td></tr>`).join("") +
+    `</tbody></table><div class="bt-note">Capitale ${esc(num(cb.initial_capital, 2))}. ` +
+    `${typeof cb.method === "string" ? esc(cb.method) : ""}</div>`;
+}
+$("bt-costs-more").addEventListener("click", () => {
+  showCostDetail = !showCostDetail;
+  if (lastMetricsBody) drawCostDetail(lastMetricsBody);
 });
 
 // Riquadro «Ipotesi del backtest» (Piano 20 e 24), chiuso all'apertura: con che dati e regole è

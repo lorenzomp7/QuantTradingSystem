@@ -122,6 +122,15 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   «Mostra altre 5 metriche» apre CAGR %, Sharpe, Volatilità annua %, Win rate % (con il suo
   intervallo al 95%) e Dati, e la scelta resta per i backtest dopo. «Trade» conta i trade completi,
   chiusi e aperti («5» con sotto «4 chiusi, 1 aperto»), come la tabella dei trade.
+- **Rendimento netto e dettaglio dei costi** (giro 5, voce 50): il rendimento è netto di commissioni e
+  slippage, e sotto lo dice con il lordo accanto («netto dei costi · lordo +3,10%»). «Mostra dettaglio
+  costi» apre una tabella con lordo, commissioni, slippage e netto, in valuta e in % del capitale
+  (`costs_breakdown` di `/api/backtest`, uguale nel sito senza server; aperta, resta aperta per i backtest
+  dopo). La scomposizione è in sequenza e con lo stesso motore del backtest: lordo = stesso backtest senza
+  costi, commissioni = lordo − backtest con le sole commissioni, slippage = il resto fino al netto, così
+  lordo − commissioni − slippage = netto (i numeri non sono arrotondati). Con gli stop i costi possono
+  cambiare le uscite, e una voce può anche essere negativa. Costa al massimo due backtest in più (nessuno
+  senza costi, uno senza slippage).
 - **Confronto con il Buy & Hold** (Piano 51) sotto rendimento, CAGR, Sharpe, volatilità e max
   drawdown, da `benchmark_metrics`: «sopra il Buy & Hold (13,96)» in verde, «sotto…» in rosso, «pari
   al Buy & Hold» in grigio, deciso sui numeri come sono mostrati. Per il drawdown il confronto è

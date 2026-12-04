@@ -987,3 +987,71 @@ def test_risk_stop_reason_is_the_same_in_pipeline_and_strategy():
     from strategy.quant_model import EVENT_EXIT_REASONS, RISK_STOP_REASON as strategy_reason
 
     assert pipeline_reason == strategy_reason == "risk_stop_loss" and strategy_reason in EVENT_EXIT_REASONS
+
+
+# ------------------------------------------- Dettaglio dei costi (giro 5, voce 50)
+COST_KEYS = {"method", "initial_capital", "fee_bps", "slippage_bps", "gross_pnl", "fees", "slippage", "net_pnl",
+             "gross_return_pct", "fees_pct", "slippage_pct", "net_return_pct"}
+
+
+def _adds_up(cb: dict) -> None:
+    """lordo − commissioni − slippage = netto, in valuta e in %, con tolleranza relativa 1e-9."""
+    import math
+
+    for gross, fees, slip, net in (("gross_pnl", "fees", "slippage", "net_pnl"),
+                                   ("gross_return_pct", "fees_pct", "slippage_pct", "net_return_pct")):
+        scale = max(abs(cb[gross]), abs(cb[fees]), abs(cb[slip]), abs(cb[net]))
+        assert math.isclose(cb[gross] - cb[fees] - cb[slip], cb[net], rel_tol=1e-9, abs_tol=1e-9 * scale), cb
+    assert math.isclose(cb["net_pnl"], cb["initial_capital"] * cb["net_return_pct"] / 100, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize("engine", ["vectorized", "events"])
+@pytest.mark.parametrize("extra", [{}, {"stop_loss_pct": "3", "trailing_pct": "5"}, {"execution": "close"},
+                                   {"position_size_pct": "40"}])
+def test_costs_breakdown_adds_up(engine, extra):
+    q = {**EVENT_Q, "fee_bps": "7", "slippage_bps": "3", "engine": engine, **extra}
+    with TestClient(main.app) as client:
+        body = client.get("/api/backtest", params=q).json()
+    cb, m = body["costs_breakdown"], body["metrics"]
+    assert set(cb) == COST_KEYS
+    _adds_up(cb)
+    assert (cb["fee_bps"], cb["slippage_bps"], cb["initial_capital"]) == (7.0, 3.0, 10_000.0)
+    # Il netto è il risultato del backtest: equity finale − capitale.
+    assert cb["net_pnl"] == pytest.approx(m["final_equity"] - m["initial_capital"], abs=0.006)
+    assert cb["net_return_pct"] == pytest.approx(m["total_return_pct"], abs=0.006)
+    # Il lordo è lo stesso backtest senza costi.
+    gross = client_get_backtest({**q, "fee_bps": "0", "slippage_bps": "0"})
+    assert cb["gross_pnl"] == pytest.approx(gross["metrics"]["final_equity"] - 10_000.0, abs=0.006)
+    assert gross["costs_breakdown"]["fees"] == gross["costs_breakdown"]["slippage"] == 0.0
+    if not extra.get("stop_loss_pct"):   # senza stop le posizioni non cambiano: i costi tolgono soltanto
+        assert cb["fees"] > 0 and cb["slippage"] > 0 and cb["gross_pnl"] > cb["net_pnl"]
+    assert static_api.backtest(q, None) == body
+
+
+def client_get_backtest(q: dict) -> dict:
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_costs_breakdown_without_slippage_puts_everything_in_the_fees():
+    cb = client_get_backtest({**EVENT_Q, "fee_bps": "10", "slippage_bps": "0"})["costs_breakdown"]
+    _adds_up(cb)
+    assert cb["slippage"] == cb["slippage_pct"] == 0.0 and cb["fees"] > 0
+
+
+def test_costs_breakdown_is_sequential_and_pure():
+    # Funzione pura (anche nel browser): stessa risposta di report.costs_breakdown chiamata a mano.
+    from strategy.quant_model import MovingAverageCrossover, StrategyParams
+    from web.report import costs_breakdown
+
+    data = generate_mock_ohlcv("SPY", "2y", "1d")
+    strat = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30, fee_bps=5, slippage_bps=4))
+    net = strat.backtest(data, bars_per_year=252)
+    cb = costs_breakdown(strat, data, 252, net)
+    _adds_up(cb)
+    only_fees = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30, fee_bps=5, slippage_bps=0))
+    fee_eq = only_fees.backtest(data, bars_per_year=252).equity_curve.iloc[-1]
+    assert cb["slippage"] == pytest.approx(fee_eq - net.equity_curve.iloc[-1], rel=1e-12)
+    assert "commissioni" in cb["method"] and "slippage" in cb["method"]
