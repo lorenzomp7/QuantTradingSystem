@@ -944,3 +944,24 @@ def test_multi_error_row_has_no_data_warning():
     q = {**BASE, "period": "1y", "short_window": "10", "long_window": "300", "symbols": "SPY,BTC-USD"}
     bad, good = studies.multi(q, None)["rows"]
     assert bad["data_warning"] is None and good["data_warning"] is True
+
+
+# --------------------------------------- Più simboli: stessa regola dei nomi degli snapshot
+@pytest.mark.parametrize("bad", ["BAD SYMBOL", "A..B", "SPY/QQQ", "ÀB", "a$b", "X" * 21])
+def test_multi_invalid_symbol_is_422_with_the_same_text(bad):
+    q = {**BASE, "symbols": f"SPY,{bad}"}
+    r = _api(ENDPOINTS["multi"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.multi(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert "simbolo non valido" in str(exc.value) and "da 1 a 20 caratteri" in str(exc.value)
+
+
+def test_multi_accepts_the_symbols_the_snapshots_accept():
+    from web.static_api import snapshot_name
+
+    syms = ["^GSPC", "EURUSD=X", "brk.b", "BTC-USD", "0700.HK"]
+    assert studies.multi_symbols({"symbols": ",".join(syms)}) == [s.upper() for s in syms]
+    for s in syms:
+        snapshot_name(s)                                  # la stessa regola, nessun errore

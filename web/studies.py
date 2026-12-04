@@ -344,7 +344,8 @@ def parse_grid_options(raw: dict) -> dict:
 def parse_multi_options(raw: dict) -> dict:
     """
     Opzioni di /api/backtest/multi: `symbols`, da 1 a 6 simboli separati da virgole (obbligatorio),
-    ognuno da 1 a 20 caratteri senza gli spazi ai bordi, senza ripetizioni (maiuscole e minuscole
+    ognuno da 1 a 20 caratteri tra lettere, cifre e ^ = . - (senza «..»; la regola di
+    `static_api.snapshot_name`) senza gli spazi ai bordi, senza ripetizioni (maiuscole e minuscole
     sono lo stesso simbolo). I simboli restano come scritti (spazi tolti) per caricare i dati, come
     `symbol` di /api/backtest; nella risposta sono in maiuscolo.
     """
@@ -356,9 +357,16 @@ def parse_multi_options(raw: dict) -> dict:
         raise ValueError(f"symbols: simboli separati da virgole, senza voci vuote, ricevuto {_echo(text)}")
     if len(parts) > MULTI_MAX_SYMBOLS:
         raise ValueError(f"symbols: al massimo {MULTI_MAX_SYMBOLS} simboli, ricevuti {len(parts)}")
-    too_long = [p for p in parts if len(p) > 20]
-    if too_long:
-        raise ValueError(f"symbols: ogni simbolo deve avere da 1 a 20 caratteri, ricevuto {_echo(too_long[0])}")
+    # Stessa regola dei nomi degli snapshot del sito statico (import locale: `web` non è un import
+    # di modulo di studies), così API e sito accettano gli stessi simboli.
+    from web.static_api import snapshot_name
+
+    for part in parts:
+        try:
+            snapshot_name(part)
+        except ValueError:
+            raise ValueError(f"symbols: simbolo non valido {_echo(part)}: da 1 a 20 caratteri tra lettere, "
+                             f"cifre e ^ = . - (senza ..)") from None
     upper = [p.upper() for p in parts]
     if len(set(upper)) != len(upper):
         raise ValueError(f"symbols non deve avere ripetizioni, ricevuto {_echo(text)}")
