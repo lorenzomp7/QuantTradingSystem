@@ -4386,8 +4386,8 @@ def test_quality_and_warmup_texts():
     assert got == ["nessun problema su 504 candele",
                    "errori: 1 candele con high < low (prima: 2025-01-02) · avvisi: 2 buchi nella serie (dati sbagliati)",
                    "avvisi: 3 candele con volume 0", None, None,
-                   "sma_short pronto dal 2025-01-14 (9 barre vuote) · sma_long pronto dal 2025-02-11 (29 barre vuote)",
-                   "rsi mai pronto; non tutti gli indicatori sono mai pronti", "nessun indicatore da calcolare", None]
+                   "SMA breve: dal 2025-01-14 (9 barre vuote) · SMA lunga: dal 2025-02-11 (29 barre vuote)",
+                   "RSI: mai definito; non tutti gli indicatori sono mai pronti", "nessun indicatore da calcolare", None]
 
 
 @needs_node
@@ -4435,7 +4435,7 @@ def test_page_assumptions_show_candle_quality_and_warmup(page):
     """)
     rows = dict(re.findall(r'<span data-field="([\w_]+)">(.*?)</span>', u["bt-assumptions-body"]["html"]))
     assert rows["candle_quality"] == "avvisi: 2 buchi nella serie"
-    assert rows["warmup"] == "sma_short pronto dal 2025-01-22 (19 barre vuote)"
+    assert rows["warmup"] == "SMA breve: dal 2025-01-22 (19 barre vuote)"
     assert list(rows)[-2:] == ["candle_quality", "warmup"]
 
 
@@ -4822,3 +4822,46 @@ def test_user_names_replace_the_api_parameter_names():
     slow = run_js('checkGrid("5,10,20,30,50,60,70", "100,200,300,400,450,500", true).error')
     assert slow.startswith("Griglia troppo lenta: con «Quota investita» diversa da 100 o con «Stop loss», «Take profit» o «Trailing stop»")
     assert "Riduci «SMA brevi» o «SMA lunghe», oppure togli quota e uscite." in slow
+
+
+def test_page_cost_detail_says_the_path_sentence_once(page):
+    u = page(f"""
+      const p = await loaded();
+      const method = "Scomposizione in sequenza. Con stop o ordini rifiutati le parti dipendono dal percorso (i costi possono cambiare uscite e ordini) e una voce può risultare negativa, cioè a favore.";
+      await p.backtested(BT({{}}, {{ costs_breakdown: {{ ...{CB}, method }} }}));
+      p.el("bt-costs-more").click(); await p.settle();
+      return p.el("bt-costs-detail").innerHTML;
+    """)
+    assert u.count("dipendono dal percorso") == 1
+
+
+@needs_node
+def test_warmup_text_uses_the_names_of_the_form():
+    got = run_js("""[warmupText({ indicators: { sma_short: { nan_bars: 9, first_valid: 9, first_valid_time: "2025-01-14" },
+                                               sma_long: { nan_bars: 29, first_valid: 29, first_valid_time: "2025-02-11" } }, ready_bar: 29 }),
+      warmupText({ indicators: { rsi: { nan_bars: 60, first_valid: null, first_valid_time: null } }, ready_bar: null })]""")
+    assert got == ["SMA breve: dal 2025-01-14 (9 barre vuote) · SMA lunga: dal 2025-02-11 (29 barre vuote)",
+                   "RSI: mai definito; non tutti gli indicatori sono mai pronti"]
+
+
+@needs_node
+def test_positions_text():
+    assert run_js("""[positionsText({ "BTC-USD": 97.866812 }), positionsText({ SPY: 10, QQQ: 0 }), positionsText({}),
+                      positionsText(null), positionsText([1])]""") == ["BTC-USD: 97,8668", "SPY: 10", "nessuna", None, None]
+
+
+def test_page_account_shows_positions_as_text(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ account: { broker: "paper", cash: 1, equity: 2, positions: { "BTC-USD": 97.866812 }, orders: [] } }));
+      return p.look().account;
+    """)
+    assert "PosizioniBTC-USD: 97,8668" in u and "{" not in u
+
+
+def test_page_static_bot_equity_empty_says_github_actions(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run('drawBotEquity({ symbol: null, initial_capital: null, source: "equity.csv", rows: [] })');
+      return s.el("boteq").textContent;
+    """)
+    assert u == "Nessun ciclo in state/equity.csv: l'andamento compare dopo il primo ciclo del bot su GitHub Actions."

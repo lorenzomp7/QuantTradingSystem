@@ -924,14 +924,23 @@ function qualityText(q) {
   return [errors.length ? `errori: ${errors.join("; ")}` : "", warnings.length ? `avvisi: ${warnings.join("; ")}` : ""]
     .filter(Boolean).join(" · ") + (q.ok === false ? " (dati sbagliati)" : "");
 }
+// Nomi degli indicatori per chi legge (le colonne di generate_signals); gli altri restano come sono.
+const INDICATOR_NAMES = { sma_short: "SMA breve", sma_long: "SMA lunga", rsi: "RSI", macd_z: "MACD (z-score)", sto: "Stocastico" };
+// Posizioni del conto: «BTC-USD: 97,8668», quelle a zero no; «nessuna» se non ce ne sono; null se non è un oggetto.
+function positionsText(pos) {
+  if (!pos || typeof pos !== "object" || Array.isArray(pos)) return null;
+  const open = Object.entries(pos).filter(([, q]) => typeof q === "number" && Number.isFinite(q) && q !== 0);
+  return open.length ? open.map(([sym, q]) => `${sym}: ${num(q)}`).join(", ") : "nessuna";
+}
 // Riscaldamento degli indicatori (contratto I8, `warmup` della risposta): da quando ogni indicatore è definito e da
 // quando lo sono tutti; null se manca.
 function warmupText(w) {
   if (!w || typeof w !== "object" || !w.indicators || typeof w.indicators !== "object") return null;
   const items = Object.entries(w.indicators).filter(([, v]) => v && typeof v === "object");
   if (!items.length) return "nessun indicatore da calcolare";
-  const one = ([name, v]) => v.first_valid_time === null || v.first_valid_time === undefined ? `${name} mai pronto`
-    : `${name} pronto dal ${when(v.first_valid_time)}` + (typeof v.nan_bars === "number" && v.nan_bars > 0 ? ` (${num(v.nan_bars)} barre vuote)` : "");
+  const one = ([key, v]) => { const name = INDICATOR_NAMES[key] || key;
+    return v.first_valid_time === null || v.first_valid_time === undefined ? `${name}: mai definito`
+      : `${name}: dal ${when(v.first_valid_time)}` + (typeof v.nan_bars === "number" && v.nan_bars > 0 ? ` (${num(v.nan_bars)} barre vuote)` : ""); };
   return items.map(one).join(" · ") + (w.ready_bar === null ? "; non tutti gli indicatori sono mai pronti" : "");
 }
 
@@ -1622,7 +1631,7 @@ function drawAccount(s) {
     // Conto non disponibile (archivio illeggibile, broker segnaposto): il motivo prima dei numeri.
     ...(typeof a.detail === "string" && a.detail ? { Avviso: a.detail } : {}),
     Cash: a.cash, "Valore posizioni": a.market_value,
-    Equity: a.equity, "P&L": a.pnl, Posizioni: a.positions,
+    Equity: a.equity, "P&L": a.pnl, Posizioni: positionsText(a.positions),
     Ordini: (a.order_counts || {}).filled ?? (a.orders || []).length,
     Rifiutati: (a.order_counts || {}).rejected || null,
     ...(archive ? { Archivio: archive } : {}) }) : "");
@@ -1720,7 +1729,10 @@ function drawBotEquity(body) {
   note.dataset.base = `Equity del conto paper del bot a ogni ciclo${mockRows ? "" : " su dati veri"}${source ? `, ${source}` : ""}` +
     (reserve ? ", conto di riserva (Render), separato da quello della VM" : "") + ", contro il Buy & Hold dal prezzo della prima riga (senza costi).";
   drawBotEquityNote();
-  if (!v) { box.textContent = "Nessun ciclo registrato: l'andamento compare dopo il primo ciclo del bot su dati veri."; return; }
+  // Il server registra solo i cicli su dati veri; il bot su GitHub Actions scrive state/equity.csv a ogni ciclo.
+  if (!v) { box.textContent = body.source === "equity.csv"
+    ? "Nessun ciclo in state/equity.csv: l'andamento compare dopo il primo ciclo del bot su GitHub Actions."
+    : "Nessun ciclo registrato: l'andamento compare dopo il primo ciclo del bot su dati veri."; return; }
   const [botPts, bhPts] = sparkPoints([v.bot, v.bh], 600, 160);
   const summary = `${num(v.rows)} cicli dal ${when(v.from)} al ${when(v.to)}: bot ${signed(v.botPct, 2)}% contro Buy & Hold ${signed(v.bhPct, 2)}%` +
     (v.capitalPct !== null ? ` (dal capitale iniziale ${signed(v.capitalPct, 2)}%)` : "") + `; equity da ${num(v.first, 2)} a ${num(v.last, 2)}.`;
@@ -2194,8 +2206,10 @@ function drawCostDetail(body) {
   box.innerHTML = `<table class="costs"><thead><tr><th scope="col">Voce</th><th scope="col">Valuta</th><th scope="col">% del capitale</th></tr></thead><tbody>` +
     rows.map(([label, money, pct, cls], i) => `<tr${i === rows.length - 1 ? ' class="net"' : ""}><td>${esc(label)}</td>` +
       `<td${cls ? ` class="${cls}"` : ""}>${esc(money)}</td><td${cls ? ` class="${cls}"` : ""}>${esc(pct)}%</td></tr>`).join("") +
-    `</tbody></table><div class="bt-note">Capitale ${esc(num(cb.initial_capital, 2))}. Con stop o ordini rifiutati le parti ` +
-    `dipendono dal percorso e una voce può risultare negativa, cioè a favore. ` +
+    // La frase sul percorso una volta sola: dal metodo del server se la dice, altrimenti dalla pagina.
+    `</tbody></table><div class="bt-note">Capitale ${esc(num(cb.initial_capital, 2))}. ` +
+    (typeof cb.method === "string" && /percorso/.test(cb.method) ? "" : "Con stop o ordini rifiutati le parti dipendono dal percorso " +
+      "e una voce può risultare negativa, cioè a favore. ") +
     `${typeof cb.method === "string" ? esc(cb.method) : ""}</div>`;
 }
 async function loadCostDetail() {
