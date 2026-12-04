@@ -28,6 +28,7 @@ implementare `generate_signals()`: backtest e metriche sono riutilizzati.
 
 from __future__ import annotations
 
+import copy
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 
@@ -209,6 +210,8 @@ class BacktestResult:
     benchmark_curve: pd.Series | None = field(default=None, repr=False)
     # Tabella dei trade (`metrics.round_trip_table`): netti di commissioni, quello aperto compreso.
     round_trips: pd.DataFrame | None = field(default=None, repr=False)
+    # Riscaldamento degli indicatori (`BaseStrategy.warmup_report`, contratto I8); None se costruito a mano.
+    warmup: dict | None = field(default=None, repr=False)
 
     def to_dict(self, tail: int | None = None) -> dict:
         """
@@ -232,6 +235,9 @@ class BacktestResult:
         Le date sono `YYYY-MM-DD` con dati giornalieri e `isoformat()` (data e
         ora) con dati intraday, dove la sola data sarebbe uguale per tutte le
         barre di un giorno.
+
+        `warmup` è il riscaldamento degli indicatori (`BaseStrategy.warmup_report`,
+        contratto I8: solo tipi Python), uguale nel backtest a eventi.
 
         Alle metriche si aggiungono qui gli intervalli al 95% di expectancy e
         win rate, `expectancy_ci95_pct` e `win_rate_ci95_pct`, se non ci sono
@@ -274,6 +280,7 @@ class BacktestResult:
                 for d, row in self.trades.iterrows()
             ],
             "round_trips": self._round_trips_json(fmt),
+            "warmup": copy.deepcopy(self.warmup),
         }
 
     def _round_trips_json(self, fmt) -> list[dict]:
@@ -305,6 +312,9 @@ class BaseStrategy(ABC):
     """Interfaccia comune a tutte le strategie."""
 
     name: str = "base"
+    # Colonne di `generate_signals` che sono indicatori, per `warmup_report`. None = tutte le colonne numeriche
+    # aggiunte ai dati, tolte `signal`, `position` e `in_market`.
+    indicator_columns: tuple[str, ...] | None = None
 
     def __init__(self, params: StrategyParams | None = None) -> None:
         self.params = params or StrategyParams()
@@ -324,6 +334,44 @@ class BaseStrategy(ABC):
         metriche e Buy & Hold partono dalla barra con questo indice.
         """
         return 0
+
+    def warmup_report(self, data: pd.DataFrame, signals: pd.DataFrame | None = None) -> dict:
+        """
+        Riscaldamento degli indicatori sui dati ricevuti (contratto I8), solo tipi Python:
+
+            {"indicators": {nome: {"nan_bars", "first_valid", "first_valid_time"}}, "ready_bar"}
+
+        `nan_bars` = barre con l'indicatore NaN su tutta la serie, `first_valid` = posizione della
+        prima barra con l'indicatore definito e `first_valid_time` la sua data, scritta come le date
+        della curva (`metrics.time_formatter`); None se l'indicatore non è mai definito.
+        `ready_bar` = prima barra con tutti gli indicatori definiti (0 senza indicatori, None se mai):
+        per le strategie di `strategy/` è `warmup_bars()` (`tests/test_warmup.py`).
+
+        Gli indicatori sono `indicator_columns` o, se None, le colonne numeriche che
+        `generate_signals` aggiunge ai dati, tolte `signal`, `position` e `in_market`. `signals`
+        (facoltativo) è l'uscita di `generate_signals(data)` già calcolata. Usa solo le barre
+        ricevute: il rapporto su `data[:t+1]` è quello della serie intera ristretto a quelle barre.
+        """
+        sig = self.generate_signals(data) if signals is None else signals
+        if self.indicator_columns is not None:
+            cols = [c for c in self.indicator_columns if c in sig.columns]
+        else:
+            cols = [c for c in sig.columns
+                    if c not in data.columns and c not in ("signal", "position", "in_market")
+                    and pd.api.types.is_numeric_dtype(sig[c]) and not pd.api.types.is_bool_dtype(sig[c])]
+        index = sig.index
+        fmt = time_formatter(index) if isinstance(index, pd.DatetimeIndex) else str
+        indicators = {}
+        for c in cols:
+            valid = sig[c].notna().to_numpy()
+            first = int(np.argmax(valid)) if valid.any() else None
+            indicators[str(c)] = {
+                "nan_bars": int((~valid).sum()),
+                "first_valid": first,
+                "first_valid_time": None if first is None else str(fmt(index[first])),
+            }
+        ready = sig[cols].notna().all(axis=1).to_numpy() if cols else np.ones(len(sig), dtype=bool)
+        return {"indicators": indicators, "ready_bar": int(np.argmax(ready)) if ready.any() else None}
 
     # -------------------------------------------------------- Live signal
     def latest_signal(self, data: pd.DataFrame) -> dict:
@@ -407,6 +455,7 @@ class BaseStrategy(ABC):
         p = self.params
         execution = check_execution(getattr(p, "execution", "next_open"))
         sig = self.generate_signals(data)
+        warmup_info = self.warmup_report(data, sig)
         if execution == "next_open" and "open" not in sig.columns:
             raise ValueError(
                 "Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'."
@@ -493,7 +542,7 @@ class BaseStrategy(ABC):
         metrics["strategy"] = self.name
         metrics["params"] = asdict(p)
         return BacktestResult(metrics=metrics, equity_curve=equity, trades=trades, signals=sig,
-                              benchmark_curve=benchmark, round_trips=round_trips)
+                              benchmark_curve=benchmark, round_trips=round_trips, warmup=warmup_info)
 
 
 class MovingAverageCrossover(BaseStrategy):

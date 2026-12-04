@@ -150,6 +150,9 @@ class EventBacktestResult:
     # Note del controllo del rischio (`RiskDecision.note`), una riga per barra con la nota, anche quando non
     # hanno fermato un ordine dovuto (indice = barra della decisione, colonna `note`).
     risk_notes: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=["note"]), repr=False)
+    # Riscaldamento degli indicatori (`BaseStrategy.warmup_report`, contratto I8), lo stesso del vettorizzato
+    # sugli stessi dati: va nel JSON come `to_dict()["warmup"]`.
+    warmup: dict | None = field(default=None, repr=False)
 
 
 def _check_quantity(value: Any) -> float:
@@ -313,7 +316,9 @@ def run_event_backtest(
     n = len(data)
     warmup = int(strategy.warmup_bars())
     # La serie intera prima di tutto: un errore della strategia (colonne mancanti…) esce così com'è.
-    full_signals = strategy.generate_signals(data)["signal"].to_numpy()
+    full_frame = strategy.generate_signals(data)
+    full_signals = full_frame["signal"].to_numpy()
+    warmup_info = strategy.warmup_report(data, full_frame)
     min_bars = signal_min_bars(strategy, data, guess=warmup + 1)
     t0 = max(warmup, start_position(data.index, start), min_bars - 1)
     if t0 >= n:
@@ -560,7 +565,7 @@ def run_event_backtest(
         metrics=metrics, equity_curve=equity_curve, trades=trades_df,
         rejected=_frame(rejected, REJECTED_COLUMNS, index, rejected_bars), skipped=skipped_df,
         benchmark_curve=benchmark, round_trips=round_trips, positions=positions, broker_state=broker.to_state(),
-        risk_notes=_frame(notes, ["note"], index, note_bars),
+        risk_notes=_frame(notes, ["note"], index, note_bars), warmup=warmup_info,
     )
 
 

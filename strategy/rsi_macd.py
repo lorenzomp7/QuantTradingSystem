@@ -109,6 +109,8 @@ class RsiMacdFuzzy(BaseStrategy):
     """RSI + MACD + stocastico con regole fuzzy, long-only."""
 
     name = "rsi_macd_fuzzy"
+    # Per `warmup_report`: le forze Buy/Sell valgono 0 dove un indicatore manca, non sono indicatori.
+    indicator_columns = ("rsi", "macd_z", "sto")
 
     def __init__(self, params: RsiMacdParams | None = None) -> None:
         super().__init__(params or RsiMacdParams())
