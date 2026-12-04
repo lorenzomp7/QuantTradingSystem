@@ -406,3 +406,15 @@ def test_ingresso_dopo_incrocio_nuovo_si_riarma_a_ogni_avvio():
 
     asyncio.run(restart())                            # avvio (o presa della staffetta): si riarma
     assert eng._await_cross is True
+
+
+def test_risposta_dello_stop_dice_che_un_riavvio_lo_perde(reserve):
+    main, fake, state = reserve
+    state["ok"] = False
+    with TestClient(main.app) as client:
+        for _ in range(100):
+            if client.get("/health").json()["bot_running"]:
+                break
+            asyncio.run(asyncio.sleep(0.01))
+        detail = client.post("/api/bot/stop", headers=KEY).json()["detail"]
+        assert "Render si riavvia" in detail and "push su main" in detail

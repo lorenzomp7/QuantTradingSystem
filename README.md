@@ -1184,7 +1184,9 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
   («VM attiva: ordini solo sulla VM»), senza sospendere gli ordini. Così nei 2 minuti fra il ritorno della VM e
   lo stop del bot su Render (o con una VM che va e viene) gli ordini restano sulla VM.
 - **Stop a mano durante il guasto**: «Ferma» su Render con la VM giù ferma il bot e la staffetta non lo riavvia
-  (`manual_stop` = true in `/api/status`) finché non premi «Avvia» o la VM torna; al guasto dopo la staffetta
+  (`manual_stop` = true in `/api/status`) finché non premi «Avvia», la VM torna o Render si riavvia (per esempio a
+  ogni push su `main`, che fa l'auto-deploy: lo stop a mano sta solo nella memoria del processo e al riavvio, con la
+  VM ancora giù, la staffetta riprende il bot dopo 3 minuti); al guasto dopo la staffetta
   riparte normale. Un bot che muore da solo, invece, riparte al controllo successivo.
 - **Limiti della staffetta**, da conoscere:
   - *rete divisa*: se Render non vede la VM ma la VM è viva (problema di rete fra i due, Caddy, certificato), il

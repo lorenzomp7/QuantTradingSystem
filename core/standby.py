@@ -17,7 +17,8 @@ fresca e sincrona della VM; se la VM risponde l'ordine non parte (`signal["skipp
 ritorno della VM e il RELEASE (o con una VM che oscilla) gli ordini restano solo sulla VM.
 
 Stop a mano durante il guasto: `hold()` (lo chiama /api/bot/stop) e la riconciliazione non riavvia più il bot,
-finché non arriva /api/bot/start (`resume()`) o la VM torna (RELEASE). Si vede in `status()["manual_stop"]`.
+finché non arriva /api/bot/start (`resume()`) o la VM torna (RELEASE). Si vede in `status()["manual_stop"]`. Vive
+solo nella memoria del processo: un riavvio del server di riserva (deploy di Render a ogni push su main) lo perde.
 
 `status()` (contratto I12, /api/status["standby"]): active, checks, takes, releases, primary_ok, last_error,
 check_seconds, down_seconds, up_seconds e, dal giro 5:

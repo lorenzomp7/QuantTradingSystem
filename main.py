@@ -232,6 +232,7 @@ async def stop_bot() -> dict:
     """
     Ferma il bot. Sul server di riserva durante il guasto della VM lo stop vale come stop a mano: la staffetta
     non lo riavvia (lo si vede in /api/status["standby"]["manual_stop"]) finché non arriva start o la VM torna.
+    Lo stop a mano vive nella memoria del processo: un riavvio di Render (deploy a ogni push su main) lo perde.
     """
     held = relay is not None and relay.standby.active
     if held:
@@ -239,8 +240,8 @@ async def stop_bot() -> dict:
     stopped = await engine.stop()
     detail = "Bot fermato" if stopped else "Bot non in esecuzione"
     if held:
-        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia "
-                   "o la VM torna")
+        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia, "
+                   "la VM torna o Render si riavvia (per esempio a ogni push su main)")
     return {"stopped": stopped, "running": engine.is_running, "detail": detail}
 
 
