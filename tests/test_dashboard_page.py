@@ -4768,3 +4768,21 @@ def test_page_grid_dates_say_utc_with_intraday_candles(page):
       return p.el("study-grid-body").textContent;
     """)
     assert "dal 2026-11-27 13:35 al 2026-11-28 15:00 (ora UTC)" in u
+
+
+def test_page_cost_detail_on_different_data_is_refused(page):
+    # Il dettaglio è un secondo backtest: se nel frattempo i dati sono cambiati (impronta diversa) non vale per i numeri mostrati.
+    u = page(f"""
+      const p = await loaded();
+      const a = {json.dumps(ASSUMPTIONS)};
+      await p.backtested(BT({{}}, {{ costs_breakdown: null, assumptions: a }}));
+      p.el("bt-costs-more").click(); await p.settle();
+      await p.respond("costs_breakdown=true", 200, BT({{}}, {{ costs_breakdown: {CB}, assumptions: {{ ...a, dataset_sha256: "0".repeat(64) }} }}));
+      const changed = {{ text: p.el("bt-costs-detail").textContent, tile: p.el("metrics").innerHTML }};
+      p.el("bt-costs-more").click(); p.el("bt-costs-more").click(); await p.settle();      // chiuso e riaperto: si riprova
+      await p.respond("costs_breakdown=true", 200, BT({{}}, {{ costs_breakdown: {CB}, assumptions: a }}));
+      return {{ changed, same: p.el("bt-costs-detail").innerHTML }};
+    """)
+    assert u["changed"]["text"] == "Dettaglio dei costi non disponibile: dati cambiati: rifai il backtest."
+    assert "lordo" not in u["changed"]["tile"]
+    assert "Commissioni (7 bps)" in u["same"]

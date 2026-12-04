@@ -2198,7 +2198,10 @@ async function loadCostDetail() {
   try {
     const r = await backtestGet("/api/backtest", q);
     if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest
-    if (r.ok && r.body && costRows(r.body.costs_breakdown)) body.costs_breakdown = r.body.costs_breakdown;
+    // Il dettaglio viene da un secondo backtest: vale solo sugli stessi dati (stessa impronta) dei numeri mostrati.
+    const sha = (b) => b && b.assumptions ? b.assumptions.dataset_sha256 : undefined;
+    if (r.ok && r.body && costRows(r.body.costs_breakdown) && sha(r.body) !== sha(body)) error = "Dettaglio dei costi non disponibile: dati cambiati: rifai il backtest.";
+    else if (r.ok && r.body && costRows(r.body.costs_breakdown)) body.costs_breakdown = r.body.costs_breakdown;
     else error = r.ok ? "Dettaglio dei costi non disponibile: risposta non valida." : `Dettaglio dei costi non disponibile: ${detailText(r.body && r.body.detail, r.status)}`;
   } catch (e) { if (seq !== btSeq) return; error = `Dettaglio dei costi non disponibile: ${failureText(e)}`; }
   finally { costLoading = false; }
