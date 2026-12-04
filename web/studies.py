@@ -3,10 +3,11 @@ web/studies.py
 ==============
 Studi fuori campione per l'API e per il sito senza server: validazione
 training/test (punto 16 del Piano), Monte Carlo sui trade chiusi (punto 17) e
-studio del segnale (punto 34).
+studio del segnale (punto 34); dal giro 5 anche la griglia SMA in campione
+(voce 15, contratto I10) e lo stesso backtest su più simboli (voce 18, contratto I11).
 
-Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo e
-/signal-study) e la dashboard su GitHub Pages, che lo esegue con Pyodide come
+Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo,
+/signal-study, /grid e /multi) e la dashboard su GitHub Pages, che lo esegue con Pyodide come
 `web/static_api.py`: per questo il modulo è puro (solo numpy, pandas e
 `strategy/`), senza import di rete, FastAPI o `config` a livello di modulo.
 
@@ -15,18 +16,51 @@ Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo e
   parametro del backtest o a un'opzione di uno studio è un errore con il
   suggerimento; gli altri sconosciuti si ignorano, come in /api/backtest) e
   restituisce un valore per chiave.
-* `parse_holdout_options`, `parse_mc_options`, `parse_signal_options`: leggono
+* `parse_holdout_options`, `parse_mc_options`, `parse_signal_options`,
+  `parse_grid_options`, `parse_multi_options`: leggono
   le opzioni dello studio da quel dizionario (la query della richiesta o i
   parametri del browser) e sollevano `ValueError` con lo stesso messaggio nei
   due casi (l'API lo restituisce come 422). Nei messaggi il valore ricevuto è
   troncato a 40 caratteri; un valore oltre 300 caratteri è rifiutato prima di
   convertirlo.
-* `run_holdout`, `run_monte_carlo`, `run_signal_study`: lo studio su dati già
-  caricati; restituiscono un dizionario JSON di soli tipi Python (niente
+* `run_holdout`, `run_monte_carlo`, `run_signal_study`, `run_grid`: lo studio su
+  dati già caricati; `run_multi` riceve invece una funzione che carica i dati di un
+  simbolo; restituiscono un dizionario JSON di soli tipi Python (niente
   np.int64 o np.float64, valori non finiti come None).
-* `holdout`, `monte_carlo`, `signal_study`: come gli endpoint, per il sito
+* `holdout`, `monte_carlo`, `signal_study`, `grid`: come gli endpoint, per il sito
   statico (parametri del backtest con `static_api.parse_params`, dati con
-  `static_api.load_data`).
+  `static_api.load_data`); `multi(params, csv_texts)` con un testo di snapshot per
+  simbolo ({simbolo: csv o None}) e `multi_symbols(params)` per sapere quali caricare.
+
+Contratto I10, `grid` e GET /api/backtest/grid (opzioni `short_windows`, `long_windows`,
+`metric` = sharpe | total_return | cagr | max_drawdown; celle = coppie corta < lunga, 1–400):
+    {"metric", "metric_key", "short_windows": [int], "long_windows": [int],
+     "cells_count", "evaluated_count",
+     "cells": [{"short_window", "long_window", "total_return_pct", "cagr_pct", "sharpe_ratio",
+                "max_drawdown_pct", "num_trades", "value"}],     # ordine delle liste; null se lunga > barre
+     "best": cella | null, "start", "end", "bars", "bars_per_year",
+     "buy_and_hold": {"total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio",
+                      "max_drawdown_pct"},                       # stesso periodo e capitale delle celle
+     "params": {"initial_capital", "fee_bps", "slippage_bps", "execution", "position_size_pct",
+                "stop_loss_pct", "take_profit_pct", "trailing_pct"},
+     "note": 'scelta in campione: verificala in "Training e test"',
+     "symbol", "interval", "period", "data_source"}
+Tutte le celle partono dallo stesso inizio (riscaldamento della lunga più grande): la cella
+coincide con /api/backtest delle stesse finestre quando la sua lunga è la più grande della griglia,
+altrimenti con il backtest dallo stesso `start`.
+
+Contratto I11, `multi` e GET /api/backtest/multi (opzione `symbols`, da 1 a 6, obbligatoria):
+    {"symbols": [str], "failed_count", "params", "note", "interval", "period",
+     "rows": [{"symbol", "data_source", "error": null | str, "start", "end", "bars", "bars_per_year",
+               "final_equity", "total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio",
+               "sortino_ratio", "max_drawdown_pct", "num_trades", "round_trips", "win_rate_pct",
+               "exposure_pct", "buy_and_hold_return_pct", "buy_and_hold": {come in I10},
+               "excess_return_pct"}],       # riga con errore: stesse chiavi, null tranne symbol ed error
+     "average": {"symbol": "media", "count", "total_return_pct", "cagr_pct", "sharpe_ratio",
+                 "max_drawdown_pct", "num_trades", "win_rate_pct", "exposure_pct",
+                 "buy_and_hold_return_pct", "buy_and_hold": {…}, "excess_return_pct"} | null}
+Ogni riga riuscita ha le metriche di /api/backtest per quel simbolo (`metrics` e
+`benchmark_metrics`); un simbolo che fallisce non ferma gli altri.
 
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
 al massimo 40 candidati, n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
@@ -34,6 +68,8 @@ al massimo 40 candidati, n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
 nella risposta dello studio del segnale, gli ultimi 500 eventi (`events_total`
 li conta tutti, `events_truncated` dice se sono stati tagliati; le statistiche
 usano sempre tutti gli eventi).
+Griglia: al massimo 400 celle, calcolate a blocchi di al massimo 1 000 000 di elementi
+(coppie × barre). Più simboli: al massimo 6.
 Tutti gli studi usano il motore vettorizzato (`MovingAverageCrossover`).
 """
 
@@ -77,10 +113,29 @@ BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval"
                    "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
                    "position_size_pct")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
-                 "n", "seed", "method", "bands", "horizons", "entry")
+                 "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols")
 _KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS
 MAX_TEXT = 300                        # caratteri di un valore: oltre, errore prima di int() e float()
 _ECHO = 40                            # caratteri del valore ricevuto ripetuti nei messaggi
+
+# Griglia (voce 15, contratto I10) e più simboli (voce 18, contratto I11), giro 5.
+GRID_MAX_CELLS = 400
+GRID_MAX_MATRIX = 1_000_000           # coppie × barre per blocco di `sma_grid_in_blocks` (≈ 8 MB a matrice)
+GRID_METRICS = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct", "cagr": "cagr_pct",
+                "max_drawdown": "max_drawdown_pct"}
+GRID_NOTE = 'scelta in campione: verificala in "Training e test"'
+GRID_CELL_METRICS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
+MULTI_MAX_SYMBOLS = 6
+MULTI_ROW_METRICS = ("start", "end", "bars", "bars_per_year", "final_equity", "total_return_pct", "cagr_pct",
+                     "annual_volatility_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct", "num_trades",
+                     "round_trips", "win_rate_pct", "exposure_pct", "buy_and_hold_return_pct")
+# Medie della riga «media»: cifre decimali di ogni chiave (Sharpe a 3 come nelle metriche).
+MULTI_AVG_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "sharpe_ratio": 3, "max_drawdown_pct": 2,
+                    "num_trades": 2, "win_rate_pct": 2, "exposure_pct": 2, "buy_and_hold_return_pct": 2}
+BH_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "annual_volatility_pct": 2, "sharpe_ratio": 3,
+             "max_drawdown_pct": 2}
+MULTI_NOTE = ("media semplice delle righe riuscite: ogni simbolo ha il suo periodo, i suoi dati e il suo "
+              "Buy & Hold; la media non è un portafoglio")
 
 _INT = re.compile(r"[+-]?[0-9]+")
 _TRUE = {"true", "1", "yes", "on"}
@@ -256,6 +311,50 @@ def parse_signal_options(raw: dict) -> dict:
     }
 
 
+def parse_grid_options(raw: dict) -> dict:
+    """
+    Opzioni di /api/backtest/grid: `short_windows` e `long_windows` (interi separati da virgole;
+    predefiniti 5,10,20,30,50 e 50,100,150,200) e `metric` (sharpe, total_return, cagr o
+    max_drawdown; predefinito sharpe), il valore della cella e il criterio della migliore. Le
+    celle sono le coppie con corta < lunga, nell'ordine delle liste: almeno 1, al massimo 400.
+    """
+    shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, GRID_MAX_CELLS)
+    longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, GRID_MAX_CELLS)
+    pairs = [(s, lw) for s in shorts for lw in longs if s < lw]
+    if not pairs:
+        raise ValueError("Nessuna cella: serve almeno una coppia con finestra corta < lunga "
+                         "(short_windows e long_windows).")
+    if len(pairs) > GRID_MAX_CELLS:
+        raise ValueError(f"Troppe celle: {len(pairs)} coppie con corta < lunga, al massimo {GRID_MAX_CELLS}; "
+                         f"riduci short_windows o long_windows.")
+    return {"short_windows": shorts, "long_windows": longs, "pairs": pairs,
+            "metric": _choice(raw, "metric", "sharpe", tuple(GRID_METRICS))}
+
+
+def parse_multi_options(raw: dict) -> dict:
+    """
+    Opzioni di /api/backtest/multi: `symbols`, da 1 a 6 simboli separati da virgole (obbligatorio),
+    ognuno da 1 a 20 caratteri senza gli spazi ai bordi, senza ripetizioni (maiuscole e minuscole
+    sono lo stesso simbolo). I simboli restano come scritti (spazi tolti) per caricare i dati, come
+    `symbol` di /api/backtest; nella risposta sono in maiuscolo.
+    """
+    text = _text(raw, "symbols")
+    if not text:
+        raise ValueError(f"symbols: indica da 1 a {MULTI_MAX_SYMBOLS} simboli separati da virgole (es. SPY,QQQ)")
+    parts = [p.strip() for p in text.split(",")]
+    if any(not p for p in parts):
+        raise ValueError(f"symbols: simboli separati da virgole, senza voci vuote, ricevuto {_echo(text)}")
+    if len(parts) > MULTI_MAX_SYMBOLS:
+        raise ValueError(f"symbols: al massimo {MULTI_MAX_SYMBOLS} simboli, ricevuti {len(parts)}")
+    too_long = [p for p in parts if len(p) > 20]
+    if too_long:
+        raise ValueError(f"symbols: ogni simbolo deve avere da 1 a 20 caratteri, ricevuto {_echo(too_long[0])}")
+    upper = [p.upper() for p in parts]
+    if len(set(upper)) != len(upper):
+        raise ValueError(f"symbols non deve avere ripetizioni, ricevuto {_echo(text)}")
+    return {"symbols": tuple(parts)}
+
+
 # --------------------------------------------------------------------- JSON pulito
 def plain(obj):
     """
@@ -317,6 +416,111 @@ def run_signal_study(params: StrategyParams, data: pd.DataFrame, bars_per_year: 
     return plain(out)
 
 
+def _params_echo(params: StrategyParams) -> dict:
+    """Parametri di backtest uguali per tutte le celle o tutti i simboli (capitale, costi, esecuzione, uscite)."""
+    return {k: getattr(params, k) for k in ("initial_capital", "fee_bps", "slippage_bps", "execution",
+                                            "position_size_pct", "stop_loss_pct", "take_profit_pct",
+                                            "trailing_pct")}
+
+
+def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | None, options: dict) -> dict:
+    """
+    Griglia SMA in campione (voce 15, contratto I10) con `optimization.sma_grid_in_blocks`, cioè
+    `sma_grid_vectorized` a blocchi di al massimo `GRID_MAX_MATRIX` elementi: le stesse regole del
+    backtest (posizione in t = segnale di t-1, `fee_bps` a ogni cambio, slippage, esecuzione).
+    Tutte le celle sono valutate dallo stesso inizio (`start`: fine del riscaldamento della finestra
+    lunga più grande che sta nei dati), e il Buy & Hold (`web.report.benchmark_metrics`) è calcolato
+    su quello stesso periodo e capitale, con la commissione d'ingresso. Una cella che non sta nei
+    dati (lunga > barre) ha metriche e `value` null. `best` è la cella con il `value` più alto
+    (a parità vince la prima nell'ordine delle liste): una scelta in campione, da verificare.
+    """
+    from dataclasses import replace
+
+    from strategy.optimization import sma_grid_in_blocks, sma_grid_start
+    from web.report import benchmark_metrics          # qui: `web` non è un import di modulo di studies
+
+    shorts, longs, metric = options["short_windows"], options["long_windows"], options["metric"]
+    key = GRID_METRICS[metric]
+    start = sma_grid_start(data, shorts, longs)
+    objective = "total_return" if metric == "total_return" else "sharpe"
+    found = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r["metrics"]
+             for r in sma_grid_in_blocks(data, shorts, longs, params, objective, bars_per_year,
+                                         max_matrix=GRID_MAX_MATRIX)}
+    cells, best = [], None
+    for s, lw in options["pairs"]:
+        m = found.get((s, lw))
+        cell = {"short_window": s, "long_window": lw, **{k: (m[k] if m else None) for k in GRID_CELL_METRICS},
+                "value": m[key] if m else None}
+        cells.append(cell)
+        if cell["value"] is not None and (best is None or cell["value"] > best["value"]):
+            best = cell
+    # Buy & Hold e periodo: il backtest di una cella valutabile dallo stesso inizio (non dipende dalla cella).
+    s0, l0 = next((s, lw) for s, lw in options["pairs"] if lw <= len(data))
+    result = MovingAverageCrossover(replace(params, short_window=s0, long_window=l0)).backtest(
+        data, bars_per_year=bars_per_year, start=start)
+    m0 = result.metrics
+    out = {
+        "metric": metric, "metric_key": key,
+        "short_windows": list(shorts), "long_windows": list(longs),
+        "cells_count": len(cells), "evaluated_count": sum(c["value"] is not None for c in cells),
+        "cells": cells, "best": dict(best) if best else None,
+        "start": m0["start"], "end": m0["end"], "bars": m0["bars"], "bars_per_year": m0["bars_per_year"],
+        "buy_and_hold": benchmark_metrics(result),
+        "params": _params_echo(params),
+        "note": GRID_NOTE,
+    }
+    return plain(out)
+
+
+def _error_text(exc: Exception) -> str:
+    """Testo dell'errore di un simbolo: come i 422 per ValueError, con il nome del tipo per gli altri (come i 502)."""
+    if isinstance(exc, ValueError):
+        return str(exc)[:300]
+    return f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+def _mean(values, digits: int):
+    vals = [float(v) for v in values if v is not None]
+    return round(sum(vals) / len(vals), digits) if vals else None
+
+
+def run_multi(params: StrategyParams, options: dict, load) -> dict:
+    """
+    Stesso backtest su più simboli (voce 18, contratto I11): una riga per simbolo, nell'ordine
+    chiesto, con le metriche del backtest vettorizzato (le stesse di /api/backtest per quel simbolo),
+    il suo Buy & Hold (`buy_and_hold`, stesso periodo, capitale e commissione d'ingresso) e
+    `excess_return_pct` (strategia − Buy & Hold, punti percentuali). `load(simbolo)` restituisce
+    (dati, barre per anno, fonte): l'API la prende da Yahoo, il sito statico dagli snapshot.
+    Un simbolo che fallisce (dati, rete, dati insufficienti) ha `error` e le altre chiavi null, e
+    non ferma gli altri. `average` è la media semplice delle righe riuscite (null se nessuna).
+    """
+    from web.report import benchmark_metrics
+
+    rows = []
+    for symbol in options["symbols"]:
+        try:
+            data, bpy, source = load(symbol)
+            result = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
+            m, bh = result.metrics, benchmark_metrics(result)
+            row = {"symbol": symbol.upper(), "data_source": source, "error": None,
+                   **{k: m[k] for k in MULTI_ROW_METRICS}, "buy_and_hold": bh,
+                   "excess_return_pct": round(float(m["total_return_pct"]) - float(bh["total_return_pct"]), 2)}
+        except Exception as exc:                       # un simbolo non ferma gli altri
+            row = {"symbol": symbol.upper(), "data_source": None, "error": _error_text(exc),
+                   **{k: None for k in MULTI_ROW_METRICS}, "buy_and_hold": None, "excess_return_pct": None}
+        rows.append(row)
+    ok = [r for r in rows if r["error"] is None]
+    average = None
+    if ok:
+        average = {"symbol": "media", "count": len(ok),
+                   **{k: _mean((r[k] for r in ok), d) for k, d in MULTI_AVG_DIGITS.items()},
+                   "buy_and_hold": {k: _mean((r["buy_and_hold"][k] for r in ok), d) for k, d in BH_DIGITS.items()},
+                   "excess_return_pct": _mean((r["excess_return_pct"] for r in ok), 2)}
+    out = {"symbols": [s.upper() for s in options["symbols"]], "rows": rows, "average": average,
+           "failed_count": len(rows) - len(ok), "params": _params_echo(params), "note": MULTI_NOTE}
+    return plain(out)
+
+
 # ------------------------------------------------------------ Sito senza server
 def _static(params: dict, csv_text: str | None, parse, study) -> dict:
     """Come gli endpoint: parametri del backtest, poi opzioni dello studio, poi dati (stesso ordine degli errori)."""
@@ -348,3 +552,40 @@ def monte_carlo(params: dict, csv_text: str | None) -> dict:
 def signal_study(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest/signal-study."""
     return _static(params, csv_text, parse_signal_options, run_signal_study)
+
+
+def grid(params: dict, csv_text: str | None) -> dict:
+    """Come GET /api/backtest/grid."""
+    return _static(params, csv_text, parse_grid_options, run_grid)
+
+
+def multi_symbols(params: dict) -> list[str]:
+    """
+    Simboli di `symbols` in maiuscolo, per la pagina che deve caricare uno snapshot per ciascuno
+    prima di chiamare `multi`. Stessi errori di `multi` per l'opzione (ValueError).
+    """
+    return [s.upper() for s in parse_multi_options(check_query(params))["symbols"]]
+
+
+def multi(params: dict, csv_texts: dict | None) -> dict:
+    """
+    Come GET /api/backtest/multi. `csv_texts` = {simbolo: testo dello snapshot o None}: chiavi senza
+    distinzione tra maiuscole e minuscole; un simbolo senza snapshot (o con candele non giornaliere)
+    usa la serie mock, come `static_api.backtest`, e lo dichiara in `data_source`.
+    """
+    from utils.data_fetcher import backtest_bars_per_year, check_bar_count
+    from web.static_api import load_data, parse_params
+
+    last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
+    _, period, interval, strat = parse_params(last)
+    options = parse_multi_options(check_query(params))
+    texts = {str(k).strip().upper(): v for k, v in dict(csv_texts or {}).items()}
+
+    def load(symbol: str):
+        data, source = load_data(symbol, period, texts.get(symbol.upper()), interval)
+        check_bar_count(len(data), period, interval)
+        return data, backtest_bars_per_year(symbol, interval, source), source
+
+    out = run_multi(strat, options, load)
+    out.update({"interval": interval, "period": period})
+    return out

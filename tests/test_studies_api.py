@@ -338,3 +338,266 @@ def test_studies_module_is_pure_for_pyodide():
     top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
     top |= {n.module.split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom) and n.module}
     assert top <= {"__future__", "difflib", "math", "re", "numpy", "pandas", "strategy"}, top
+
+
+# =========================================================== Giro 5: contratti I10 e I11
+GRID_CELL_KEYS = {"short_window", "long_window", "total_return_pct", "cagr_pct", "sharpe_ratio",
+                  "max_drawdown_pct", "num_trades", "value"}
+BH_KEYS = {"total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "max_drawdown_pct"}
+GRID_KEYS = {"metric", "metric_key", "short_windows", "long_windows", "cells_count", "evaluated_count", "cells",
+             "best", "start", "end", "bars", "bars_per_year", "buy_and_hold", "params", "note",
+             "symbol", "interval", "period", "data_source"}
+PARAMS_KEYS = {"initial_capital", "fee_bps", "slippage_bps", "execution", "position_size_pct", "stop_loss_pct",
+               "take_profit_pct", "trailing_pct"}
+
+
+def test_grid_contract_i10():
+    q = {**BASE, "short_windows": "5,20", "long_windows": "10,50,100", "metric": "total_return"}
+    out = studies.grid(q, None)
+    assert set(out) == GRID_KEYS
+    assert out["metric"] == "total_return" and out["metric_key"] == "total_return_pct"
+    assert out["short_windows"] == [5, 20] and out["long_windows"] == [10, 50, 100]
+    # Solo le coppie con corta < lunga, nell'ordine delle liste (corta esterna, lunga interna).
+    assert [(c["short_window"], c["long_window"]) for c in out["cells"]] == [(5, 10), (5, 50), (5, 100),
+                                                                            (20, 50), (20, 100)]
+    assert out["cells_count"] == out["evaluated_count"] == 5
+    for c in out["cells"]:
+        assert set(c) == GRID_CELL_KEYS and c["value"] == c["total_return_pct"]
+    assert out["best"] == max(out["cells"], key=lambda c: c["value"])
+    assert set(out["buy_and_hold"]) == BH_KEYS and set(out["params"]) == PARAMS_KEYS
+    assert out["note"] == studies.GRID_NOTE == 'scelta in campione: verificala in "Training e test"'
+    assert out["symbol"] == "SPY" and out["data_source"] == "mock" and out["period"] == "5y"
+    _python_types_only(out)
+    assert json.loads(json.dumps(out)) == out
+
+
+MULTI_ROW_KEYS = {"symbol", "data_source", "error", "start", "end", "bars", "bars_per_year", "final_equity",
+                  "total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "sortino_ratio",
+                  "max_drawdown_pct", "num_trades", "round_trips", "win_rate_pct", "exposure_pct",
+                  "buy_and_hold_return_pct", "buy_and_hold", "excess_return_pct"}
+MULTI_AVG_KEYS = {"symbol", "count", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
+                  "num_trades", "win_rate_pct", "exposure_pct", "buy_and_hold_return_pct", "buy_and_hold",
+                  "excess_return_pct"}
+
+
+def test_multi_contract_i11():
+    q = {**BASE, "symbols": "SPY, qqq,BTC-USD"}
+    out = studies.multi(q, {"SPY": None})
+    assert set(out) == {"symbols", "rows", "average", "failed_count", "params", "note", "interval", "period"}
+    assert out["symbols"] == ["SPY", "QQQ", "BTC-USD"] and out["failed_count"] == 0
+    assert [r["symbol"] for r in out["rows"]] == ["SPY", "QQQ", "BTC-USD"]
+    for r in out["rows"]:
+        assert set(r) == MULTI_ROW_KEYS and r["error"] is None and r["data_source"] == "mock"
+        assert set(r["buy_and_hold"]) == BH_KEYS
+        assert r["excess_return_pct"] == round(r["total_return_pct"] - r["buy_and_hold"]["total_return_pct"], 2)
+    avg = out["average"]
+    assert set(avg) == MULTI_AVG_KEYS and avg["symbol"] == "media" and avg["count"] == 3
+    assert avg["total_return_pct"] == round(sum(r["total_return_pct"] for r in out["rows"]) / 3, 2)
+    assert avg["buy_and_hold"]["sharpe_ratio"] == round(
+        sum(r["buy_and_hold"]["sharpe_ratio"] for r in out["rows"]) / 3, 3)
+    assert set(out["params"]) == PARAMS_KEYS and "media semplice" in out["note"]
+    _python_types_only(out)
+    assert studies.multi_symbols(q) == ["SPY", "QQQ", "BTC-USD"]
+
+
+def _cell(out: dict, s: int, lw: int) -> dict:
+    return next(c for c in out["cells"] if (c["short_window"], c["long_window"]) == (s, lw))
+
+
+def _same_metrics(cell: dict, metrics: dict) -> None:
+    # Stessa tolleranza di test_vectorized_sma_grid_matches_loop (arrotondamenti a 2 decimali).
+    for k in ("total_return_pct", "cagr_pct", "max_drawdown_pct"):
+        assert cell[k] == pytest.approx(metrics[k], abs=0.011), k
+    assert cell["sharpe_ratio"] == pytest.approx(metrics["sharpe_ratio"], abs=1e-3)
+    assert cell["num_trades"] == metrics["num_trades"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"execution": "close", "fee_bps": "12"}, {"slippage_bps": "4"},
+                                   {"position_size_pct": "60"}, {"stop_loss_pct": "5"}])
+def test_grid_cell_20_50_matches_the_single_backtest(extra):
+    from web import static_api
+
+    q = {**BASE, "short_window": "20", "long_window": "50", **extra}
+    single = static_api.backtest(q, None)
+    # Lunga più grande = 50: la griglia parte dal riscaldamento della 20/50, come il backtest da solo.
+    out = studies.grid({**q, "short_windows": "5,10,20", "long_windows": "30,50"}, None)
+    _same_metrics(_cell(out, 20, 50), single["metrics"])
+    assert out["start"] == single["metrics"]["start"] and out["bars"] == single["metrics"]["bars"]
+    for k in BH_KEYS:
+        assert out["buy_and_hold"][k] == single["benchmark_metrics"][k]
+
+
+def test_grid_cells_share_one_period_with_its_buy_and_hold():
+    from strategy.quant_model import MovingAverageCrossover, StrategyParams
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    out = studies.grid({**BASE, "short_windows": "5,20", "long_windows": "50,200"}, None)
+    data = generate_mock_ohlcv("SPY", "5y", "1d")
+    assert out["start"] == data.index[199].strftime("%Y-%m-%d") and out["bars"] == len(data) - 199
+    r = MovingAverageCrossover(StrategyParams(short_window=20, long_window=50, fee_bps=5)).backtest(
+        data, bars_per_year=252, start=data.index[199])
+    _same_metrics(_cell(out, 20, 50), r.metrics)
+    assert out["buy_and_hold"]["total_return_pct"] == r.metrics["buy_and_hold_return_pct"]
+
+
+def test_grid_fees_change_the_cells():
+    q = {**BASE, "short_windows": "5,10,20", "long_windows": "30,50", "metric": "total_return"}
+    free, costly = studies.grid({**q, "fee_bps": "0"}, None), studies.grid({**q, "fee_bps": "50"}, None)
+    for a, b in zip(free["cells"], costly["cells"]):
+        assert a["num_trades"] == b["num_trades"] > 0
+        assert b["total_return_pct"] < a["total_return_pct"]
+    # Il Buy & Hold paga solo la commissione d'ingresso.
+    assert costly["buy_and_hold"]["total_return_pct"] < free["buy_and_hold"]["total_return_pct"]
+    assert free["params"]["fee_bps"] == 0 and costly["params"]["fee_bps"] == 50
+
+
+def test_grid_metric_picks_value_and_best():
+    q = {**BASE, "short_windows": "5,10,20", "long_windows": "30,50,100"}
+    for metric, key in studies.GRID_METRICS.items():
+        out = studies.grid({**q, "metric": metric}, None)
+        assert all(c["value"] == c[key] for c in out["cells"])
+        assert out["best"]["value"] == max(c[key] for c in out["cells"])
+    assert studies.grid(q, None)["metric"] == "sharpe"
+
+
+def test_grid_cell_beyond_the_data_is_null():
+    out = studies.grid({**BASE, "period": "1y", "short_windows": "10", "long_windows": "50,400"}, None)
+    assert out["cells_count"] == 2 and out["evaluated_count"] == 1
+    far = _cell(out, 10, 400)
+    assert far["value"] is None and far["total_return_pct"] is None and out["best"]["long_window"] == 50
+    with pytest.raises(ValueError, match="Nessuna coppia valutabile"):
+        studies.grid({**BASE, "period": "1y", "short_windows": "10", "long_windows": "400"}, None)
+
+
+@pytest.mark.parametrize(("extra", "match"), [
+    ({"short_windows": ",".join(map(str, range(1, 31))), "long_windows": ",".join(map(str, range(31, 61)))},
+     "Troppe celle: 900 coppie"),
+    ({"short_windows": "100", "long_windows": "50"}, "Nessuna cella"),
+    ({"metric": "calmar"}, "metric deve essere uno di"),
+    ({"long_windows": "1000"}, "long_windows"),
+])
+def test_grid_rejects_bad_options(extra, match):
+    with pytest.raises(ValueError, match=match):
+        studies.grid({**BASE, **extra}, None)
+
+
+def test_grid_with_400_cells_is_accepted():
+    shorts = ",".join(map(str, range(1, 21)))
+    longs = ",".join(map(str, range(21, 41)))
+    out = studies.grid({**BASE, "short_windows": shorts, "long_windows": longs}, None)
+    assert out["cells_count"] == 400 == out["evaluated_count"]
+
+
+def test_grid_has_no_lookahead():
+    # Prezzo piatto, poi un salto in chiusura della barra 80 che resta: la media corta supera la
+    # lunga proprio su quella barra. Con la posizione = segnale di t-1 il salto non si guadagna:
+    # solo commissioni (ingresso e, quando le medie si riallineano, uscita). Un look-ahead
+    # (posizione = segnale di t) guadagnerebbe il 50%.
+    from strategy.quant_model import StrategyParams
+
+    idx = pd.date_range("2022-01-03", periods=200, freq="B")
+    close = np.where(np.arange(200) < 80, 100.0, 150.0)
+    df = pd.DataFrame({"open": np.r_[100.0, close[:-1]], "high": close, "low": close, "close": close,
+                       "volume": 1.0}, index=idx)
+    df["high"] = np.maximum(df["open"], df["close"])
+    df["low"] = np.minimum(df["open"], df["close"])
+    for execution in ("next_open", "close"):
+        opts = studies.parse_grid_options({"short_windows": "2,5", "long_windows": "10,20",
+                                           "metric": "total_return"})
+        out = studies.run_grid(StrategyParams(fee_bps=10, execution=execution), df, 252, opts)
+        for c in out["cells"]:
+            assert 1 <= c["num_trades"] <= 2, c
+            assert c["total_return_pct"] == pytest.approx(((1 - 0.001) ** c["num_trades"] - 1) * 100, abs=0.011), c
+        assert out["buy_and_hold"]["total_return_pct"] > 40
+
+
+def test_grid_cells_do_not_change_when_only_later_bars_change():
+    # Troncamento: la griglia su data[:k] è la stessa se le barre dopo k sono diverse.
+    from strategy.quant_model import StrategyParams
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    data = generate_mock_ohlcv("SPY", "5y", "1d")
+    opts = studies.parse_grid_options({"short_windows": "5,10", "long_windows": "20,50"})
+    k = 700
+    changed = data.copy()
+    changed.iloc[k:, :] = changed.iloc[k:, :].to_numpy()[::-1] * 1.7
+    a = studies.run_grid(StrategyParams(), data.iloc[:k], 252, opts)
+    b = studies.run_grid(StrategyParams(), changed.iloc[:k], 252, opts)
+    assert a == b
+    # E ogni cella su data[:k] è il backtest da solo su data[:k] (dallo stesso inizio).
+    from strategy.quant_model import MovingAverageCrossover
+
+    for c in a["cells"]:
+        r = MovingAverageCrossover(StrategyParams(short_window=c["short_window"], long_window=c["long_window"]))
+        _same_metrics(c, r.backtest(data.iloc[:k], bars_per_year=252, start=data.index[49]).metrics)
+
+
+def test_grid_in_blocks_gives_the_same_json(monkeypatch):
+    q = {**BASE, "period": "2y", "short_windows": "5,10,20", "long_windows": "30,50,100"}
+    one = studies.grid(q, None)
+    monkeypatch.setattr(studies, "GRID_MAX_MATRIX", 1000)          # un blocco per poche coppie
+    assert studies.grid(q, None) == one
+
+
+# ----------------------------------------------------------------------- Più simboli (I11)
+@pytest.mark.parametrize("extra", [{}, {"execution": "close", "fee_bps": "8"}, {"position_size_pct": "40"},
+                                   {"period": "2y", "trailing_pct": "7"}])
+def test_multi_rows_equal_the_single_backtest(extra):
+    from web import static_api
+
+    q = {**BASE, "symbols": "SPY,qqq,BTC-USD", **extra}
+    out = studies.multi(q, None)
+    for row, sym in zip(out["rows"], ["SPY", "qqq", "BTC-USD"]):
+        single = static_api.backtest({**q, "symbol": sym}, None)
+        assert row["symbol"] == single["symbol"] and row["data_source"] == single["data_source"]
+        assert {k: row[k] for k in studies.MULTI_ROW_METRICS} == \
+            {k: single["metrics"][k] for k in studies.MULTI_ROW_METRICS}
+        assert row["buy_and_hold"] == single["benchmark_metrics"]
+    assert out["interval"] == "1d" and out["period"] == q.get("period", "5y")
+
+
+def test_multi_uses_the_snapshot_of_each_symbol():
+    from utils.data_fetcher import generate_mock_ohlcv
+    from web import static_api
+
+    csv = generate_mock_ohlcv("OTHER", "10y", "1d").to_csv()
+    q = {**BASE, "symbols": "spy,QQQ"}
+    out = studies.multi(q, {"SPY": csv, "qqq": None})
+    assert [r["data_source"] for r in out["rows"]] == ["snapshot", "mock"]
+    single = static_api.backtest({**q, "symbol": "spy"}, csv)
+    assert out["rows"][0]["total_return_pct"] == single["metrics"]["total_return_pct"]
+
+
+def test_multi_failing_symbol_does_not_stop_the_others():
+    # 1 anno: 252 barre mock per SPY (troppo poche per la SMA 300), 365 per BTC-USD.
+    q = {**BASE, "period": "1y", "short_window": "10", "long_window": "300", "symbols": "SPY,BTC-USD"}
+    out = studies.multi(q, None)
+    bad, good = out["rows"]
+    assert bad["error"] and "insufficienti" in bad["error"] and bad["total_return_pct"] is None
+    assert set(bad) == MULTI_ROW_KEYS and bad["buy_and_hold"] is None and bad["data_source"] is None
+    assert good["error"] is None and good["bars"] > 0
+    assert out["failed_count"] == 1 and out["average"]["count"] == 1
+    assert out["average"]["total_return_pct"] == good["total_return_pct"]
+    none = studies.multi({**q, "symbols": "SPY,QQQ"}, None)
+    assert none["average"] is None and none["failed_count"] == 2
+
+
+def test_multi_bad_snapshot_is_an_error_row_too():
+    out = studies.multi({**BASE, "symbols": "SPY,QQQ"}, {"SPY": "non,un,csv\n1,2"})
+    assert out["rows"][0]["error"] and out["rows"][1]["error"] is None
+
+
+@pytest.mark.parametrize(("value", "match"), [
+    (None, "symbols: indica da 1 a 6"),
+    ("", "symbols: indica da 1 a 6"),
+    ("SPY,,QQQ", "senza voci vuote"),
+    ("A,B,C,D,E,F,G", "al massimo 6 simboli, ricevuti 7"),
+    ("SPY,spy", "ripetizioni"),
+    ("X" * 21, "da 1 a 20 caratteri"),
+])
+def test_multi_rejects_bad_symbols(value, match):
+    q = {**BASE} if value is None else {**BASE, "symbols": value}
+    with pytest.raises(ValueError, match=match):
+        studies.multi(q, None)
+    with pytest.raises(ValueError, match=match):
+        studies.multi_symbols(q)
