@@ -907,6 +907,9 @@ async function fetchT(url, opts, ms) {
 }
 // Tempo per tentativo con più server: Render che dorme fino a 150 s; sulla VM il tempo di chi chiede (sezioni
 // 15 s, backtest 120 s) o 90 s; /health 12 s. Un timeout con /health che risponde non fa cambiare server (apiFetch).
+// Scelte accettate: con più server una sezione sulla VM può arrivare all'errore dopo 15 + 12 s (tentativo e poi
+// /health) invece dei 15 s di un solo server; e il tempo copre l'arrivo della risposta, non la lettura del corpo
+// (request() ha tempo 0 e fetchT spegne il timer agli header), che con un solo server è invece coperta.
 const HEALTH_MS = 12000;
 const waitMs = (b, data, ms) => API_LIST.length < 2 ? 0 : b.sleeps ? 150000 : data ? (ms || 90000) : HEALTH_MS;
 
@@ -1331,6 +1334,10 @@ function clearFailedCommand() {
   if (commandFailed) { commandFailed = false; $("msg").textContent = ""; }
 }
 
+// Ultima prova di tornare alla VM perché Render la vede su (loadBot), e ogni quanto al massimo.
+const STANDBY_RECHECK_MS = 60000;
+let lastStandbyTry = -Infinity;
+
 // Stato e account arrivano dalla stessa risposta: una richiesta sola, due sezioni.
 function loadBot(force = false) {
   const a = sections.status, b = sections.account;
@@ -1338,8 +1345,10 @@ function loadBot(force = false) {
   const status = (async () => {
     let s = await apiData("/api/status");
     // Su Render: se la staffetta vede di nuovo la VM, si prova subito a tornare lì (senza aspettare 5 minuti)
-    // e, se si è tornati, lo stato si rilegge dalla VM.
-    if (apiIdx > 0 && s && s.standby && s.standby.primary_ok) {
+    // e, se si è tornati, lo stato si rilegge dalla VM. Al più una prova ogni STANDBY_RECHECK_MS: se Render vede
+    // la VM ma il browser no, la pagina non riprova a ogni aggiornamento (10 s più i 12 s di /health).
+    if (apiIdx > 0 && s && s.standby && s.standby.primary_ok && Date.now() - lastStandbyTry >= STANDBY_RECHECK_MS) {
+      lastStandbyTry = Date.now();
       await backToPrimary(true);
       if (apiIdx === 0) s = await apiData("/api/status");
     }

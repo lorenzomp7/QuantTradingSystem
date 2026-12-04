@@ -935,6 +935,27 @@ def test_page_goes_back_to_the_vm_as_soon_as_render_sees_it(page):
     assert "conto paper di Render" not in u["account"]
 
 
+def test_page_vm_seen_by_render_but_not_by_the_browser_is_retried_once_a_minute(page):
+    # Render vede la VM su (primary_ok) ma dal browser la VM non si raggiunge: la pagina resta su Render e
+    # riprova la VM al più una volta ogni 60 s, non a ogni aggiornamento (10 s più 12 s di attesa di /health).
+    up = json.dumps({**STANDBY, "active": False, "primary_ok": True})
+    u = page(VM_DOWN + f"""
+      const round = async () => {{
+        await p.respond("render.test/api/status", 200, STATUS({{ standby: {up} }}));
+        if (p.open("vm.test/health").length) await p.fail("vm.test/health");
+        await p.respond("render.test/api/logs", 200, LOGS());
+        return p.sentTo("vm.test/health");
+      }};
+      const first = await round();
+      p.advance(10); await p.tick(); const after10 = await round();
+      p.advance(40); await p.tick(); const after50 = await round();
+      p.advance(15); await p.tick(); const after65 = await round();
+      return {{ first, after10, after50, after65, idx: p.run("apiIdx") }};
+    """)
+    assert u["after10"] == u["first"] and u["after50"] == u["first"]
+    assert u["after65"] == u["first"] + 1 and u["idx"] == 1
+
+
 def test_page_reserve_waiting_says_the_bot_is_on_the_vm(page):
     # Render risponde ma la sua staffetta non vede ancora la VM: la riga dice che la riserva aspetta.
     u = page(VM_DOWN + f"""
