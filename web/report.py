@@ -211,8 +211,11 @@ def monthly_returns(equity: pd.Series, capital: float, benchmark: pd.Series | No
         return out
 
     strat = by_month(equity.to_numpy(dtype=float))
-    bench = ([None] * len(ends) if benchmark is None
-             else by_month(np.asarray(benchmark, dtype=float)[len(benchmark) - len(equity):]))
+    if benchmark is None:
+        bench = [None] * len(ends)
+    else:                                   # allineato dalla fine; se è più corto, le prime barre non lo hanno
+        b = np.asarray(benchmark, dtype=float)[-len(equity):]
+        bench = by_month(np.r_[np.full(len(equity) - len(b), np.nan), b])
     return [{"month": f"{key[e] // 100:04d}-{key[e] % 100:02d}", "return_pct": r, "benchmark_pct": b}
             for e, r, b in zip(ends, strat, bench)]
 

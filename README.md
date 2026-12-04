@@ -160,7 +160,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   server): sotto la tabella dei trade, un anno per riga con i dodici mesi e il composto dell'anno, e sotto
   la riga del Buy & Hold dello stesso mese. Ogni mese è l'equity all'ultima barra del mese contro quella
   del mese prima (il primo contro il capitale), quindi ∏(1 + m) − 1 è il rendimento totale; un mese senza
-  barre è «·». Il mese è quello della data così come arriva (UTC per l'intraday).
+  barre è «·». Il mese è quello della data così come arriva (UTC per l'intraday). Sul telefono la colonna
+  dell'anno resta ferma mentre la tabella scorre; un Buy & Hold più corto della curva lascia vuoti i primi mesi.
 - **Motore a eventi** (giro 4): con «A eventi» il backtest passa dal `PaperBroker` del bot
   (`backtest/event_driven.py`, `strict=False`), anche nel sito senza server (Pyodide). Una nota sotto
   le altre dice come compra («quantità fissa 3 a ogni acquisto» o «quota 40% della cassa») e quanti

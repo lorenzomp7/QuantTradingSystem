@@ -94,7 +94,9 @@
   table.monthly th { color:var(--muted); font-weight:500; } table.monthly th:first-child, table.monthly td:first-child { text-align:left; }
   table.monthly td.pos { color:#22c55e; } table.monthly td.neg { color:#f87171; }
   table.monthly tr.bench td, table.monthly tr.bench th { color:var(--muted); font-size:12px; border-bottom-color:#3b4556; }
-  table.monthly td.year { font-weight:600; } #monthly:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  table.monthly td.year { font-weight:600; }
+  /* Sul telefono la tabella scorre di lato: la colonna dell'anno resta ferma. */
+  @media (max-width:600px) { table.monthly th:first-child, table.monthly td:first-child { position:sticky; left:0; z-index:1; background:var(--card); } } #monthly:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   table.trades .state { border:1px solid var(--border); border-radius:99px; padding:1px 8px; font-size:12px; font-style:normal; }
   table.trades tr.open .state { border-color:var(--accent); color:#93c5fd; }
   #msg { font-size:13px; color:var(--muted); min-height:18px; margin-top:8px; }
@@ -2609,7 +2611,8 @@ function gridHtml(o) {
   const bh = o.buy_and_hold && typeof o.buy_and_hold === "object" ? o.buy_and_hold : {};
   const bhValue = { sharpe: bh.sharpe_ratio, total_return: bh.total_return_pct, cagr: bh.cagr_pct, max_drawdown: bh.max_drawdown_pct }[o.metric];
   const head = `<p class="bt-note">Criterio: ${esc(label)}, più alto = meglio. ${esc(num(o.evaluated_count))} celle valutate su ${esc(num(o.cells_count))}, ` +
-    `dal ${esc(when(o.start))} al ${esc(when(o.end))} (${esc(num(o.bars))} barre, tutte dallo stesso inizio). ` +
+    `dal ${esc(when(o.start))} al ${esc(when(o.end))}${timeKind(o.end) === "utc" ? " (ora UTC)" : ""} ` +
+    `(${esc(num(o.bars))} barre, tutte dallo stesso inizio). ` +
     (best ? `Migliore: ★ SMA ${esc(num(best.short_window))}/${esc(num(best.long_window))} (${esc(num(best.value, digits))}). ` : "Nessuna cella valutabile. ") +
     `Buy &amp; Hold dello stesso periodo: ${esc(num(bhValue, digits))} (rendimento ${esc(signed(bh.total_return_pct, 2))}%).</p>` +
     `<div class="bt-alert"><span class="badge warn">in campione</span><span>${esc(sentence(o.note))}</span></div>`;

@@ -1167,3 +1167,13 @@ def test_api_and_static_reject_the_same_costs_breakdown_values(value):
     with pytest.raises(ValueError, match="costs_breakdown"):
         static_api.backtest({**EVENT_Q, "costs_breakdown": value}, None)
 
+
+def test_monthly_returns_with_a_shorter_buy_and_hold():
+    from web.report import monthly_returns
+
+    idx = pd.DatetimeIndex(["2025-01-31", "2025-02-28", "2025-03-31"])
+    rows = monthly_returns(pd.Series([10_100.0, 10_200.0, 10_302.0], index=idx), 10_000.0, pd.Series([100.0, 110.0]))
+    assert [r["return_pct"] for r in rows] == pytest.approx([1.0, 0.990099, 1.0], rel=1e-5)
+    # Il Buy & Hold manca per la prima barra: niente IndexError, quel mese è None; poi 100 → 110 = +10%.
+    assert rows[0]["benchmark_pct"] is None and rows[1]["benchmark_pct"] is None
+    assert rows[2]["benchmark_pct"] == pytest.approx(10.0)

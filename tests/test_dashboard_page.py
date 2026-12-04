@@ -4752,3 +4752,19 @@ def test_page_bot_equity_on_real_data_says_so(page):
       return { note: p.el("boteq-note").textContent, html: p.el("boteq").innerHTML };
     """)
     assert "su dati veri, dall'archivio" in u["note"] and "riserva" not in u["note"] and "dati simulati" not in u["html"]
+
+
+def test_monthly_table_keeps_the_year_column_on_phones():
+    assert re.search(r"@media \(max-width:600px\) \{ table\.monthly th:first-child, table\.monthly td:first-child "
+                     r"\{ position:sticky; left:0;[^}]*background:var\(--card\)", HTML)
+
+
+def test_page_grid_dates_say_utc_with_intraday_candles(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-grid").open = true; p.el("study-grid").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/grid", 200, {{ ...{json.dumps(GRID)}, start: "2026-11-27T13:35:00", end: "2026-11-28T15:00:00" }});
+      return p.el("study-grid-body").textContent;
+    """)
+    assert "dal 2026-11-27 13:35 al 2026-11-28 15:00 (ora UTC)" in u
