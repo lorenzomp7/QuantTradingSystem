@@ -321,7 +321,8 @@ def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
 
 COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commissioni né slippage; "
                 "commissioni = lordo − stesso backtest con le sole commissioni; slippage = il resto fino al netto. "
-                "Con gli stop i costi possono cambiare le uscite, e la scomposizione ne tiene conto.")
+                "Con stop o ordini rifiutati le parti dipendono dal percorso (i costi possono cambiare uscite e "
+                "ordini) e una voce può risultare negativa, cioè a favore.")
 
 
 def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, result,
@@ -375,14 +376,15 @@ def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | 
 
 
 def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
-                      engine: str = "auto", trade_quantity: float = 0.0) -> dict:
+                      engine: str = "auto", trade_quantity: float = 0.0, costs: bool = False) -> dict:
     """
     Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
     scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
     (segnali calcolati una volta: uguale a `strict` per le strategie senza look-ahead, che
     `tests/test_lookahead.py` verifica), con la quantità fissa `trade_quantity` (0 = quota), con il
     simbolo della richiesta (nei motivi degli ordini) e senza log degli ordini (`quiet_orders`):
-    il broker del backtest non deve riempire il registro del bot.
+    il broker del backtest non deve riempire il registro del bot. `costs` (parametro `costs_breakdown`)
+    chiede il dettaglio dei costi, che costa fino a due backtest in più: senza, `costs_breakdown` è None.
     """
     engine, trade_quantity = check_engine(engine, trade_quantity)
     symbol = str(tail.get("symbol") or "ASSET")
@@ -390,23 +392,43 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
     out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
-                      trade_quantity=trade_quantity))
+                      trade_quantity=trade_quantity, costs=costs))
     return out
 
 
 def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
-           strategy: BaseStrategy | None = None, trade_quantity: float = 0.0) -> dict:
+           strategy: BaseStrategy | None = None, trade_quantity: float = 0.0, costs: bool = False) -> dict:
     """
     I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server): ipotesi, metriche del
-    Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e, con la strategia, il dettaglio
-    dei costi (`costs_breakdown`), che rifà il backtest senza costi.
+    Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e il dettaglio dei costi
+    (`costs_breakdown`): solo se chiesto (`costs`) e con la strategia, perché rifà il backtest senza costi;
+    altrimenti None.
     """
     capital = float(strategy.params.initial_capital) if strategy is not None else float(result.metrics["initial_capital"])
     out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
            "benchmark_metrics": benchmark_metrics(result),
            "bars": price_bars(result, data, strategy),
            "monthly_returns": monthly_returns(result.equity_curve, capital, _benchmark_curve(result))}
-    if strategy is not None:
-        out["costs_breakdown"] = costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
-                                                 str(tail.get("symbol") or "ASSET"))
+    out["costs_breakdown"] = (costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
+                                              str(tail.get("symbol") or "ASSET"))
+                              if costs and strategy is not None else None)
     return out
+
+
+# Valori di un parametro booleano come li accetta FastAPI (pydantic), senza distinzione tra maiuscole e minuscole.
+FLAG_TRUE = frozenset({"true", "1", "yes", "on", "t", "y"})
+FLAG_FALSE = frozenset({"false", "0", "no", "off", "f", "n"})
+
+
+def parse_flag(raw, name: str, default: bool = False) -> bool:
+    """Un parametro booleano della query (`costs_breakdown`): stessi valori di FastAPI, ValueError per gli altri."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in FLAG_TRUE:
+        return True
+    if text in FLAG_FALSE:
+        return False
+    raise ValueError(f"{name} deve essere true o false, ricevuto {str(raw)[:40]!r}")

@@ -34,7 +34,7 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import backtest_response
+from web.report import backtest_response, parse_flag
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -189,9 +189,10 @@ def parse_engine(params: dict) -> tuple[str, float]:
 def backtest(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest (anche con `engine=events`)."""
     engine, quantity = parse_engine(params)
+    costs = parse_flag(params.get("costs_breakdown"), "costs_breakdown")   # dettaglio dei costi solo a richiesta
     strategy, data, bpy, tail = _run(params, csv_text)
     # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
-    return backtest_response(strategy, data, bpy, tail, engine, quantity)
+    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:

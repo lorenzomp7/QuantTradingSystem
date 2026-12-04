@@ -940,9 +940,11 @@ function costRows(cb) {
   if (!cb || typeof cb !== "object" || !COST_FIELDS.every(k => typeof cb[k] === "number" && Number.isFinite(cb[k]))) return null;
   const sign = (v) => { const r = shown(v, 2); return !r ? "" : r > 0 ? "pos" : "neg"; };
   const bps = (v) => typeof v === "number" && Number.isFinite(v) ? ` (${num(v)} bps)` : "";
+  // Un costo negativo (con stop o ordini rifiutati il percorso cambia) si dice anche a parole, non solo col colore.
+  const favor = (v) => shown(v, 2) < 0 ? ", a favore: ha cambiato il percorso" : "";
   return [["Lordo, senza costi", signed(cb.gross_pnl, 2), signed(cb.gross_return_pct, 2), sign(cb.gross_pnl)],
-          ["Commissioni" + bps(cb.fee_bps), signed(-cb.fees, 2), signed(-cb.fees_pct, 2), sign(-cb.fees)],
-          ["Slippage" + bps(cb.slippage_bps), signed(-cb.slippage, 2), signed(-cb.slippage_pct, 2), sign(-cb.slippage)],
+          ["Commissioni" + bps(cb.fee_bps) + favor(cb.fees), signed(-cb.fees, 2), signed(-cb.fees_pct, 2), sign(-cb.fees)],
+          ["Slippage" + bps(cb.slippage_bps) + favor(cb.slippage), signed(-cb.slippage, 2), signed(-cb.slippage_pct, 2), sign(-cb.slippage)],
           ["Netto", signed(cb.net_pnl, 2), signed(cb.net_return_pct, 2), sign(cb.net_pnl)]];
 }
 // Tabella dei trade ordinabile (voce 19): colonne [campo, intestazione, tipo, nome nella frase dell'ordine]. «time» e
@@ -2061,6 +2063,9 @@ async function backtest(byUser = false) {
   setBusy(true);
   $("metrics").innerHTML = STATIC && !pyLoaded ? "<small>Preparo Python nel browser (la prima volta scarica circa 20 MB)…</small>" : "<small>Calcolo in corso…</small>";
   let r, why = null;
+  // Dettaglio dei costi solo a richiesta (costa fino a due backtest in più): se è aperto, lo si chiede subito.
+  if (showCostDetail) bq.set("costs_breakdown", "true");
+  lastBq = new URLSearchParams(bq);
   try { r = await backtestGet("/api/backtest", bq); }
   catch (e) { why = failureText(e); }
   await waitLibs();            // i grafici servono le librerie (defer): di solito già pronte, al massimo 10 s
@@ -2142,24 +2147,51 @@ $("metrics-more").addEventListener("click", () => {
 });
 // «Mostra dettaglio costi» (voce 50): tabella con lordo, commissioni, slippage e netto, in valuta e in % del
 // capitale. Chiusa all'apertura della pagina; aperta, resta aperta per i backtest dopo.
-let showCostDetail = false;
+// `/api/backtest` lo calcola solo con costs_breakdown=true: senza, il campo è null (un'API più vecchia non lo ha
+// proprio, e allora il pulsante non c'è). Premuto il pulsante, se il dettaglio manca la pagina lo chiede per i
+// parametri dell'ultimo backtest (lastBq); una risposta arrivata dopo un backtest nuovo si scarta.
+let showCostDetail = false, lastBq = null, costLoading = false;
 function drawCostDetail(body) {
   const rows = costRows(body.costs_breakdown), more = $("bt-costs-more"), box = $("bt-costs-detail");
-  more.hidden = !rows;
-  if (!rows) { box.hidden = true; box.textContent = ""; return; }
-  const cb = body.costs_breakdown;
+  more.hidden = !rows && !("costs_breakdown" in body);
   more.textContent = showCostDetail ? "Nascondi dettaglio costi" : "Mostra dettaglio costi";
   more.setAttribute("aria-expanded", String(showCostDetail));
+  if (!rows) {
+    box.hidden = more.hidden || !showCostDetail;
+    box.textContent = more.hidden ? "" : costLoading ? "Calcolo del dettaglio dei costi…" : box.dataset.error || "";
+    return;
+  }
+  const cb = body.costs_breakdown;
   box.hidden = !showCostDetail;
   box.innerHTML = `<table class="costs"><thead><tr><th scope="col">Voce</th><th scope="col">Valuta</th><th scope="col">% del capitale</th></tr></thead><tbody>` +
     rows.map(([label, money, pct, cls], i) => `<tr${i === rows.length - 1 ? ' class="net"' : ""}><td>${esc(label)}</td>` +
       `<td${cls ? ` class="${cls}"` : ""}>${esc(money)}</td><td${cls ? ` class="${cls}"` : ""}>${esc(pct)}%</td></tr>`).join("") +
-    `</tbody></table><div class="bt-note">Capitale ${esc(num(cb.initial_capital, 2))}. ` +
+    `</tbody></table><div class="bt-note">Capitale ${esc(num(cb.initial_capital, 2))}. Con stop o ordini rifiutati le parti ` +
+    `dipendono dal percorso e una voce può risultare negativa, cioè a favore. ` +
     `${typeof cb.method === "string" ? esc(cb.method) : ""}</div>`;
+}
+async function loadCostDetail() {
+  const body = lastMetricsBody, seq = btSeq, box = $("bt-costs-detail");
+  if (!body || !lastBq || costLoading) return;
+  const q = new URLSearchParams(lastBq);
+  q.set("costs_breakdown", "true");
+  costLoading = true; box.dataset.error = ""; drawCostDetail(body);
+  let error = "";
+  try {
+    const r = await backtestGet("/api/backtest", q);
+    if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest
+    if (r.ok && r.body && costRows(r.body.costs_breakdown)) body.costs_breakdown = r.body.costs_breakdown;
+    else error = r.ok ? "Dettaglio dei costi non disponibile: risposta non valida." : `Dettaglio dei costi non disponibile: ${detailText(r.body && r.body.detail, r.status)}`;
+  } catch (e) { if (seq !== btSeq) return; error = `Dettaglio dei costi non disponibile: ${failureText(e)}`; }
+  finally { costLoading = false; }
+  box.dataset.error = error;
+  if (lastMetricsBody === body) drawMetrics(body);
 }
 $("bt-costs-more").addEventListener("click", () => {
   showCostDetail = !showCostDetail;
-  if (lastMetricsBody) drawCostDetail(lastMetricsBody);
+  if (!lastMetricsBody) return;
+  drawCostDetail(lastMetricsBody);
+  if (showCostDetail && !costRows(lastMetricsBody.costs_breakdown)) loadCostDetail();
 });
 
 // Riquadro «Ipotesi del backtest» (Piano 20 e 24), chiuso all'apertura: con che dati e regole è

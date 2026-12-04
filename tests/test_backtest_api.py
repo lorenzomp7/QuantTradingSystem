@@ -1012,7 +1012,7 @@ def _adds_up(cb: dict) -> None:
 @pytest.mark.parametrize("extra", [{}, {"stop_loss_pct": "3", "trailing_pct": "5"}, {"execution": "close"},
                                    {"position_size_pct": "40"}])
 def test_costs_breakdown_adds_up(engine, extra):
-    q = {**EVENT_Q, "fee_bps": "7", "slippage_bps": "3", "engine": engine, **extra}
+    q = {**EVENT_Q, "fee_bps": "7", "slippage_bps": "3", "engine": engine, "costs_breakdown": "true", **extra}
     with TestClient(main.app) as client:
         body = client.get("/api/backtest", params=q).json()
     cb, m = body["costs_breakdown"], body["metrics"]
@@ -1039,7 +1039,7 @@ def client_get_backtest(q: dict) -> dict:
 
 
 def test_costs_breakdown_without_slippage_puts_everything_in_the_fees():
-    cb = client_get_backtest({**EVENT_Q, "fee_bps": "10", "slippage_bps": "0"})["costs_breakdown"]
+    cb = client_get_backtest({**EVENT_Q, "fee_bps": "10", "slippage_bps": "0", "costs_breakdown": "1"})["costs_breakdown"]
     _adds_up(cb)
     assert cb["slippage"] == cb["slippage_pct"] == 0.0 and cb["fees"] > 0
 
@@ -1082,7 +1082,7 @@ def test_monthly_returns_compound_to_the_total_return(engine, extra):
     stamps = pd.PeriodIndex([x["month"] for x in months], freq="M")
     assert list(stamps) == list(pd.period_range(stamps[0], stamps[-1], freq="M"))
     # ∏(1 + m) − 1 = rendimento totale (il netto non arrotondato del dettaglio dei costi).
-    total = body["costs_breakdown"]["net_return_pct"] / 100
+    total = client_get_backtest({**q, "costs_breakdown": "true"})["costs_breakdown"]["net_return_pct"] / 100
     assert math.isclose(_compound(x["return_pct"] for x in months), total, rel_tol=1e-9, abs_tol=1e-12)
     assert _compound(x["benchmark_pct"] for x in months) * 100 == pytest.approx(body["benchmark_metrics"]["total_return_pct"], abs=0.006)
     assert static_api.backtest(q, None) == body
@@ -1136,3 +1136,34 @@ def test_candle_quality_reports_bad_candles_and_survives_without_the_module(monk
     assert candle_quality(data, None, "SPY") is None and candle_quality(data, "boh", "SPY") is None
     monkeypatch.setitem(sys.modules, "utils.candle_checks", None)
     assert candle_quality(data, "1d", "SPY") is None
+
+
+# ------------------------------------- Dettaglio dei costi solo a richiesta (revisione del giro 5)
+def test_costs_breakdown_is_null_unless_asked(monkeypatch):
+    import web.report as report
+
+    calls = []
+    real = report.costs_breakdown
+    monkeypatch.setattr(report, "costs_breakdown", lambda *a, **k: calls.append(1) or real(*a, **k))
+    q = {**EVENT_Q, "fee_bps": "7", "slippage_bps": "3"}
+    plain_body = client_get_backtest(q)
+    assert plain_body["costs_breakdown"] is None and calls == [], "senza il parametro nessun backtest in più"
+    assert static_api.backtest(q, None) == plain_body and calls == []
+    for value in ("false", "0", "no", "off", "False"):
+        assert client_get_backtest({**q, "costs_breakdown": value})["costs_breakdown"] is None
+        assert static_api.backtest({**q, "costs_breakdown": value}, None)["costs_breakdown"] is None
+    for value in ("true", "1", "yes", "on", "TRUE"):
+        api = client_get_backtest({**q, "costs_breakdown": value})
+        assert api["costs_breakdown"]["fees"] > 0 and static_api.backtest({**q, "costs_breakdown": value}, None) == api
+    # Il resto della risposta non cambia.
+    assert {k: v for k, v in api.items() if k != "costs_breakdown"} == {k: v for k, v in plain_body.items() if k != "costs_breakdown"}
+
+
+@pytest.mark.parametrize("value", ["boh", "2", "", "si"])
+def test_api_and_static_reject_the_same_costs_breakdown_values(value):
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params={**EVENT_Q, "costs_breakdown": value})
+    assert r.status_code == 422
+    with pytest.raises(ValueError, match="costs_breakdown"):
+        static_api.backtest({**EVENT_Q, "costs_breakdown": value}, None)
+

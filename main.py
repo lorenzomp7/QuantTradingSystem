@@ -444,6 +444,8 @@ async def run_backtest(
                                                            "> 0 non con engine=vectorized). Predefinito con "
                                                            "engine=events: TRADE_QUANTITY del bot, se simbolo e "
                                                            "candele sono quelli del bot; altrimenti 0"),
+    costs_breakdown: bool = Query(False, description="true: dettaglio dei costi (lordo, commissioni, slippage), "
+                                                     "che costa fino a due backtest in più; senza, null"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
@@ -462,7 +464,8 @@ async def run_backtest(
     def _job() -> dict:
         data, bpy, tail = req.load()
         # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
-        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity)
+        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity,
+                                 costs_breakdown)
 
     return await run_job(_job, "Backtest")
 

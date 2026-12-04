@@ -126,11 +126,14 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   slippage, e sotto lo dice con il lordo accanto («netto dei costi · lordo +3,10%»). «Mostra dettaglio
   costi» apre una tabella con lordo, commissioni, slippage e netto, in valuta e in % del capitale
   (`costs_breakdown` di `/api/backtest`, uguale nel sito senza server; aperta, resta aperta per i backtest
-  dopo). La scomposizione è in sequenza e con lo stesso motore del backtest: lordo = stesso backtest senza
-  costi, commissioni = lordo − backtest con le sole commissioni, slippage = il resto fino al netto, così
-  lordo − commissioni − slippage = netto (i numeri non sono arrotondati). Con gli stop i costi possono
-  cambiare le uscite, e una voce può anche essere negativa. Costa al massimo due backtest in più (nessuno
-  senza costi, uno senza slippage).
+  dopo). Il dettaglio costa fino a due backtest in più (nessuno senza costi, uno senza slippage), quindi
+  `/api/backtest` lo calcola **solo a richiesta**, con `costs_breakdown=true` (anche `static_api.backtest`);
+  senza il parametro il campo è `null`. La pagina lo chiede quando si preme «Mostra dettaglio costi» e, finché
+  il riquadro resta aperto, insieme a ogni backtest. La scomposizione è in sequenza e con lo stesso motore del
+  backtest: lordo = stesso backtest senza costi, commissioni = lordo − backtest con le sole commissioni,
+  slippage = il resto fino al netto, così lordo − commissioni − slippage = netto (i numeri non sono
+  arrotondati). Con stop o ordini rifiutati le parti dipendono dal percorso e una voce può risultare
+  negativa, cioè a favore: la riga lo dice a parole («a favore: ha cambiato il percorso»), oltre al colore.
 - **Confronto con il Buy & Hold** (Piano 51) sotto rendimento, CAGR, Sharpe, volatilità e max
   drawdown, da `benchmark_metrics`: «sopra il Buy & Hold (13,96)» in verde, «sotto…» in rosso, «pari
   al Buy & Hold» in grigio, deciso sui numeri come sono mostrati. Per il drawdown il confronto è

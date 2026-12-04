@@ -4612,3 +4612,48 @@ def test_page_static_multi_never_builds_a_path_from_an_unchecked_symbol(page):
     assert not any("data/" in url for url in u["urls"]), u["urls"]
     snap = function_body("snapshotFor")
     assert snap.index("ctx.api.snapshot_name(symbol)") < snap.index('siteFile("data/" + name)')
+
+
+# ------------------------------------- Dettaglio dei costi solo a richiesta (revisione del giro 5)
+def test_page_asks_for_the_cost_detail_only_when_the_button_is_pressed(page):
+    u = page(f"""
+      const p = await loaded();
+      const cb = {CB};
+      await p.backtested(BT({{}}, {{ costs_breakdown: null }}));
+      const first = p.query("/api/backtest?");
+      const before = {{ hidden: p.el("bt-costs-more").hidden, detail: p.el("bt-costs-detail").hidden, sent: p.sentTo("costs_breakdown=true") }};
+      p.el("bt-costs-more").click(); await p.settle();
+      const asked = p.query("costs_breakdown=true");
+      const loading = p.el("bt-costs-detail").textContent;
+      await p.respond("costs_breakdown=true", 200, BT({{}}, {{ costs_breakdown: cb }}));
+      const html = p.el("bt-costs-detail").innerHTML, tile = p.el("metrics").innerHTML;
+      // Aperto, il backtest dopo chiede subito il dettaglio, in una richiesta sola.
+      p.run("backtest()"); await p.settle();
+      const next = p.query("/api/backtest?");
+      return {{ first, before, asked, loading, html, tile, next }};
+    """)
+    assert "costs_breakdown" not in u["first"]
+    assert u["before"] == {"hidden": False, "detail": True, "sent": 0}, "il pulsante c'è anche con costs_breakdown null"
+    assert u["asked"] == {**u["first"], "costs_breakdown": "true"} and u["loading"] == "Calcolo del dettaglio dei costi…"
+    assert "Commissioni (7 bps)" in u["html"] and "dipendono dal percorso" in u["html"]
+    assert "netto dei costi · lordo +3,10%" in u["tile"]
+    assert u["next"]["costs_breakdown"] == "true"
+
+
+def test_page_cost_detail_from_an_old_backtest_is_dropped(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ costs_breakdown: null }}));
+      p.el("bt-costs-more").click(); await p.settle();
+      p.run("backtest()"); await p.settle();          // backtest nuovo prima che arrivi il dettaglio
+      await p.respond("/api/backtest?", 200, BT({{ total_return_pct: 9.99 }}, {{ costs_breakdown: {CB} }}), {{ nth: 0 }});
+      return {{ tile: p.el("metrics").innerHTML, open: p.open("/api/backtest?").length }};
+    """)
+    assert u["open"] == 1, "resta aperto solo il backtest nuovo"
+    assert "lordo" not in u["tile"] and "9,99" not in u["tile"]
+
+
+@needs_node
+def test_cost_rows_say_in_words_when_a_cost_helped():
+    rows = run_js(f"costRows({{ ...{CB}, slippage: -12.5, slippage_pct: -0.125, net_pnl: 118.5, net_return_pct: 1.185 }})")
+    assert rows[2] == ["Slippage (3 bps), a favore: ha cambiato il percorso", "+12,50", "+0,13", "pos"]
