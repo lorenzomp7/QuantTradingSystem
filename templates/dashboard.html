@@ -839,6 +839,12 @@ function archiveText(db) {
     (typeof db.last_error === "string" && db.last_error ? ` (ultimo errore: ${db.last_error})` : ""));
   return `${txt(db.path)}: ${parts.join(", ")}` + (typeof db.warning === "string" && db.warning ? `; ${db.warning}` : "");
 }
+// Staffetta del server di riserva (/api/status["standby"], solo su Render): null se assente (VM o versione
+// precedente), altrimenti chi ha il bot in questo momento.
+function standbyText(sb) {
+  if (!sb || typeof sb !== "object") return null;
+  return sb.active === true ? "bot su questo server di riserva: la VM non risponde" : "riserva in attesa: il bot è sulla VM";
+}
 // --- funzioni pure: fine ---
 
 // Data relativa con la data completa nel tooltip; tickTimes() la tiene aggiornata.
@@ -1293,6 +1299,8 @@ function drawStatus(s) {
     // Protezioni (voce 23, I3): una riga sempre; la nota dell'ultimo ciclo solo se c'è (risk_note assente = null).
     Protezioni: riskText(s.risk),
     ...(typeof sig.risk_note === "string" && sig.risk_note ? { "Nota delle protezioni": sig.risk_note } : {}),
+    // Solo sul server di riserva (Render): chi ha il bot adesso.
+    ...(standbyText(s.standby) ? { Staffetta: standbyText(s.standby) } : {}),
     Errore: s.last_error,
   });
   lastStatus = s;
@@ -1304,7 +1312,9 @@ function drawStatus(s) {
 
 function drawAccount(s) {
   const a = (s && s.account) || null, archive = archiveText(s && s.state_db);
+  const reserve = standbyText(s && s.standby) !== null;   // server di riserva: il suo conto paper è un altro
   setHtml("account", a ? kv({ Broker: a.broker,
+    ...(reserve ? { "Server di riserva": "conto paper di Render, separato da quello della VM" } : {}),
     // Conto non disponibile (archivio illeggibile, broker segnaposto): il motivo prima dei numeri.
     ...(typeof a.detail === "string" && a.detail ? { Avviso: a.detail } : {}),
     Cash: a.cash, "Valore posizioni": a.market_value,
@@ -1325,7 +1335,16 @@ function clearFailedCommand() {
 function loadBot(force = false) {
   const a = sections.status, b = sections.account;
   if (!force && a && b && a.pending && b.pending) return Promise.all([a.pending, b.pending]);
-  const status = apiData("/api/status");
+  const status = (async () => {
+    let s = await apiData("/api/status");
+    // Su Render: se la staffetta vede di nuovo la VM, si prova subito a tornare lì (senza aspettare 5 minuti)
+    // e, se si è tornati, lo stato si rilegge dalla VM.
+    if (apiIdx > 0 && s && s.standby && s.standby.primary_ok) {
+      await backToPrimary(true);
+      if (apiIdx === 0) s = await apiData("/api/status");
+    }
+    return s;
+  })();
   status.catch(() => {});   // l'errore lo mostrano le sezioni
   return Promise.all([
     loadSection("status", async () => { const s = await status; return () => drawStatus(s); }, force).then(state => {

@@ -900,6 +900,50 @@ VM_DOWN = TWO + """
 STANDBY = {"active": True, "primary_ok": False, "checks": 5, "takes": 1, "releases": 0}
 
 
+@needs_node
+def test_standby_text():
+    assert run_js("""[standbyText(undefined), standbyText(null), standbyText("x"),
+      standbyText({ active: true, primary_ok: false }), standbyText({ active: false, primary_ok: true })]""") == [
+        None, None, None, "bot su questo server di riserva: la VM non risponde", "riserva in attesa: il bot è sulla VM"]
+
+
+def test_page_two_servers_move_to_render_when_the_vm_is_down(page):
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      return {{ ...p.look(), waking, server: p.el("server").textContent, serverHidden: p.el("server").hidden,
+               serverClass: p.el("server").className, idx: p.run("apiIdx") }};
+    """)
+    assert u["state"] == ALL_OK and u["idx"] == 1
+    assert u["waking"].startswith("Sveglio Render")
+    assert u["server"] == "Server di riserva (Render): la VM non risponde" and not u["serverHidden"]
+    assert "backup" in u["serverClass"]
+    assert "Staffetta" in u["status"] and "bot su questo server di riserva: la VM non risponde" in u["status"]
+    assert "conto paper di Render, separato da quello della VM" in u["account"]
+
+
+def test_page_goes_back_to_the_vm_as_soon_as_render_sees_it(page):
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/logs", 200, LOGS());
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False, "primary_ok": True})} }}));
+      await p.respond("vm.test/health", 200, {{ status: "ok" }});
+      await p.respond("vm.test/api/status", 200, STATUS());
+      return {{ ...p.look(), server: p.el("server").textContent, idx: p.run("apiIdx") }};
+    """)
+    assert u["idx"] == 0 and u["server"] == "Server: VM Oracle"
+    assert u["state"]["status"] == "ok" and "Staffetta" not in u["status"]
+    assert "conto paper di Render" not in u["account"]
+
+
+def test_page_reserve_waiting_says_the_bot_is_on_the_vm(page):
+    # Render risponde ma la sua staffetta non vede ancora la VM: la riga dice che la riserva aspetta.
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False})} }}));
+      return {{ ...p.look(), idx: p.run("apiIdx") }};
+    """)
+    assert u["idx"] == 1 and "riserva in attesa: il bot è sulla VM" in u["status"]
+
+
 def test_page_command_goes_only_to_the_server_in_use(page):
     u = page(VM_DOWN + """
       await p.respond("render.test/api/status", 200, STATUS({ standby: { active: true, primary_ok: false } }));
