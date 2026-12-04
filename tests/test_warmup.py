@@ -312,7 +312,10 @@ def _all_cases() -> dict:
 
 
 @pytest.mark.parametrize("name", list(_all_cases()))
-def test_ready_bar_is_the_warmup_and_no_long_signal_without_indicators(name, data):
+def test_ready_bar_is_the_warmup_and_no_long_signal_during_warmup(name, data):
+    # Su dati puliti (senza NaN) ready_bar = warmup_bars(). La garanzia «nessun signal 1 con un indicatore
+    # NaN» vale nel riscaldamento, prima di ready_bar; a metà serie RsiMacdFuzzy mantiene lo stato
+    # (test_rsi_macd_holds_state_while_an_indicator_is_missing).
     strat = _all_cases()[name]()
     sig = strat.generate_signals(data)
     rep = strat.warmup_report(data, sig)
@@ -320,10 +323,9 @@ def test_ready_bar_is_the_warmup_and_no_long_signal_without_indicators(name, dat
     assert rep["indicators"], "nessun indicatore: il controllo non proverebbe nulla"
     assert rep["ready_bar"] == strat.warmup_bars()
     cols = list(rep["indicators"])
-    missing = sig[cols].isna().any(axis=1).to_numpy()
-    # Nessun segnale long su una barra con un indicatore NaN, e quindi nessuno nel riscaldamento.
-    assert not (sig["signal"].to_numpy()[missing] == 1).any()
-    assert (sig["signal"].iloc[: rep["ready_bar"]] == 0).all()
+    warm = sig.iloc[: rep["ready_bar"]]
+    assert warm[cols].isna().any(axis=1).all()               # nel riscaldamento manca sempre almeno un indicatore
+    assert (warm["signal"] == 0).all()
     for c in cols:
         first = rep["indicators"][c]["first_valid"]
         assert sig[c].iloc[:first].isna().all() and pd.notna(sig[c].iloc[first])
@@ -357,3 +359,44 @@ def test_event_engine_reports_the_same_warmup(name, execution, data):
     assert _python_only(ev.warmup)
     assert run_event_backtest(strat, data.iloc[: vec["ready_bar"] + 30], strict=False).warmup["ready_bar"] == \
         vec["ready_bar"]
+
+
+def test_rsi_macd_holds_state_while_an_indicator_is_missing(data):
+    # Comportamento fissato (non una garanzia di uscita): senza tutti gli indicatori validi RsiMacdFuzzy
+    # mantiene lo stato. Long prima del buco -> signal 1 resta per tutte le barre senza stocastico, e
+    # nessuna entrata nuova mentre l'indicatore manca. Gli stop del backtest restano attivi.
+    strat = RsiMacdFuzzy(RsiMacdParams())
+    clean = strat.generate_signals(data)
+    sig_clean = clean["signal"].to_numpy()
+    w = strat.warmup_bars()
+    k = next(t for t in range(w + 1, len(data) - 40) if sig_clean[t - 1] == 1 and sig_clean[t] == 1)
+    holed = data.copy()
+    holed.iloc[k, holed.columns.get_loc("high")] = np.nan
+    sig = strat.generate_signals(holed)
+    missing = sig[["rsi", "macd_z", "sto"]].isna().any(axis=1).to_numpy()
+    gap = np.flatnonzero(missing[w:]) + w
+    p = strat.params
+    assert gap.tolist() == list(range(k, k + p.sto_k + p.sto_smooth - 1))   # il massimo NaN resta nella finestra
+    assert (sig["signal"].to_numpy()[gap] == 1).all()                      # stato mantenuto: ancora long
+    assert (sig["position"].to_numpy()[gap] != 1).all()                    # nessuna entrata nel buco
+    assert sig["signal"].iloc[:k].tolist() == clean["signal"].iloc[:k].tolist()
+    rep = strat.warmup_report(holed, sig)
+    # nan_bars > first_valid rivela i NaN dopo il riscaldamento.
+    assert rep["indicators"]["sto"]["nan_bars"] > rep["indicators"]["sto"]["first_valid"]
+    assert rep["indicators"]["rsi"]["nan_bars"] == rep["indicators"]["rsi"]["first_valid"]
+    # Un buco mentre si è flat: nessuna entrata finché manca.
+    j = next(t for t in range(w + 1, len(data) - 40) if sig_clean[t - 1] == 0 and sig_clean[t] == 0)
+    flat = data.copy()
+    flat.iloc[j, flat.columns.get_loc("high")] = np.nan
+    sig2 = strat.generate_signals(flat)
+    gap2 = np.arange(j, j + p.sto_k + p.sto_smooth - 1)
+    assert (sig2["signal"].to_numpy()[gap2] == 0).all()
+
+
+def test_unknown_indicator_column_is_an_error(data):
+    class Wrong(MovingAverageCrossover):
+        name = "wrong_indicator_columns"
+        indicator_columns = ("sma_long", "non_esiste")
+
+    with pytest.raises(ValueError, match="non_esiste"):
+        Wrong(StrategyParams(short_window=5, long_window=20)).warmup_report(data)

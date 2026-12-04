@@ -254,7 +254,7 @@ QuantTradingSystem/
 │   ├── __init__.py
 │   ├── quant_model.py       # Moving Average Crossover, backtest e metriche
 │   ├── rsi_macd.py          # RSI + MACD + stocastico con regole fuzzy (long-only)
-│   ├── indicators.py        # RSI di Wilder, istogramma MACD, stocastico %K
+│   ├── indicators.py        # RSI, MACD, stocastico, ATR, ADX, Bollinger, Donchian, %R, CCI, OBV, MFI
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
 │   ├── metrics.py           # Barre/anno per mercato e intervallo, statistiche per trade
 │   └── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali
@@ -443,6 +443,34 @@ Le prime barre, in cui gli indicatori non sono definiti (`warmup_bars`), non si 
 equity, metriche (`start`, `bars`), curva e Buy & Hold partono dalla prima barra con indicatori
 pronti (o da `start`, se più tardi). `data_start` è la prima barra dei dati. Il backtest non
 scarica storico in più: con `period=1y` e SMA 50 le barre valutate sono circa 200.
+
+Il dettaglio del riscaldamento è in `to_dict()["warmup"]` (contratto I8, solo tipi Python; uguale
+nel backtest a eventi, `EventBacktestResult.warmup`), da `BaseStrategy.warmup_report`:
+`{"indicators": {nome: {"nan_bars", "first_valid", "first_valid_time"}}, "ready_bar"}`, con
+`nan_bars` le barre NaN dell'indicatore su tutta la serie, `first_valid` la posizione della prima
+barra definita e `first_valid_time` la sua data (None se mai definito), `ready_bar` la prima barra
+con tutti gli indicatori definiti: su dati puliti è uguale a `warmup_bars()` (SMA 20/50: `sma_long`
+da 49, RSI/MACD: `rsi`, `macd_z` e `sto`, pronti dalla 74). `nan_bars > first_valid` rivela NaN
+dopo il riscaldamento (dati mancanti, finestre ferme). Nel riscaldamento, prima di `ready_bar`,
+nessuna strategia di `strategy/` dà `signal` 1 (`tests/test_warmup.py`). A metà serie invece
+`RsiMacdFuzzy`, senza tutti gli indicatori validi, mantiene lo stato: niente entrate né uscite da
+segnale finché l'indicatore manca (un long resta aperto), mentre gli stop del backtest restano
+attivi. Chi aggiunge a `generate_signals` colonne che non sono indicatori dichiara
+`indicator_columns` (un nome assente è un errore).
+
+Indicatori di `strategy/indicators.py` (giro 5), dalle definizioni pubbliche e senza codice di
+librerie: `atr` e `adx` (+DI, −DI, ADX) di Wilder con la sua media (`wilder_average`: seme = media
+semplice delle prime n barre), `bollinger` (σ della popolazione), `donchian` (barra corrente
+compresa: per una rottura si usa `upper.shift(1)`), `williams_r`, `cci` (costante 0,015), `obv` e
+`mfi`. NaN fino alla prima finestra piena (ATR n−1, +DI/−DI n, ADX 2n−1, MFI n; OBV nessuno): `atr()`
+prende TR₀ = H − L sulla prima barra, mentre dentro `adx` il TR parte dalla barra 1 come +DM e −DM,
+con una sola maschera dei NaN per i tre. Su prezzi fermi i valori neutri (%R −50, CCI 0, MFI 50, DI
+e DX 0, bande chiuse sul prezzo), anche con prezzi non esatti in binario come 1.1. Bollinger e CCI
+si calcolano finestra per finestra con NumPy (non `rolling().std()`), così server (pandas 2) e
+browser (pandas 3) danno gli stessi numeri anche dopo un salto di livello. OBV: una barra con close
+o volume NaN vale NaN e non contribuisce (né la barra dopo un close NaN). `tests/test_indicators.py`: valori
+calcolati a mano, NaN solo nel riscaldamento e valore alla barra t su `data[:t+1]` uguale a quello
+sulla serie intera, con pandas 2 e 3. Nessuna strategia li usa ancora.
 
 `execution="close"` (parametro di `StrategyParams`, di `/api/backtest` e del sito senza
 server) esegue al close della barra del segnale, P(t) = close(t-1): è il «cheat-on-close» di

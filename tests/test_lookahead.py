@@ -566,3 +566,94 @@ def test_recursive_rejects_unusable_lengths(data):
     # Le lunghezze non minori della serie si saltano, le altre si usano.
     rows = check_recursive(SingleEma(0.05), data, lengths=(100, len(data), 9999), rtol=1e-12, columns="ema")
     assert [row["length"] for row in rows] == [100]
+
+
+# ------------------------------- Tagli della serie con stop, target e trailing attivi (giro 5, A1)
+# Per ogni strategia di strategy/ (le STRATEGIES di test_event_driven) e tutti e due i motori: il backtest
+# su data[:t+1] è l'inizio di quello sulla serie intera, anche con le uscite protettive. I tagli cadono
+# attorno a ogni uscita protettiva (barra prima, stessa barra, barra dopo) e in qualche punto fisso.
+# Con `close` un ordine da segnale al close dell'ultima barra del taglio è in attesa (`pending_order`),
+# non eseguito: si confronta senza; le uscite protettive di quella barra ci sono in tutti e due.
+STOP_LEVELS = {"stop_loss_pct": 1.5, "take_profit_pct": 3.0, "trailing_pct": 2.0}
+PROTECTIVE = {"stop_loss", "take_profit", "trailing_stop"}
+
+
+def _stop_strategies() -> dict:
+    """
+    Come STRATEGIES di test_event_driven (ogni strategia di strategy/ più RSI/MACD tarata), costruite qui:
+    importarle da lì a livello di modulo farebbe un import circolare (test_event_driven importa questo file).
+    `test_stop_strategies_match_event_driven` controlla che siano le stesse.
+    """
+    from dataclasses import replace
+
+    out = {cls.__name__: (lambda cls=cls, **kw: cls(replace(cls().params, **kw))) for cls in _concrete_strategies()}
+    tuned = RsiMacdParams(rsi_window=7, macd_fast=5, macd_slow=13, macd_signal=5, sto_k=9, sto_smooth=2,
+                          norm_window=20, sigma=1.3, threshold=0.05)
+    out["RsiMacdFuzzy_tarata"] = lambda **kw: RsiMacdFuzzy(replace(tuned, **kw))
+    return out
+
+
+def test_stop_strategies_match_event_driven():
+    from tests.test_event_driven import STRATEGIES
+
+    mine = _stop_strategies()
+    assert list(mine) == list(STRATEGIES)
+    for name, make in mine.items():
+        assert make(fee_bps=7).params == STRATEGIES[name](fee_bps=7).params, name
+
+
+def _cuts(data: pd.DataFrame, trades: pd.DataFrame, t0: int) -> list[int]:
+    n = len(data)
+    exits = [data.index.get_loc(d) for d in trades.index[trades["reason"].isin(PROTECTIVE)]]
+    near = {b + k for b in exits for k in (-1, 0, 1)}
+    return sorted(t for t in near | {t0 + 1, t0 + 2, (t0 + n) // 2, n - 2} if t0 + 1 <= t <= n - 2)
+
+
+def _expected_cut(full: pd.DataFrame, last, execution: str) -> pd.DataFrame:
+    if execution == "next_open":
+        return full[full.index <= last]
+    return full[(full.index < last) | ((full.index == last) & full["reason"].isin(PROTECTIVE))]
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+@pytest.mark.parametrize("name", list(_stop_strategies()))
+def test_stops_prefix_invariant_vectorized(name, execution, data):
+    strat = _stop_strategies()[name](fee_bps=5, slippage_bps=2, execution=execution, **STOP_LEVELS)
+    full = strat.backtest(data)
+    fired = set(full.trades["reason"]) & PROTECTIVE
+    assert len(fired) >= 2, fired                       # le uscite protettive scattano davvero
+    t0 = full.metrics["warmup_bars"]
+    for t in _cuts(data, full.trades, t0):
+        last = data.index[t]
+        part = strat.backtest(data.iloc[: t + 1])
+        np.testing.assert_allclose(part.equity_curve.to_numpy(),
+                                   full.equity_curve.iloc[: len(part.equity_curve)].to_numpy(), rtol=1e-12)
+        pd.testing.assert_frame_equal(part.trades, _expected_cut(full.trades, last, execution))
+        np.testing.assert_array_equal(part.signals["in_market"].to_numpy(),
+                                      full.signals["in_market"].iloc[: t + 1].to_numpy())
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+@pytest.mark.parametrize("name", list(_stop_strategies()))
+def test_stops_prefix_invariant_events(name, execution, data):
+    from backtest.event_driven import run_event_backtest
+
+    strat = _stop_strategies()[name](fee_bps=5, slippage_bps=2, execution=execution, **STOP_LEVELS)
+    full = run_event_backtest(strat, data, strict=False)
+    fired = set(full.trades["reason"]) & PROTECTIVE
+    assert len(fired) >= 2, fired
+    t0 = data.index.get_loc(full.equity_curve.index[0])
+    no_ids = lambda frame: frame.drop(columns=["order_id"])   # noqa: E731  (uuid casuali)
+    for t in _cuts(data, full.trades, t0):
+        last = data.index[t]
+        part = run_event_backtest(strat, data.iloc[: t + 1], strict=False)
+        pd.testing.assert_series_equal(part.equity_curve, full.equity_curve.iloc[: len(part.equity_curve)],
+                                       check_exact=True)
+        pd.testing.assert_series_equal(part.positions, full.positions.iloc[: len(part.positions)], check_exact=True)
+        pd.testing.assert_frame_equal(no_ids(part.trades), no_ids(_expected_cut(full.trades, last, execution)),
+                                      check_exact=True)
+    # Un taglio con il motore rigoroso (la strategia vede solo data[:t+1] a ogni barra), dopo la prima uscita.
+    first_exit = data.index.get_loc(full.trades.index[full.trades["reason"].isin(PROTECTIVE)][0])
+    strict = run_event_backtest(strat, data.iloc[: first_exit + 6], strict=True)
+    pd.testing.assert_series_equal(strict.equity_curve, full.equity_curve.iloc[: len(strict.equity_curve)],
+                                   check_exact=True)

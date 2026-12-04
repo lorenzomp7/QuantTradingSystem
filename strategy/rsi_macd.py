@@ -20,6 +20,14 @@ Regole (forza = minimo delle appartenenze):
            MACD Low ∧ RSI High ∧ STO High
 Si entra quando Buy − Sell > soglia, si esce quando Sell − Buy > soglia,
 altrimenti si mantiene lo stato. Il segnale della barra t usa solo dati fino a t.
+
+Senza tutti e tre gli indicatori validi (riscaldamento, oppure un NaN a metà serie:
+un `high` mancante toglie lo stocastico per `sto_k + sto_smooth − 1` barre, una
+finestra di prezzi fermi rende NaN lo z-score MACD) lo stato si mantiene: niente
+entrate né uscite da segnale finché l'indicatore manca, quindi una posizione long
+resta aperta. Gli stop del backtest (`stop_loss_pct`, `take_profit_pct`,
+`trailing_pct`) restano attivi. Nel riscaldamento lo stato è 0, quindi nessun
+segnale long prima di `warmup_bars()` (`tests/test_warmup.py`).
 """
 
 from __future__ import annotations
@@ -106,7 +114,12 @@ class RsiMacdParams:
 
 
 class RsiMacdFuzzy(BaseStrategy):
-    """RSI + MACD + stocastico con regole fuzzy, long-only."""
+    """
+    RSI + MACD + stocastico con regole fuzzy, long-only.
+
+    Senza indicatori validi lo stato si mantiene (niente entrate né uscite da segnale;
+    gli stop del backtest restano attivi): vedi il docstring del modulo.
+    """
 
     name = "rsi_macd_fuzzy"
     # Per `warmup_report`: le forze Buy/Sell valgono 0 dove un indicatore manca, non sono indicatori.
