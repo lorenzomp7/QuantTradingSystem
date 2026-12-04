@@ -34,3 +34,27 @@ def test_ip_della_vm_solo_nel_secret():
     for f in ("deploy-backend.yml", "pages.yml"):
         text = (ROOT / ".github/workflows" / f).read_text(encoding="utf-8")
         assert re.search(r"::add-mask::\$\{VM_HOST//\./-\}", text), f"{f}: ::add-mask:: della forma con i trattini"
+
+
+def _workflows():
+    return sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+
+
+def test_nessun_ip_nei_nomi_sslip_con_i_punti():
+    # anche la forma con i punti, <app>.<IP con i punti>.sslip.io (sslip.io accetta punti e trattini), in ogni file tracciato
+    for f in _tracked():
+        text = (ROOT / f).read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\.sslip\.io", text):
+            assert m.group(1) in EXAMPLES, f"{f}: nome sslip.io con un IP vero: usa il secret VM_HOST"
+
+
+def test_ogni_workflow_che_legge_vm_host_maschera_la_forma_con_i_trattini():
+    # GitHub maschera il secret com'è (con i punti), non la forma con i trattini dei nomi sslip.io
+    lettori = [p for p in _workflows() if "secrets.VM_HOST" in p.read_text(encoding="utf-8")]
+    assert len(lettori) >= 4, [p.name for p in lettori]
+    for p in lettori:
+        text = p.read_text(encoding="utf-8")
+        diretta = re.search(r"::add-mask::\$\{VM_HOST//\./-\}", text)
+        via = re.search(r"(\w+)=\"\$\{VM_HOST//\./-\}\"", text)
+        assert diretta or (via and f"::add-mask::${via.group(1)}" in text), \
+            f"{p.name}: legge VM_HOST ma non maschera la forma con i trattini"
