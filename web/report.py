@@ -429,7 +429,7 @@ def parse_flag(raw, name: str, default: bool = False) -> bool:
         return default
     if isinstance(raw, bool):
         return raw
-    text = str(raw).strip().lower()
+    text = str(raw).lower()          # niente strip: come FastAPI, " true" è un errore
     if text in FLAG_TRUE:
         return True
     if text in FLAG_FALSE:

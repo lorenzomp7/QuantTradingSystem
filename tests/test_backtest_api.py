@@ -1159,7 +1159,7 @@ def test_costs_breakdown_is_null_unless_asked(monkeypatch):
     assert {k: v for k, v in api.items() if k != "costs_breakdown"} == {k: v for k, v in plain_body.items() if k != "costs_breakdown"}
 
 
-@pytest.mark.parametrize("value", ["boh", "2", "", "si"])
+@pytest.mark.parametrize("value", ["boh", "2", "", "si", " true", "true ", " false"])
 def test_api_and_static_reject_the_same_costs_breakdown_values(value):
     with TestClient(main.app) as client:
         r = client.get("/api/backtest", params={**EVENT_Q, "costs_breakdown": value})
