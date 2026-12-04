@@ -1,4 +1,5 @@
-"""render.yaml: riserva su Render senza bot, broker paper e nessun segreto scritto nel file."""
+"""render.yaml: riserva su Render con il bot spento all'avvio (parte solo a staffetta, core/standby.py, quando la
+VM non risponde), broker paper e nessun segreto né indirizzo della VM scritto nel file."""
 import re
 from pathlib import Path
 
