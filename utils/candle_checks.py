@@ -91,6 +91,11 @@ def _gap_mask(index: pd.DatetimeIndex, step: pd.Timedelta, market: str) -> np.nd
     return np.concatenate([[False], gap])
 
 
+def _n(count: int, one: str, many: str) -> str:
+    """«1 candela», «2 candele»."""
+    return f"{count} {one if count == 1 else many}"
+
+
 def _iso(value) -> str:
     try:
         return pd.Timestamp(value).isoformat()
@@ -127,8 +132,8 @@ def validate_ohlcv(data: pd.DataFrame, interval: str, market: str) -> dict:
         bad |= rows
         if out["nonpositive_prices"]:
             first = index[int(np.argmax(rows))]
-            out["errors"].append(f"{out['nonpositive_prices']} candele con prezzi ≤ 0 o non numerici "
-                                 f"(prima: {_iso(first)})")
+            out["errors"].append(f"{_n(out['nonpositive_prices'], 'candela', 'candele')} con prezzi ≤ 0 o "
+                                 f"non numerici (prima: {_iso(first)})")
     if "high" in data.columns and "low" in data.columns:
         high = pd.to_numeric(data["high"], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
         low = pd.to_numeric(data["low"], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
@@ -137,7 +142,8 @@ def validate_ohlcv(data: pd.DataFrame, interval: str, market: str) -> dict:
         bad |= hl
         if out["high_below_low"]:
             first = index[int(np.argmax(hl))]
-            out["errors"].append(f"{out['high_below_low']} candele con high < low (prima: {_iso(first)})")
+            out["errors"].append(f"{_n(out['high_below_low'], 'candela', 'candele')} con high < low "
+                                 f"(prima: {_iso(first)})")
     if bad.any():
         out["ok"] = False
         out["last_bad_bar"] = _iso(index[int(np.flatnonzero(bad)[-1])])
@@ -148,13 +154,13 @@ def validate_ohlcv(data: pd.DataFrame, interval: str, market: str) -> dict:
         out["gaps"] = int(gaps.sum())
         if out["gaps"]:
             last = int(np.flatnonzero(gaps)[-1])
-            out["warnings"].append(f"{out['gaps']} buchi nella serie (ultimo: da {_iso(idx[last - 1])} "
-                                   f"a {_iso(idx[last])})")
+            out["warnings"].append(f"{_n(out['gaps'], 'buco', 'buchi')} nella serie (ultimo: da "
+                                   f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
 
     if "volume" in data.columns and market != "forex":
         vol = pd.to_numeric(data["volume"], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
         zero = np.isfinite(vol) & (vol == 0)
         out["zero_volume"] = int(zero.sum())
         if out["zero_volume"]:
-            out["warnings"].append(f"{out['zero_volume']} candele con volume 0")
+            out["warnings"].append(f"{_n(out['zero_volume'], 'candela', 'candele')} con volume 0")
     return out

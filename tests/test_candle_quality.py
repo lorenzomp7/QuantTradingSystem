@@ -233,3 +233,22 @@ def test_does_not_modify_the_input():
     before = df.copy()
     validate_ohlcv(df, "1h", "crypto")
     pd.testing.assert_frame_equal(df, before)
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_messages_singular_and_plural(n):
+    idx = pd.date_range("2024-01-01", periods=12, freq="1h")
+    df = _series(idx)
+    for i in range(n):
+        df.iloc[2 + i, df.columns.get_loc("high")] = 1.0          # high < low
+        df.iloc[5 + i, df.columns.get_loc("close")] = 0.0         # prezzo ≤ 0
+        df.iloc[8 + i, df.columns.get_loc("volume")] = 0.0
+    df = df.drop(df.index[[10]] if n == 1 else df.index[[4, 10]])
+    q = validate_ohlcv(df, "1h", "crypto")
+    text = " | ".join(q["errors"] + q["warnings"])
+    if n == 1:
+        assert "1 candela con high < low" in text and "1 candela con prezzi" in text
+        assert "1 candela con volume 0" in text and "1 buco nella serie" in text
+    else:
+        assert "2 candele con high < low" in text and "2 candele con prezzi" in text
+        assert "2 candele con volume 0" in text and "2 buchi nella serie" in text
