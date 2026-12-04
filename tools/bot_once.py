@@ -284,7 +284,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     # disattivato né con un ciclo fallito, che non dicono nulla sui dati).
     blocked_cycles, blocked_alert, red = prev_blocked, None, False
     if enabled and engine.cycles > prev_cycles:
-        reason = (engine.last_signal or {}).get("orders_blocked")
+        # Solo le sospensioni vere: il blocco della qualità delle candele (DATA_QUALITY_BLOCK) ferma solo i
+        # nuovi BUY e lascia passare le uscite, quindi il bot opera e non è un ciclo «sospeso».
+        reason = getattr(engine, "last_hard_block", (engine.last_signal or {}).get("orders_blocked"))
         blocked_cycles = prev_blocked + 1 if reason else 0
         if reason and blocked_cycles >= BLOCKED_CYCLES_LIMIT:
             # Run rossa (e-mail di GitHub) al sesto ciclo e poi ogni 24; negli altri solo un avviso.

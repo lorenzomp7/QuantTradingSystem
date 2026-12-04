@@ -307,6 +307,9 @@ class TradingEngine:
         self._short_data: str | None = None      # «dati insufficienti» dell'ultimo ciclo, per /api/status
         self._quality: dict | None = None        # qualità delle candele dell'ultimo ciclo (voce 25)
         self._quality_note: str | None = None
+        # Sospensione vera dell'ultimo ciclo (dati, archivio, controllo del rischio), senza il blocco della
+        # qualità delle candele, che ferma solo i nuovi BUY: la usa blocked_cycles di tools/bot_once.py.
+        self.last_hard_block: str | None = None
         # Barre minime che generate_signals accetta (signal_min_bars del backtest a eventi), misurate
         # una volta sui primi dati che bastano: (strategia e parametri, numero).
         self._min_bars: tuple[str, int] | None = None
@@ -565,6 +568,7 @@ class TradingEngine:
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
             # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
+            self.last_hard_block = hard_block
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
             if signal["signal"] == 0 and not info.fallback and not blocked:
                 # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi.

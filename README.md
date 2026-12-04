@@ -1091,7 +1091,9 @@ pianificate (si riattivano da Actions). Niente pulsanti Avvia/Ferma: si usa `BOT
 Avvisi: un ciclo fallito rende rossa l'esecuzione (GitHub manda la notifica), gli ordini sospesi
 per dati mock o vecchi compaiono come avviso nella run, e la pagina mostra «IN RITARDO» se lo
 stato ha più di 3 ore. Ordini sospesi a lungo (punto 64): `blocked_cycles` conta i cicli di fila
-con ordini sospesi, per dati mock, vecchi o insufficienti (resta com'è con `BOT_ENABLED=false` o con
+con ordini sospesi, per dati mock, vecchi o insufficienti (non conta il blocco della qualità delle candele, che
+ferma solo i nuovi BUY e lascia passare le uscite: il motivo resta in `orders_blocked`; resta com'è con
+`BOT_ENABLED=false` o con
 un ciclo fallito, torna a 0 al primo ciclo valido; un valore rovinato riparte da 0 con un avviso).
 Al sesto ciclo di fila (6 ore) `tools/bot_once.py` salva lo stato, scrive un errore `::error::` ed
 esce con il codice 3: l'esecuzione diventa rossa e GitHub manda l'e-mail. Poi la run torna rossa
