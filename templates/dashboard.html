@@ -949,7 +949,7 @@ if (API_LIST.length > 1) {
 // server; senza rete sul dispositivo (navigator.onLine false) non si cambia mai, per non svegliare Render per niente.
 // `signal` e `ms` arrivano da apiGet(): con un solo server il signal di request() va dritto a fetch.
 async function apiFetch(path, { signal, ms = 0 } = {}) {
-  await backToPrimary(false);
+  if (apiIdx > 0) await backToPrimary(false);   // sulla VM (e con un solo server) la richiesta parte subito
   let lastErr;
   for (let n = 0; n < API_LIST.length; n++) {
     const i = apiIdx, b = API_LIST[i];

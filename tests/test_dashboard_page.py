@@ -989,14 +989,17 @@ def test_page_two_servers_time_each_attempt_and_a_timeout_with_the_vm_alive_stay
 
 
 def test_page_one_server_keeps_the_section_time_and_never_checks_health(page):
+    # Con un solo server la richiesta parte subito, nello stesso giro (come prima dei più server: lo
+    # smoke dei backtest fuori ordine conta le fetch appena dopo backtest()).
     u = page("""
       const p = makePage();
+      const now = p.sentTo("/api/status");
       await p.settle();
       const sent = p.calls.find(c => c.url.includes("/api/status"));
       await p.fail("/api/status");
-      return { ...p.look(), signal: !!sent.opts.signal, health: p.sentTo("/health"), server: p.el("server").hidden };
+      return { ...p.look(), now, signal: !!sent.opts.signal, health: p.sentTo("/health"), server: p.el("server").hidden };
     """)
-    assert u["signal"] and u["health"] == 0 and u["server"] is True
+    assert u["now"] == 1 and u["signal"] and u["health"] == 0 and u["server"] is True
     assert u["state"]["status"] == "error"
 
 
