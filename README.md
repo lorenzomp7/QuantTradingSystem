@@ -997,6 +997,10 @@ backtest vettorizzato (stessi parametri, `symbol` non conta) su ogni simbolo: un
 con le metriche di `/api/backtest` per quel simbolo, il suo Buy & Hold (`buy_and_hold`, stesso
 periodo, capitale e commissione d'ingresso) e `excess_return_pct`, più la riga `average` (media
 semplice delle righe riuscite: ogni simbolo ha il suo periodo e i suoi dati, non è un portafoglio).
+Una riga su serie simulata (`data_source` = `mock`, chiesta o di ripiego quando Yahoo non risponde, o
+nel sito statico un simbolo senza snapshot) ha `data_warning: true` e resta fuori dalla media se
+almeno un altro simbolo ha dati veri (`mock_count` le conta, `average.mock_excluded` dice quante ne
+sono rimaste fuori); se sono tutte simulate, la media le usa tutte.
 Un simbolo che fallisce (dati insufficienti, Yahoo che non risponde) ha `error` e le altre chiavi
 `null`, e non ferma gli altri. Nel sito statico `web.studies.multi(params, {simbolo: csv})` usa lo
 snapshot giornaliero di ogni simbolo (`data/<SIMBOLO>.csv`, di norma SPY, QQQ, AAPL, MSFT, BTC-USD

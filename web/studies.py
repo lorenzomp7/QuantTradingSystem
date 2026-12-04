@@ -50,17 +50,19 @@ coincide con /api/backtest delle stesse finestre quando la sua lunga è la più 
 altrimenti con il backtest dallo stesso `start`.
 
 Contratto I11, `multi` e GET /api/backtest/multi (opzione `symbols`, da 1 a 6, obbligatoria):
-    {"symbols": [str], "failed_count", "params", "note", "interval", "period",
-     "rows": [{"symbol", "data_source", "error": null | str, "start", "end", "bars", "bars_per_year",
+    {"symbols": [str], "failed_count", "mock_count", "params", "note", "interval", "period",
+     "rows": [{"symbol", "data_source", "data_warning", "error": null | str, "start", "end", "bars", "bars_per_year",
                "final_equity", "total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio",
                "sortino_ratio", "max_drawdown_pct", "num_trades", "round_trips", "win_rate_pct",
                "exposure_pct", "buy_and_hold_return_pct", "buy_and_hold": {come in I10},
                "excess_return_pct"}],       # riga con errore: stesse chiavi, null tranne symbol ed error
-     "average": {"symbol": "media", "count", "total_return_pct", "cagr_pct", "sharpe_ratio",
+     "average": {"symbol": "media", "count", "mock_excluded", "total_return_pct", "cagr_pct", "sharpe_ratio",
                  "max_drawdown_pct", "num_trades", "win_rate_pct", "exposure_pct",
                  "buy_and_hold_return_pct", "buy_and_hold": {…}, "excess_return_pct"} | null}
 Ogni riga riuscita ha le metriche di /api/backtest per quel simbolo (`metrics` e
-`benchmark_metrics`); un simbolo che fallisce non ferma gli altri.
+`benchmark_metrics`); un simbolo che fallisce non ferma gli altri. `data_warning` = dati simulati
+(mock): quelle righe restano fuori dalla media se almeno un simbolo ha dati veri (nel sito statico
+un simbolo senza snapshot usa il mock e vale la stessa regola).
 
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
 al massimo 40 candidati, n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
@@ -142,7 +144,8 @@ MULTI_AVG_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "sharpe_ratio": 3, "ma
 BH_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "annual_volatility_pct": 2, "sharpe_ratio": 3,
              "max_drawdown_pct": 2}
 MULTI_NOTE = ("media semplice delle righe riuscite: ogni simbolo ha il suo periodo, i suoi dati e il suo "
-              "Buy & Hold; la media non è un portafoglio")
+              "Buy & Hold; la media non è un portafoglio. Le righe con dati simulati (mock) restano fuori "
+              "dalla media se almeno un simbolo ha dati veri")
 
 _INT = re.compile(r"[+-]?[0-9]+")
 _TRUE = {"true", "1", "yes", "on"}
@@ -524,7 +527,10 @@ def run_multi(params: StrategyParams, options: dict, load) -> dict:
     `excess_return_pct` (strategia − Buy & Hold, punti percentuali). `load(simbolo)` restituisce
     (dati, barre per anno, fonte): l'API la prende da Yahoo, il sito statico dagli snapshot.
     Un simbolo che fallisce (dati, rete, dati insufficienti) ha `error` e le altre chiavi null, e
-    non ferma gli altri. `average` è la media semplice delle righe riuscite (null se nessuna).
+    non ferma gli altri. `data_warning` è vero per una riga su serie simulata (`mock`, chiesta o
+    ripiego), come in `web.report.backtest_assumptions`; `mock_count` le conta. `average` è la media
+    semplice delle righe riuscite con dati veri; solo se sono tutte simulate le usa tutte
+    (`mock_excluded` dice quante ne ha lasciate fuori); null se nessuna riga è riuscita.
     """
     from web.report import benchmark_metrics
 
@@ -534,22 +540,27 @@ def run_multi(params: StrategyParams, options: dict, load) -> dict:
             data, bpy, source = load(symbol)
             result = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
             m, bh = result.metrics, benchmark_metrics(result)
-            row = {"symbol": symbol.upper(), "data_source": source, "error": None,
+            row = {"symbol": symbol.upper(), "data_source": source, "data_warning": source == "mock", "error": None,
                    **{k: m[k] for k in MULTI_ROW_METRICS}, "buy_and_hold": bh,
                    "excess_return_pct": round(float(m["total_return_pct"]) - float(bh["total_return_pct"]), 2)}
         except Exception as exc:  # noqa: BLE001 — un simbolo che fallisce non ferma gli altri
-            row = {"symbol": symbol.upper(), "data_source": None, "error": _error_text(exc),
+            row = {"symbol": symbol.upper(), "data_source": None, "data_warning": None, "error": _error_text(exc),
                    **{k: None for k in MULTI_ROW_METRICS}, "buy_and_hold": None, "excess_return_pct": None}
         rows.append(row)
     ok = [r for r in rows if r["error"] is None]
+    # Serie simulata (mock, chiesta o ripiego) accanto a dati veri: la riga resta, con `data_warning`,
+    # ma una media tra dati veri e simulati non vuol dire niente. Se sono tutte simulate, la media le usa.
+    averaged = [r for r in ok if not r["data_warning"]] or ok
     average = None
-    if ok:
-        average = {"symbol": "media", "count": len(ok),
-                   **{k: _mean((r[k] for r in ok), d) for k, d in MULTI_AVG_DIGITS.items()},
-                   "buy_and_hold": {k: _mean((r["buy_and_hold"][k] for r in ok), d) for k, d in BH_DIGITS.items()},
-                   "excess_return_pct": _mean((r["excess_return_pct"] for r in ok), 2)}
+    if averaged:
+        average = {"symbol": "media", "count": len(averaged), "mock_excluded": len(ok) - len(averaged),
+                   **{k: _mean((r[k] for r in averaged), d) for k, d in MULTI_AVG_DIGITS.items()},
+                   "buy_and_hold": {k: _mean((r["buy_and_hold"][k] for r in averaged), d)
+                                    for k, d in BH_DIGITS.items()},
+                   "excess_return_pct": _mean((r["excess_return_pct"] for r in averaged), 2)}
     out = {"symbols": [s.upper() for s in options["symbols"]], "rows": rows, "average": average,
-           "failed_count": len(rows) - len(ok), "params": _params_echo(params), "note": MULTI_NOTE}
+           "failed_count": len(rows) - len(ok), "mock_count": sum(bool(r["data_warning"]) for r in ok),
+           "params": _params_echo(params), "note": MULTI_NOTE}
     return plain(out)
 
 

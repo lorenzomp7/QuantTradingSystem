@@ -372,11 +372,11 @@ def test_grid_contract_i10():
     assert json.loads(json.dumps(out)) == out
 
 
-MULTI_ROW_KEYS = {"symbol", "data_source", "error", "start", "end", "bars", "bars_per_year", "final_equity",
+MULTI_ROW_KEYS = {"symbol", "data_source", "data_warning", "error", "start", "end", "bars", "bars_per_year", "final_equity",
                   "total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "sortino_ratio",
                   "max_drawdown_pct", "num_trades", "round_trips", "win_rate_pct", "exposure_pct",
                   "buy_and_hold_return_pct", "buy_and_hold", "excess_return_pct"}
-MULTI_AVG_KEYS = {"symbol", "count", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
+MULTI_AVG_KEYS = {"symbol", "count", "mock_excluded", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                   "num_trades", "win_rate_pct", "exposure_pct", "buy_and_hold_return_pct", "buy_and_hold",
                   "excess_return_pct"}
 
@@ -384,7 +384,10 @@ MULTI_AVG_KEYS = {"symbol", "count", "total_return_pct", "cagr_pct", "sharpe_rat
 def test_multi_contract_i11():
     q = {**BASE, "symbols": "SPY, qqq,BTC-USD"}
     out = studies.multi(q, {"SPY": None})
-    assert set(out) == {"symbols", "rows", "average", "failed_count", "params", "note", "interval", "period"}
+    assert set(out) == {"symbols", "rows", "average", "failed_count", "mock_count", "params", "note", "interval",
+                        "period"}
+    assert out["mock_count"] == 3 and all(r["data_warning"] is True for r in out["rows"])
+    assert out["average"]["mock_excluded"] == 0          # tutti simulati: la media li usa tutti
     assert out["symbols"] == ["SPY", "QQQ", "BTC-USD"] and out["failed_count"] == 0
     assert [r["symbol"] for r in out["rows"]] == ["SPY", "QQQ", "BTC-USD"]
     for r in out["rows"]:
@@ -897,3 +900,47 @@ def test_grid_without_any_cell_with_30_bars_is_422():
         studies.grid(q, None)
     assert r.json()["detail"] == str(exc.value)
     assert "Nessuna coppia valutabile" in str(exc.value) and "30 barre" in str(exc.value)
+
+
+
+# ------------------------------------------- Più simboli: righe con dati simulati fuori dalla media
+def test_multi_mock_row_stays_out_of_the_average_when_others_have_real_data(monkeypatch):
+    import dataclasses
+
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def partly_real(symbol, *args, **kwargs):
+        data, info = real(symbol, *args, **kwargs)
+        # Finto: dati «veri» per tutti tranne QQQ, che resta sulla serie simulata (ripiego).
+        return data, info if symbol.upper() == "QQQ" else dataclasses.replace(info, source="yahoo")
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", partly_real)
+    out = _api(ENDPOINTS["multi"], {**BASE, "symbols": "SPY,QQQ,BTC-USD"}).json()
+    spy, qqq, btc = out["rows"]
+    assert (spy["data_warning"], qqq["data_warning"], btc["data_warning"]) == (False, True, False)
+    assert qqq["data_source"] == "mock" and qqq["total_return_pct"] is not None   # la riga resta, con l'avviso
+    assert out["mock_count"] == 1
+    avg = out["average"]
+    assert avg["count"] == 2 and avg["mock_excluded"] == 1
+    assert avg["total_return_pct"] == round((spy["total_return_pct"] + btc["total_return_pct"]) / 2, 2)
+    assert "simulati" in out["note"]
+
+
+def test_multi_static_symbol_without_snapshot_stays_out_of_the_average():
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    snaps = {s: generate_mock_ohlcv(s + "X", "10y", "1d").to_csv() for s in ("SPY", "BTC-USD")}
+    out = studies.multi({**BASE, "symbols": "SPY,QQQ,BTC-USD"}, snaps)
+    assert [r["data_source"] for r in out["rows"]] == ["snapshot", "mock", "snapshot"]
+    assert [r["data_warning"] for r in out["rows"]] == [False, True, False]
+    assert out["mock_count"] == 1 and out["average"]["count"] == 2 and out["average"]["mock_excluded"] == 1
+    rows = out["rows"]
+    assert out["average"]["sharpe_ratio"] == round((rows[0]["sharpe_ratio"] + rows[2]["sharpe_ratio"]) / 2, 3)
+
+
+def test_multi_error_row_has_no_data_warning():
+    q = {**BASE, "period": "1y", "short_window": "10", "long_window": "300", "symbols": "SPY,BTC-USD"}
+    bad, good = studies.multi(q, None)["rows"]
+    assert bad["data_warning"] is None and good["data_warning"] is True
