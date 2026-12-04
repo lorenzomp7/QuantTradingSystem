@@ -576,7 +576,7 @@ async def data_health() -> JSONResponse:
             except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
                 short = str(exc)
         # Qualità delle candele (voce 25): sospende gli ordini solo con DATA_QUALITY_BLOCK, come nel ciclo.
-        quality = engine.candle_quality(data)
+        quality = engine.candle_quality(data, closed)
         # Anche l'archivio illeggibile (STATE_DB_PATH) sospende gli ordini: stesso motivo del ciclo.
         blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block,
                                         engine.quality_block(quality)) if r) or None

@@ -1233,13 +1233,24 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
-| `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): il controllo gira sempre e va in `/api/status` → `data.quality` e in `/api/data-health` → `quality`. Con `true` gli ordini si sospendono quando le candele hanno errori (prezzi ≤ 0 o non numerici, high < low); buchi e volume a zero restano avvisi |
+| `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped` |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
+
+**Qualità delle candele (`DATA_QUALITY_BLOCK`, voce 25).** A ogni ciclo `utils/candle_checks.py` controlla le
+candele scaricate: errori (prezzi ≤ 0 o non numerici, high < low) e avvisi (buchi nella serie, volume a zero;
+per i forex il volume non si guarda). Il risultato è in `/api/status` → `data.quality` e in `/api/data-health` →
+`quality`: i conteggi riguardano **tutta la serie scaricata** (solo informazione, con un avviso nei log), mentre
+`window` riguarda **le candele che decidono gli ordini**, cioè le ultime chiuse usate dal segnale (`bars_needed`)
+più la barra del prezzo del ciclo. Con `DATA_QUALITY_BLOCK=true` un errore dentro `window` sospende i **nuovi
+BUY** (`orders_blocked` lo dice); le uscite (SELL del segnale e stop delle protezioni) passano lo stesso, perché
+chiudere una posizione è più prudente che restarci dentro con dati dubbi. Una candela rotta vecchia, fuori da
+`window`, non sospende nulla. I buchi non bloccano mai: la pausa pranzo delle borse di Tokyo e Hong Kong e le
+sedute che passano la mezzanotte UTC possono comparire come buchi, ma sono solo avvisi.
 
 **Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
 a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta

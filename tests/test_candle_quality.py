@@ -40,33 +40,40 @@ class _Reveal:
                             rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=fetched)
 
 
-def _engine(monkeypatch, full, block=False, symbol="BTC-USD"):
+K = 200          # candele scaricate; il segnale (incrocio 20/50) usa le ultime 50 chiuse
+
+
+def _engine(monkeypatch, full, block=False, symbol="BTC-USD", signals=None):
     cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval="1h", data_period="60d",
                   broker="paper", state_db_path="", data_quality_block=block)
-    fetcher = _Reveal(full, 60)
+    fetcher = _Reveal(full, K)
     eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    seq = list(signals or [1])
     monkeypatch.setattr(eng.strategy, "latest_signal", lambda data: {
-        "timestamp": data.index[-1].isoformat(), "close": float(data["close"].iloc[-1]), "signal": 1,
-        "action": "HOLD"})
-    return eng
+        "timestamp": data.index[-1].isoformat(), "close": float(data["close"].iloc[-1]),
+        "signal": seq[min(eng.cycles, len(seq) - 1)], "action": "HOLD"})
+    return eng, fetcher
 
 
-def _broken():
+def _broken(at=K - 5):
+    """Serie con high < low sulla candela `at` (di base recente: dentro le ultime 50 chiuse)."""
     full = generate_mock_ohlcv("BTC-USD", "60d", "1h").copy()
-    full.iloc[30, full.columns.get_loc("high")] = full["low"].iloc[30] - 1.0
+    full.iloc[at, full.columns.get_loc("high")] = full["low"].iloc[at] - 1.0
     return full
 
 
 def test_quality_in_status_and_off_by_default(monkeypatch):
-    eng = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"))
+    eng, _ = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"))
     assert eng.cfg.data_quality_block is False
     eng.run_cycle()
     q = eng.status()["data"]["quality"]
     assert q["ok"] is True and q["market"] == "crypto" and q["interval"] == "1h" and q["block"] is False
+    # finestra del blocco: le 50 candele chiuse del segnale più la barra del prezzo del ciclo
+    assert q["window"]["bars"] == 51 and q["window"]["ok"] is True and q["window"]["errors"] == []
 
 
 def test_bad_candles_are_reported_but_do_not_block_by_default(monkeypatch):
-    eng = _engine(monkeypatch, _broken())
+    eng, _ = _engine(monkeypatch, _broken())
     sig = eng.run_cycle()
     assert sig["action"] == "BUY" and sig["orders_blocked"] is None
     q = eng.status()["data"]["quality"]
@@ -74,25 +81,72 @@ def test_bad_candles_are_reported_but_do_not_block_by_default(monkeypatch):
     assert eng.status()["data"]["orders_blocked"] is None
 
 
-def test_block_on_suspends_the_orders(monkeypatch):
-    eng = _engine(monkeypatch, _broken(), block=True)
+def test_recent_bad_candle_blocks_the_buy(monkeypatch):
+    eng, _ = _engine(monkeypatch, _broken(), block=True)
     sig = eng.run_cycle()
     assert sig["action"] == "HOLD" and sig["order"] is None
     assert "candele non valide" in sig["orders_blocked"] and "high < low" in sig["orders_blocked"]
     st = eng.status()["data"]
     assert st["quality"]["block"] is True and "candele non valide" in st["orders_blocked"]
+    assert st["quality"]["window"]["ok"] is False
+
+
+def test_old_bad_candle_does_not_block_but_is_reported(monkeypatch, caplog):
+    eng, _ = _engine(monkeypatch, _broken(at=30), block=True)
+    caplog.set_level("WARNING")
+    sig = eng.run_cycle()
+    assert sig["action"] == "BUY" and sig["orders_blocked"] is None
+    q = eng.status()["data"]["quality"]
+    assert q["ok"] is False and q["high_below_low"] == 1          # informazione sull'intera serie
+    assert q["window"]["ok"] is True                               # ma non nelle candele del segnale
+    assert "high < low" in caplog.text                             # l'avviso nei log resta
+
+
+def test_bad_price_bar_blocks(monkeypatch):
+    """La barra del prezzo del ciclo (in formazione) è nella finestra del blocco."""
+    eng, _ = _engine(monkeypatch, _broken(at=K - 1), block=True)
+    sig = eng.run_cycle()
+    assert sig["action"] == "HOLD" and "candele non valide" in sig["orders_blocked"]
+
+
+def test_exits_pass_with_the_block_on(monkeypatch):
+    """Scelta: con il blocco acceso i nuovi BUY si sospendono, le uscite (SELL, stop) passano."""
+    full = _broken(at=K + 2)                     # rotta solo dopo il BUY
+    eng, fetcher = _engine(monkeypatch, full, block=True, signals=[1, 0])
+    assert eng.run_cycle()["action"] == "BUY"
+    fetcher.k += 3
+    sig = eng.run_cycle()
+    assert sig["signal"] == 0 and "candele non valide" in sig["orders_blocked"]
+    assert sig["action"] == "SELL" and eng.broker.get_position("BTC-USD") == 0
+
+
+def test_risk_stop_passes_with_the_block_on(monkeypatch):
+    full = _broken(at=K + 2)
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d",
+                  broker="paper", state_db_path="", data_quality_block=True, risk_stop_loss_pct=0.0001,
+                  slippage_bps=50.0)
+    fetcher = _Reveal(full, K)
+    eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    monkeypatch.setattr(eng.strategy, "latest_signal", lambda data: {
+        "timestamp": data.index[-1].isoformat(), "close": float(data["close"].iloc[-1]), "signal": 1,
+        "action": "HOLD"})
+    assert eng.run_cycle()["action"] == "BUY"
+    fetcher.k += 3
+    sig = eng.run_cycle()
+    assert "candele non valide" in sig["orders_blocked"]
+    assert sig["action"] == "SELL" and sig["order"]["reason"] == "risk_stop_loss"
 
 
 def test_block_on_with_clean_candles_changes_nothing(monkeypatch):
-    eng = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"), block=True)
+    eng, _ = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"), block=True)
     assert eng.run_cycle()["action"] == "BUY"
 
 
 def test_warnings_never_block(monkeypatch):
     full = generate_mock_ohlcv("BTC-USD", "60d", "1h").copy()
-    full.iloc[20, full.columns.get_loc("volume")] = 0
-    full = full.drop(full.index[25])
-    eng = _engine(monkeypatch, full, block=True)
+    full.iloc[K - 5, full.columns.get_loc("volume")] = 0
+    full = full.drop(full.index[K - 10])
+    eng, _ = _engine(monkeypatch, full, block=True)
     assert eng.run_cycle()["action"] == "BUY"
     q = eng.status()["data"]["quality"]
     assert q["ok"] is True and q["gaps"] == 1 and q["zero_volume"] == 1
@@ -105,10 +159,13 @@ def test_check_failure_does_not_stop_the_cycle(monkeypatch):
         raise RuntimeError("bug")
 
     monkeypatch.setattr(ce, "validate_ohlcv", boom)
-    eng = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"), block=True)
+    eng, _ = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"), block=True)
     assert eng.run_cycle()["action"] == "BUY"
     q = eng.status()["data"]["quality"]
-    assert q["ok"] is None and "RuntimeError" in q["error"]
+    # scheletro I14 con ok None, più error, block e window
+    from utils.candle_checks import REPORT_KEYS
+    assert set(REPORT_KEYS) <= set(q) and q["ok"] is None and "RuntimeError" in q["error"]
+    assert q["block"] is True and q["window"]["ok"] is None
 
 
 @pytest.mark.parametrize("raw,expected", [("", False), ("false", False), ("true", True), ("1", True)])

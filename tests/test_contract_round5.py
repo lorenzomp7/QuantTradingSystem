@@ -4,7 +4,8 @@ Contratti del giro 5 fra server e pagina (I12, I13, I14): forme JSON che la dash
 * I12: /api/status["standby"] (solo sul server di riserva) con gate_skips e last_gate_at; /health["standby"]
   resta {active, primary_ok} perché lo legge la sentinella.
 * I13: GET /api/bot/equity?limit= → {"symbol", "initial_capital", "source", "rows": [...]}.
-* I14: utils.candle_checks.validate_ohlcv(data, interval, market) → dizionario della qualità delle candele.
+* I14: utils.candle_checks.validate_ohlcv(data, interval, market) → dizionario della qualità delle candele;
+  in /api/status["data"]["quality"] con in più block e window (e error se il controllo è fallito).
 """
 
 from __future__ import annotations
@@ -160,6 +161,25 @@ def test_i14_is_pure_module():
         elif isinstance(node, ast.ImportFrom):
             names.add((node.module or "").split(".")[0])
     assert names <= {"__future__", "re", "numpy", "pandas"}, names
+
+
+def test_i14_in_status_with_block_and_window(monkeypatch):
+    """/api/status["data"]["quality"]: chiavi I14 più block (DATA_QUALITY_BLOCK) e window (candele che decidono
+    gli ordini: {bars, ok, errors}); se il controllo fallisce, scheletro I14 con ok None più error."""
+    full = generate_mock_ohlcv("X", "60d", "1h")
+    cfg = replace(Settings(), symbol="X", data_interval="1h", data_period="60d", broker="paper", state_db_path="")
+    fetcher = _Reveal(full, 80)
+    eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    eng.run_cycle()
+    q = eng.status()["data"]["quality"]
+    assert set(q) == I14_KEYS | {"block", "window"} and set(q["window"]) == {"bars", "ok", "errors"}
+    import core.engine as ce
+
+    monkeypatch.setattr(ce, "validate_ohlcv", lambda *a: 1 / 0)
+    fetcher.k += 1
+    eng.run_cycle()
+    q = eng.status()["data"]["quality"]
+    assert set(q) == I14_KEYS | {"block", "window", "error"} and q["ok"] is None
 
 
 @pytest.mark.parametrize("bad", ["crypt", None])

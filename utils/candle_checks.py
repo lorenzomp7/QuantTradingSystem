@@ -44,6 +44,8 @@ import numpy as np
 import pandas as pd
 
 MARKETS = ("crypto", "forex", "stocks")
+REPORT_KEYS = ("ok", "bars", "interval", "market", "gaps", "nonpositive_prices", "high_below_low", "zero_volume",
+               "last_bad_bar", "errors", "warnings")
 PRICE_COLUMNS = ("open", "high", "low", "close")
 GAP_FACTOR = 1.5
 
@@ -96,15 +98,21 @@ def _iso(value) -> str:
         return str(value)
 
 
+def report_skeleton(interval: str, market: str) -> dict:
+    """Dizionario I14 senza controllo (`ok` None, conteggi None): per chi non è riuscito a controllare."""
+    return {"ok": None, "bars": None, "interval": str(interval), "market": str(market), "gaps": None,
+            "nonpositive_prices": None, "high_below_low": None, "zero_volume": None, "last_bad_bar": None,
+            "errors": [], "warnings": []}
+
+
 def validate_ohlcv(data: pd.DataFrame, interval: str, market: str) -> dict:
     """Qualità delle candele di `data` (vedi il docstring del modulo). Non modifica `data`."""
     if market not in MARKETS:
         raise ValueError(f"Mercato sconosciuto: {market!r} (attesi: {', '.join(MARKETS)})")
     step = _step(interval)
     n = int(len(data))
-    out = {"ok": True, "bars": n, "interval": str(interval), "market": market, "gaps": None,
-           "nonpositive_prices": 0, "high_below_low": 0, "zero_volume": None, "last_bad_bar": None,
-           "errors": [], "warnings": []}
+    out = {**report_skeleton(interval, market), "ok": True, "bars": n, "nonpositive_prices": 0,
+           "high_below_low": 0}
     if n == 0:
         return out
     index = data.index

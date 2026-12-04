@@ -55,7 +55,7 @@ from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_brok
 from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
 from strategy.metrics import infer_market
 from utils import data_fetcher as _data_fetcher
-from utils.candle_checks import validate_ohlcv
+from utils.candle_checks import report_skeleton, validate_ohlcv
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
@@ -530,7 +530,7 @@ class TradingEngine:
             # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
             # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
             closed, short = self.data_readiness(data, info)
-            quality = self.candle_quality(data)
+            quality = self.candle_quality(data, closed)
             quality_block = self.quality_block(quality)
             if not short:
                 signal_key = self._signal_key(closed, info)
@@ -565,6 +565,8 @@ class TradingEngine:
             # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
+            # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
+            hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
             # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
             # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
@@ -584,6 +586,10 @@ class TradingEngine:
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if blocked:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
+            if hard_block:
+                pass
+            elif target is not None and target.weight > 0 and position <= 0 and quality_block:
+                pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
             elif target is not None and target.weight > 0 and position <= 0 and self._await_cross:
                 skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
                            "(ENTRY_AFTER_NEW_CROSS)")
@@ -644,33 +650,49 @@ class TradingEngine:
             self._cycle_lock.release()
 
     # ------------------------------------------------ Qualità delle candele (voce 25)
-    def candle_quality(self, data) -> dict:
+    def candle_quality(self, data, closed=None) -> dict:
         """
-        `validate_ohlcv` sui dati scaricati (contratto I14) più `block` (DATA_QUALITY_BLOCK). Un controllo
-        che fallisce non ferma il ciclo né sospende gli ordini: `ok` None e `error` col motivo.
+        Qualità delle candele (contratto I14): `validate_ohlcv` sull'intera serie scaricata (solo
+        informazione) più `block` (DATA_QUALITY_BLOCK) e `window`, il controllo delle candele che decidono
+        gli ordini: le ultime `bars_needed` chiuse (quelle del segnale) più la barra del prezzo del ciclo.
+        Solo `window` può sospendere i nuovi BUY: una candela rotta vecchia resta un avviso. Un controllo
+        che fallisce non ferma il ciclo né sospende gli ordini: scheletro I14 con `ok` None ed `error`.
         """
         block = bool(getattr(self.cfg, "data_quality_block", False))
+        market = infer_market(self.symbol)
         try:
-            out = validate_ohlcv(data, self.cfg.data_interval, infer_market(self.symbol))
+            out = validate_ohlcv(data, self.cfg.data_interval, market)
+            tail = closed.iloc[-self.bars_needed:] if closed is not None and len(closed) else data.iloc[:0]
+            last = data.iloc[-1:]
+            span = pd.concat([tail, last]) if not len(last) or last.index[0] not in tail.index else tail
+            win = validate_ohlcv(span, self.cfg.data_interval, market)
         except Exception as exc:
             logger.error("Controllo della qualità delle candele non riuscito: %s: %s", type(exc).__name__, exc)
-            return {"ok": None, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "block": block}
+            return {**report_skeleton(self.cfg.data_interval, market), "block": block,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    "window": {"bars": None, "ok": None, "errors": []}}
         out["block"] = block
+        out["window"] = {"bars": win["bars"], "ok": win["ok"], "errors": win["errors"]}
         note = "; ".join(out["errors"]) or None
         if note:
             # WARNING quando il problema cambia, INFO quando si ripete a ogni ciclo (come le protezioni).
             level = logger.warning if note != self._quality_note else logger.info
             level("Candele di %s non valide: %s%s", self.symbol, note,
-                  " (ordini sospesi: DATA_QUALITY_BLOCK)" if block else "")
+                  " (nuovi BUY sospesi: DATA_QUALITY_BLOCK)" if block and not win["ok"] else "")
         self._quality_note = note
         return out
 
     @staticmethod
     def quality_block(quality: dict | None) -> str | None:
-        """Motivo per sospendere gli ordini: solo con DATA_QUALITY_BLOCK e solo per gli errori."""
-        if not quality or not quality.get("block") or quality.get("ok") is not False:
+        """
+        Motivo per sospendere i nuovi BUY: solo con DATA_QUALITY_BLOCK e solo per gli errori nelle candele
+        che decidono gli ordini (`window`). Le uscite passano lo stesso.
+        """
+        window = (quality or {}).get("window") or {}
+        if not quality or not quality.get("block") or window.get("ok") is not False:
             return None
-        return f"candele non valide: {'; '.join(quality.get('errors') or [])}: nessun ordine (DATA_QUALITY_BLOCK)"
+        return (f"candele non valide fra le {window.get('bars')} che decidono gli ordini: "
+                f"{'; '.join(window.get('errors') or [])}: nessun nuovo BUY (DATA_QUALITY_BLOCK; le uscite passano)")
 
     def _gate_reason(self) -> str | None:
         """
