@@ -569,7 +569,7 @@ def test_recursive_rejects_unusable_lengths(data):
 
 
 # ------------------------------- Tagli della serie con stop, target e trailing attivi (giro 5, A1)
-# Per ogni strategia di strategy/ (STRATEGIES di test_event_driven) e tutti e due i motori: il backtest
+# Per ogni strategia di strategy/ (le STRATEGIES di test_event_driven) e tutti e due i motori: il backtest
 # su data[:t+1] è l'inizio di quello sulla serie intera, anche con le uscite protettive. I tagli cadono
 # attorno a ogni uscita protettiva (barra prima, stessa barra, barra dopo) e in qualche punto fisso.
 # Con `close` un ordine da segnale al close dell'ultima barra del taglio è in attesa (`pending_order`),
@@ -579,9 +579,27 @@ PROTECTIVE = {"stop_loss", "take_profit", "trailing_stop"}
 
 
 def _stop_strategies() -> dict:
+    """
+    Come STRATEGIES di test_event_driven (ogni strategia di strategy/ più RSI/MACD tarata), costruite qui:
+    importarle da lì a livello di modulo farebbe un import circolare (test_event_driven importa questo file).
+    `test_stop_strategies_match_event_driven` controlla che siano le stesse.
+    """
+    from dataclasses import replace
+
+    out = {cls.__name__: (lambda cls=cls, **kw: cls(replace(cls().params, **kw))) for cls in _concrete_strategies()}
+    tuned = RsiMacdParams(rsi_window=7, macd_fast=5, macd_slow=13, macd_signal=5, sto_k=9, sto_smooth=2,
+                          norm_window=20, sigma=1.3, threshold=0.05)
+    out["RsiMacdFuzzy_tarata"] = lambda **kw: RsiMacdFuzzy(replace(tuned, **kw))
+    return out
+
+
+def test_stop_strategies_match_event_driven():
     from tests.test_event_driven import STRATEGIES
 
-    return STRATEGIES
+    mine = _stop_strategies()
+    assert list(mine) == list(STRATEGIES)
+    for name, make in mine.items():
+        assert make(fee_bps=7).params == STRATEGIES[name](fee_bps=7).params, name
 
 
 def _cuts(data: pd.DataFrame, trades: pd.DataFrame, t0: int) -> list[int]:
