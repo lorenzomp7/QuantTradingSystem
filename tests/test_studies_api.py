@@ -13,7 +13,7 @@ from web import studies
 
 BASE = {"symbol": "SPY", "period": "5y", "short_window": "10", "long_window": "30"}
 ENDPOINTS = {"holdout": "/api/backtest/holdout", "monte_carlo": "/api/backtest/monte-carlo",
-             "signal_study": "/api/backtest/signal-study"}
+             "signal_study": "/api/backtest/signal-study", "grid": "/api/backtest/grid"}
 
 
 def _dump(obj) -> str:
@@ -601,3 +601,80 @@ def test_multi_rejects_bad_symbols(value, match):
         studies.multi(q, None)
     with pytest.raises(ValueError, match=match):
         studies.multi_symbols(q)
+
+
+# ------------------------------------------------------------- GET /api/backtest/grid (B1)
+GRID_PARITY = [
+    {},
+    {"short_windows": "5,10,20", "long_windows": "30,50", "metric": "total_return", "fee_bps": "0"},
+    {"metric": "max_drawdown", "execution": "close", "slippage_bps": "3"},
+    {"metric": "cagr", "position_size_pct": "50", "short_windows": "5,20", "long_windows": "50,100"},
+    {"period": "2y", "symbol": "BTC-USD", "short_windows": "5,10", "long_windows": "20,400"},
+]
+
+
+@pytest.mark.parametrize("extra", GRID_PARITY)
+def test_grid_api_and_static_give_byte_identical_json(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 200, r.text
+    mine = studies.grid(q, None)
+    assert _dump(r.json()) == _dump(mine)
+    _python_types_only(mine)
+
+
+def test_grid_cell_20_50_matches_api_backtest():
+    import main
+
+    q = {**BASE, "short_window": "20", "long_window": "50", "fee_bps": "7"}
+    with TestClient(main.app) as client:
+        single = client.get("/api/backtest", params=q).json()
+        out = client.get(ENDPOINTS["grid"], params={**q, "short_windows": "5,10,20", "long_windows": "20,30,50"})
+    assert out.status_code == 200, out.text
+    out = out.json()
+    _same_metrics(_cell(out, 20, 50), single["metrics"])
+    assert out["start"] == single["metrics"]["start"]
+    assert out["buy_and_hold"] == {k: single["benchmark_metrics"][k] for k in BH_KEYS}
+    assert out["note"] == 'scelta in campione: verificala in "Training e test"'
+
+
+@pytest.mark.parametrize("extra", [
+    {"short_windows": ",".join(map(str, range(1, 31))), "long_windows": ",".join(map(str, range(31, 61)))},
+    {"short_windows": "100", "long_windows": "50"},
+    {"metric": "calmar"},
+    {"short_windows": "5,5"},
+    {"period": "1y", "short_windows": "10", "long_windows": "400"},
+    {"metrc": "sharpe"},
+])
+def test_grid_api_and_static_reject_with_the_same_text(extra):
+    q = {**BASE, **extra}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+
+
+def test_grid_waits_for_the_study_gate():
+    import main
+
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            r = client.get(ENDPOINTS["grid"], params=BASE)
+            assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+            assert r.headers["retry-after"] == "5"
+            # Opzioni sbagliate: 422 subito, anche con lo studio occupato.
+            assert client.get(ENDPOINTS["grid"], params={**BASE, "metric": "x"}).status_code == 422
+    finally:
+        main._STUDY_GATE.release()
+    assert _api(ENDPOINTS["grid"], BASE).status_code == 200
+    assert not main._STUDY_GATE.locked()
+
+
+def test_grid_is_public_like_the_studies():
+    import main
+
+    # conftest imposta CONTROL_API_KEY: senza X-API-Key la griglia risponde lo stesso (lettura pubblica).
+    assert main.settings.control_api_key
+    assert _api(ENDPOINTS["grid"], BASE).status_code == 200

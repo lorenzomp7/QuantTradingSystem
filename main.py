@@ -18,6 +18,7 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/holdout       -> parametri scelti sul training, verifica sul test   (503 se occupato)
     GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, bande     (503 se occupato)
     GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
+    GET  /api/backtest/grid          -> griglia SMA in campione (≤ 400 celle) e Buy & Hold  (503 se occupato)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
@@ -504,6 +505,17 @@ async def backtest_signal_study(request: Request, req: BacktestRequest = Depends
     """
     return await _run_study(req, request, studies.parse_signal_options, studies.run_signal_study,
                             "Studio del segnale")
+
+
+@app.get("/api/backtest/grid", tags=["strategy"])
+async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Griglia SMA in campione (voce 15, contratto I10): `short_windows` × `long_windows` (coppie corta < lunga,
+    al massimo 400 celle, altrimenti 422) con `metric` (sharpe|total_return|cagr|max_drawdown). Tutte le
+    celle sullo stesso periodo, con il Buy & Hold di quel periodo; la migliore è una scelta in campione,
+    da verificare in «Training e test» (/api/backtest/holdout).
+    """
+    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
 
 
 @app.get("/api/data-health", tags=["system"])
