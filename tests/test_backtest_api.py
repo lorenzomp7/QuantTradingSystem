@@ -815,6 +815,9 @@ def test_backtest_with_the_event_engine_uses_the_paper_broker_orders():
     assert ev["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity": 0.0, "trade_quantity_modeled": True}
     assert vec["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity_modeled": False}
     assert len(ev["equity_curve"]) == len(vec["equity_curve"]) and ev["benchmark_metrics"].keys() == vec["benchmark_metrics"].keys()
+    # Contratto I8 (riscaldamento degli indicatori): stesso rapporto nei due motori, sugli stessi dati.
+    assert ev["warmup"] == vec["warmup"] and vec["warmup"]["ready_bar"] == 29
+    assert set(vec["warmup"]["indicators"]) == {"sma_short", "sma_long"}
 
 
 def test_event_engine_with_a_fixed_quantity():
