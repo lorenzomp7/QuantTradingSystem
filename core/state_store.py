@@ -188,7 +188,8 @@ class StateStore:
             text = text.replace(whole, self.name)
         folder = os.path.dirname(self.path)
         if folder not in ("", "."):
-            text = text.replace(folder + os.sep, "")
+            for sep in {os.sep, os.altsep or os.sep}:   # su Windows anche «/»
+                text = text.replace(folder + sep, "")
         return text
 
     # ------------------------------------------------------------ Apertura

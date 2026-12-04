@@ -538,3 +538,20 @@ def test_public_replaces_only_the_whole_path(tmp_path, monkeypatch):
     assert store.public("metadata del database") == "metadata del database"
     assert StateStore("./bot.db").public("v1.2 di ./bot.db: database.") == "v1.2 di bot.db: database."
     assert StateStore("bot.db").public("x.y bot.db") == "x.y bot.db"
+
+
+@pytest.mark.parametrize("path", ["data/bot.db", "data\\bot.db"])
+def test_public_on_windows_removes_the_folder_with_either_separator(monkeypatch, path):
+    # Su Windows os.sep è «\\» e os.altsep «/»: la cartella sparisce con tutti e due i separatori.
+    import ntpath
+    from types import SimpleNamespace
+
+    import core.state_store as state_store
+
+    monkeypatch.setattr(state_store, "os", SimpleNamespace(path=ntpath, sep="\\", altsep="/"))
+    store = state_store.StateStore(path)
+    assert store.name == "bot.db"
+    assert store.public("errore in data/altro e in data\\altro") == "errore in altro e in altro"
+    assert store.public(f"unable to open {path}: database disk image is malformed") == \
+        "unable to open bot.db: database disk image is malformed"
+    assert store.public("metadata del database") == "metadata del database"
