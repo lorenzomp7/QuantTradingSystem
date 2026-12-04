@@ -401,16 +401,26 @@ nel backtest a eventi, `EventBacktestResult.warmup`), da `BaseStrategy.warmup_re
 `{"indicators": {nome: {"nan_bars", "first_valid", "first_valid_time"}}, "ready_bar"}`, con
 `nan_bars` le barre NaN dell'indicatore su tutta la serie, `first_valid` la posizione della prima
 barra definita e `first_valid_time` la sua data (None se mai definito), `ready_bar` la prima barra
-con tutti gli indicatori definiti, uguale a `warmup_bars()` (SMA 20/50: `sma_long` da 49, RSI/MACD:
-`rsi`, `macd_z` e `sto`, pronti dalla 74). Nessuna strategia di `strategy/` dà `signal` 1 su una
-barra con un indicatore NaN (`tests/test_warmup.py`).
+con tutti gli indicatori definiti: su dati puliti è uguale a `warmup_bars()` (SMA 20/50: `sma_long`
+da 49, RSI/MACD: `rsi`, `macd_z` e `sto`, pronti dalla 74). `nan_bars > first_valid` rivela NaN
+dopo il riscaldamento (dati mancanti, finestre ferme). Nel riscaldamento, prima di `ready_bar`,
+nessuna strategia di `strategy/` dà `signal` 1 (`tests/test_warmup.py`). A metà serie invece
+`RsiMacdFuzzy`, senza tutti gli indicatori validi, mantiene lo stato: niente entrate né uscite da
+segnale finché l'indicatore manca (un long resta aperto), mentre gli stop del backtest restano
+attivi. Chi aggiunge a `generate_signals` colonne che non sono indicatori dichiara
+`indicator_columns` (un nome assente è un errore).
 
 Indicatori di `strategy/indicators.py` (giro 5), dalle definizioni pubbliche e senza codice di
 librerie: `atr` e `adx` (+DI, −DI, ADX) di Wilder con la sua media (`wilder_average`: seme = media
 semplice delle prime n barre), `bollinger` (σ della popolazione), `donchian` (barra corrente
 compresa: per una rottura si usa `upper.shift(1)`), `williams_r`, `cci` (costante 0,015), `obv` e
-`mfi`. NaN fino alla prima finestra piena (ATR n−1, +DI/−DI n, ADX 2n−1, MFI n; OBV nessuno); su
-prezzi fermi i valori neutri (%R −50, CCI 0, MFI 50, DI e DX 0). `tests/test_indicators.py`: valori
+`mfi`. NaN fino alla prima finestra piena (ATR n−1, +DI/−DI n, ADX 2n−1, MFI n; OBV nessuno): `atr()`
+prende TR₀ = H − L sulla prima barra, mentre dentro `adx` il TR parte dalla barra 1 come +DM e −DM,
+con una sola maschera dei NaN per i tre. Su prezzi fermi i valori neutri (%R −50, CCI 0, MFI 50, DI
+e DX 0, bande chiuse sul prezzo), anche con prezzi non esatti in binario come 1.1. Bollinger e CCI
+si calcolano finestra per finestra con NumPy (non `rolling().std()`), così server (pandas 2) e
+browser (pandas 3) danno gli stessi numeri anche dopo un salto di livello. OBV: una barra con close
+o volume NaN vale NaN e non contribuisce (né la barra dopo un close NaN). `tests/test_indicators.py`: valori
 calcolati a mano, NaN solo nel riscaldamento e valore alla barra t su `data[:t+1]` uguale a quello
 sulla serie intera, con pandas 2 e 3. Nessuna strategia li usa ancora.
 

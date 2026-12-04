@@ -313,7 +313,7 @@ class BaseStrategy(ABC):
 
     name: str = "base"
     # Colonne di `generate_signals` che sono indicatori, per `warmup_report`. None = tutte le colonne numeriche
-    # aggiunte ai dati, tolte `signal`, `position` e `in_market`.
+    # aggiunte ai dati, tolte `signal`, `position` e `in_market`: va dichiarato da chi aggiunge altre colonne.
     indicator_columns: tuple[str, ...] | None = None
 
     def __init__(self, params: StrategyParams | None = None) -> None:
@@ -348,13 +348,20 @@ class BaseStrategy(ABC):
         per le strategie di `strategy/` è `warmup_bars()` (`tests/test_warmup.py`).
 
         Gli indicatori sono `indicator_columns` o, se None, le colonne numeriche che
-        `generate_signals` aggiunge ai dati, tolte `signal`, `position` e `in_market`. `signals`
+        `generate_signals` aggiunge ai dati, tolte `signal`, `position` e `in_market`. Una
+        strategia che aggiunge colonne che non sono indicatori (forze, punteggi, valori già
+        riempiti con 0) deve dichiarare `indicator_columns`; un nome assente dall'uscita di
+        `generate_signals` è un `ValueError`. Su dati puliti `ready_bar` = `warmup_bars()`; con NaN
+        nei dati dopo il riscaldamento `nan_bars` supera `first_valid` dell'indicatore. `signals`
         (facoltativo) è l'uscita di `generate_signals(data)` già calcolata. Usa solo le barre
         ricevute: il rapporto su `data[:t+1]` è quello della serie intera ristretto a quelle barre.
         """
         sig = self.generate_signals(data) if signals is None else signals
         if self.indicator_columns is not None:
-            cols = [c for c in self.indicator_columns if c in sig.columns]
+            absent = [c for c in self.indicator_columns if c not in sig.columns]
+            if absent:
+                raise ValueError(f"{type(self).__name__}.indicator_columns: colonne assenti in generate_signals {absent}.")
+            cols = list(self.indicator_columns)
         else:
             cols = [c for c in sig.columns
                     if c not in data.columns and c not in ("signal", "position", "in_market")
