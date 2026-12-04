@@ -4689,3 +4689,40 @@ def test_page_study_options_are_fixed_when_the_study_is_queued(page):
       return p.query("/api/backtest/grid");
     """)
     assert u["short_windows"] == "5,10" and u["long_windows"] == "50,100" and u["metric"] == "cagr"
+
+
+# ------------------------------------- Griglia lenta (quota o stop): 40 celle come l'API (giro 5, lotto B)
+@needs_node
+def test_check_grid_applies_the_slow_limit_like_the_api():
+    shorts, longs = "5,10,20,30,50,60,70", "100,200,300,400,450,500"     # 42 coppie
+    got = run_js(f'[checkGrid("{shorts}", "{longs}"), checkGrid("{shorts}", "{longs}", true), checkGrid("5,10", "50,100", true)]')
+    assert "value" in got[0] and got[2] == {"value": {"short_windows": "5,10", "long_windows": "50,100"}}
+    assert got[1]["field"] == "grid-short"
+    assert got[1]["error"] == ("Griglia troppo lenta: con position_size_pct diverso da 100 o con stop_loss_pct, take_profit_pct "
+                               "o trailing_pct ogni cella è un backtest a sé, quindi al massimo 40 celle (al massimo 40 celle "
+                               "e 800000 celle × barre); richieste 42 celle. Riduci short_windows o long_windows, oppure togli "
+                               "quota e uscite.")
+
+
+def test_api_slow_grid_message_matches_the_page():
+    # Lo stesso testo dell'API, senza «con N barre» (la pagina non sa quante barre arriveranno).
+    from web import studies
+
+    src = (ROOT / "web" / "studies.py").read_text(encoding="utf-8")
+    assert "Griglia troppo lenta: con position_size_pct diverso da 100 o con stop_loss_pct, take_profit_pct" in src
+    assert studies.GRID_SLOW_MAX_CELLS == 40 and studies.GRID_SLOW_MAX_MATRIX == 800000
+    assert "${GRID_SLOW_CELLS} celle (al massimo ${GRID_SLOW_CELLS} celle e 800000 celle × barre)" in SCRIPT
+
+
+def test_page_grid_with_a_stop_stops_at_forty_cells(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("bt-stop").value = "5";
+      p.el("bt-run").click(); await p.settle();
+      await p.backtested(BT());
+      p.el("grid-short").value = "5,10,20,30,50,60,70"; p.el("grid-long").value = "100,200,300,400,450,500";
+      p.el("study-grid").open = true; p.el("study-grid").listeners.toggle.forEach(f => f({})); await p.settle();
+      return { sent: p.sentTo("/api/backtest/grid"), text: p.el("study-grid-body").textContent };
+    """)
+    assert u["sent"] == 0 and u["text"].startswith("Errore: Griglia troppo lenta") and "richieste 42 celle" in u["text"]

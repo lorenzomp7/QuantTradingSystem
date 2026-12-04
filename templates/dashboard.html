@@ -1006,8 +1006,11 @@ function monthlyGrid(rows) {
     total: cell(e.cs === null ? null : (e.cs - 1) * 100), benchTotal: cell(e.cb === null ? null : (e.cb - 1) * 100) }));
 }
 // Liste di finestre della griglia (voce 15), con le regole dell'API: interi separati da virgole, senza ripetizioni,
-// brevi 1–400 e lunghe 2–500, almeno una coppia breve < lunga e al massimo 400. { value } oppure { error, field }.
-function checkGrid(shortText, longText) {
+// brevi 1–400 e lunghe 2–500, almeno una coppia breve < lunga e al massimo 400; con `slow` (quota diversa da 100 o
+// stop: ogni cella è un backtest) al massimo GRID_SLOW_CELLS, con il testo dell'API senza il numero di barre (il
+// limite su celle × barre lo controlla il server). { value } oppure { error, field }.
+const GRID_SLOW_CELLS = 40;
+function checkGrid(shortText, longText, slow = false) {
   const read = (text, name, lo, hi, field) => {
     const t = typeof text === "string" ? text.replace(/\s+/g, "") : "";
     if (!/^\d+(,\d+)*$/.test(t)) return { error: `${name}: scrivi numeri interi separati da virgole.`, field };
@@ -1021,6 +1024,10 @@ function checkGrid(shortText, longText) {
   const pairs = a.v.reduce((n, x) => n + b.v.filter(y => x < y).length, 0);
   if (!pairs) return { error: "Griglia: serve almeno una coppia con la SMA breve minore della lunga.", field: "grid-short" };
   if (pairs > 400) return { error: `Griglia: ${num(pairs)} coppie, al massimo 400: togli qualche finestra.`, field: "grid-short" };
+  if (slow && pairs > GRID_SLOW_CELLS) return { field: "grid-short", error: "Griglia troppo lenta: con position_size_pct diverso da 100 " +
+    "o con stop_loss_pct, take_profit_pct o trailing_pct ogni cella è un backtest a sé, quindi al massimo " +
+    `${GRID_SLOW_CELLS} celle (al massimo ${GRID_SLOW_CELLS} celle e 800000 celle × barre); richieste ${pairs} celle. ` +
+    "Riduci short_windows o long_windows, oppure togli quota e uscite." };
   return { value: { short_windows: a.t, long_windows: b.t } };
 }
 // Simboli dello studio «Più simboli» (voce 18): da 1 a 6, da 1 a 20 caratteri, senza ripetizioni. { value } o { error }.
@@ -2467,13 +2474,16 @@ const STUDIES = {
             check: () => checkHorizons($("sig-horizons").value), extra: () => ({ horizons: checkHorizons($("sig-horizons").value).value }), html: signalHtml },
   // Giro 5: griglia SMA in campione (voce 15, I10) e stesso backtest su più simboli (voce 18, I11).
   grid: { title: "Griglia delle SMA", box: "study-grid", body: "study-grid-body", path: "/api/backtest/grid", fields: ["grid-short", "grid-long"],
-          check: () => checkGrid($("grid-short").value, $("grid-long").value),
+          check: () => checkGrid($("grid-short").value, $("grid-long").value, slowGrid()),
           extra: () => ({ ...checkGrid($("grid-short").value, $("grid-long").value).value, metric: $("grid-metric").value || "sharpe" }), html: gridHtml,
           errField: (d) => /long_windows/.test(d) ? "grid-long" : /short_windows|cell/i.test(d) ? "grid-short" : null },
   multi: { title: "Più simboli", box: "study-multi", body: "study-multi-body", path: "/api/backtest/multi", fields: ["multi-symbols"],
            check: () => checkSymbols($("multi-symbols").value), extra: () => ({ symbols: checkSymbols($("multi-symbols").value).value }), html: multiHtml,
            errField: (d) => /symbols/.test(d) ? "multi-symbols" : null },
 };
+// Griglia lenta (B, lotto del giro 5): con quota diversa da 100 o uno stop nei parametri del backtest ogni cella è
+// un backtest a sé, e l'API accetta al massimo 40 celle.
+const slowGrid = () => !!studyQuery && (Number(studyQuery.get("position_size_pct") ?? 100) !== 100 || STOP_FIELDS.some(k => studyQuery.has(k)));
 // Campi di uno studio segnati quando il valore è sbagliato: `fields`, o il solo `field`.
 const studyFields = (st) => st.fields || (st.field ? [st.field] : []);
 // Gli studi aperti si calcolano uno alla volta (studyChain): sul server ogni studio occupa la VM e uno in più

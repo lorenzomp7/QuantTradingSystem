@@ -202,7 +202,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   branch degli studi: senza quel modulo il sito senza server lo dice nel riquadro.
 - **Griglia delle SMA** (giro 5, voce 15; riquadro tra gli studi, `/api/backtest/grid` o `web/studies.py`
   nel browser): SMA brevi e lunghe (virgole; controllate nel browser con i limiti dell'API: al massimo 400
-  coppie breve < lunga) e criterio (Sharpe, rendimento, CAGR o max drawdown). Una **mappa di calore**: una
+  coppie breve < lunga; con quota diversa da 100 o uno stop ogni cella è un backtest e il limite è 40, con lo
+  stesso messaggio dell'API) e criterio (Sharpe, rendimento, CAGR o max drawdown). Una **mappa di calore**: una
   riga per breve, una colonna per lunga, il valore scritto in ogni cella e il colore da rosso (peggiore) a
   verde (migliore); la migliore ha ★, le celle senza dati «—», le coppie non valide «·». Sotto, il Buy & Hold
   dello stesso periodo e l'avviso «in campione»: la scelta va verificata in «Training e test». Con
