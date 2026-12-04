@@ -144,6 +144,9 @@ class Settings:
     standby_check_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_CHECK_SECONDS", ""))
     standby_down_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_DOWN_SECONDS", ""))
     standby_up_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_UP_SECONDS", ""))
+    # Render imposta RENDER=true nei suoi servizi: lì, senza STANDBY_PRIMARY_URL e con AUTO_START_BOT=false,
+    # il bot non partirebbe mai (avviso all'avvio in main.make_relay).
+    render: bool = field(default_factory=lambda: _env_bool("RENDER", False))
 
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),

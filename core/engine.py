@@ -318,6 +318,10 @@ class TradingEngine:
         self.last_signal: dict | None = None
         self.last_data_info = None   # DataInfo dell'ultimo ciclo (non dei backtest)
         self._buy_skip_reason: str | None = None    # perché l'ultimo `_buy_quantity` ha dato 0
+        # Cancello degli ordini (D1 del giro 5): chiamato subito prima di ogni ordine (BUY, SELL, stop delle
+        # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
+        # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
+        self.order_gate: Callable[[], str | None] | None = None
         self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
         # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
         if hasattr(self.fetcher, "pin"):
@@ -571,7 +575,7 @@ class TradingEngine:
                     # Stesso BUY già rifiutato con la stessa cassa e un prezzo non più basso: non
                     # ripeterlo a ogni ciclo.
                     key = self.executor.rejection_key(sizing.intent)
-                    skipped = self.executor.repeated(sizing.intent, key)
+                    skipped = self.executor.repeated(sizing.intent, key) or self._gate_reason()
                     if skipped is None:
                         # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
                         order = self.executor.execute(sizing.intent, key=key)
@@ -579,7 +583,9 @@ class TradingEngine:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
-                order = self.executor.execute(exit_intent(target, position, price))
+                skipped = self._gate_reason()
+                if skipped is None:
+                    order = self.executor.execute(exit_intent(target, position, price))
 
             # `crossover` = evento sull'ultima barra; `action` = ciò che il bot ha fatto davvero.
             signal["crossover"] = signal["action"]
@@ -616,14 +622,35 @@ class TradingEngine:
         finally:
             self._cycle_lock.release()
 
-    def _record_equity(self, signal: dict, info) -> None:
-        """Riga di equity del ciclo, solo su dati veri: con la serie mock di ripiego il prezzo è finto."""
-        if getattr(info, "fallback", False):
-            return
+    def _gate_reason(self) -> str | None:
+        """
+        Motivo per non inviare l'ordine dato dal cancello (`order_gate`), o None. Non sospende gli ordini
+        (`orders_blocked`): l'ordine è solo saltato. Un cancello che solleva vale come «via libera», come
+        una sonda della VM che fallisce (VM giù): l'errore va nei log.
+        """
+        gate = self.order_gate
+        if gate is None:
+            return None
         try:
-            account = self.broker.get_account()
-        except NotImplementedError:          # broker segnaposto: niente conto, niente riga
+            reason = gate()
+        except Exception as exc:
+            logger.error("Cancello degli ordini non riuscito (%s): ordine inviato", type(exc).__name__)
+            return None
+        return str(reason) if reason else None
+
+    def _record_equity(self, signal: dict, info) -> None:
+        """
+        Riga di equity del ciclo, solo su dati veri (con la serie mock di ripiego il prezzo è finto) e solo
+        con il broker paper: con un broker vero ogni lettura del conto sarebbe una richiesta di rete in più.
+        """
+        broker = self.broker
+        if getattr(info, "fallback", False) or not isinstance(broker, PaperBroker):
             return
+        # Stessi conti di PaperBroker.get_account (cassa + posizioni × ultimo prezzo, arrotondati a 2
+        # decimali) senza ricalcolare il registro degli ordini a ogni ciclo.
+        market_value = sum(q * broker.last_prices.get(s, 0.0) for s, q in broker.positions.items())
+        account = {"cash": round(broker.cash, 2), "equity": round(broker.cash + market_value, 2),
+                   "positions": dict(broker.positions)}
         self.equity_history.append(equity_row(signal, account, self.symbol))
 
     def equity(self, limit: int = 500) -> dict:
