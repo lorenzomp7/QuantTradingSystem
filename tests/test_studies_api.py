@@ -993,3 +993,22 @@ def test_multi_unexpected_error_text_is_generic_and_on_error_sees_the_exception(
     assert "segreto" not in json.dumps(out)
     assert errors[2] == "Dati insufficienti: servono almeno 50 barre, ricevute 3."     # ValueError: il testo resta
     assert seen == [("QQQ", "KeyError")]                                             # solo gli errori inattesi
+
+
+# ------------------------------------------- Opzioni del giro 5 negli altri studi (STUDY_OPTIONS)
+@pytest.mark.parametrize("study", ["holdout", "monte_carlo", "signal_study", "grid"])
+def test_symbols_and_metric_are_ignored_by_the_other_studies(study):
+    # `symbols` è un'opzione di multi e `metric` della griglia: negli altri studi si ignorano, anche
+    # con valori che lì sarebbero errori (prima del giro 5 `symbols` dava 422 «forse 'symbol'?»).
+    q = {**BASE, "symbols": "A..B,,", **({} if study == "grid" else {"metric": "calmar"})}
+    r = _api(ENDPOINTS[study], q)
+    assert r.status_code == 200, r.text
+    assert _dump(r.json()) == _dump(getattr(studies, study)(q, None))
+    assert "symbols" in studies.STUDY_OPTIONS and "metric" in studies.STUDY_OPTIONS
+
+
+@pytest.mark.parametrize("study", ["grid", "holdout", "multi"])
+def test_metrics_is_rejected_with_a_hint_to_metric(study):
+    q = {**BASE, "metrics": "sharpe", "symbols": "SPY"}
+    detail = _both_reject(study, q, q)
+    assert detail == "Parametro sconosciuto 'metrics': forse 'metric'?"
