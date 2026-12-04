@@ -30,9 +30,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 I12_KEYS = {
     # chiavi di main (giro 4)
-    "active", "checks", "last_check", "last_ok", "fail_since", "ok_since", "takes", "releases",
-    "primary_ok", "last_error", "check_seconds", "down_seconds", "up_seconds",
-    # giro 5
+    "active", "checks", "takes", "releases", "primary_ok", "last_error", "check_seconds", "down_seconds",
+    "up_seconds",
+    # giro 5: gli orari della staffetta sono su un orologio monotono (*_mono, secondi utili solo come
+    # differenze) e in ISO UTC (*_at); last_check, last_ok, fail_since e ok_since non ci sono più
+    "last_check_mono", "last_ok_mono", "fail_since_mono", "ok_since_mono",
+    "last_check_at", "last_ok_at", "fail_since_at", "ok_since_at",
     "gate_skips", "last_gate_at", "manual_stop", "probe_error", "take_in_seconds", "release_in_seconds",
 }
 I13_KEYS = {"symbol", "initial_capital", "source", "rows"}
@@ -57,6 +60,30 @@ def test_i12_standby_status_shape():
     assert set(st) == I12_KEYS
     assert st["gate_skips"] == 0 and st["last_gate_at"] is None and st["manual_stop"] is False
     json.dumps(st)
+
+
+def test_i12_times_iso_and_monotonic():
+    import asyncio
+
+    answers = iter([False, False, True])
+    now = [100.0]
+    relay = StandbyRelay("https://vm.example/health", _Engine(), StandbyOptions(down_seconds=3600),
+                         probe=lambda u, t: next(answers), clock=lambda: now[0])
+    st = relay.status()
+    assert st["last_check_at"] is None and st["last_check_mono"] is None
+    asyncio.run(relay.check_once())
+    now[0] += 60
+    asyncio.run(relay.check_once())
+    st = relay.status()
+    assert st["fail_since_mono"] == 100.0 and st["last_check_mono"] == 160.0 and st["last_ok_mono"] is None
+    first_fail = st["fail_since_at"]
+    assert pd.Timestamp(first_fail) <= pd.Timestamp(st["last_check_at"])
+    assert st["ok_since_at"] is None and st["last_ok_at"] is None
+    now[0] += 60
+    asyncio.run(relay.check_once())                      # VM su
+    st = relay.status()
+    assert st["fail_since_at"] is None and st["fail_since_mono"] is None
+    assert st["ok_since_at"] == st["last_ok_at"] == st["last_check_at"] and st["ok_since_mono"] == 220.0
 
 
 def test_i12_gate_counts_skips_and_time():

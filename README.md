@@ -1173,7 +1173,8 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
   rispondono 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di Render è suo. Se la VM gira ma
   il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
   `/health` di Render mostra `standby` = `{active, primary_ok}` (lo legge la sentinella); `/api/status` ha in più
-  i tempi, `gate_skips`, `last_gate_at`, `manual_stop`, `probe_error` (solo il nome dell'errore, per esempio
+  gli orari dei controlli come date ISO (`last_check_at`, `last_ok_at`, `fail_since_at`, `ok_since_at`) e sull'orologio
+  monotono del processo (`*_mono`, secondi utili solo come differenze), `gate_skips`, `last_gate_at`, `manual_stop`, `probe_error` (solo il nome dell'errore, per esempio
   `TimeoutError`), `take_in_seconds` e `release_in_seconds`. Mai l'indirizzo della VM, né nello stato né nei log.
   L'archivio `STATE_DB_PATH` non va acceso su Render: il disco di Render Free è effimero e si azzera a ogni
   deploy o riavvio. Se su Render manca `STANDBY_PRIMARY_URL` (con `AUTO_START_BOT=false`) il log di avvio lo

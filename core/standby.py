@@ -19,9 +19,13 @@ ritorno della VM e il RELEASE (o con una VM che oscilla) gli ordini restano solo
 Stop a mano durante il guasto: `hold()` (lo chiama /api/bot/stop) e la riconciliazione non riavvia più il bot,
 finché non arriva /api/bot/start (`resume()`) o la VM torna (RELEASE). Si vede in `status()["manual_stop"]`.
 
-`status()` (contratto I12, /api/status["standby"]): le chiavi di `Standby.stats()` (tempi su un orologio
-monotono, in secondi: utili solo come differenze) più primary_ok, last_error, check_seconds, down_seconds,
-up_seconds e, dal giro 5:
+`status()` (contratto I12, /api/status["standby"]): active, checks, takes, releases, primary_ok, last_error,
+check_seconds, down_seconds, up_seconds e, dal giro 5:
+
+* `last_check_mono`, `last_ok_mono`, `fail_since_mono`, `ok_since_mono` (float o None): gli orari di
+  `Standby.stats()` sull'orologio monotono del processo, in secondi; utili solo come differenze fra loro. Fino
+  al giro 4 si chiamavano last_check, last_ok, fail_since e ok_since ed erano secondi dell'orologio di sistema;
+* `last_check_at`, `last_ok_at`, `fail_since_at`, `ok_since_at` (str ISO UTC o None): gli stessi orari come date;
 
 * `gate_skips` (int): ordini non inviati perché la VM rispondeva;
 * `last_gate_at` (str ISO UTC o None): ultima sonda del cancello degli ordini;
@@ -125,6 +129,10 @@ class Standby:
         }
 
 
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def _error_name(exc: BaseException) -> str:
     """Nome del tipo d'errore, senza il messaggio (che può contenere il nome host o l'IP della VM)."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -179,6 +187,8 @@ class StandbyRelay:
         self.manual_stop = False                # bot fermato a mano durante il guasto: non si riavvia
         self.gate_skips = 0
         self.last_gate_at: str | None = None
+        # Gli orari di Standby come date (ISO UTC), per /api/status: Standby conta su un orologio monotono.
+        self._at: dict[str, str | None] = {"last_check": None, "last_ok": None, "fail_since": None, "ok_since": None}
 
     @property
     def running(self) -> bool:
@@ -204,7 +214,9 @@ class StandbyRelay:
                 logger.info("Staffetta: la VM non risponde (%s)", why)
         self.primary_ok = ok
         self.probe_error = why
-        action = self.standby.check(ok, self._clock())
+        mono, wall = self._clock(), _utc_iso()
+        action = self.standby.check(ok, mono)
+        self._stamp(mono, wall)
         try:
             if action == TAKE:
                 logger.warning("Staffetta: VM giù da %ds, il bot parte su questo server di riserva",
@@ -231,6 +243,16 @@ class StandbyRelay:
             logger.exception("Staffetta: azione %s non riuscita", action)
         return action
 
+    def _stamp(self, mono: float, wall: str) -> None:
+        """Date (ISO UTC) degli orari di Standby che il controllo appena fatto ha impostato o tolto."""
+        st = self.standby
+        for name in self._at:
+            value = getattr(st, name)
+            if value is None:
+                self._at[name] = None
+            elif value == mono:
+                self._at[name] = wall
+
     # ------------------------------------------------ Cancello degli ordini e stop a mano
     def gate(self) -> str | None:
         """
@@ -238,7 +260,7 @@ class StandbyRelay:
         Se la VM risponde restituisce `GATE_SKIP` (l'ordine non parte), altrimenti None. Non cambia
         `primary_ok` né i tempi della staffetta: presa e rilascio restano quelli del controllo periodico.
         """
-        self.last_gate_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.last_gate_at = _utc_iso()
         ok, _why = self._probe_once()
         if not ok:
             return None
@@ -290,7 +312,12 @@ class StandbyRelay:
 
     def status(self) -> dict:
         take, release = self._countdowns()
-        return {**self.standby.stats(), "primary_ok": self.primary_ok, "last_error": self.last_error,
+        stats = self.standby.stats()
+        times = {}
+        for name in self._at:
+            times[f"{name}_mono"] = stats.pop(name)
+            times[f"{name}_at"] = self._at[name]
+        return {**stats, **times, "primary_ok": self.primary_ok, "last_error": self.last_error,
                 "check_seconds": self.opts.check_seconds, "down_seconds": self.opts.down_seconds,
                 "up_seconds": self.opts.up_seconds, "gate_skips": self.gate_skips,
                 "last_gate_at": self.last_gate_at, "manual_stop": self.manual_stop,
