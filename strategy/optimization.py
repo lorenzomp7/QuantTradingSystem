@@ -346,3 +346,67 @@ def sma_grid_vectorized(
             out.append({"parameters": {"short_window": int(s), "long_window": int(l)},
                         "score": round(score, 6), "metrics": m})
     return sorted(out, key=lambda r: r["score"], reverse=True)
+
+
+def _grid_pairs(n: int, shorts: Sequence[int], longs: Sequence[int]) -> list[tuple[int, int]]:
+    """Coppie che `sma_grid_vectorized` valuta: 1 <= corta < lunga e lunga entro le `n` barre."""
+    return [(int(s), int(l)) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= n]
+
+
+def sma_grid_start(
+    data: pd.DataFrame,
+    shorts: Sequence[int],
+    longs: Sequence[int],
+    start: str | pd.Timestamp | None = None,
+) -> pd.Timestamp:
+    """
+    Prima barra valutata da `sma_grid_vectorized` con queste finestre: la più tarda tra `start`
+    e la fine del riscaldamento più lungo (`lunga − 1` della finestra lunga più grande che sta
+    nei dati). Serve a chi deve riprodurre una cella con `backtest(…, start=…)` o calcolare il
+    Buy & Hold sullo stesso periodo. `ValueError` se nessuna coppia corta < lunga sta nei dati.
+    """
+    pairs = _grid_pairs(len(data), shorts, longs)
+    if not pairs:
+        raise ValueError(f"Nessuna coppia valutabile: serve almeno una coppia con corta < lunga e lunga "
+                         f"entro le {len(data)} barre dei dati.")
+    first = start_position(data.index, start)
+    if first >= len(data):
+        raise ValueError(f"Nessuna barra da valutare: {len(data)} barre, inizio richiesto {start!r}.")
+    return data.index[max(max(l for _, l in pairs) - 1, first)]
+
+
+def sma_grid_in_blocks(
+    data: pd.DataFrame,
+    shorts: Sequence[int],
+    longs: Sequence[int],
+    base_params,
+    objective: str = "sharpe",
+    bars_per_year: int | None = None,
+    start: str | pd.Timestamp | None = None,
+    max_matrix: int = 1_000_000,
+) -> list[dict]:
+    """
+    `sma_grid_vectorized` con la memoria limitata: se coppie × barre supera `max_matrix`, la
+    griglia si calcola a blocchi (una finestra corta alla volta, e le sue lunghe a gruppi di
+    `max_matrix // barre`), tutti dallo stesso inizio (`sma_grid_start`). Stesse celle, stessi
+    numeri e stesso ordine (dal punteggio migliore) del calcolo in una matrice sola; le matrici
+    numpy restano sotto `max_matrix` elementi (≈ 8 MB l'una con il valore predefinito), anche
+    con molte candele intraday sulla VM da 1 GB.
+    """
+    if max_matrix < 1:
+        raise ValueError("max_matrix deve essere almeno 1.")
+    n = len(data)
+    pairs = _grid_pairs(n, shorts, longs)
+    if len(pairs) * max(n, 1) <= max_matrix:
+        return sma_grid_vectorized(data, shorts, longs, base_params, objective, bars_per_year, start)
+    common = sma_grid_start(data, shorts, longs, start)
+    size = max(1, max_matrix // max(n, 1))
+    out: list[dict] = []
+    for s in dict.fromkeys(s for s, _ in pairs):
+        mine = [l for t, l in pairs if t == s]
+        for i in range(0, len(mine), size):
+            out += sma_grid_vectorized(data, [s], mine[i:i + size], base_params, objective, bars_per_year, common)
+    # Stabile: a parità di punteggio resta l'ordine delle coppie, come in `sorted` della matrice unica.
+    order = {p: i for i, p in enumerate(pairs)}
+    out.sort(key=lambda r: order[(r["parameters"]["short_window"], r["parameters"]["long_window"])])
+    return sorted(out, key=lambda r: r["score"], reverse=True)
