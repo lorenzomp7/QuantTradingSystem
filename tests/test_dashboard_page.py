@@ -4367,7 +4367,7 @@ def test_standby_text_with_the_round_five_keys():
         "riserva in attesa: la VM non risponde, il bot parte qui tra circa 1 minuto",
         "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti",
         "bot su questo server di riserva: la VM non risponde; fermato a mano: la staffetta non lo riavvia finché non premi Avvia o torna la VM",
-        "riserva in attesa: il bot è sulla VM; ordini non partiti perché la VM rispondeva: 3 (ultimo 2026-12-04 10:00)",
+        "riserva in attesa: il bot è sulla VM; ordini non partiti perché la VM rispondeva: 3 (ultima sonda 2026-12-04 10:00)",
         "riserva in attesa: il bot è sulla VM"]
 
 
@@ -4726,3 +4726,29 @@ def test_page_grid_with_a_stop_stops_at_forty_cells(page):
       return { sent: p.sentTo("/api/backtest/grid"), text: p.el("study-grid-body").textContent };
     """)
     assert u["sent"] == 0 and u["text"].startswith("Errore: Griglia troppo lenta") and "richieste 42 celle" in u["text"]
+
+
+def test_page_bot_equity_says_reserve_account_and_warns_on_simulated_rows(page):
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("render.test/api/bot/equity", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db+memory", rows: [
+        {{ timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, data_source: "mock" }},
+        {{ timestamp: "2026-12-01T11:00:00", price: 101, equity: 10010, data_source: "yahoo" }}] }});
+      return {{ note: p.el("boteq-note").textContent, html: p.el("boteq").innerHTML }};
+    """)
+    assert "conto di riserva (Render), separato da quello della VM" in u["note"]
+    assert "dall'archivio e dalla memoria del server" in u["note"] and "su dati veri" not in u["note"]
+    assert '<span class="badge danger">dati simulati</span>' in u["html"] and "1 cicli su dati simulati" in text_of(u["html"])
+
+
+def test_page_bot_equity_on_real_data_says_so(page):
+    u = page("""
+      const p = await loaded();
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({})); await p.settle();
+      await p.respond("/api/bot/equity", 200, { symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [
+        { timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, data_source: "yahoo" }] });
+      return { note: p.el("boteq-note").textContent, html: p.el("boteq").innerHTML };
+    """)
+    assert "su dati veri, dall'archivio" in u["note"] and "riserva" not in u["note"] and "dati simulati" not in u["html"]

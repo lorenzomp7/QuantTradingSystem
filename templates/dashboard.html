@@ -907,7 +907,8 @@ function standbyText(sb) {
     : "riserva in attesa: il bot è sulla VM";
   if (sb.manual_stop === true) text += "; fermato a mano: la staffetta non lo riavvia finché non premi Avvia o torna la VM";
   if (isNum(sb.gate_skips) && sb.gate_skips > 0) text += `; ordini non partiti perché la VM rispondeva: ${num(sb.gate_skips)}` +
-    (typeof sb.last_gate_at === "string" && sb.last_gate_at ? ` (ultimo ${when(sb.last_gate_at)})` : "");
+    // last_gate_at è l'ora dell'ultima sonda del cancello (anche con la VM giù), non dell'ultimo ordine non partito.
+    (typeof sb.last_gate_at === "string" && sb.last_gate_at ? ` (ultima sonda ${when(sb.last_gate_at)})` : "");
   return text;
 }
 // Qualità delle candele (contratto I14, `validate_ohlcv`): «nessun problema su 504 candele» oppure errori e avvisi
@@ -1698,8 +1699,14 @@ function drawBotEquity(body) {
   const v = equityView(body.rows, body.initial_capital), box = $("boteq"), note = $("boteq-note");
   note.dataset.error = "";
   const source = body.source === "state_db" ? "dall'archivio" : body.source === "memory" ? "dalla memoria del server (si azzera al riavvio)"
+    : body.source === "state_db+memory" ? "dall'archivio e dalla memoria del server"
     : body.source === "equity.csv" ? "da state/equity.csv del bot su GitHub Actions" : "";
-  note.dataset.base = `Equity del conto paper del bot a ogni ciclo su dati veri${source ? `, ${source}` : ""}, contro il Buy & Hold dal prezzo della prima riga (senza costi).`;
+  // Righe sulla serie simulata (mock: DATA_SOURCE=mock o ripiego): non si dice «su dati veri», e un avviso le conta.
+  const mockRows = body.rows.filter(r => r && r.data_source === "mock").length;
+  // Sul server di riserva (standby nello stato, o la pagina su Render) il conto è quello di riserva.
+  const reserve = standbyText(lastStatus && lastStatus.standby) !== null || apiIdx > 0;
+  note.dataset.base = `Equity del conto paper del bot a ogni ciclo${mockRows ? "" : " su dati veri"}${source ? `, ${source}` : ""}` +
+    (reserve ? ", conto di riserva (Render), separato da quello della VM" : "") + ", contro il Buy & Hold dal prezzo della prima riga (senza costi).";
   drawBotEquityNote();
   if (!v) { box.textContent = "Nessun ciclo registrato: l'andamento compare dopo il primo ciclo del bot su dati veri."; return; }
   const [botPts, bhPts] = sparkPoints([v.bot, v.bh], 600, 160);
@@ -1710,6 +1717,8 @@ function drawBotEquity(body) {
     `<span>Buy &amp; Hold</span><span${tone(v.bhPct)}>${esc(signed(v.bhPct, 2))}%</span>` +
     (v.capitalPct !== null ? `<span>Dal capitale iniziale</span><span${tone(v.capitalPct)}>${esc(signed(v.capitalPct, 2))}%</span>` : "") +
     (v.orders ? `<span>Ordini con un motivo</span><span>${esc(num(v.orders))}</span>` : "") + `</div>` +
+    (mockRows ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(mockRows))} cicli su dati ` +
+      "simulati, non di mercato: equity e Buy &amp; Hold di quei cicli non dicono nulla del mercato.</span></div>" : "") +
     `<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-label="${esc(summary)}" style="margin-top:10px">` +
     `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" points="${bhPts}"/>` +
     `<polyline fill="none" stroke="#60a5fa" stroke-width="2" vector-effect="non-scaling-stroke" points="${botPts}"/></svg>` +

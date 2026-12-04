@@ -224,11 +224,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   sito senza server `utils/candle_checks.py` è in `OPTIONAL_PY_FILES`: senza, la riga non c'è. Nello «Stato del
   bot» la riga «Qualità candele» compare quando il bot scrive `data.quality`. La riga «Staffetta» dice anche
   fra quanto parte il bot (`take_in_seconds`), lo stop a mano (`manual_stop`) e gli ordini non partiti perché
-  la VM rispondeva (`gate_skips`, con l'ultimo).
+  la VM rispondeva (`gate_skips`, con l'ora dell'ultima sonda del cancello, `last_gate_at`).
 - **Andamento del bot** (giro 5, voce 65; riquadro chiuso sopra il backtest): aperto, legge
   `/api/bot/equity?limit=1000` (nel sito senza server `state/equity.csv`) e mostra cicli, periodo, rendimento
   del bot contro il **Buy & Hold dal prezzo della prima riga** (senza costi), dal capitale iniziale se l'API
-  lo dà, e un grafico SVG con le due linee. Si aggiorna con la pagina solo finché è aperto; un errore lascia i
+  lo dà, e un grafico SVG con le due linee. Sul server di riserva la nota dice «conto di riserva»; se ci sono
+  righe sulla serie simulata (`data_source` mock) la nota non dice «su dati veri» e un avviso rosso le conta. Si aggiorna con la pagina solo finché è aperto; un errore lascia i
   dati di prima con l'avviso.
 - **Librerie dal CDN** (Piano 66): Chart.js 4.4.1 e Lightweight Charts 5.3.0 da jsDelivr (`/npm/`, i
   file dei pacchetti npm così come sono), con versione esatta, `integrity` sha384 e
@@ -1286,8 +1287,8 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
   risposto, o se non risponde da 15 minuti e può essersi addormentato, non a ogni aggiornamento); da Render riprova
   la VM ogni 5 minuti, quando la riapri e appena Render la vede di nuovo su (al più una volta al minuto), e ci torna.
   Su Render la scheda Stato ha la riga «Staffetta»: bot su Render perché la VM non risponde; «riserva in attesa: la
-  VM non risponde, il bot parte qui dopo pochi minuti» quando nemmeno Render vede la VM ma la staffetta non ha ancora
-  preso il bot; «riserva in attesa: il bot è sulla VM» altrimenti. Sulla riserva in attesa «Esegui un ciclo» è
+  VM non risponde, il bot parte qui tra circa N minuti» (da `take_in_seconds`; «dopo pochi minuti» se manca) quando
+  nemmeno Render vede la VM ma la staffetta non ha ancora preso il bot; «riserva in attesa: il bot è sulla VM» altrimenti. Sulla riserva in attesa «Esegui un ciclo» è
   disattivato e una riga dice perché (l'ordine finirebbe sul conto di Render mentre il bot è sulla VM). L'Account
   avvisa che il conto paper è quello di Render, separato da quello della VM.
 - **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
