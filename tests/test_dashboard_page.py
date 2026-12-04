@@ -907,8 +907,11 @@ STANDBY = {"active": True, "primary_ok": False, "checks": 5, "takes": 1, "releas
 @needs_node
 def test_standby_text():
     assert run_js("""[standbyText(undefined), standbyText(null), standbyText("x"),
-      standbyText({ active: true, primary_ok: false }), standbyText({ active: false, primary_ok: true })]""") == [
-        None, None, None, "bot su questo server di riserva: la VM non risponde", "riserva in attesa: il bot è sulla VM"]
+      standbyText({ active: true, primary_ok: false }), standbyText({ active: false, primary_ok: true }),
+      standbyText({ active: false, primary_ok: false }), standbyText({ active: false })]""") == [
+        None, None, None, "bot su questo server di riserva: la VM non risponde", "riserva in attesa: il bot è sulla VM",
+        # Revisione del merge (punto 4): la VM non risponde ma la staffetta non ha ancora preso il bot.
+        "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti", "riserva in attesa: il bot è sulla VM"]
 
 
 def test_page_two_servers_move_to_render_when_the_vm_is_down(page):
@@ -960,13 +963,20 @@ def test_page_vm_seen_by_render_but_not_by_the_browser_is_retried_once_a_minute(
     assert u["after65"] == u["first"] + 1 and u["idx"] == 1
 
 
-def test_page_reserve_waiting_says_the_bot_is_on_the_vm(page):
-    # Render risponde ma la sua staffetta non vede ancora la VM: la riga dice che la riserva aspetta.
-    u = page(VM_DOWN + f"""
+def test_page_reserve_waiting_says_whether_the_vm_answers(page):
+    # Render risponde ma la sua staffetta non ha ancora preso il bot: la riga dice che la riserva aspetta e, se
+    # nemmeno Render vede la VM (primary_ok false), che il bot partirà lì tra poco (non «il bot è sulla VM»).
+    down, up = page(VM_DOWN + f"""
       await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False})} }}));
-      return {{ ...p.look(), idx: p.run("apiIdx") }};
+      const down = {{ ...p.look(), idx: p.run("apiIdx") }};
+      await p.respond("render.test/api/logs", 200, LOGS());
+      p.advance(10); await p.tick();
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False, "primary_ok": None})} }}));
+      return [down, p.look()];
     """)
-    assert u["idx"] == 1 and "riserva in attesa: il bot è sulla VM" in u["status"]
+    assert down["idx"] == 1 and "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti" in down["status"]
+    assert "il bot è sulla VM" not in down["status"]
+    assert "riserva in attesa: il bot è sulla VM" in up["status"]
 
 
 def test_page_command_goes_only_to_the_server_in_use(page):
@@ -4256,3 +4266,87 @@ def test_page_shows_the_monthly_returns_table(page):
     assert old_api["hidden"] == [True, True, True], "un'API senza monthly_returns non mostra la sezione"
     assert empty["hidden"] == [False, False, False] and empty["text"] == "Nessun mese nel periodo."
     assert re.search(r'<div id="monthly" class="scroll" tabindex="0" role="region" aria-labelledby="monthly-title" hidden>', HTML)
+
+
+# ------------------------------------------- Staffetta: revisioni del merge (giro 5)
+def test_page_waking_badge_only_while_render_may_be_asleep(page):
+    # Revisione del merge (punto 5): «Sveglio Render…» lampeggiava a ogni aggiornamento. Ora solo finché Render non ha
+    # risposto, o dopo 15 minuti senza risposte (Render Free si addormenta dopo 15 minuti senza richieste).
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      const badge = () => p.el("server").textContent;
+      p.advance(10); await p.tick();
+      const awake = badge(), opened = p.open("render.test/api/status").length;
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      p.advance(16 * 60); await p.tick();
+      if (p.open("vm.test/health").length) await p.fail("vm.test/health");   // passati 5 minuti: si riprova la VM
+      const asleep = badge();
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      return {{ waking, awake, opened, asleep, after: badge() }};
+    """)
+    assert u["waking"].startswith("Sveglio Render"), "prima risposta di Render: il badge lo dice"
+    assert u["opened"] == 1 and u["awake"] == "Server di riserva (Render): la VM non risponde", u
+    assert u["asleep"].startswith("Sveglio Render"), "dopo 15 minuti senza risposte Render può dormire di nuovo"
+    assert u["after"] == "Server di riserva (Render): la VM non risponde"
+
+
+def test_page_run_once_is_off_on_a_waiting_reserve(page):
+    # Revisione del merge (punto 6): sul server di riserva in attesa un ciclo farebbe ordini sul conto di Render mentre
+    # il bot è sulla VM (l'API risponde 409). Il pulsante resta raggiungibile (aria-disabled) e la riga dice perché.
+    waiting, pressed, active, vm = page(VM_DOWN + f"""
+      const look = () => ({{ disabled: p.el("ctl-run-once").getAttribute("aria-disabled"),
+        described: p.el("ctl-run-once").getAttribute("aria-describedby"), note: p.el("ctl-run-once-note").textContent,
+        noteHidden: p.el("ctl-run-once-note").hidden, msg: p.el("msg").textContent,
+        sent: p.calls.filter(c => c.url.includes("/api/bot/")).length }});
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False})} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      const waiting = look();
+      p.run('control("run-once")'); await p.settle();
+      const pressed = look();
+      p.advance(10); await p.tick();
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps(STANDBY)} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      const active = look();
+      p.run("useServer(0)"); p.advance(10); await p.tick();
+      await p.respond("vm.test/api/status", 200, STATUS());
+      return [waiting, pressed, active, look()];
+    """)
+    assert waiting["disabled"] == "true" and waiting["described"] == "ctl-run-once-note" and not waiting["noteHidden"]
+    assert waiting["note"].startswith("«Esegui un ciclo» è spento su questo server di riserva")
+    assert pressed["sent"] == 0 and pressed["msg"] == waiting["note"], "premuto lo stesso: nessuna richiesta, il motivo"
+    # La staffetta ha preso il bot (VM giù): il ciclo si può eseguire su Render. Tornati sulla VM, niente standby.
+    assert active["disabled"] is None and active["noteHidden"] and active["described"] is None
+    assert vm["disabled"] is None and vm["noteHidden"]
+    assert re.search(r'<div class="bt-note" id="ctl-run-once-note" hidden></div>', HTML)
+
+
+def test_page_run_once_stays_off_after_another_command_on_a_waiting_reserve(page):
+    u = page(VM_DOWN + f"""
+      await p.respond("render.test/api/status", 200, STATUS({{ standby: {json.dumps({**STANDBY, "active": False})} }}));
+      await p.respond("render.test/api/logs", 200, LOGS());
+      p.run('setControlBusy("run-once", true)'); p.run('setControlBusy("run-once", false)');
+      return p.el("ctl-run-once").getAttribute("aria-disabled");
+    """)
+    assert u == "true"
+
+
+def test_page_overall_limit_aborts_without_health_check_or_server_change(page):
+    # Ramo signal.aborted di apiFetch: con più server, se scade il limite complessivo di request() (non il tempo del
+    # tentativo) la richiesta finisce lì, senza chiedere /health e senza passare a Render.
+    u = page(TWO + """
+      const p = makePage({ apis: APIS });
+      await p.settle();
+      await p.respond("vm.test/api/status", 200, STATUS()); await p.respond("vm.test/api/logs", 200, LOGS());
+      const got = p.run('apiGet("/api/logs", new URLSearchParams({ limit: 5 }), 15000).then(r => ({ ok: r }), e => ({ kind: e.kind, msg: e.message }))');
+      await p.settle();
+      const overall = p.run("overallMs(15000)");
+      await p.fireTimersOf(overall);
+      return { r: await got, overall, health: p.sentTo("vm.test/health"), render: p.sentTo("render.test"), idx: p.run("apiIdx"),
+               aborted: p.calls.filter(c => c.url.includes("vm.test/api/logs?limit=5")).map(c => c.done) };
+    """)
+    assert u["overall"] == 15000 + 2 * 12000 + 150000
+    assert u["r"] == {"kind": "timeout", "msg": f"nessuna risposta entro {u['overall'] // 1000} secondi"}
+    assert u["health"] == 0 and u["render"] == 0 and u["idx"] == 0 and u["aborted"] == [True]

@@ -1181,10 +1181,14 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
 
 - **Dashboard:** in modalità VM `config.js` elenca prima la VM e poi Render (`tools/config_pages.py`). Se la VM
   non risponde davvero (anche `/health` giù; senza rete sul telefono non cambia) la pagina passa da sola a Render
-  (mentre Render si sveglia, fino a un minuto, lo dice in alto); da Render riprova la VM ogni 5 minuti, quando la
-  riapri e appena Render la vede di nuovo su, e ci torna. Su Render la scheda Stato ha la riga «Staffetta» (bot su
-  Render perché la VM non risponde, oppure riserva in attesa) e l'Account avvisa che il conto paper è quello di
-  Render, separato da quello della VM.
+  (mentre Render si sveglia, fino a un minuto, lo dice in alto: «Sveglio Render…» compare solo finché Render non ha
+  risposto, o se non risponde da 15 minuti e può essersi addormentato, non a ogni aggiornamento); da Render riprova
+  la VM ogni 5 minuti, quando la riapri e appena Render la vede di nuovo su (al più una volta al minuto), e ci torna.
+  Su Render la scheda Stato ha la riga «Staffetta»: bot su Render perché la VM non risponde; «riserva in attesa: la
+  VM non risponde, il bot parte qui dopo pochi minuti» quando nemmeno Render vede la VM ma la staffetta non ha ancora
+  preso il bot; «riserva in attesa: il bot è sulla VM» altrimenti. Sulla riserva in attesa «Esegui un ciclo» è
+  disattivato e una riga dice perché (l'ordine finirebbe sul conto di Render mentre il bot è sulla VM). L'Account
+  avvisa che il conto paper è quello di Render, separato da quello della VM.
 - **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
   il `/health` della VM (`STANDBY_PRIMARY_URL`) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma
   quando la VM risponde di nuovo da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti).

@@ -146,6 +146,7 @@
       <button id="ctl-stop" type="button" class="danger" onclick="control('stop')">■ Ferma</button>
       <button id="ctl-run-once" type="button" class="secondary" onclick="control('run-once')">⟳ Esegui un ciclo</button>
     </div>
+    <div class="bt-note" id="ctl-run-once-note" hidden></div>
     <div id="static-controls" hidden style="margin-top:14px; font-size:13px; color:var(--muted);"></div>
     <div id="msg" role="status" aria-live="polite"></div>
   </section>
@@ -862,10 +863,13 @@ function archiveText(db) {
   return `${txt(db.path)}: ${parts.join(", ")}` + (typeof db.warning === "string" && db.warning ? `; ${db.warning}` : "");
 }
 // Staffetta del server di riserva (/api/status["standby"], solo su Render): null se assente (VM o versione
-// precedente), altrimenti chi ha il bot in questo momento.
+// precedente), altrimenti chi ha il bot in questo momento. In attesa con la VM che non risponde (primary_ok false) la
+// staffetta sta contando: il bot parte qui quando la VM resta giù per down_seconds.
 function standbyText(sb) {
   if (!sb || typeof sb !== "object") return null;
-  return sb.active === true ? "bot su questo server di riserva: la VM non risponde" : "riserva in attesa: il bot è sulla VM";
+  if (sb.active === true) return "bot su questo server di riserva: la VM non risponde";
+  return sb.primary_ok === false ? "riserva in attesa: la VM non risponde, il bot parte qui dopo pochi minuti"
+                                 : "riserva in attesa: il bot è sulla VM";
 }
 // Dettaglio dei costi del backtest (`costs_breakdown`, voce 50): righe [voce, valuta, % del capitale, classe] con
 // lordo, commissioni, slippage e netto; null se la risposta non lo ha (API più vecchia) o un numero manca. Un costo
@@ -982,7 +986,12 @@ const API_LIST = Array.isArray(window.QTS_APIS) && window.QTS_APIS.length
   ? window.QTS_APIS.map(b => ({ url: clean(b.url), name: b.name || "", sleeps: !!b.sleeps }))
   : [{ url: clean(window.QTS_API), name: "", sleeps: false }];
 const PRIMARY_RECHECK_MS = 5 * 60 * 1000;   // su un server di riserva: ogni 5 min si riprova la VM
-let apiIdx = 0, lastPrimaryCheck = 0, waking = 0;   // waking: richieste in corso verso un server che dorme
+// Render Free si addormenta dopo 15 minuti senza richieste: un server che dorme e ha risposto da meno di così è sveglio,
+// e le richieste verso di lui non accendono «Sveglio Render…» (prima il badge lampeggiava a ogni aggiornamento).
+const SLEEP_AFTER_MS = 15 * 60 * 1000;
+let apiIdx = 0, lastPrimaryCheck = 0, waking = 0;   // waking: richieste in corso verso un server che forse dorme
+// Il server `b` forse dorme: è di quelli che si addormentano e non risponde da SLEEP_AFTER_MS (o non ha mai risposto).
+const mayBeAsleep = (b) => b.sleeps && !(Date.now() - (b.answeredAt ?? -Infinity) < SLEEP_AFTER_MS);
 const apiBase = () => API_LIST[apiIdx].url;
 
 // Render Free dorme dopo 15 min senza visite e tiene la richiesta finché non è sveglio (circa un minuto).
@@ -1012,11 +1021,11 @@ const waitMs = (b, data, ms) => API_LIST.length < 2 ? 0 : b.sleeps ? 150000 : da
 const overallMs = (ms) => !STATIC && API_LIST.length > 1 && ms ? ms + 2 * HEALTH_MS + 150000 : ms;
 
 async function alive(i) {
-  const b = API_LIST[i];
-  if (b.sleeps) { waking++; showServer(); }
-  try { return (await fetchT(b.url + "/health", { cache: "no-store" }, waitMs(b, false, 0))).ok; }
+  const b = API_LIST[i], asleep = mayBeAsleep(b);
+  if (asleep) { waking++; showServer(); }
+  try { const r = await fetchT(b.url + "/health", { cache: "no-store" }, waitMs(b, false, 0)); b.answeredAt = Date.now(); return r.ok; }
   catch (e) { return false; }
-  finally { if (b.sleeps) { waking--; showServer(); } }
+  finally { if (asleep) { waking--; showServer(); } }
 }
 
 function showServer() {
@@ -1053,17 +1062,18 @@ async function apiFetch(path, { signal, ms = 0 } = {}) {
   if (apiIdx > 0) await backToPrimary(false);   // sulla VM (e con un solo server) la richiesta parte subito
   let lastErr;
   for (let n = 0; n < API_LIST.length; n++) {
-    const i = apiIdx, b = API_LIST[i];
-    if (b.sleeps) { waking++; showServer(); }
+    const i = apiIdx, b = API_LIST[i], asleep = mayBeAsleep(b);
+    if (asleep) { waking++; showServer(); }
     try {
       const r = await fetchT(b.url + path, { cache: "no-store", signal }, waitMs(b, true, ms));
+      b.answeredAt = Date.now();   // ha risposto (anche con un errore): è sveglio
       if (r.status < 500 || API_LIST.length === 1 || navigator.onLine === false || await alive(i)) return r;
       lastErr = new Error(`${b.name || b.url}: HTTP ${r.status}`);
     } catch (e) {
       lastErr = e;
       // annullata da chi chiede (limite di request()): non si controlla /health e non si cambia server
       if (API_LIST.length === 1 || navigator.onLine === false || (signal && signal.aborted) || await alive(i)) throw e;
-    } finally { if (b.sleeps) { waking--; showServer(); } }
+    } finally { if (asleep) { waking--; showServer(); } }
     if (apiIdx === i) { useServer((i + 1) % API_LIST.length); if (apiIdx > 0) lastPrimaryCheck = Date.now(); }
   }
   throw new LoadError("network", `nessun server risponde (${API_LIST.map(b => b.name || b.url).join(", ")})`);
@@ -1414,6 +1424,7 @@ function drawStatus(s) {
   lastStatus = s;
   const late = drawLate(s);
   setHtml("status", html);
+  syncRunOnce(s);
   return late ? { text: actions ? "Dati vecchi." : "Bot in ritardo.",
                   when: { iso: late.at, prefix: actions ? "Stato scritto " : "Ultimo segno di vita: " } } : null;
 }
@@ -1520,16 +1531,32 @@ const CONTROL_NAMES = { start: "Avvia", stop: "Ferma", "run-once": "Esegui un ci
 let controlSeq = 0;   // numero dell'ultimo comando premuto
 const CONTROL_MIN_MS = 800;
 const controlBusy = {};   // azione → true mentre il suo comando è in corso
+// «Esegui un ciclo» sul server di riserva in attesa (standby presente e non attivo): il ciclo farebbe ordini sul conto
+// di Render mentre il bot è sulla VM, e l'API risponde 409. Il pulsante resta raggiungibile (aria-disabled) e la riga
+// sotto dice perché; si riaccende quando la staffetta prende il bot o la pagina torna sulla VM (standby assente).
+const RUN_ONCE_LOCKED = "«Esegui un ciclo» è spento su questo server di riserva: finché la staffetta non prende il bot " +
+  "(VM giù) gli ordini si fanno solo sulla VM.";
+let runOnceLocked = false;
+function syncRunOnce(s) {
+  const sb = s && s.standby && typeof s.standby === "object" ? s.standby : null;
+  runOnceLocked = !!sb && sb.active !== true;
+  const b = $("ctl-run-once"), note = $("ctl-run-once-note");
+  if (runOnceLocked || controlBusy["run-once"]) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
+  if (runOnceLocked) b.setAttribute("aria-describedby", "ctl-run-once-note"); else b.removeAttribute("aria-describedby");
+  if (note.textContent !== (runOnceLocked ? RUN_ONCE_LOCKED : "")) note.textContent = runOnceLocked ? RUN_ONCE_LOCKED : "";
+  note.hidden = !runOnceLocked;
+}
 function setControlBusy(action, busy) {
   const b = $("ctl-" + action);
   if (b.dataset.label === undefined) b.dataset.label = b.textContent;
   controlBusy[action] = busy;
-  if (busy) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
+  if (busy || (action === "run-once" && runOnceLocked)) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
   b.textContent = busy ? CONTROL_BUSY[action] : b.dataset.label;
   $("controls").setAttribute("aria-busy", String(Object.values(controlBusy).some(Boolean)));
 }
 async function control(action) {
   if (controlBusy[action]) return;   // secondo tocco: lo stesso comando è ancora in corso
+  if (action === "run-once" && runOnceLocked) { controlSeq++; $("msg").textContent = RUN_ONCE_LOCKED; return; }
   if (action === "stop" && !window.confirm(stopConfirmText(lastStatus))) return;
   const started = Date.now(), seq = ++controlSeq;
   setControlBusy(action, true);
