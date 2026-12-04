@@ -3,8 +3,10 @@ Contratti del giro 5 fra server e pagina (I12, I13, I14): forme JSON che la dash
 
 * I12: /api/status["standby"] (solo sul server di riserva) con gate_skips e last_gate_at; /health["standby"]
   resta {active, primary_ok} perché lo legge la sentinella.
-* I13: GET /api/bot/equity?limit= → {"symbol", "initial_capital", "source", "rows": [...]}.
-* I14: utils.candle_checks.validate_ohlcv(data, interval, market) → dizionario della qualità delle candele.
+* I13: GET /api/bot/equity?limit= → {"symbol", "initial_capital", "source", "rows": [...]}; source è
+  "memory", "state_db" o "state_db+memory" (archivio con scritture fallite completato dalla memoria).
+* I14: utils.candle_checks.validate_ohlcv(data, interval, market) → dizionario della qualità delle candele;
+  in /api/status["data"]["quality"] con in più block e window (e error se il controllo è fallito).
 """
 
 from __future__ import annotations
@@ -29,9 +31,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 I12_KEYS = {
     # chiavi di main (giro 4)
-    "active", "checks", "last_check", "last_ok", "fail_since", "ok_since", "takes", "releases",
-    "primary_ok", "last_error", "check_seconds", "down_seconds", "up_seconds",
-    # giro 5
+    "active", "checks", "takes", "releases", "primary_ok", "last_error", "check_seconds", "down_seconds",
+    "up_seconds",
+    # giro 5: gli orari della staffetta sono su un orologio monotono (*_mono, secondi utili solo come
+    # differenze) e in ISO UTC (*_at); last_check, last_ok, fail_since e ok_since non ci sono più
+    "last_check_mono", "last_ok_mono", "fail_since_mono", "ok_since_mono",
+    "last_check_at", "last_ok_at", "fail_since_at", "ok_since_at",
     "gate_skips", "last_gate_at", "manual_stop", "probe_error", "take_in_seconds", "release_in_seconds",
 }
 I13_KEYS = {"symbol", "initial_capital", "source", "rows"}
@@ -56,6 +61,30 @@ def test_i12_standby_status_shape():
     assert set(st) == I12_KEYS
     assert st["gate_skips"] == 0 and st["last_gate_at"] is None and st["manual_stop"] is False
     json.dumps(st)
+
+
+def test_i12_times_iso_and_monotonic():
+    import asyncio
+
+    answers = iter([False, False, True])
+    now = [100.0]
+    relay = StandbyRelay("https://vm.example/health", _Engine(), StandbyOptions(down_seconds=3600),
+                         probe=lambda u, t: next(answers), clock=lambda: now[0])
+    st = relay.status()
+    assert st["last_check_at"] is None and st["last_check_mono"] is None
+    asyncio.run(relay.check_once())
+    now[0] += 60
+    asyncio.run(relay.check_once())
+    st = relay.status()
+    assert st["fail_since_mono"] == 100.0 and st["last_check_mono"] == 160.0 and st["last_ok_mono"] is None
+    first_fail = st["fail_since_at"]
+    assert pd.Timestamp(first_fail) <= pd.Timestamp(st["last_check_at"])
+    assert st["ok_since_at"] is None and st["last_ok_at"] is None
+    now[0] += 60
+    asyncio.run(relay.check_once())                      # VM su
+    st = relay.status()
+    assert st["fail_since_at"] is None and st["fail_since_mono"] is None
+    assert st["ok_since_at"] == st["last_ok_at"] == st["last_check_at"] and st["ok_since_mono"] == 220.0
 
 
 def test_i12_gate_counts_skips_and_time():
@@ -160,6 +189,25 @@ def test_i14_is_pure_module():
         elif isinstance(node, ast.ImportFrom):
             names.add((node.module or "").split(".")[0])
     assert names <= {"__future__", "re", "numpy", "pandas"}, names
+
+
+def test_i14_in_status_with_block_and_window(monkeypatch):
+    """/api/status["data"]["quality"]: chiavi I14 più block (DATA_QUALITY_BLOCK) e window (candele che decidono
+    gli ordini: {bars, ok, errors}); se il controllo fallisce, scheletro I14 con ok None più error."""
+    full = generate_mock_ohlcv("X", "60d", "1h")
+    cfg = replace(Settings(), symbol="X", data_interval="1h", data_period="60d", broker="paper", state_db_path="")
+    fetcher = _Reveal(full, 80)
+    eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    eng.run_cycle()
+    q = eng.status()["data"]["quality"]
+    assert set(q) == I14_KEYS | {"block", "window"} and set(q["window"]) == {"bars", "ok", "errors"}
+    import core.engine as ce
+
+    monkeypatch.setattr(ce, "validate_ohlcv", lambda *a: 1 / 0)
+    fetcher.k += 1
+    eng.run_cycle()
+    q = eng.status()["data"]["quality"]
+    assert set(q) == I14_KEYS | {"block", "window", "error"} and q["ok"] is None
 
 
 @pytest.mark.parametrize("bad", ["crypt", None])

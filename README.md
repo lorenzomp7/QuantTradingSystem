@@ -301,7 +301,7 @@ QuantTradingSystem/
 
 | File | Ruolo |
 |---|---|
-| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
+| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
@@ -1213,7 +1213,9 @@ pianificate (si riattivano da Actions). Niente pulsanti Avvia/Ferma: si usa `BOT
 Avvisi: un ciclo fallito rende rossa l'esecuzione (GitHub manda la notifica), gli ordini sospesi
 per dati mock o vecchi compaiono come avviso nella run, e la pagina mostra «IN RITARDO» se lo
 stato ha più di 3 ore. Ordini sospesi a lungo (punto 64): `blocked_cycles` conta i cicli di fila
-con ordini sospesi, per dati mock, vecchi o insufficienti (resta com'è con `BOT_ENABLED=false` o con
+con ordini sospesi, per dati mock, vecchi o insufficienti (non conta il blocco della qualità delle candele, che
+ferma solo i nuovi BUY e lascia passare le uscite: il motivo resta in `orders_blocked`; resta com'è con
+`BOT_ENABLED=false` o con
 un ciclo fallito, torna a 0 al primo ciclo valido; un valore rovinato riparte da 0 con un avviso).
 Al sesto ciclo di fila (6 ore) `tools/bot_once.py` salva lo stato, scrive un errore `::error::` ed
 esce con il codice 3: l'esecuzione diventa rossa e GitHub manda l'e-mail. Poi la run torna rossa
@@ -1261,7 +1263,7 @@ Prova in locale: `PYODIDE_DIR=… bash tools/smoke_static.sh` (vedi l'intestazio
    | Tipo | Nome | Valore |
    |---|---|---|
    | Secret | `VM_HOST` | IP pubblico della VM (secret e non variabile: GitHub lo nasconde nei log) |
-   | Secret | `VM_SSH_KEY` | chiave privata SSH della VM |
+   | Secret | `VM_SSH_KEY` | chiave privata di deploy **solo di questo progetto**: passa dal cancello della VM (repo GateVM), che le lascia solo «check» e «deploy» di QuantTradingSystem; non è la chiave di amministrazione della VM (vedi [deploy/README.md](deploy/README.md)) |
    | Secret | `CONTROL_API_KEY` | chiave per start/stop/run-once, es. `openssl rand -hex 24` |
    | Variable | `SYMBOL`, `DATA_INTERVAL`, `DATA_PERIOD` | facoltative (di base `BTC-USD`, `5m`, `5d`) |
    | Variable | `API_HOST` | facoltativa: dominio tuo per l'API |
@@ -1295,11 +1297,40 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
 - **Bot a staffetta** (`core/standby.py`): su Render il bot è spento all'avvio. Render controlla ogni minuto
   il `/health` della VM (`STANDBY_PRIMARY_URL`) e avvia il bot quando la VM non risponde da 3 minuti, lo ferma
   quando la VM risponde di nuovo da 2 minuti (al ritorno della VM i due bot girano insieme al più 2-3 minuti).
-  Con la VM su, «Avvia» su Render risponde 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di
-  Render è suo. Se la VM gira ma il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
-  `/health` e `/api/status` di Render mostrano `standby` (attiva, VM vista su o giù), mai l'indirizzo della VM.
+  Con la VM su, «Avvia» ed «Esegui un ciclo» (`/api/bot/run-once`, anche con `Idempotency-Key`) su Render
+  rispondono 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di Render è suo. Se la VM gira ma
+  il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
+  `/health` di Render mostra `standby` = `{active, primary_ok}` (lo legge la sentinella); `/api/status` ha in più
+  gli orari dei controlli come date ISO (`last_check_at`, `last_ok_at`, `fail_since_at`, `ok_since_at`) e sull'orologio
+  monotono del processo (`*_mono`, secondi utili solo come differenze), `gate_skips`, `last_gate_at`, `manual_stop`, `probe_error` (solo il nome dell'errore, per esempio
+  `TimeoutError`), `take_in_seconds` e `release_in_seconds`. Mai l'indirizzo della VM, né nello stato né nei log.
   L'archivio `STATE_DB_PATH` non va acceso su Render: il disco di Render Free è effimero e si azzera a ogni
-  deploy o riavvio.
+  deploy o riavvio. Se su Render manca `STANDBY_PRIMARY_URL` (con `AUTO_START_BOT=false`) il log di avvio lo
+  dice: il bot non partirebbe mai.
+- **Niente ordini doppi** (giro 5): mentre il bot gira su Render, prima di ogni ordine (BUY, SELL e stop delle
+  protezioni) Render sonda di nuovo la VM; se risponde l'ordine non parte e il ciclo lo scrive in `skipped`
+  («VM attiva: ordini solo sulla VM»), senza sospendere gli ordini. Così nei 2 minuti fra il ritorno della VM e
+  lo stop del bot su Render (o con una VM che va e viene) gli ordini restano sulla VM.
+- **Stop a mano durante il guasto**: «Ferma» su Render con la VM giù ferma il bot e la staffetta non lo riavvia
+  (`manual_stop` = true in `/api/status`) finché non premi «Avvia», la VM torna o Render si riavvia (per esempio a
+  ogni push su `main`, che fa l'auto-deploy: lo stop a mano sta solo nella memoria del processo e al riavvio, con la
+  VM ancora giù, la staffetta riprende il bot dopo 3 minuti); al guasto dopo la staffetta
+  riparte normale. Un bot che muore da solo, invece, riparte al controllo successivo.
+- **Limiti della staffetta**, da conoscere:
+  - *rete divisa*: se Render non vede la VM ma la VM è viva (problema di rete fra i due, Caddy, certificato), il
+    bot gira su tutti e due; la sonda prima di ogni ordine non lo evita, perché anche lei non vede la VM;
+  - *due bot al ritorno della VM*: per 140-210 s (2 minuti di conferma più fino a un controllo e il tempo di
+    avvio) girano due bot; Render non manda ordini finché la sua sonda vede la VM, ma le due valutazioni
+    restano separate;
+  - *ore di Render*: ogni push su `main` fa l'auto-deploy di Render, che sveglia il servizio e consuma ore delle
+    750 mensili anche senza guasto; durante un guasto la sentinella lo tiene sveglio;
+  - *solo broker paper*: con un broker reale questo schema farebbe **ordini doppi** (due conti che credono
+    ognuno di essere il solo, rete divisa, ordini partiti mentre la sonda dava la VM giù). Non va usato così:
+    servirebbe un lock condiviso fra i due server o un solo conto con ordini idempotenti.
+- **L'IP della VM non è un vero segreto**: con la VM `config.js` della pagina contiene l'indirizzo sslip.io (che
+  ha l'IP dentro) e i certificati HTTPS sono nei registri pubblici (Certificate Transparency). Si tiene fuori
+  dalla repo e dai log per non regalarlo, ma le difese vere sono altre: SSH solo con chiavi, e la chiave di
+  deploy che passa dal cancello di GateVM e può solo pubblicare questo progetto.
 - **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe):
   controlla la VM ogni 3 minuti e, se è giù, sveglia Render e lo tiene sveglio finché la VM non torna; apre una
   issue durante il guasto e la chiude dopo. È solo di questo progetto: non dipende da quella di BoatRadar.
@@ -1318,6 +1349,7 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `CORS_ORIGINS` | no | `https://lorenzomp7.github.io` | Origini (separate da virgola) da cui il browser può chiamare l'API |
 | `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
 | `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
+| `RENDER` | no | — | La imposta Render (`true`): con `AUTO_START_BOT=false` e senza `STANDBY_PRIMARY_URL` l'avvio scrive un avviso |
 | `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
@@ -1332,11 +1364,24 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
+| `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): vedi «Qualità delle candele» sotto la tabella |
+| `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
+
+**Qualità delle candele (`DATA_QUALITY_BLOCK`, voce 25).** A ogni ciclo `utils/candle_checks.py` controlla le
+candele scaricate: errori (prezzi ≤ 0 o non numerici, high < low) e avvisi (buchi nella serie, volume a zero;
+per i forex il volume non si guarda). Il risultato è in `/api/status` → `data.quality` e in `/api/data-health` →
+`quality`: i conteggi riguardano **tutta la serie scaricata** (solo informazione, con un avviso nei log), mentre
+`window` riguarda **le candele che decidono gli ordini**, cioè le ultime chiuse usate dal segnale (`bars_needed`)
+più la barra del prezzo del ciclo. Con `DATA_QUALITY_BLOCK=true` un errore dentro `window` sospende i **nuovi
+BUY** (`orders_blocked` lo dice); le uscite (SELL del segnale e stop delle protezioni) passano lo stesso, perché
+chiudere una posizione è più prudente che restarci dentro con dati dubbi. Una candela rotta vecchia, fuori da
+`window`, non sospende nulla. I buchi non bloccano mai: la pausa pranzo delle borse di Tokyo e Hong Kong e le
+sedute che passano la mezzanotte UTC possono comparire come buchi, ma sono solo avvisi.
 
 **Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
 a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta
@@ -1344,7 +1389,13 @@ solo quando cambia), lo storico dei segnali, l'ultimo segnale, lo stato delle pr
 BUY rifiutato e il numero di cicli (tabella `snapshots`, una riga), più gli ordini non ancora archiviati
 (`orders`: tutti quelli del conto, così una scrittura fallita non ne perde nessuno), una riga di equity
 su dati veri (`equity_snapshots`) e il segnale solo quando cambiano chiave, azione, ordini sospesi o
-nota delle protezioni (`signals`); la versione dello schema è in `meta`. All'avvio il conto si ricarica
+nota delle protezioni (`signals`); la versione dello schema è in `meta`. In `equity_snapshots` la colonna
+`order_reason` (giro 5) ha il motivo di un ordine eseguito che non viene dal segnale (`risk_stop_loss`); in un
+archivio di prima si aggiunge da sola all'apertura. `GET /api/bot/equity?limit=` (al massimo 5000 righe) restituisce
+`{symbol, initial_capital, source, rows}`: con l'archivio acceso le righe vengono da `equity_snapshots`
+(`source` = `state_db`, sopravvivono al riavvio), altrimenti dalla memoria del processo (`memory`, al massimo
+2000 righe, si azzerano al riavvio). Se alcune scritture dell'archivio sono fallite, i cicli che mancano si
+prendono dalla memoria (`state_db+memory`): l'ultima riga è sempre il conto attuale. All'avvio il conto si ricarica
 con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini valgono `FEE_BPS` e
 `SLIPPAGE_BPS` della configurazione).
 

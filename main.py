@@ -234,6 +234,7 @@ async def stop_bot() -> dict:
     """
     Ferma il bot. Sul server di riserva durante il guasto della VM lo stop vale come stop a mano: la staffetta
     non lo riavvia (lo si vede in /api/status["standby"]["manual_stop"]) finché non arriva start o la VM torna.
+    Lo stop a mano vive nella memoria del processo: un riavvio di Render (deploy a ogni push su main) lo perde.
     """
     held = relay is not None and relay.standby.active
     if held:
@@ -241,8 +242,8 @@ async def stop_bot() -> dict:
     stopped = await engine.stop()
     detail = "Bot fermato" if stopped else "Bot non in esecuzione"
     if held:
-        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia "
-                   "o la VM torna")
+        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia, "
+                   "la VM torna o Render si riavvia (per esempio a ogni push su main)")
     return {"stopped": stopped, "running": engine.is_running, "detail": detail}
 
 
@@ -353,7 +354,8 @@ async def get_signals(limit: int = Query(50, ge=1, le=200)) -> list[dict]:
 async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
     """
     Andamento del conto del bot (voce 65, contratto I13): una riga per ciclo su dati veri, dalla più vecchia.
-    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), altrimenti "memory" (si azzera al riavvio).
+    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), "state_db+memory" se l'archivio ha scritture
+    fallite completate dalla memoria, altrimenti "memory" (si azzera al riavvio).
     """
     return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
 
@@ -629,8 +631,11 @@ async def data_health() -> JSONResponse:
                 closed, short = engine.data_readiness(data, info)
             except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
                 short = str(exc)
+        # Qualità delle candele (voce 25): sospende gli ordini solo con DATA_QUALITY_BLOCK, come nel ciclo.
+        quality = engine.candle_quality(data, closed)
         # Anche l'archivio illeggibile (STATE_DB_PATH) sospende gli ordini: stesso motivo del ciclo.
-        blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block) if r) or None
+        blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block,
+                                        engine.quality_block(quality)) if r) or None
         return {
             **info.to_dict(),
             "age_seconds": round(age.total_seconds()) if age is not None else None,
@@ -639,6 +644,7 @@ async def data_health() -> JSONResponse:
             "bars_needed": engine.bars_needed,
             "orders_blocked": blocked,
             "ok": blocked is None,
+            "quality": quality,
         }
 
     body = await run_job(_job, "Controllo dei dati")

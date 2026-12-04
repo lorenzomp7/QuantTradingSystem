@@ -255,6 +255,16 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     engine.last_signal = prev.get("last_signal")
     if prev_rejection:
         engine._last_rejection = tuple(prev_rejection)
+    if cfg.entry_after_new_cross:
+        # ENTRY_AFTER_NEW_CROSS: ogni run è un processo nuovo, ma non un «avvio» del bot. L'attesa
+        # dell'incrocio passa da status.json; in uno stato di prima, senza il campo, si deduce dall'ultimo
+        # segnale salvato (uno 0 su dati buoni ha già armato l'incrocio). Senza stato è il primo avvio.
+        saved = prev.get("entry_await_cross")
+        if isinstance(saved, bool):
+            engine._await_cross = saved
+        elif isinstance(prev.get("last_signal"), dict):
+            last = prev["last_signal"]
+            engine._await_cross = not (last.get("signal") == 0 and not last.get("orders_blocked"))
     # Letti prima del ciclo, con il raccoglitore dei log ancora attivo: se logs.json è rovinato
     # l'avviso finisce nel nuovo registro e la run non fallisce dopo aver già operato.
     old_logs, logs_problem = _read_logs(state_dir)
@@ -274,7 +284,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     # disattivato né con un ciclo fallito, che non dicono nulla sui dati).
     blocked_cycles, blocked_alert, red = prev_blocked, None, False
     if enabled and engine.cycles > prev_cycles:
-        reason = (engine.last_signal or {}).get("orders_blocked")
+        # Solo le sospensioni vere: il blocco della qualità delle candele (DATA_QUALITY_BLOCK) ferma solo i
+        # nuovi BUY e lascia passare le uscite, quindi il bot opera e non è un ciclo «sospeso».
+        reason = getattr(engine, "last_hard_block", (engine.last_signal or {}).get("orders_blocked"))
         blocked_cycles = prev_blocked + 1 if reason else 0
         if reason and blocked_cycles >= BLOCKED_CYCLES_LIMIT:
             # Run rossa (e-mail di GitHub) al sesto ciclo e poi ogni 24; negli altri solo un avviso.
@@ -352,6 +364,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         "blocked_cycles": blocked_cycles,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
+    status.pop("entry_await_cross", None)
+    if cfg.entry_after_new_cross:
+        status["entry_await_cross"] = bool(engine._await_cross)
     if status.get("data") is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
     # False: broker.json non è stato riscritto e `account` è il conto rimasto su disco.

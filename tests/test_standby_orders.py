@@ -359,3 +359,62 @@ def test_log_del_guasto_solo_con_il_tipo(caplog):
     stream = io.StringIO()
     stream.write(repr(relay.status()))
     assert HOST not in stream.getvalue()
+
+
+# ------------------------------------------------------------------ parità con il backtest a eventi
+def test_buy_tolto_dalle_protezioni_scritto_anche_in_skipped():
+    """Come backtest/event_driven.py: un BUY tolto dalle protezioni è «saltato» con la nota, non un blocco."""
+    eng, fetcher = _engine([1] * 12, risk_stop_loss_pct=0.0001)
+    assert eng.run_cycle()["action"] == "BUY"
+    fetcher.full.iloc[fetcher.k - 1:, fetcher.full.columns.get_loc("close")] = 1.0
+    assert eng.run_cycle()["action"] == "SELL"            # stop delle protezioni
+    sig = eng.run_cycle()                                  # segnale ancora a 1: niente rientro dopo lo stop
+    assert sig["action"] == "HOLD" and sig["orders_blocked"] is None
+    assert sig["skipped"] == sig["risk_note"] and "BUY non inviato" in sig["skipped"]
+
+
+# ------------------------------------------------------------------ D4: ingresso solo dopo un incrocio nuovo
+def test_ingresso_dopo_incrocio_nuovo_spento_per_predefinito():
+    assert Settings().entry_after_new_cross is False
+    eng, _ = _engine([1] * 10)
+    assert eng.run_cycle()["action"] == "BUY"
+
+
+def test_ingresso_solo_dopo_un_incrocio_nuovo():
+    eng, _ = _engine([1, 1, 1, 1, 1, 0, 1, 1, 1, 1], entry_after_new_cross=True)
+    first = eng.run_cycle()
+    assert first["signal"] == 1 and first["action"] == "HOLD" and first["orders_blocked"] is None
+    assert "incrocio nuovo" in first["skipped"]
+    cycles = [first] + [eng.run_cycle() for _ in range(5)]
+    signals = [s["signal"] for s in cycles]
+    assert 0 in signals and signals[0] == 1
+    zero = signals.index(0)
+    # niente BUY prima dello 0; il primo 1 dopo lo 0 è l'incrocio nuovo e compra
+    assert all(s["action"] == "HOLD" for s in cycles[: zero + 1])
+    assert cycles[zero + 1]["signal"] == 1 and cycles[zero + 1]["action"] == "BUY"
+
+
+def test_ingresso_dopo_incrocio_nuovo_si_riarma_a_ogni_avvio():
+    eng, _ = _engine([1, 1, 1, 0, 1, 1, 1, 1, 1, 1], entry_after_new_cross=True)
+    eng.run_cycle()
+    eng.run_cycle()                                   # segnale 0: incrocio possibile
+    assert eng._await_cross is False
+
+    async def restart():
+        await eng.start()
+        await eng.stop()
+
+    asyncio.run(restart())                            # avvio (o presa della staffetta): si riarma
+    assert eng._await_cross is True
+
+
+def test_risposta_dello_stop_dice_che_un_riavvio_lo_perde(reserve):
+    main, fake, state = reserve
+    state["ok"] = False
+    with TestClient(main.app) as client:
+        for _ in range(100):
+            if client.get("/health").json()["bot_running"]:
+                break
+            asyncio.run(asyncio.sleep(0.01))
+        detail = client.post("/api/bot/stop", headers=KEY).json()["detail"]
+        assert "Render si riavvia" in detail and "push su main" in detail

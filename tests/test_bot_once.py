@@ -555,3 +555,33 @@ def test_status_account_has_realized_and_unrealized_pnl(env):
     assert bot_once.main(["--state-dir", str(env)]) == 0
     acct = json.loads((env / "status.json").read_text())["account"]
     assert acct["realized_pnl"] + acct["unrealized_pnl"] == pytest.approx(acct["pnl"], abs=0.01)
+
+
+def test_quality_block_of_new_buys_is_not_a_blocked_cycle(env, monkeypatch, capsys):
+    """DATA_QUALITY_BLOCK sospende solo i nuovi BUY (le uscite passano): il bot opera, blocked_cycles resta 0."""
+    import core.engine as engine_mod
+    from utils.candle_checks import report_skeleton
+
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    broken = {**report_skeleton("1h", "crypto"), "ok": False, "bars": 10, "nonpositive_prices": 0,
+              "high_below_low": 1, "errors": ["1 candela con high < low"]}
+    monkeypatch.setattr(engine_mod, "validate_ohlcv", lambda *a, **k: dict(broken))
+    for _ in range(bot_once.BLOCKED_CYCLES_LIMIT + 1):
+        assert bot_once.main(["--state-dir", str(env)]) == 0
+        status = json.loads((env / "status.json").read_text())
+        assert "candele non valide" in status["last_signal"]["orders_blocked"]
+        assert status["blocked_cycles"] == 0
+    assert "::error::" not in capsys.readouterr().out
+
+
+def test_quality_block_with_a_real_block_still_counts(env, monkeypatch):
+    import core.engine as engine_mod
+    from utils.candle_checks import report_skeleton
+
+    _yahoo_down(monkeypatch)
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    broken = {**report_skeleton("1h", "crypto"), "ok": False, "bars": 10, "errors": ["1 candela con high < low"]}
+    monkeypatch.setattr(engine_mod, "validate_ohlcv", lambda *a, **k: dict(broken))
+    for n in (1, 2):
+        assert bot_once.main(["--state-dir", str(env)]) == 0
+        assert _blocked_cycles(env) == n
