@@ -11,7 +11,11 @@ Ciò che la risposta di `/api/backtest` dice oltre ai numeri della strategia:
   drawdown del Buy & Hold dello stesso periodo, calcolati con le stesse
   funzioni delle metriche della strategia;
 * `bars` (Piano 19 e 45): candele OHLC e le due medie mobili dalla prima barra
-  valutata, per il grafico dei prezzi della dashboard.
+  valutata, per il grafico dei prezzi della dashboard;
+* `costs_breakdown` (giro 5, voce 50): lordo, commissioni, slippage e netto,
+  in valuta e in % del capitale;
+* `monthly_returns` (giro 5, voce 60): rendimento di ogni mese, della strategia
+  e del Buy & Hold.
 
 `backtest_response` sceglie il motore (`engine`): `vectorized` (predefinito,
 `BaseStrategy.backtest`) o `events` (`backtest/event_driven.py`: ordini veri del
@@ -129,12 +133,8 @@ def benchmark_metrics(result) -> dict:
     lo stesso fattore di annualizzazione (`metrics["bars_per_year"]`).
     """
     m = result.metrics
-    curve = result.benchmark_curve
     capital = float(m["initial_capital"])
-    if curve is None:                                    # risultato costruito a mano, senza benchmark
-        close = result.signals["close"].iloc[-len(result.equity_curve):]
-        curve = capital * close / close.iloc[0]
-    curve = curve.astype(float)
+    curve = _benchmark_curve(result).astype(float)      # un risultato costruito a mano non ha il benchmark
     # Rendimenti per barra dalla curva; la prima barra parte dal capitale iniziale.
     prev = curve.shift(1)
     prev.iloc[0] = capital
@@ -150,6 +150,49 @@ def benchmark_metrics(result) -> dict:
         bars_per_year=m["bars_per_year"],
     )
     return {k: out[k] for k in BENCHMARK_KEYS}
+
+
+def _benchmark_curve(result) -> pd.Series:
+    """Curva del Buy & Hold del risultato; uno costruito a mano, senza, la ricava dai close (come `to_dict`)."""
+    curve = result.benchmark_curve
+    if curve is None:
+        close = result.signals["close"].iloc[-len(result.equity_curve):]
+        curve = float(result.metrics["initial_capital"]) * close / close.iloc[0]
+    return curve
+
+
+def monthly_returns(equity: pd.Series, capital: float, benchmark: pd.Series | None = None) -> list[dict]:
+    """
+    Rendimento di ogni mese (voce 60) in %: equity all'ultima barra del mese contro quella
+    all'ultima barra del mese prima (il primo mese contro `capital`). Così il prodotto di
+    (1 + m) è il rendimento totale, equity finale / capitale − 1. `benchmark` (Buy & Hold,
+    allineato alla curva dalla fine) dà `benchmark_pct` nello stesso modo; senza, None.
+
+    Righe `{"month": "AAAA-MM", "return_pct", "benchmark_pct"}` solo per i mesi con barre, nell'ordine
+    della curva; il mese è quello della data dell'indice così com'è (UTC per i dati intraday). Un
+    indice non temporale o vuoto non ha mesi ([]). Un mese che parte da un'equity a zero (o non
+    finita) ha None. Numeri non arrotondati, perché il prodotto torni.
+    """
+    if not isinstance(equity.index, pd.DatetimeIndex) or not len(equity):
+        return []
+    idx = equity.index
+    key = np.asarray(idx.year * 100 + idx.month)
+    ends = np.flatnonzero(np.r_[key[1:] != key[:-1], True])       # ultima barra di ogni mese
+
+    def by_month(curve) -> list:
+        values = np.asarray(curve, dtype=float)[ends]
+        prev = np.r_[float(capital), values[:-1]]
+        out = []
+        for a, b in zip(prev, values):
+            ok = math.isfinite(a) and a > 0 and math.isfinite(b)
+            out.append(float((b / a - 1) * 100) + 0.0 if ok else None)
+        return out
+
+    strat = by_month(equity.to_numpy(dtype=float))
+    bench = ([None] * len(ends) if benchmark is None
+             else by_month(np.asarray(benchmark, dtype=float)[len(benchmark) - len(equity):]))
+    return [{"month": f"{key[e] // 100:04d}-{key[e] % 100:02d}", "return_pct": r, "benchmark_pct": b}
+            for e, r, b in zip(ends, strat, bench)]
 
 
 def _num(value, digits: int = 8):
@@ -330,12 +373,15 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
 def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
            strategy: BaseStrategy | None = None, trade_quantity: float = 0.0) -> dict:
     """
-    I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server). Il dettaglio
-    dei costi (`costs_breakdown`) c'è solo con la strategia, che serve a rifare il backtest senza costi.
+    I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server): ipotesi, metriche del
+    Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e, con la strategia, il dettaglio
+    dei costi (`costs_breakdown`), che rifà il backtest senza costi.
     """
+    capital = float(strategy.params.initial_capital) if strategy is not None else float(result.metrics["initial_capital"])
     out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
            "benchmark_metrics": benchmark_metrics(result),
-           "bars": price_bars(result, data, strategy)}
+           "bars": price_bars(result, data, strategy),
+           "monthly_returns": monthly_returns(result.equity_curve, capital, _benchmark_curve(result))}
     if strategy is not None:
         out["costs_breakdown"] = costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
                                                  str(tail.get("symbol") or "ASSET"))

@@ -147,7 +147,17 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   motivo dell'uscita (`exit_reason`: segnale, stop loss, take profit, trailing stop; «—» per il trade aperto);
   prima il più recente, il trade ancora aperto è segnato «aperto» e come uscita ha «— (ultimo
   close)»; oltre 10 righe c'è «Mostra tutti». Su schermi stretti scorrono le tabelle (trade e
-  costi), non la pagina.
+  costi), non la pagina. Le intestazioni sono pulsanti che **ordinano la tabella** (giro 5, voce 19), anche da
+  tastiera (Tab, poi Invio o spazio): la prima volta dal più recente, dal più alto o dalla A, la seconda al
+  contrario; i valori mancanti (il P&L di un trade senza numero, l'uscita e il motivo del trade aperto) restano
+  in fondo. L'intestazione ordinata ha `aria-sort` e una freccia disegnata dal CSS (il testo non cambia), il
+  fuoco resta sul pulsante, una riga sotto dice l'ordine («Ordinati per P&L, dal più alto.») e l'ordine
+  scelto resta per i backtest dopo; «Mostra tutti» taglia sulle prime 10 righe dell'ordine scelto.
+- **Rendimenti mensili** (giro 5, voce 60; `monthly_returns` di `/api/backtest`, uguale nel sito senza
+  server): sotto la tabella dei trade, un anno per riga con i dodici mesi e il composto dell'anno, e sotto
+  la riga del Buy & Hold dello stesso mese. Ogni mese è l'equity all'ultima barra del mese contro quella
+  del mese prima (il primo contro il capitale), quindi ∏(1 + m) − 1 è il rendimento totale; un mese senza
+  barre è «·». Il mese è quello della data così come arriva (UTC per l'intraday).
 - **Motore a eventi** (giro 4): con «A eventi» il backtest passa dal `PaperBroker` del bot
   (`backtest/event_driven.py`, `strict=False`), anche nel sito senza server (Pyodide). Una nota sotto
   le altre dice come compra («quantità fissa 3 a ogni acquisto» o «quota 40% della cassa») e quanti

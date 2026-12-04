@@ -82,6 +82,19 @@
   /* Rosso più chiaro di --red: sullo sfondo della scheda (e della riga del trade aperto) il contrasto resta sopra 4,5:1. */
   table.trades td.pos { color:#22c55e; } table.trades td.neg { color:#f87171; }
   table.trades tr.open td { background:rgba(59,130,246,.08); font-style:italic; }
+  /* Intestazioni che ordinano la tabella dei trade (voce 19): pulsanti veri, quindi anche da tastiera. La freccia è
+     disegnata dal CSS (aria-sort), così il testo dell'intestazione resta quello di sempre. */
+  table.trades th button.sort { background:none; color:inherit; font:inherit; padding:0; border:0; border-radius:0; cursor:pointer; text-align:inherit; }
+  table.trades th button.sort:hover { color:var(--fg); } table.trades th button.sort:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  table.trades th[aria-sort] button.sort { color:var(--fg); }
+  table.trades th[aria-sort="ascending"] button.sort::after { content:" ▲"; } table.trades th[aria-sort="descending"] button.sort::after { content:" ▼"; }
+  /* Rendimenti mensili (voce 60): una riga per anno della strategia e una del Buy & Hold. */
+  table.monthly { border-collapse:collapse; font-size:13px; white-space:nowrap; min-width:100%; }
+  table.monthly th, table.monthly td { padding:4px 8px; text-align:right; border-bottom:1px solid var(--border); }
+  table.monthly th { color:var(--muted); font-weight:500; } table.monthly th:first-child, table.monthly td:first-child { text-align:left; }
+  table.monthly td.pos { color:#22c55e; } table.monthly td.neg { color:#f87171; }
+  table.monthly tr.bench td, table.monthly tr.bench th { color:var(--muted); font-size:12px; border-bottom-color:#3b4556; }
+  table.monthly td.year { font-weight:600; } #monthly:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   table.trades .state { border:1px solid var(--border); border-radius:99px; padding:1px 8px; font-size:12px; font-style:normal; }
   table.trades tr.open .state { border-color:var(--accent); color:#93c5fd; }
   #msg { font-size:13px; color:var(--muted); min-height:18px; margin-top:8px; }
@@ -215,7 +228,11 @@
     <div class="bt-note" id="trades-summary" style="margin:0 0 8px;"></div>
     <div id="trades" class="scroll" tabindex="0" role="region" aria-label="Tabella dei trade"><small>—</small></div>
     <div class="bt-note" id="trades-hint" hidden>Clic, tocco o Invio su una riga: il grafico dei prezzi mostra quel trade.</div>
+    <div class="bt-note" id="trades-sort" hidden></div>
     <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" aria-controls="trades" aria-expanded="false" hidden></button>
+    <h2 style="margin-top:16px;" id="monthly-title" hidden>Rendimenti mensili</h2>
+    <div class="bt-note" id="monthly-note" style="margin:0 0 8px;" hidden>Rendimento % di ogni mese della strategia, netto dei costi, e sotto quello del Buy &amp; Hold (B&amp;H) dello stesso mese. «Anno» è il composto dei mesi con barre.</div>
+    <div id="monthly" class="scroll" tabindex="0" role="region" aria-labelledby="monthly-title" hidden></div>
     <details id="costs-box" class="fold" style="margin-top:16px;">
       <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
       <div class="bt-note" id="costs-engine-note" style="margin:0 0 8px;">Sempre con il motore vettorizzato, anche quando il backtest sopra usa quello a eventi.</div>
@@ -862,6 +879,64 @@ function costRows(cb) {
           ["Commissioni" + bps(cb.fee_bps), signed(-cb.fees, 2), signed(-cb.fees_pct, 2), sign(-cb.fees)],
           ["Slippage" + bps(cb.slippage_bps), signed(-cb.slippage, 2), signed(-cb.slippage_pct, 2), sign(-cb.slippage)],
           ["Netto", signed(cb.net_pnl, 2), signed(cb.net_return_pct, 2), sign(cb.net_pnl)]];
+}
+// Tabella dei trade ordinabile (voce 19): colonne [campo, intestazione, tipo, nome nella frase dell'ordine]. «time» e
+// «text» si confrontano come testo (le date ISO si ordinano così), «num» come numero; ciò che manca va sempre in fondo.
+const TRADE_COLS = [["entry_time", "Ingresso", "time", "ingresso"], ["exit_time", "Uscita", "time", "uscita"],
+  ["bars", "Barre", "num", "barre"], ["net_pct", "Netto %", "num", "netto %"], ["pnl", "P&L", "num", "P&L"],
+  ["fees", "Commissioni", "num", "commissioni"], ["status", "Stato", "text", "stato"], ["exit_reason", "Motivo", "text", "motivo"]];
+const TRADE_SORT = { key: "entry_time", dir: "desc" };   // come prima: dal trade più recente
+const tripState = (v) => ({ open: "aperto", closed: "chiuso" }[v] || txt(v));
+// Valore con cui si ordina un trade (riga di round_trips) per la colonna `key`: null se manca.
+function tripValue(t, key) {
+  const col = TRADE_COLS.find(c => c[0] === key);
+  if (!col || !t || typeof t !== "object") return null;
+  if (col[2] === "num") return typeof t[key] === "number" && Number.isFinite(t[key]) ? t[key] : null;
+  if (key === "exit_time" && t.status === "open") return null;            // il trade aperto non è uscito
+  if (key === "exit_reason") return t.status === "open" || typeof t.exit_reason !== "string" ? null : reasonText(t.exit_reason);
+  if (key === "status") return typeof t.status === "string" ? tripState(t.status) : null;
+  return typeof t[key] === "string" && t[key] ? t[key] : null;
+}
+// Posizioni dei trade di `trips` nell'ordine della tabella: per `key` in direzione `dir` («asc» o «desc»), quelli senza
+// valore in fondo; a parità, prima il più recente (posizione più alta).
+function sortTrips(trips, key, dir) {
+  const sign = dir === "asc" ? 1 : -1;
+  const vals = trips.map(t => tripValue(t, key));
+  return trips.map((_, i) => i).sort((a, b) => {
+    const x = vals[a], y = vals[b];
+    if (x === null || y === null) return x === y ? b - a : x === null ? 1 : -1;
+    const c = typeof x === "number" ? x - y : x < y ? -1 : x > y ? 1 : 0;
+    return c ? sign * c : b - a;
+  });
+}
+// Frase dell'ordine (annunciata quando cambia): «Ordinati per netto %, dal più alto.»
+function sortText(key, dir) {
+  const col = TRADE_COLS.find(c => c[0] === key) || TRADE_COLS[0], up = dir === "asc";
+  const way = col[2] === "time" ? (up ? "dal più vecchio" : "dal più recente") : col[2] === "num" ? (up ? "dal più basso" : "dal più alto")
+    : (up ? "dalla A alla Z" : "dalla Z alla A");
+  return `Ordinati per ${col[3]}, ${way}.`;
+}
+// Rendimenti mensili (`monthly_returns`, voce 60) per la tabella: un anno per riga, dodici celle (null = mese senza
+// barre) con testo e classe per la strategia e per il Buy & Hold, e il composto dell'anno (null se un mese non ha il
+// numero). null se la risposta non li ha (API più vecchia).
+const MONTHS = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"];
+function monthlyGrid(rows) {
+  if (!Array.isArray(rows)) return null;
+  const fin = (v) => typeof v === "number" && Number.isFinite(v);
+  const cell = (v) => ({ text: signed(v, 2), cls: (r => !r ? "" : r > 0 ? "pos" : "neg")(shown(v, 2)) });
+  const years = new Map();
+  for (const r of rows) {
+    const m = r && typeof r.month === "string" ? /^(\d{4})-(0[1-9]|1[0-2])$/.exec(r.month) : null;
+    if (!m) continue;
+    const y = Number(m[1]);
+    if (!years.has(y)) years.set(y, { year: y, strat: Array(12).fill(null), bench: Array(12).fill(null), cs: 1, cb: 1 });
+    const e = years.get(y), i = Number(m[2]) - 1;
+    e.strat[i] = cell(r.return_pct); e.bench[i] = cell(r.benchmark_pct);
+    e.cs = fin(r.return_pct) && e.cs !== null ? e.cs * (1 + r.return_pct / 100) : null;
+    e.cb = fin(r.benchmark_pct) && e.cb !== null ? e.cb * (1 + r.benchmark_pct / 100) : null;
+  }
+  return [...years.values()].sort((a, b) => a.year - b.year).map(e => ({ year: e.year, strat: e.strat, bench: e.bench,
+    total: cell(e.cs === null ? null : (e.cs - 1) * 100), benchTotal: cell(e.cb === null ? null : (e.cb - 1) * 100) }));
 }
 // --- funzioni pure: fine ---
 
@@ -1566,7 +1641,7 @@ let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
   for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-pending", "bt-sample", "trades-more",
                     "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note", "bt-costs-more",
-                    "bt-costs-detail"]) $(id).hidden = true;
+                    "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly"]) $(id).hidden = true;
   clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
@@ -1765,6 +1840,7 @@ async function backtest(byUser = false) {
     drawAssumptions(body);
     drawMoreStats(body.metrics);
     drawTrades();
+    drawMonthly(body);
     drawChart(body);
   } catch (e) { return fail("Errore: risposta non valida."); }
   safeDrawPriceChart(body);   // un errore nel grafico dei prezzi non ferma costi e studi
@@ -1954,52 +2030,94 @@ function drawMoreStats(m) {
   ].join("");
 }
 
-// Tabella dei trade (round_trips, Piano 6): prima il più recente, quindi il trade ancora
-// aperto in cima; oltre TRADE_ROWS righe si vedono le ultime, con «Mostra tutti».
+// Tabella dei trade (round_trips, Piano 6): all'apertura prima il più recente, quindi il trade ancora aperto in cima;
+// oltre TRADE_ROWS righe si vedono le prime, con «Mostra tutti». Le intestazioni sono pulsanti che ordinano la tabella
+// (voce 19): un clic, Invio o spazio ordina per quella colonna, un altro inverte; l'ordine scelto resta per i backtest dopo.
+let tradeSort = { ...TRADE_SORT };
 function drawTrades() {
-  const more = $("trades-more");
+  const more = $("trades-more"), note = $("trades-sort");
   if (lastTrips === null) {   // la risposta non ha la tabella: non è «nessun trade»
-    more.hidden = true; $("trades-summary").textContent = "";
+    more.hidden = true; note.hidden = true; $("trades-summary").textContent = "";
     $("trades").textContent = "Tabella dei trade non disponibile.";
     return;
   }
-  const all = [...lastTrips].reverse().map(t => t || {});
-  more.hidden = all.length <= TRADE_ROWS;
-  more.textContent = showAllTrades ? `Mostra solo gli ultimi ${TRADE_ROWS}` : `Mostra tutti (${all.length})`;
+  const trips = lastTrips.map(t => t && typeof t === "object" ? t : {});
+  const order = sortTrips(trips, tradeSort.key, tradeSort.dir), latest = tradeSort.key === "entry_time" && tradeSort.dir === "desc";
+  more.hidden = trips.length <= TRADE_ROWS;
+  more.textContent = showAllTrades ? (latest ? `Mostra solo gli ultimi ${TRADE_ROWS}` : `Mostra solo le prime ${TRADE_ROWS} righe`) : `Mostra tutti (${trips.length})`;
   more.setAttribute("aria-expanded", String(showAllTrades));
-  if (!all.length) { $("trades").textContent = "Nessun trade nel periodo."; $("trades-summary").textContent = ""; return; }
-  const open = all.filter(t => t.status === "open").length, closed = all.filter(t => t.status === "closed").length;
-  $("trades-summary").textContent = `${all.length} trade: ${closed} ${closed === 1 ? "chiuso" : "chiusi"}` +
+  if (!trips.length) { $("trades").textContent = "Nessun trade nel periodo."; $("trades-summary").textContent = ""; note.hidden = true; return; }
+  const open = trips.filter(t => t.status === "open").length, closed = trips.filter(t => t.status === "closed").length;
+  $("trades-summary").textContent = `${trips.length} trade: ${closed} ${closed === 1 ? "chiuso" : "chiusi"}` +
     (open ? `, ${open} ${open === 1 ? "aperto" : "aperti"} (valorizzato all'ultimo close)` : "") + ".";
+  const sorted = sortText(tradeSort.key, tradeSort.dir) + " Le intestazioni ordinano la tabella.";
+  // Non è una regione viva (nella scheda ce n'è una sola, #bt-params): l'ordine lo annuncia aria-sort sull'intestazione,
+  // dove resta il fuoco dopo il clic.
+  if (note.textContent !== sorted) note.textContent = sorted;
+  note.hidden = false;
   const tone = (v) => { const r = shown(v, 2); return !r ? "" : r > 0 ? ' class="pos"' : ' class="neg"'; };
-  const state = (v) => ({ open: "aperto", closed: "chiuso" }[v] || txt(v));
   // Il trade aperto non ha un'uscita: è valorizzato all'ultimo close del periodo (la data è
   // la fine del periodo valutato, scritta sopra; qui allargherebbe la tabella sui telefoni).
   const exit = (t) => t.status !== "open" ? when(t.exit_time) : txt(t.exit_time) === "—" ? "—" : "— (ultimo close)";
-  // data-trip: posizione del trade in lastTrips (la tabella li mostra dal più recente). Un clic lo mostra nel grafico dei prezzi.
+  // data-trip: posizione del trade in lastTrips. Un clic lo mostra nel grafico dei prezzi.
   const go = !!priceChart;
-  const rows = (showAllTrades ? all : all.slice(0, TRADE_ROWS)).map((t, k) =>
-    `<tr${t.status === "open" ? ' class="open"' : ""}${go ? ` data-trip="${lastTrips.length - 1 - k}" tabindex="0" title="Mostra questo trade nel grafico dei prezzi"` : ""}>` +
+  const rows = (showAllTrades ? order : order.slice(0, TRADE_ROWS)).map(i => { const t = trips[i];
+    return `<tr${t.status === "open" ? ' class="open"' : ""}${go ? ` data-trip="${i}" tabindex="0" title="Mostra questo trade nel grafico dei prezzi"` : ""}>` +
     `<td>${esc(when(t.entry_time))}</td><td>${esc(exit(t))}</td>` +
     `<td>${esc(num(t.bars))}</td><td${tone(t.net_pct)}>${esc(signed(t.net_pct, 2))}</td><td${tone(t.pnl)}>${esc(signed(t.pnl, 2))}</td>` +
-    `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(state(t.status))}</span></td>` +
-    `<td>${esc(t.status === "open" ? "—" : reasonText(t.exit_reason))}</td></tr>`).join("");
-  const utc = all.some(t => timeKind(t.entry_time) === "utc") ? " (UTC)" : "";   // intraday: l'ora è UTC
+    `<td>${esc(num(t.fees, 2))}</td><td><span class="state">${esc(tripState(t.status))}</span></td>` +
+    `<td>${esc(t.status === "open" ? "—" : reasonText(t.exit_reason))}</td></tr>`; }).join("");
+  const utc = trips.some(t => timeKind(t.entry_time) === "utc") ? " (UTC)" : "";   // intraday: l'ora è UTC
+  const head = TRADE_COLS.map(([key, label, kind]) => {
+    const on = tradeSort.key === key ? ` aria-sort="${tradeSort.dir === "asc" ? "ascending" : "descending"}"` : "";
+    return `<th scope="col"${on}><button type="button" class="sort" data-sort="${key}">${esc(label)}${kind === "time" ? utc : ""}</button></th>`;
+  }).join("");
   $("trades-hint").hidden = !go;
-  $("trades").innerHTML = `<table class="trades"><thead><tr><th scope="col">Ingresso${utc}</th><th scope="col">Uscita${utc}</th>` +
-    `<th scope="col">Barre</th><th scope="col">Netto %</th><th scope="col">P&amp;L</th><th scope="col">Commissioni</th>` +
-    `<th scope="col">Stato</th><th scope="col">Motivo</th></tr></thead><tbody>${rows}</tbody></table>`;
+  $("trades").innerHTML = `<table class="trades"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+// Ordina la tabella dei trade per `key`: la stessa colonna inverte la direzione, una nuova parte dal più recente, dal più
+// alto o dalla A. Il fuoco resta sul pulsante dell'intestazione, che la tabella riscritta ha rifatto.
+function sortTrades(key) {
+  const col = TRADE_COLS.find(c => c[0] === key);
+  if (!col) return;
+  tradeSort = tradeSort.key === key ? { key, dir: tradeSort.dir === "asc" ? "desc" : "asc" } : { key, dir: col[2] === "text" ? "asc" : "desc" };
+  drawTrades();
+  const again = $("trades").querySelector(`button[data-sort="${key}"]`);
+  if (again) again.focus();
 }
 $("trades-more").addEventListener("click", () => { showAllTrades = !showAllTrades; drawTrades(); });
 // Clic (o Invio e spazio da tastiera) su una riga dei trade: il grafico dei prezzi mostra quel tratto.
 const tripRow = (e) => { const tr = e && e.target && typeof e.target.closest === "function" ? e.target.closest("tr[data-trip]") : null;
   return tr ? Number(tr.dataset.trip) : null; };
-$("trades").addEventListener("click", (e) => { const i = tripRow(e); if (i !== null) showTrip(i); });
+// Il campo dell'intestazione premuta (button[data-sort]), se è una colonna della tabella; altrimenti null.
+const sortKey = (e) => { const b = e && e.target && typeof e.target.closest === "function" ? e.target.closest("button[data-sort]") : null;
+  const key = b && b.dataset ? b.dataset.sort : null;
+  return TRADE_COLS.some(c => c[0] === key) ? key : null; };
+$("trades").addEventListener("click", (e) => {
+  const key = sortKey(e);
+  if (key) { sortTrades(key); return; }
+  const i = tripRow(e); if (i !== null) showTrip(i);
+});
 $("trades").addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " ") return;
   const i = tripRow(e);
   if (i !== null) { e.preventDefault(); showTrip(i); }
 });
+
+// Rendimenti mensili (voce 60): una riga per anno della strategia e sotto quella del Buy & Hold. Una risposta senza
+// `monthly_returns` (API più vecchia) non mostra la sezione.
+function drawMonthly(body) {
+  const grid = monthlyGrid(body.monthly_returns);
+  for (const id of ["monthly-title", "monthly-note", "monthly"]) $(id).hidden = grid === null;
+  if (grid === null) { $("monthly").textContent = ""; return; }
+  if (!grid.length) { $("monthly").textContent = "Nessun mese nel periodo."; return; }
+  const td = (c, extra = "") => !c ? "<td>·</td>" : `<td${c.cls || extra ? ` class="${[c.cls, extra].filter(Boolean).join(" ")}"` : ""}>${esc(c.text)}</td>`;
+  $("monthly").innerHTML = `<table class="monthly"><thead><tr><th scope="col">Anno</th>${MONTHS.map(m => `<th scope="col">${m}</th>`).join("")}` +
+    `<th scope="col">Anno %</th></tr></thead><tbody>` + grid.map(y =>
+      `<tr><th scope="row">${y.year}</th>${y.strat.map(c => td(c)).join("")}${td(y.total, "year")}</tr>` +
+      `<tr class="bench"><th scope="row">B&amp;H</th>${y.bench.map(c => td(c)).join("")}${td(y.benchTotal, "year")}</tr>`).join("") +
+    "</tbody></table>";
+}
 
 function drawChart(body) {
   // Etichette dell'asse e titolo del tooltip: la data, con l'ora se le candele sono intraday (vedi when()).

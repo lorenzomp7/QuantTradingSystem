@@ -4122,3 +4122,137 @@ def test_page_shows_the_net_return_and_the_cost_detail_on_request(page):
     # Risposta senza costs_breakdown: niente pulsante, niente riquadro, il rendimento non dice «netto».
     assert old_api["more"]["hidden"] and old_api["detail"]["hidden"] and tiles(old_api)["Rendimento %"] == ["1,06", ""]
     assert re.search(r'<button id="bt-costs-more"[^>]*aria-controls="bt-costs-detail"', HTML)
+
+
+# ------------------------------------------- Tabella dei trade ordinabile (giro 5, voce 19)
+TRIPS_JS = """[
+  { entry_time: "2025-01-02", exit_time: "2025-01-09", bars: 5, net_pct: 2.5, pnl: 250, fees: 9.8, status: "closed", exit_reason: "signal" },
+  { entry_time: "2025-02-03", exit_time: "2025-02-20", bars: 13, net_pct: -4.1, pnl: -410, fees: 9.1, status: "closed", exit_reason: "stop_loss" },
+  { entry_time: "2025-03-03", exit_time: "2025-03-04", bars: 1, net_pct: null, pnl: null, fees: 9.5, status: "closed", exit_reason: "take_profit" },
+  { entry_time: "2025-04-01", exit_time: "2025-05-30", bars: 40, net_pct: 7.0, pnl: 700, fees: 10.2, status: "open", exit_reason: null } ]"""
+
+
+@needs_node
+def test_sort_trips_orders_by_any_column_with_missing_values_last():
+    got = run_js(f"""(() => {{ const t = {TRIPS_JS};
+      return [sortTrips(t, "entry_time", "desc"), sortTrips(t, "entry_time", "asc"), sortTrips(t, "net_pct", "desc"),
+              sortTrips(t, "net_pct", "asc"), sortTrips(t, "pnl", "desc"), sortTrips(t, "exit_time", "desc"),
+              sortTrips(t, "exit_reason", "asc"), sortTrips(t, "status", "asc"), sortTrips(t, "bars", "asc"),
+              sortTrips([], "pnl", "asc"), sortTrips([null, {{}}], "pnl", "asc"),
+              sortText("entry_time", "desc"), sortText("net_pct", "asc"), sortText("exit_reason", "asc"), sortText("pnl", "desc")]; }})()""")
+    assert got[:11] == [[3, 2, 1, 0], [0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 3, 2], [3, 0, 1, 2],
+                        # Il trade aperto non ha un'uscita, e nemmeno un motivo: in fondo, in tutte e due le direzioni.
+                        [2, 1, 0, 3], [0, 1, 2, 3],   # segnale, stop loss, take profit (testi italiani), aperto
+                        [3, 2, 1, 0],                 # «aperto» prima di «chiuso»; a parità il più recente
+                        [2, 0, 1, 3], [], [1, 0]]
+    assert got[11:] == ["Ordinati per ingresso, dal più recente.", "Ordinati per netto %, dal più basso.",
+                        "Ordinati per motivo, dalla A alla Z.", "Ordinati per P&L, dal più alto."]
+
+
+def test_page_trade_table_sorts_from_the_headers(page):
+    first, by_pnl, flipped, by_reason, kept = page(f"""
+      const p = await loaded();
+      const body = BT({{}}, {{ round_trips: {TRIPS_JS} }});
+      const look = () => ({{ ...p.bt(), sort: {{ text: p.el("trades-sort").textContent, hidden: p.el("trades-sort").hidden }} }});
+      await p.backtested(body);
+      const first = look();
+      // Un clic sull'intestazione arriva al riquadro (delegato) con il pulsante come bersaglio.
+      const press = (key) => p.el("trades").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
+        sel === "button[data-sort]" ? {{ dataset: {{ sort: key }} }} : null }} }}));
+      press("pnl"); const by_pnl = look();
+      press("pnl"); const flipped = look();
+      press("exit_reason"); const by_reason = look();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(body);
+      return [first, by_pnl, flipped, by_reason, look()];
+    """)
+    entries = lambda v: [cells(r)[0] for r in trade_rows(v)]
+    head = lambda v: re.findall(r'<th scope="col"( aria-sort="\w+")?><button type="button" class="sort" data-sort="(\w+)">(.*?)</button></th>',
+                                v["trades"]["html"])
+    # All'apertura come prima: dal più recente, con aria-sort sull'ingresso e le intestazioni di sempre.
+    assert entries(first) == ["2025-04-01", "2025-03-03", "2025-02-03", "2025-01-02"]
+    assert [h[2] for h in head(first)] == ["Ingresso", "Uscita", "Barre", "Netto %", "P&amp;L", "Commissioni", "Stato", "Motivo"]
+    assert [h[0] for h in head(first)] == [' aria-sort="descending"'] + [""] * 7
+    assert first["sort"] == {"text": "Ordinati per ingresso, dal più recente. Le intestazioni ordinano la tabella.", "hidden": False}
+    # P&L: dal più alto, il trade senza P&L in fondo; di nuovo: dal più basso, sempre con il vuoto in fondo.
+    assert entries(by_pnl) == ["2025-04-01", "2025-01-02", "2025-02-03", "2025-03-03"]
+    assert dict((h[1], h[0]) for h in head(by_pnl))["pnl"] == ' aria-sort="descending"'
+    assert dict((h[1], h[0]) for h in head(by_pnl))["entry_time"] == ""
+    assert entries(flipped) == ["2025-02-03", "2025-01-02", "2025-04-01", "2025-03-03"]
+    assert dict((h[1], h[0]) for h in head(flipped))["pnl"] == ' aria-sort="ascending"'
+    assert flipped["sort"]["text"].startswith("Ordinati per P&L, dal più basso.")
+    # Un testo parte dalla A: segnale, stop loss, take profit; il trade aperto (senza motivo) in fondo.
+    assert [cells(r)[7] for r in trade_rows(by_reason)] == ["segnale", "stop loss", "take profit", "—"]
+    # L'ordine scelto resta per il backtest dopo.
+    assert entries(kept) == entries(by_reason)
+    assert 'aria-sort="ascending"' in kept["trades"]["html"]
+
+
+def test_trade_sort_buttons_are_real_buttons_and_keep_the_header_text():
+    body = function_body("drawTrades")
+    assert '<button type="button" class="sort" data-sort=' in body and "aria-sort" in body
+    # La freccia la disegna il CSS: il testo dell'intestazione (che le prove del browser leggono) non cambia.
+    assert re.search(r'th\[aria-sort="ascending"\] button\.sort::after \{ content:" ▲"; \}', HTML)
+    assert re.search(r"table\.trades th button\.sort:focus-visible \{ outline:2px", HTML)
+    assert "again.focus()" in function_body("sortTrades")
+    assert re.search(r'<div class="bt-note" id="trades-sort" hidden></div>', HTML)
+
+
+def test_trade_table_cut_follows_the_chosen_order(page):
+    u = page("""
+      const p = await loaded();
+      const trips = Array.from({ length: 14 }, (_, i) => TRIP({ entry_time: "2025-01-" + String(i + 1).padStart(2, "0"), pnl: i % 2 ? i : -i }));
+      await p.backtested(BT({}, { round_trips: trips }));
+      p.run('sortTrades("pnl")');
+      p.el("trades-more").click();
+      return p.bt();
+    """)
+    assert u["trades-more"]["text"] == "Mostra solo le prime 10 righe"
+    assert [cells(r)[4] for r in trade_rows(u)][:3] == ["+13,00", "+11,00", "+9,00"]
+
+
+# ------------------------------------------- Rendimenti mensili (giro 5, voce 60)
+MONTHS_JS = """[{ month: "2024-11", return_pct: 1.5, benchmark_pct: -2 }, { month: "2024-12", return_pct: -0.004, benchmark_pct: 3 },
+  { month: "2025-01", return_pct: 10, benchmark_pct: 10 }, { month: "2025-03", return_pct: -10, benchmark_pct: null }]"""
+
+
+@needs_node
+def test_monthly_grid_puts_each_month_under_its_year():
+    g = run_js(f"monthlyGrid({MONTHS_JS})")
+    assert [y["year"] for y in g] == [2024, 2025]
+    assert g[0]["strat"][:10] == [None] * 10 and g[0]["strat"][10:] == [{"text": "+1,50", "cls": "pos"}, {"text": "0,00", "cls": ""}]
+    assert g[0]["bench"][10:] == [{"text": "-2,00", "cls": "neg"}, {"text": "+3,00", "cls": "pos"}]
+    # Anno = composto dei mesi con barre: (1 + 0,10) × (1 − 0,10) − 1 = −1%. Febbraio senza barre resta vuoto.
+    assert g[1]["strat"][1] is None and g[1]["total"] == {"text": "-1,00", "cls": "neg"}
+    assert g[0]["total"]["text"] == "+1,50" and g[0]["benchTotal"]["text"] == "+0,94"
+    # Un mese del Buy & Hold senza numero: l'anno del Buy & Hold non si può comporre.
+    assert g[1]["bench"][2] == {"text": "—", "cls": ""} and g[1]["benchTotal"] == {"text": "—", "cls": ""}
+    assert run_js('[monthlyGrid(undefined), monthlyGrid(null), monthlyGrid([]), monthlyGrid([{ month: "2025-13" }, { month: 3 }])]') == \
+        [None, None, [], []]
+
+
+def test_page_shows_the_monthly_returns_table(page):
+    u, old_api, empty = page(f"""
+      const p = await loaded();
+      const look = () => ({{ html: p.el("monthly").innerHTML, text: p.el("monthly").textContent,
+        hidden: ["monthly-title", "monthly-note", "monthly"].map(id => p.el(id).hidden) }});
+      await p.backtested(BT({{}}, {{ monthly_returns: {MONTHS_JS} }}));
+      const u = look();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT());
+      const old = look();
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT({{}}, {{ monthly_returns: [] }}));
+      return [u, old, look()];
+    """)
+    assert u["hidden"] == [False, False, False]
+    heads = [text_of(h).strip() for h in re.findall(r"<th[^>]*>.*?</th>", re.search(r"<thead>.*?</thead>", u["html"]).group(0))]
+    assert heads == ["Anno", "Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic", "Anno %"]
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", u["html"]).group(0))
+    assert len(rows) == 4 and 'class="bench"' in rows[1] and 'class="bench"' in rows[3]
+    first = [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", rows[0])]
+    assert first == ["2024"] + ["·"] * 10 + ["+1,50", "0,00", "+1,50"]
+    assert '<td class="neg year">-1,00</td>' in rows[2] and '<th scope="row">B&amp;H</th>' in rows[1]
+    assert old_api["hidden"] == [True, True, True], "un'API senza monthly_returns non mostra la sezione"
+    assert empty["hidden"] == [False, False, False] and empty["text"] == "Nessun mese nel periodo."
+    assert re.search(r'<div id="monthly" class="scroll" tabindex="0" role="region" aria-labelledby="monthly-title" hidden>', HTML)

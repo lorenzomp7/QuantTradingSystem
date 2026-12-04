@@ -1055,3 +1055,51 @@ def test_costs_breakdown_is_sequential_and_pure():
     fee_eq = only_fees.backtest(data, bars_per_year=252).equity_curve.iloc[-1]
     assert cb["slippage"] == pytest.approx(fee_eq - net.equity_curve.iloc[-1], rel=1e-12)
     assert "commissioni" in cb["method"] and "slippage" in cb["method"]
+
+
+# ------------------------------------------- Rendimenti mensili (giro 5, voce 60)
+def _compound(values) -> float:
+    out = 1.0
+    for v in values:
+        out *= 1 + v / 100
+    return out - 1
+
+
+@pytest.mark.parametrize("engine", ["vectorized", "events"])
+@pytest.mark.parametrize("extra", [{}, {"stop_loss_pct": "3"}, {"position_size_pct": "40", "slippage_bps": "5"}])
+def test_monthly_returns_compound_to_the_total_return(engine, extra):
+    import math
+
+    q = {**EVENT_Q, "engine": engine, **extra}
+    body = client_get_backtest(q)
+    months, m = body["monthly_returns"], body["metrics"]
+    assert months and set(months[0]) == {"month", "return_pct", "benchmark_pct"}
+    # Mesi consecutivi, dal mese della prima barra valutata a quello dell'ultima.
+    assert months[0]["month"] == m["start"][:7] and months[-1]["month"] == m["end"][:7]
+    stamps = pd.PeriodIndex([x["month"] for x in months], freq="M")
+    assert list(stamps) == list(pd.period_range(stamps[0], stamps[-1], freq="M"))
+    # ∏(1 + m) − 1 = rendimento totale (il netto non arrotondato del dettaglio dei costi).
+    total = body["costs_breakdown"]["net_return_pct"] / 100
+    assert math.isclose(_compound(x["return_pct"] for x in months), total, rel_tol=1e-9, abs_tol=1e-12)
+    assert _compound(x["benchmark_pct"] for x in months) * 100 == pytest.approx(body["benchmark_metrics"]["total_return_pct"], abs=0.006)
+    assert static_api.backtest(q, None) == body
+
+
+def test_monthly_returns_by_hand():
+    from web.report import monthly_returns
+
+    idx = pd.DatetimeIndex(["2025-01-30", "2025-01-31", "2025-02-03", "2025-02-28", "2025-04-01"])
+    eq = pd.Series([10_100.0, 10_200.0, 9_000.0, 10_710.0, 10_710.0], index=idx)
+    bench = pd.Series([10_000.0, 10_500.0, 10_500.0, 10_500.0, 11_550.0], index=idx)
+    rows = monthly_returns(eq, 10_000.0, bench)
+    assert [r["month"] for r in rows] == ["2025-01", "2025-02", "2025-04"]   # marzo senza barre: nessuna riga
+    assert [r["return_pct"] for r in rows] == pytest.approx([2.0, 5.0, 0.0], rel=1e-12)
+    assert [r["benchmark_pct"] for r in rows] == pytest.approx([5.0, 0.0, 10.0], rel=1e-12)
+    # Fusi orari (intraday): il mese è quello della data dell'indice, così come arriva.
+    utc = monthly_returns(pd.Series([10_000.0, 11_000.0], index=pd.DatetimeIndex(
+        ["2025-03-31 23:55", "2025-04-01 00:00"], tz="UTC")), 10_000.0)
+    assert [r["month"] for r in utc] == ["2025-03", "2025-04"] and utc[1]["benchmark_pct"] is None
+    # Indice non temporale (serie costruite a mano) o vuoto: nessun mese; equity a zero: il mese dopo è None.
+    assert monthly_returns(pd.Series([1.0, 2.0]), 1.0) == [] and monthly_returns(eq.iloc[:0], 1.0) == []
+    gone = monthly_returns(pd.Series([0.0, 5.0], index=pd.DatetimeIndex(["2025-01-31", "2025-02-28"])), 10.0)
+    assert gone[0]["return_pct"] == -100.0 and gone[1]["return_pct"] is None
