@@ -557,8 +557,6 @@ class TradingEngine:
             if isinstance(self.broker, PaperBroker) and not info.fallback:
                 self.broker.mark_price(self.symbol, price)
 
-            if signal["signal"] == 0:
-                self._await_cross = False              # da qui un segnale a 1 è un incrocio nuovo
             position = self.broker.get_position(self.symbol)
             target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
@@ -568,6 +566,9 @@ class TradingEngine:
             # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
+            if signal["signal"] == 0 and not info.fallback and not blocked:
+                # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi.
+                self._await_cross = False
             # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
             # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
             risk_skip = decision.note if (decision.target is None and decision.note and target is not None

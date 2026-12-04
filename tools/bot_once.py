@@ -255,6 +255,16 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     engine.last_signal = prev.get("last_signal")
     if prev_rejection:
         engine._last_rejection = tuple(prev_rejection)
+    if cfg.entry_after_new_cross:
+        # ENTRY_AFTER_NEW_CROSS: ogni run è un processo nuovo, ma non un «avvio» del bot. L'attesa
+        # dell'incrocio passa da status.json; in uno stato di prima, senza il campo, si deduce dall'ultimo
+        # segnale salvato (uno 0 su dati buoni ha già armato l'incrocio). Senza stato è il primo avvio.
+        saved = prev.get("entry_await_cross")
+        if isinstance(saved, bool):
+            engine._await_cross = saved
+        elif isinstance(prev.get("last_signal"), dict):
+            last = prev["last_signal"]
+            engine._await_cross = not (last.get("signal") == 0 and not last.get("orders_blocked"))
     # Letti prima del ciclo, con il raccoglitore dei log ancora attivo: se logs.json è rovinato
     # l'avviso finisce nel nuovo registro e la run non fallisce dopo aver già operato.
     old_logs, logs_problem = _read_logs(state_dir)
@@ -352,6 +362,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         "blocked_cycles": blocked_cycles,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
+    status.pop("entry_await_cross", None)
+    if cfg.entry_after_new_cross:
+        status["entry_await_cross"] = bool(engine._await_cross)
     if status.get("data") is None and prev.get("data"):
         status["data"] = prev["data"]          # ciclo saltato: resta l'ultima provenienza nota
     # False: broker.json non è stato riscritto e `account` è il conto rimasto su disco.
