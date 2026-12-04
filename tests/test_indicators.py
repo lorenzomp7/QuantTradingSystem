@@ -214,10 +214,11 @@ def test_nan_only_during_warmup(market):
 
 
 def test_value_at_t_uses_only_data_up_to_t(market):
-    # Ogni barra t: l'indicatore calcolato su data[:t+1] vale alla barra t come sulla serie intera.
+    # L'indicatore calcolato su data[:t+1] vale fino alla barra t come sulla serie intera: ogni t fino a 60
+    # (riscaldamenti: il più lungo è l'ADX, prima barra 27) e poi uno ogni 9 fino a 400.
     data = market.iloc[:400]
     full = _all(data)
-    for t in range(len(data)):
+    for t in [*range(61), *range(61, len(data), 9), len(data) - 1]:
         part = _all(data.iloc[: t + 1])
         _close(part.to_numpy(), full.iloc[: t + 1].to_numpy())
 
@@ -238,3 +239,111 @@ def test_plain_series_without_dates_and_float32():
     out = _all(plain)
     assert out.index.equals(plain.index)
     _close(out.to_numpy(), _all(data.astype("float32")).to_numpy())
+
+
+
+# ------------------------------------------------- Revisione del giro 5 (correzioni minori)
+def _windows(x: np.ndarray, n: int) -> np.ndarray:
+    return np.array([x[i - n + 1: i + 1] for i in range(n - 1, len(x))])
+
+
+@pytest.mark.parametrize("level", [1.1, 100.1, 1234.567])
+def test_flat_prices_not_representable_in_binary(level):
+    # 1.1, 100.1 e 1234.567 non sono esatti in binario: la media della finestra può non tornare il valore.
+    s = pd.Series([level] * 30)
+    assert (ind.cci(s, s, s).iloc[19:] == 0.0).all()
+    band = ind.bollinger(s)
+    for col in ("middle", "upper", "lower"):
+        assert (band[col].iloc[19:] == level).all(), col
+    # Un tratto fermo dopo un movimento: appena la finestra è tutta ferma, CCI 0 e bande chiuse.
+    moved = pd.Series(list(np.linspace(level * 0.5, level * 2, 25)) + [level] * 30)
+    assert (ind.cci(moved, moved, moved).iloc[25 + 19:] == 0.0).all()
+    band = ind.bollinger(moved)
+    assert (band["upper"].iloc[25 + 19:] == level).all() and (band["lower"].iloc[25 + 19:] == level).all()
+    assert (ind.cci(moved, moved, moved).iloc[19:25 + 19] != 0).any()      # prima no: c'è movimento
+
+
+def test_bollinger_after_a_level_jump_matches_numpy():
+    # Salto da 1e6 a 1: la media mobile «online» si porta dietro l'errore; qui ogni finestra si calcola da sé.
+    x = np.r_[np.full(30, 1e6), np.full(30, 1.0), np.linspace(1.0, 2.0, 10)]
+    out = ind.bollinger(pd.Series(x), window=20, k=2.0)
+    win = _windows(x, 20)
+    mean, sd = win.mean(axis=1), win.std(axis=1, ddof=0)
+    _close(out["middle"].iloc[19:], mean)
+    _close(out["upper"].iloc[19:], mean + 2 * sd)
+    _close(out["lower"].iloc[19:], mean - 2 * sd)
+    # Finestra tutta a 1: esattamente 1, σ esattamente 0.
+    assert (out["middle"].iloc[49:60] == 1.0).all() and (out["upper"].iloc[49:60] == 1.0).all()
+
+
+def test_bollinger_known_values_are_version_independent():
+    # Valori attesi scritti a mano (non da pandas): uguali con pandas 2 e 3, quindi server e browser coincidono.
+    x = pd.Series([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0])       # media 5, σ della popolazione 2
+    out = ind.bollinger(x, window=8, k=1.5)
+    assert out.iloc[-1].tolist() == [5.0, 8.0, 2.0]
+
+
+def test_cci_after_a_level_jump_matches_numpy():
+    x = np.r_[np.full(25, 1e6), np.full(25, 1.0), np.linspace(1.0, 3.0, 10)]
+    out = ind.cci(pd.Series(x), pd.Series(x), pd.Series(x), window=20)
+    win = _windows(x, 20)
+    mean = win.mean(axis=1)
+    dev = np.abs(win - mean[:, None]).mean(axis=1)
+    flat = win.max(axis=1) == win.min(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected = np.where(flat, 0.0, (x[19:] - mean) / (0.015 * dev))
+    _close(out.iloc[19:], expected)
+
+
+@pytest.mark.parametrize("call", [
+    lambda s: ind.bollinger(s, window=3, k="2"),
+    lambda s: ind.bollinger(s, window=3, k=True),
+    lambda s: ind.bollinger(s, window=3, k=float("nan")),
+    lambda s: ind.cci(s, s, s, window=3, constant="x"),
+    lambda s: ind.cci(s, s, s, window=3, constant=True),
+    lambda s: ind.cci(s, s, s, window=3, constant=-1),
+])
+def test_invalid_numbers_raise(call):
+    with pytest.raises(ValueError):
+        call(pd.Series([1.0, 2.0, 3.0]))
+
+
+def test_adx_uses_one_mask_for_tr_and_directional_movement(bars):
+    # high NaN alla barra 3: TR, +DM e −DM mancano tutti e tre alle barre 3 e 4 (la 4 confronta con la 3).
+    long = pd.concat([bars] * 4, ignore_index=True)
+    long["high"] = long["high"] + np.arange(len(long)) * 0.1
+    holed = long.copy()
+    holed.loc[10, "high"] = np.nan
+    out = ind.adx(holed["high"], holed["low"], holed["close"], window=3)
+    assert out[["plus_di", "minus_di"]].iloc[10:12].isna().all().all()
+    assert out[["plus_di", "minus_di"]].iloc[12:].notna().all().all()
+    # Riferimento indipendente: le stesse medie di Wilder sulle sole barre valide di tutti e tre.
+    h, lo, c = (holed[k].to_numpy(dtype=float) for k in ("high", "low", "close"))
+    up, down = h[1:] - h[:-1], lo[:-1] - lo[1:]
+    tr = np.maximum.reduce([h[1:] - lo[1:], np.abs(h[1:] - c[:-1]), np.abs(lo[1:] - c[:-1])])
+    pdm = np.where((up > down) & (up > 0), up, 0.0)
+    mdm = np.where((down > up) & (down > 0), down, 0.0)
+    ok = ~(np.isnan(up) | np.isnan(down) | np.isnan(tr))
+
+    def rma(v):
+        v = v[ok]
+        out_ = [v[:3].mean()]
+        for x in v[3:]:
+            out_.append((out_[-1] * 2 + x) / 3)
+        return np.array(out_)
+
+    plus = 100 * rma(pdm) / rma(tr)
+    minus = 100 * rma(mdm) / rma(tr)
+    bars_ok = (np.flatnonzero(ok) + 1)[2:]                       # barre con i DI definiti
+    _close(out["plus_di"].to_numpy()[bars_ok], plus)
+    _close(out["minus_di"].to_numpy()[bars_ok], minus)
+
+
+def test_obv_skips_bars_with_missing_close_or_volume():
+    close = pd.Series([10.0, 11.0, np.nan, 12.0, 11.0, 11.5])
+    vol = pd.Series([5.0, 7.0, 3.0, np.nan, 4.0, 2.0])
+    # Barra 1: +7. Barra 2: close NaN -> NaN, nessun contributo. Barra 3: il close precedente manca ->
+    # nessun contributo, e il volume manca -> NaN. Barra 4: −4. Barra 5: +2.
+    _close(ind.obv(close, vol), [0, 7, NAN, NAN, 3, 5])
+    first_nan = ind.obv(pd.Series([np.nan, 1.0, 2.0]), pd.Series([1.0, 1.0, 1.0]))
+    _close(first_nan, [NAN, 0, 1])

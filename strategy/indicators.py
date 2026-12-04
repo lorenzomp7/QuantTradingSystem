@@ -17,7 +17,10 @@ barra t usa solo le barre fino a t: calcolato su `data[:t+1]` è uguale a quello
 sulla serie intera (`tests/test_indicators.py`). Prima della barra in cui la
 finestra è piena il valore è NaN; OBV non ha riscaldamento. Su prezzi fermi
 (intervallo nullo) i rapporti danno il valore neutro invece di NaN: Williams
-%R −50, CCI 0, MFI 50, +DI/−DI 0, DX 0.
+%R −50, CCI 0, MFI 50, +DI/−DI 0, DX 0, bande di Bollinger chiuse sul prezzo.
+Bollinger e CCI si calcolano finestra per finestra con NumPy, non con
+`rolling().std()`, che con pandas 2 e 3 dà numeri diversi dopo salti di livello
+e su prezzi fermi.
 
 Solo NumPy e pandas a livello di modulo: il file gira anche nel browser
 (Pyodide, pandas 3).
@@ -67,8 +70,30 @@ def _check_window(name: str, value, minimum: int = 1) -> int:
     return int(value)
 
 
+def _check_positive(name: str, value) -> float:
+    """Numero finito > 0 (niente booleani né testo), altrimenti `ValueError`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} deve essere un numero > 0, ricevuto {value!r}.")
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} deve essere un numero finito > 0, ricevuto {value!r}.")
+    return float(value)
+
+
 def _float(s: pd.Series) -> pd.Series:
     return s.astype(float)
+
+
+def _rolling_windows(x: np.ndarray, window: int):
+    """
+    Finestre di `window` barre che finiscono alle barre window−1, …, n−1 (`sliding_window_view`),
+    la loro media e se sono ferme (massimo = minimo). Ogni finestra si calcola da sé, senza le somme
+    «online» di `rolling()`: niente errore che si trascina dopo un salto di livello, e stessi numeri
+    con pandas 2 (server) e 3 (browser). None se le barre sono meno di `window`.
+    """
+    if len(x) < window:
+        return None
+    win = np.lib.stride_tricks.sliding_window_view(x, window)
+    return win, win.mean(axis=1), win.max(axis=1) == win.min(axis=1)
 
 
 def wilder_average(values: pd.Series, window: int) -> pd.Series:
@@ -115,7 +140,8 @@ def true_range(high: pd.Series, low: pd.Series, close: pd.Series) -> pd.Series:
 def atr(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.Series:
     """
     Average True Range di Wilder: media di Wilder del true range. Prima barra definita:
-    `window − 1` (il true range della barra 0 è H − L).
+    `window − 1` (il true range della barra 0 è H − L; dentro `adx` invece la barra 0 non
+    ha TR, perché +DM e −DM partono dalla barra 1).
     """
     window = _check_window("window", window)
     return wilder_average(true_range(high, low, close), window)
@@ -125,16 +151,24 @@ def bollinger(close: pd.Series, window: int = 20, k: float = 2.0) -> pd.DataFram
     """
     Bande di Bollinger: `middle` = media semplice di `window` close, `upper`/`lower` =
     middle ± k·σ, con σ deviazione standard della popolazione (ddof = 0) sulla stessa
-    finestra. Prima barra definita: `window − 1`.
+    finestra, calcolate finestra per finestra (`_rolling_windows`). Finestra ferma
+    (massimo = minimo): middle = quel prezzo e σ = 0, anche per prezzi non esatti in binario
+    come 1.1. Una finestra con un NaN dà NaN. Prima barra definita: `window − 1`.
     """
     window = _check_window("window", window, 2)
-    if not np.isfinite(k) or k <= 0:
-        raise ValueError(f"k deve essere un numero > 0, ricevuto {k!r}.")
+    k = _check_positive("k", k)
     c = _float(close)
-    roll = c.rolling(window, min_periods=window)
-    middle = roll.mean()
-    sigma = roll.std(ddof=0)
-    return pd.DataFrame({"middle": middle, "upper": middle + k * sigma, "lower": middle - k * sigma})
+    x = c.to_numpy(dtype=float)
+    middle = np.full(len(x), np.nan)
+    sigma = np.full(len(x), np.nan)
+    rolled = _rolling_windows(x, window)
+    if rolled is not None:
+        win, mean, flat = rolled
+        sd = np.sqrt(((win - mean[:, None]) ** 2).mean(axis=1))
+        middle[window - 1:] = np.where(flat, win[:, -1], mean)
+        sigma[window - 1:] = np.where(flat, 0.0, sd)
+    return pd.DataFrame({"middle": middle, "upper": middle + k * sigma, "lower": middle - k * sigma},
+                        index=c.index)
 
 
 def donchian(high: pd.Series, low: pd.Series, window: int = 20) -> pd.DataFrame:
@@ -166,24 +200,26 @@ def cci(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 20, con
     """
     Commodity Channel Index di Lambert: prezzo tipico TP = (H + L + C)/3,
     CCI = (TP − media(TP)) / (constant · deviazione media assoluta di TP dalla sua media),
-    tutto sulle ultime `window` barre; 0 se la deviazione media è nulla. Prima barra
-    definita: `window − 1`.
+    tutto sulle ultime `window` barre. 0 se la finestra è ferma (massimo = minimo del prezzo
+    tipico: con prezzi come 1.1 la media non torna esatta e il rapporto di due residui darebbe
+    ±66,67) o se la deviazione media è nulla. Prima barra definita: `window − 1`.
     """
     window = _check_window("window", window, 2)
-    if not np.isfinite(constant) or constant <= 0:
-        raise ValueError(f"constant deve essere un numero > 0, ricevuto {constant!r}.")
+    constant = _check_positive("constant", constant)
     tp = (_float(high) + _float(low) + _float(close)) / 3
     x = tp.to_numpy(dtype=float)
     mean = np.full(len(x), np.nan)
     dev = np.full(len(x), np.nan)
-    if len(x) >= window:
-        win = np.lib.stride_tricks.sliding_window_view(x, window)
-        m = win.mean(axis=1)
+    flat = np.zeros(len(x), dtype=bool)
+    rolled = _rolling_windows(x, window)
+    if rolled is not None:
+        win, m, still = rolled
         mean[window - 1:] = m
         dev[window - 1:] = np.abs(win - m[:, None]).mean(axis=1)
+        flat[window - 1:] = still
     with np.errstate(divide="ignore", invalid="ignore"):
         out = (x - mean) / (constant * dev)
-    out = np.where(dev == 0, 0.0, out)
+    out = np.where(flat | (dev == 0), 0.0, out)
     return pd.Series(out, index=tp.index)
 
 
@@ -192,10 +228,15 @@ def obv(close: pd.Series, volume: pd.Series) -> pd.Series:
     On-Balance Volume di Granville: 0 sulla prima barra, poi si somma il volume se il
     close sale, si sottrae se scende, niente se è uguale. Nessun riscaldamento; il
     livello dipende da dove comincia la serie, le variazioni no.
+
+    NaN: una barra con close o volume NaN vale NaN e non contribuisce; non contribuisce
+    nemmeno la barra dopo un close NaN (manca il confronto). Il livello riprende da lì,
+    con le barre mancanti saltate.
     """
-    c = _float(close)
+    c, v = _float(close), _float(volume)
     direction = np.sign(c.diff()).fillna(0.0)
-    return (direction * _float(volume)).cumsum()
+    level = (direction * v.fillna(0.0)).cumsum()
+    return level.where(c.notna() & v.notna())
 
 
 def adx(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.DataFrame:
@@ -203,7 +244,10 @@ def adx(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> 
     Directional Movement di Wilder. Dalla barra 1:
     +DM = H_t − H_{t−1} se è > 0 e > L_{t−1} − L_t, altrimenti 0;
     −DM = L_{t−1} − L_t se è > 0 e > H_t − H_{t−1}, altrimenti 0;
-    TR = true range con il close precedente. Medie di Wilder di TR, +DM e −DM
+    TR = true range con il close precedente (qui manca sulla barra 0, mentre `atr()` usa
+    TR₀ = H − L: per questo l'ATR parte dalla barra n−1 e i DI dalla n). TR, +DM e −DM hanno
+    la stessa maschera dei NaN: una barra in cui ne manca uno si salta in tutti e tre, così
+    le tre medie restano allineate. Medie di Wilder di TR, +DM e −DM
     (`wilder_average`, il rapporto è quello delle somme di Wilder): +DI = 100·+DM/TR,
     −DI = 100·−DM/TR, definiti dalla barra `window`; DX = 100·|+DI − −DI|/(+DI + −DI);
     `adx` = media di Wilder di DX, definita dalla barra `2·window − 1`. Con TR medio
@@ -213,11 +257,13 @@ def adx(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> 
     h, lo = _float(high), _float(low)
     up = h.diff()
     down = -lo.diff()
-    plus_dm = up.where((up > down) & (up > 0), 0.0).where(up.notna())
-    minus_dm = down.where((down > up) & (down > 0), 0.0).where(down.notna())
     tr = true_range(high, low, close)
     if len(tr):
         tr.iloc[0] = np.nan                      # il movimento direzionale parte dalla barra 1
+    ok = up.notna() & down.notna() & tr.notna()
+    plus_dm = up.where((up > down) & (up > 0), 0.0).where(ok)
+    minus_dm = down.where((down > up) & (down > 0), 0.0).where(ok)
+    tr = tr.where(ok)
     tr_avg = wilder_average(tr, window)
     with np.errstate(divide="ignore", invalid="ignore"):
         plus_di = (100 * wilder_average(plus_dm, window) / tr_avg).where(tr_avg != 0, 0.0).where(tr_avg.notna())
