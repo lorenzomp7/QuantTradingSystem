@@ -210,3 +210,150 @@ def test_start_with_timezone_raises_clear_error(data):
     tz = data.copy()
     tz.index = tz.index.tz_localize("UTC")
     assert strat.backtest(tz, start=aware).metrics["bars"] == len(data) - 100
+
+
+# ------------------------------------------- Rapporto del riscaldamento (voce 36, contratto I8)
+# to_dict()["warmup"] = {"indicators": {nome: {"nan_bars", "first_valid", "first_valid_time"}}, "ready_bar"}:
+#   nan_bars         barre con l'indicatore NaN su tutta la serie (riscaldamento compreso);
+#   first_valid      posizione della prima barra con l'indicatore definito (None se mai);
+#   first_valid_time la sua data, scritta come le date della curva (None se mai);
+#   ready_bar        prima barra con tutti gli indicatori definiti (None se mai; 0 senza indicatori).
+# Solo tipi Python (dict, str, int, None): il JSON dell'API e del sito senza server è lo stesso.
+import json  # noqa: E402
+
+from backtest.event_driven import run_event_backtest  # noqa: E402
+
+
+def _python_only(value) -> bool:
+    if value is None or type(value) in (int, str):
+        return True
+    if type(value) is dict:
+        return all(type(k) is str and _python_only(v) for k, v in value.items())
+    return False
+
+
+def test_warmup_report_of_sma_50(data):
+    strat = MovingAverageCrossover(StrategyParams(short_window=20, long_window=50))
+    rep = strat.warmup_report(data)
+    assert rep == {
+        "indicators": {
+            "sma_short": {"nan_bars": 19, "first_valid": 19, "first_valid_time": data.index[19].strftime("%Y-%m-%d")},
+            "sma_long": {"nan_bars": 49, "first_valid": 49, "first_valid_time": data.index[49].strftime("%Y-%m-%d")},
+        },
+        "ready_bar": 49,
+    }
+    assert rep["ready_bar"] == strat.warmup_bars()
+    assert _python_only(rep)
+
+
+def test_backtest_to_dict_carries_the_warmup(data):
+    strat = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30))
+    res = strat.backtest(data, bars_per_year=252)
+    out = res.to_dict()
+    assert out["warmup"] == res.warmup == strat.warmup_report(data)
+    assert out["warmup"]["ready_bar"] == res.metrics["warmup_bars"] == 29
+    assert _python_only(out["warmup"])
+    assert json.loads(json.dumps(out["warmup"])) == out["warmup"]
+    out["warmup"]["ready_bar"] = -1                          # il dizionario restituito è una copia
+    assert res.to_dict()["warmup"]["ready_bar"] == 29
+    assert res.to_dict(tail=5)["warmup"] == res.warmup       # la coda della curva non lo cambia
+
+
+def test_rsi_macd_reports_its_three_indicators(data):
+    strat = RsiMacdFuzzy(RsiMacdParams())
+    rep = strat.warmup_report(data)
+    assert list(rep["indicators"]) == ["rsi", "macd_z", "sto"]
+    assert rep["indicators"]["rsi"]["first_valid"] == 14
+    assert rep["indicators"]["sto"]["first_valid"] == 14 + 2 - 1          # sto_k − 1 + sto_smooth − 1
+    assert rep["indicators"]["macd_z"]["first_valid"] == 26 + 50 - 2       # macd_slow − 1 + norm_window − 1
+    assert rep["ready_bar"] == strat.warmup_bars() == 74
+
+
+def test_no_indicators_and_never_valid_indicator(data):
+    class NoWarmup(BaseStrategy):
+        name = "no_warmup_report"
+
+        def generate_signals(self, d):
+            df = d.copy()
+            df["signal"] = 1
+            df["position"] = 0
+            return df
+
+    assert NoWarmup().warmup_report(data) == {"indicators": {}, "ready_bar": 0}
+    assert NoWarmup().backtest(data, bars_per_year=252).to_dict()["warmup"] == {"indicators": {}, "ready_bar": 0}
+
+    class NeverReady(NoWarmup):
+        name = "never_ready_report"
+
+        def generate_signals(self, d):
+            df = super().generate_signals(d)
+            df["signal"] = 0
+            df["ghost"] = np.nan
+            df["note"] = "testo"                              # colonne non numeriche: non sono indicatori
+            return df
+
+    rep = NeverReady().warmup_report(data)
+    assert rep == {"indicators": {"ghost": {"nan_bars": len(data), "first_valid": None, "first_valid_time": None}},
+                   "ready_bar": None}
+
+
+def test_intraday_first_valid_time_has_the_hour():
+    data = generate_mock_ohlcv("BTC-USD", period="5d", interval="5m")
+    strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20))
+    rep = strat.backtest(data).to_dict()["warmup"]
+    assert rep["indicators"]["sma_long"]["first_valid_time"] == data.index[19].isoformat()
+    assert rep["ready_bar"] == 19
+
+
+def _all_cases() -> dict:
+    from tests.test_strategy_contract import CASES
+
+    return CASES
+
+
+@pytest.mark.parametrize("name", list(_all_cases()))
+def test_ready_bar_is_the_warmup_and_no_long_signal_without_indicators(name, data):
+    strat = _all_cases()[name]()
+    sig = strat.generate_signals(data)
+    rep = strat.warmup_report(data, sig)
+    assert rep == strat.warmup_report(data)                  # con i segnali già calcolati: stesso rapporto
+    assert rep["indicators"], "nessun indicatore: il controllo non proverebbe nulla"
+    assert rep["ready_bar"] == strat.warmup_bars()
+    cols = list(rep["indicators"])
+    missing = sig[cols].isna().any(axis=1).to_numpy()
+    # Nessun segnale long su una barra con un indicatore NaN, e quindi nessuno nel riscaldamento.
+    assert not (sig["signal"].to_numpy()[missing] == 1).any()
+    assert (sig["signal"].iloc[: rep["ready_bar"]] == 0).all()
+    for c in cols:
+        first = rep["indicators"][c]["first_valid"]
+        assert sig[c].iloc[:first].isna().all() and pd.notna(sig[c].iloc[first])
+        assert rep["indicators"][c]["nan_bars"] == int(sig[c].isna().sum())
+
+
+@pytest.mark.parametrize("name", list(_all_cases()))
+def test_warmup_report_survives_truncation(name, data):
+    # Il rapporto su data[:t+1] è quello della serie intera ristretto alle prime t+1 barre: niente look-ahead.
+    strat = _all_cases()[name]()
+    full_sig = strat.generate_signals(data)
+    full = strat.warmup_report(data, full_sig)
+    ready = full["ready_bar"]
+    for t in (ready, ready + 1, ready + 37, len(data) - 2):
+        part = strat.warmup_report(data.iloc[: t + 1])
+        assert part["ready_bar"] == ready
+        for c, info in full["indicators"].items():
+            assert part["indicators"][c]["first_valid"] == info["first_valid"]
+            assert part["indicators"][c]["first_valid_time"] == info["first_valid_time"]
+            assert part["indicators"][c]["nan_bars"] == int(full_sig[c].iloc[: t + 1].isna().sum())
+
+
+@pytest.mark.parametrize("name", list(_all_cases()))
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+def test_event_engine_reports_the_same_warmup(name, execution, data):
+    strat = _all_cases()[name]()
+    strat.params.execution = execution
+    vec = strat.backtest(data, bars_per_year=252).to_dict()["warmup"]
+    ev = run_event_backtest(strat, data, bars_per_year=252, strict=False)
+    assert ev.warmup == vec
+    assert _python_only(ev.warmup)
+    assert run_event_backtest(strat, data.iloc[: vec["ready_bar"] + 30], strict=False).warmup["ready_bar"] == \
+        vec["ready_bar"]
