@@ -3559,8 +3559,10 @@ def test_cdn_hashes_match_the_npm_files_when_they_are_at_hand():
         if not path or not Path(path).is_file():
             continue
         digest = base64.b64encode(hashlib.sha384(Path(path).read_bytes()).digest()).decode()
-        tag = re.search(rf'<script src="[^"]*/npm/{re.escape(name)}@[^"]*"[^>]*>', HTML).group(0)
-        assert f'integrity="sha384-{digest}"' in tag, (env, digest)
+        # i tag hanno anche `defer` (e altri attributi) prima di src
+        m = re.search(rf'<script[^>]*\bsrc="[^"]*/npm/{re.escape(name)}@[^"]*"[^>]*>', HTML)
+        assert m, f"tag <script> di {name} dal CDN non trovato"
+        assert f'integrity="sha384-{digest}"' in m.group(0), (env, digest)
         checked += 1
     if not checked:
         pytest.skip("CHARTJS_FILE e LWC_FILE non impostate")
