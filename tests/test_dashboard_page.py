@@ -4657,3 +4657,35 @@ def test_page_cost_detail_from_an_old_backtest_is_dropped(page):
 def test_cost_rows_say_in_words_when_a_cost_helped():
     rows = run_js(f"costRows({{ ...{CB}, slippage: -12.5, slippage_pct: -0.125, net_pnl: 118.5, net_return_pct: 1.185 }})")
     assert rows[2] == ["Slippage (3 bps), a favore: ha cambiato il percorso", "+12,50", "+0,13", "pos"]
+
+
+# ------------------------------------- Studi: valori fissati in coda ed errori che superano i risultati (QA giro 5)
+def test_page_study_error_is_not_replaced_by_an_older_result(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("grid-short").value = "5,10,60"; p.el("grid-long").value = "50,100";
+      p.el("study-grid").open = true; p.el("study-grid").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      p.change("grid-long", "50,50"); await p.settle();          // valore sbagliato mentre la richiesta è in corso
+      const error = p.el("study-grid-body").textContent;
+      await p.respond("/api/backtest/grid", 200, {json.dumps(GRID)});
+      return {{ error, after: p.el("study-grid-body").textContent, busy: p.el("study-grid").getAttribute("aria-busy") }};
+    """)
+    assert u["error"] == "Errore: SMA lunghe: senza ripetizioni."
+    assert u["after"] == u["error"], "il risultato vecchio non deve sostituire l'errore"
+    assert u["busy"] == "false"
+
+
+def test_page_study_options_are_fixed_when_the_study_is_queued(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();                   // il primo studio occupa la fila
+      p.el("grid-short").value = "5,10"; p.el("grid-long").value = "50,100"; p.el("grid-metric").value = "cagr";
+      open("study-grid"); await p.settle();                      // in coda con questi valori
+      p.el("grid-long").value = "boh"; p.el("grid-metric").value = "sharpe";   // cambiati senza evento prima della partenza
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      return p.query("/api/backtest/grid");
+    """)
+    assert u["short_windows"] == "5,10" and u["long_windows"] == "50,100" and u["metric"] == "cagr"

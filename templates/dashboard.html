@@ -2508,21 +2508,30 @@ function queueStudy(name, retried = false) {
   if (!studyQuery) { body.textContent = "Esegui prima un backtest: lo studio usa i suoi parametri."; return Promise.resolve(); }
   const res = st.check ? st.check() : null, bad = res ? res.error : null, wrong = bad ? (res.field || st.field || studyFields(st)[0]) : null;
   for (const id of studyFields(st)) { if (id === wrong) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid"); }
-  if (bad) { studyDone[name] = null; body.textContent = `Errore: ${bad}`; return Promise.resolve(); }
+  if (bad) {
+    // Un errore supera anche il calcolo in corso: il suo risultato, quando arriva, si scarta (studySeq).
+    studySeq[name] = (studySeq[name] || 0) + 1; studyQueued[name] = null; studyDone[name] = null;
+    $(st.box).setAttribute("aria-busy", "false");
+    body.textContent = `Errore: ${bad}`;
+    return Promise.resolve();
+  }
+  // Le opzioni dello studio si fissano adesso, con i valori appena controllati: cambiarle mentre lo studio aspetta
+  // in fila non manda una richiesta con valori non controllati (prima partiva senza liste: la griglia predefinita).
+  const extra = st.extra();
   const seq = studySeq[name] = (studySeq[name] || 0) + 1, bt = btSeq;
   studyQueued[name] = bt;
   body.textContent = "In attesa degli altri studi…"; $(st.box).setAttribute("aria-busy", "true");
-  const run = studyChain.then(() => runStudy(name, seq, bt, retried));
+  const run = studyChain.then(() => runStudy(name, seq, bt, retried, extra));
   studyChain = run.catch(() => {});
   return run;
 }
-async function runStudy(name, seq, bt, retried) {
+async function runStudy(name, seq, bt, retried, extra = {}) {
   const st = STUDIES[name], body = $(st.body);
   const current = () => seq === studySeq[name] && bt === btSeq;
   if (!current()) return;   // superata mentre aspettava in fila
   body.textContent = "Calcolo in corso…";
   const q = new URLSearchParams(studyQuery);
-  for (const [k, v] of Object.entries(st.extra())) q.set(k, v);
+  for (const [k, v] of Object.entries(extra)) q.set(k, v);
   let r, why = null;
   try { r = await backtestGet(st.path, q); } catch (e) { why = failureText(e); }
   if (!current()) return;   // superata: c'è un calcolo più recente
