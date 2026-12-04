@@ -868,3 +868,32 @@ def test_slow_grid_also_has_a_cells_times_bars_budget(monkeypatch):
     detail = _both_reject_grid(q)
     assert "11 celle" in detail and "al massimo 7" in detail and "1260 barre" in detail
     assert studies.grid({**q, "short_windows": "5,10,15,20,25,30,35"}, None)["cells_count"] == 7
+
+
+# ------------------------------- Griglia: finestre lunghe che lascerebbero meno di 30 barre valutate
+def test_grid_long_window_close_to_the_data_length_is_null():
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    data = generate_mock_ohlcv("SPY", "1y", "1d")
+    n = len(data)
+    q = {**BASE, "period": "1y", "short_windows": "5,10", "long_windows": "20,251"}
+    out = studies.grid(q, None)
+    # La 251 lascerebbe 2 barre: esclusa dall'inizio comune, che resta quello della 20.
+    assert out["start"] == data.index[19].strftime("%Y-%m-%d") and out["bars"] == n - 19
+    assert [c["value"] is None for c in out["cells"]] == [False, True, False, True]
+    assert out["evaluated_count"] == 2 and out["best"]["long_window"] == 20
+    assert _dump(_api(ENDPOINTS["grid"], q).json()) == _dump(out)
+    # Al limite: con n barre la lunga massima è n − 29 (30 barre valutate), una in più è null.
+    edge = studies.grid({**q, "long_windows": f"{n - 29},{n - 28}"}, None)
+    assert [c["value"] is None for c in edge["cells"]] == [False, True, False, True]
+    assert edge["bars"] == studies.GRID_MIN_BARS == 30
+
+
+def test_grid_without_any_cell_with_30_bars_is_422():
+    q = {**BASE, "period": "1y", "short_windows": "5,10", "long_windows": "251"}
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert "Nessuna coppia valutabile" in str(exc.value) and "30 barre" in str(exc.value)

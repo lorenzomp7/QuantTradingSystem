@@ -37,7 +37,7 @@ Contratto I10, `grid` e GET /api/backtest/grid (opzioni `short_windows`, `long_w
     {"metric", "metric_key", "short_windows": [int], "long_windows": [int],
      "cells_count", "evaluated_count",
      "cells": [{"short_window", "long_window", "total_return_pct", "cagr_pct", "sharpe_ratio",
-                "max_drawdown_pct", "num_trades", "value"}],     # ordine delle liste; null se lunga > barre
+                "max_drawdown_pct", "num_trades", "value"}],     # ordine delle liste; null se lunga > barre − 29
      "best": cella | null, "start", "end", "bars", "bars_per_year",
      "buy_and_hold": {"total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio",
                       "max_drawdown_pct"},                       # stesso periodo e capitale delle celle
@@ -125,6 +125,7 @@ GRID_MAX_MATRIX = 1_000_000           # coppie × barre per blocco di `sma_grid_
 # Ramo lento (quota < 100% o uscite attive): `sma_grid_vectorized` passa a `grid_search`, un backtest
 # per cella; il blocco degli studi resterebbe occupato per decine di secondi. Al massimo 40 celle
 # (come i candidati dell'holdout) e 800 000 celle × barre (40 celle su 20 000 barre).
+GRID_MIN_BARS = 30                    # barre valutate almeno per ogni cella: lunga ≤ barre − 29
 GRID_SLOW_MAX_CELLS = MAX_CANDIDATES
 GRID_SLOW_MAX_MATRIX = 40 * 20_000
 GRID_METRICS = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct", "cagr": "cagr_pct",
@@ -451,8 +452,9 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
     backtest (posizione in t = segnale di t-1, `fee_bps` a ogni cambio, slippage, esecuzione).
     Tutte le celle sono valutate dallo stesso inizio (`start`: fine del riscaldamento della finestra
     lunga più grande che sta nei dati), e il Buy & Hold (`web.report.benchmark_metrics`) è calcolato
-    su quello stesso periodo e capitale, con la commissione d'ingresso. Una cella che non sta nei
-    dati (lunga > barre) ha metriche e `value` null. `best` è la cella con il `value` più alto
+    su quello stesso periodo e capitale, con la commissione d'ingresso. Una cella la cui lunga
+    lascerebbe meno di `GRID_MIN_BARS` (30) barre valutate, o che non sta nei dati, ha metriche e
+    `value` null e non sposta l'inizio comune; senza nessuna cella valida, ValueError. `best` è la cella con il `value` più alto
     (a parità vince la prima nell'ordine delle liste): una scelta in campione, da verificare.
     """
     from dataclasses import replace
@@ -464,10 +466,17 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
     shorts, longs, metric = options["short_windows"], options["long_windows"], options["metric"]
     key = GRID_METRICS[metric]
     _check_slow_grid(params, len(options["pairs"]), len(data))
-    start = sma_grid_start(data, shorts, longs)
+    # Una lunga quasi quanto i dati lascerebbe poche barre valutate a tutte le celle (inizio comune):
+    # resta fuori dal calcolo e le sue celle sono null, come quelle oltre i dati.
+    max_long = len(data) - GRID_MIN_BARS + 1
+    usable = [lw for lw in longs if lw <= max_long]
+    if not any(s < lw for s in shorts for lw in usable):
+        raise ValueError(f"Nessuna coppia valutabile: con {len(data)} barre la finestra lunga può arrivare al "
+                         f"massimo a {max_long}, per avere almeno {GRID_MIN_BARS} barre valutate.")
+    start = sma_grid_start(data, shorts, usable)
     objective = "total_return" if metric == "total_return" else "sharpe"
     found = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r["metrics"]
-             for r in sma_grid_in_blocks(data, shorts, longs, params, objective, bars_per_year,
+             for r in sma_grid_in_blocks(data, shorts, usable, params, objective, bars_per_year,
                                          max_matrix=GRID_MAX_MATRIX)}
     cells, best = [], None
     for s, lw in options["pairs"]:
@@ -478,7 +487,7 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
         if cell["value"] is not None and (best is None or cell["value"] > best["value"]):
             best = cell
     # Buy & Hold e periodo: il backtest di una cella valutabile dallo stesso inizio (non dipende dalla cella).
-    s0, l0 = next((s, lw) for s, lw in options["pairs"] if lw <= len(data))
+    s0, l0 = next((s, lw) for s, lw in options["pairs"] if lw <= max_long)
     result = MovingAverageCrossover(replace(params, short_window=s0, long_window=l0)).backtest(
         data, bars_per_year=bars_per_year, start=start)
     m0 = result.metrics
