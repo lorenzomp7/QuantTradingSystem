@@ -205,3 +205,15 @@ def test_failed_writes_are_filled_from_memory(tmp_path, monkeypatch):
     out = eng.equity()
     assert len(out["rows"]) == 4 and [r["timestamp"] for r in out["rows"]] == sorted(r["timestamp"] for r in out["rows"])
     assert eng.equity(2)["rows"] == out["rows"][-2:]
+
+
+def test_small_limit_without_failed_writes_is_state_db(tmp_path, monkeypatch):
+    """limit più piccolo delle righe in memoria: le righe vecchie non sono «mancanti» nell'archivio."""
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 5)
+    assert eng.status()["state_db"]["failed_writes"] == 0
+    out = eng.equity(2)
+    assert out["source"] == "state_db" and len(out["rows"]) == 2
+    assert out["rows"] == eng.equity(10)["rows"][-2:]
+    assert out["rows"][-1]["equity"] == eng.broker.get_account()["equity"]

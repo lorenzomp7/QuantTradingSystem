@@ -748,11 +748,17 @@ class TradingEngine:
         else:
             # Scritture fallite: l'archivio non ha quei cicli. Si aggiungono dalla memoria del processo, così
             # l'ultima riga è sempre il conto attuale (source "state_db+memory").
+            # Solo le righe in memoria dentro la finestra letta dall'archivio (o più nuove): quelle più vecchie
+            # non mancano, sono solo fuori da `limit`. "state_db+memory" solo se dopo il taglio resta almeno
+            # una riga presa dalla memoria.
             stored = {r.get("timestamp") for r in rows}
-            extra = [r for r in self.equity_history if r.get("timestamp") not in stored]
+            start = str(rows[0].get("timestamp") or "") if rows else ""
+            extra = [dict(r, _memory=True) for r in self.equity_history
+                     if r.get("timestamp") not in stored and str(r.get("timestamp") or "") >= start]
             if extra:
                 rows = sorted(rows + extra, key=lambda r: str(r.get("timestamp") or ""))[-limit:]
-                source = "state_db+memory"
+                if any(r.get("_memory") for r in rows):
+                    source = "state_db+memory"
         return {"symbol": self.symbol,
                 "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
                 "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
