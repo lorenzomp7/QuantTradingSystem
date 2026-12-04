@@ -825,3 +825,46 @@ def test_every_project_module_reached_by_studies_is_in_the_static_site():
             else:
                 todo.append(target)
     assert not missing, missing
+
+
+# ---------------------------------------- Griglia: ramo lento (un backtest per cella), al massimo 40
+_CELLS_41 = {"short_windows": "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,"
+                              "32,33,34,35,36,37,38,39,40,41", "long_windows": "60"}
+
+
+@pytest.mark.parametrize("slow", [{"stop_loss_pct": "5"}, {"position_size_pct": "50"}, {"trailing_pct": "8"},
+                                  {"take_profit_pct": "20"}])
+def test_slow_grid_over_40_cells_is_rejected_with_the_same_text(slow):
+    q = {**BASE, **_CELLS_41, **slow}
+    detail = _both_reject_grid(q)
+    assert "41 celle" in detail and "al massimo 40" in detail and "un backtest" in detail
+    # Senza quota e uscite le stesse 41 celle vanno (matrice unica).
+    assert studies.grid({**BASE, **_CELLS_41}, None)["cells_count"] == 41
+
+
+def _both_reject_grid(q) -> str:
+    import main
+
+    assert not main._STUDY_GATE.locked()
+    r = _api(ENDPOINTS["grid"], q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as exc:
+        studies.grid(q, None)
+    assert r.json()["detail"] == str(exc.value)
+    assert not main._STUDY_GATE.locked()
+    return str(exc.value)
+
+
+def test_slow_grid_with_40_cells_is_accepted():
+    q = {**BASE, "short_windows": ",".join(map(str, range(1, 41))), "long_windows": "60", "stop_loss_pct": "5"}
+    out = studies.grid(q, None)
+    assert out["cells_count"] == 40 == out["evaluated_count"]
+
+
+def test_slow_grid_also_has_a_cells_times_bars_budget(monkeypatch):
+    monkeypatch.setattr(studies, "GRID_SLOW_MAX_MATRIX", 10 * 1000)
+    q = {**BASE, "short_windows": "5,10,15,20,25,30,35,40,45,50,55", "long_windows": "60",
+         "position_size_pct": "50"}                                    # 11 celle, 1260 barre > 10 000
+    detail = _both_reject_grid(q)
+    assert "11 celle" in detail and "al massimo 7" in detail and "1260 barre" in detail
+    assert studies.grid({**q, "short_windows": "5,10,15,20,25,30,35"}, None)["cells_count"] == 7

@@ -69,7 +69,8 @@ nella risposta dello studio del segnale, gli ultimi 500 eventi (`events_total`
 li conta tutti, `events_truncated` dice se sono stati tagliati; le statistiche
 usano sempre tutti gli eventi).
 Griglia: al massimo 400 celle, calcolate a blocchi di al massimo 1 000 000 di elementi
-(coppie × barre). Più simboli: al massimo 6.
+(coppie × barre); con quota < 100% o con stop, take profit o trailing ogni cella è un backtest a
+sé, quindi al massimo 40 celle e 800 000 celle × barre. Più simboli: al massimo 6.
 Tutti gli studi usano il motore vettorizzato (`MovingAverageCrossover`).
 """
 
@@ -121,6 +122,11 @@ _ECHO = 40                            # caratteri del valore ricevuto ripetuti n
 # Griglia (voce 15, contratto I10) e più simboli (voce 18, contratto I11), giro 5.
 GRID_MAX_CELLS = 400
 GRID_MAX_MATRIX = 1_000_000           # coppie × barre per blocco di `sma_grid_in_blocks` (≈ 8 MB a matrice)
+# Ramo lento (quota < 100% o uscite attive): `sma_grid_vectorized` passa a `grid_search`, un backtest
+# per cella; il blocco degli studi resterebbe occupato per decine di secondi. Al massimo 40 celle
+# (come i candidati dell'holdout) e 800 000 celle × barre (40 celle su 20 000 barre).
+GRID_SLOW_MAX_CELLS = MAX_CANDIDATES
+GRID_SLOW_MAX_MATRIX = 40 * 20_000
 GRID_METRICS = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct", "cagr": "cagr_pct",
                 "max_drawdown": "max_drawdown_pct"}
 GRID_NOTE = 'scelta in campione: verificala in "Training e test"'
@@ -423,6 +429,21 @@ def _params_echo(params: StrategyParams) -> dict:
                                             "trailing_pct")}
 
 
+def _check_slow_grid(params: StrategyParams, cells: int, bars: int) -> None:
+    """Quota < 100% o uscite attive: un backtest per cella, quindi al massimo 40 celle e 800 000 celle × barre."""
+    from strategy.quant_model import exit_levels
+
+    if float(params.position_size_pct) == 100.0 and not exit_levels(params):
+        return
+    limit = max(1, min(GRID_SLOW_MAX_CELLS, GRID_SLOW_MAX_MATRIX // max(bars, 1)))
+    if cells > limit:
+        raise ValueError(
+            f"Griglia troppo lenta: con position_size_pct diverso da 100 o con stop_loss_pct, take_profit_pct "
+            f"o trailing_pct ogni cella è un backtest a sé, quindi al massimo {limit} celle con {bars} barre "
+            f"(al massimo {GRID_SLOW_MAX_CELLS} celle e {GRID_SLOW_MAX_MATRIX} celle × barre); richieste "
+            f"{cells} celle. Riduci short_windows o long_windows, oppure togli quota e uscite.")
+
+
 def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | None, options: dict) -> dict:
     """
     Griglia SMA in campione (voce 15, contratto I10) con `optimization.sma_grid_in_blocks`, cioè
@@ -442,6 +463,7 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
 
     shorts, longs, metric = options["short_windows"], options["long_windows"], options["metric"]
     key = GRID_METRICS[metric]
+    _check_slow_grid(params, len(options["pairs"]), len(data))
     start = sma_grid_start(data, shorts, longs)
     objective = "total_return" if metric == "total_return" else "sharpe"
     found = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r["metrics"]
