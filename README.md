@@ -320,7 +320,7 @@ con la stessa API della VM e broker `paper`. Funziona come la riserva di BoatRad
   Con la VM su, «Avvia» su Render risponde 409 e un bot acceso lì si ferma al controllo dopo. Il conto paper di
   Render è suo. Se la VM gira ma il suo `/health` non si raggiunge (Caddy o certificato), Render la crede giù.
   `/health` e `/api/status` di Render mostrano `standby` (attiva, VM vista su o giù), mai l'indirizzo della VM.
-- **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe):
+- **Sentinella** (`sentinella.yml`, con `guardia-sentinella.yml` che la fa ripartire se la catena si rompe o resta bloccata in attesa):
   controlla la VM ogni 3 minuti e, se è giù, sveglia Render e lo tiene sveglio finché la VM non torna; apre una
   issue durante il guasto e la chiude dopo. È solo di questo progetto: non dipende da quella di BoatRadar.
 
