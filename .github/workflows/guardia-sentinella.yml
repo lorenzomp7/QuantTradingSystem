@@ -6,8 +6,11 @@
 # contata come «in corso»), e workflow_run per le esecuzioni avviate da una persona (GitHub non crea workflow_run per
 # quelle avviate con GITHUB_TOKEN, cioè per la catena).
 # per al più un'ora controlla ogni 5 min che una sentinella sia in corso. Appena ne vede una esce (di solito dopo un
-# minuto). Se non ce n'è nessuna, né in corso né in attesa, la riavvia; una in attesa da più di 15 min senza nessuna in
-# corso la rimpiazza. Se dopo un'ora non è ancora ripartita apre una issue (con la notifica al proprietario) e finisce
+# minuto). Se non ce n'è nessuna, né in corso né in attesa, la riavvia. Una in attesa da più di 15 min senza nessuna in
+# corso è bloccata (07/12/2026: «Pending — waiting for another serialized run» per 3 h 24 min, issue #9): tiene occupato
+# il gruppo di concurrency, e ogni esecuzione nuova le si mette dietro e annulla quella che aspettava prima. Quindi
+# prima la annulla (se dopo un minuto non è ancora finita, annullamento forzato, POST …/force-cancel) e solo dopo ne
+# avvia una nuova. Se dopo un'ora non è ancora ripartita apre una issue (con la notifica al proprietario) e finisce
 # in errore. Un errore dell'API di GitHub non fa riavviare niente: si riprova al giro dopo.
 # Per spegnere la sentinella: «Disable workflow» su Sentinella VM e anche qui. Costo: 0 € (repo pubblica).
 name: Guardia sentinella
@@ -50,17 +53,40 @@ jobs:
     steps:
       - name: Controlla che la sentinella sia ripartita
         run: |
+          # «in corso, in attesa, id di quelle in attesa separati da virgole»; quella che ha avviato la guardia non conta
           stato() {
             gh run list --workflow sentinella.yml --limit 20 --json status,databaseId \
-              --jq '[.[] | select((.databaseId | tostring) != env.DOPO)] | "\([.[] | select(.status == "in_progress")] | length) \([.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length)"'
+              --jq '[.[] | select((.databaseId | tostring) != env.DOPO)] | [.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] as $a | "\([.[] | select(.status == "in_progress")] | length) \($a | length) \($a | map(.databaseId | tostring) | join(","))"'
+          }
+          # annulla le esecuzioni in attesa bloccate; se una dopo un minuto non è finita, annullamento forzato
+          togli_bloccate() {
+            local id s k
+            for id in ${1//,/ }; do
+              gh run cancel "$id" > /dev/null || echo "::warning::Non riesco ad annullare l'esecuzione $id"
+            done
+            for id in ${1//,/ }; do
+              s=""
+              for (( k = 1; k <= 6; k++ )); do
+                s="$(gh run view "$id" --json status --jq .status)" || s=""
+                [ "$s" != "completed" ] || break
+                sleep 10
+              done
+              if [ "$s" != "completed" ]; then
+                echo "::warning::L'esecuzione $id non si annulla: annullamento forzato"
+                gh api -X POST "repos/$GH_REPO/actions/runs/$id/force-cancel" > /dev/null \
+                  || echo "::warning::Annullamento forzato dell'esecuzione $id non riuscito"
+              fi
+              annullate="${annullate:+$annullate, }$id"
+            done
           }
           attesa_da=""
           riavvii=0
+          annullate=""
           # la successiva parte qualche secondo dopo la fine della precedente
           sleep 60
           for (( g = 1; g <= GIRI; g++ )); do
             s="$(stato)" || { echo "::warning::GitHub non risponde: riprovo tra $PAUSA s"; sleep "$PAUSA"; continue; }
-            read -r corso attesa <<< "$s"
+            read -r corso attesa bloccate <<< "$s"
             if [ "${corso:-0}" -gt 0 ]; then
               echo "Sentinella in corso: tutto a posto (riavvii: $riavvii)."
               exit 0
@@ -72,7 +98,9 @@ jobs:
                 sleep "$PAUSA"
                 continue
               fi
-              echo "::warning::Sentinella in attesa da più di 15 min senza nessuna in corso: la rimpiazzo"
+              # dietro a una bloccata un'esecuzione nuova non parte: prima va tolta quella
+              echo "::warning::Sentinella in attesa da più di 15 min senza nessuna in corso: la annullo e ne avvio una nuova"
+              togli_bloccate "$bloccate"
             else
               echo "::warning::Nessuna sentinella in corso né in attesa: la riavvio"
             fi
@@ -80,9 +108,9 @@ jobs:
             if gh workflow run sentinella.yml --ref "$RAMO"; then riavvii=$(( riavvii + 1 )); fi
             sleep "$PAUSA"
           done
-          echo "::error::La sentinella non è ripartita in un'ora (riavvii tentati: $riavvii)"
+          echo "::error::La sentinella non è ripartita in un'ora (riavvii tentati: $riavvii; esecuzioni bloccate annullate: ${annullate:-nessuna})"
           if [ "$(gh repo view "$GH_REPO" --json hasIssuesEnabled --jq .hasIssuesEnabled 2>/dev/null)" = "true" ] \
             && [ -z "$(gh issue list --state open --search "in:title \"$TITOLO\"" --json number --jq '.[0].number // empty' 2>/dev/null)" ]; then
-            gh issue create --title "$TITOLO" --assignee "$OWNER" --body "@$OWNER la Sentinella VM non è ripartita da sola in un'ora (riavvii tentati: $riavvii). Controlla Actions → Sentinella VM e, se serve, avviala a mano (Run workflow). Chiudi questa issue quando è ripartita." || true
+            gh issue create --title "$TITOLO" --assignee "$OWNER" --body "@$OWNER la Sentinella VM non è ripartita da sola in un'ora (riavvii tentati: $riavvii; esecuzioni bloccate annullate: ${annullate:-nessuna}). Controlla Actions → Sentinella VM e, se serve, avviala a mano (Run workflow). Chiudi questa issue quando è ripartita." || true
           fi
           exit 1
