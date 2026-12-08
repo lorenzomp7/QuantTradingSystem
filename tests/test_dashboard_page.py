@@ -5548,3 +5548,16 @@ def test_backtest_remembers_only_when_asked():
     assert re.search(r"async function backtest\(byUser = false, save = byUser === true\)", SCRIPT)
     assert "backtest(false, true);" in function_body("useBotConfig")
     assert re.search(r"refresh\(\); backtest\(\); setInterval", SCRIPT), "all'apertura: senza salvare"
+
+
+@needs_node
+def test_history_compare_keeps_one_buy_and_hold_per_data_and_period():
+    a = hist_entry(1, assumptions={"period_start": "2025-03-03"},
+                   curve=[["d1", 0, 0], ["d3", 1, 1], ["d5", 2, 2]])
+    b = hist_entry(2, assumptions={"period_start": "2025-04-01"},
+                   curve=[["d2", 5, 10], ["d4", 6, 11], ["d5", 7, 12]])
+    c = hist_entry(3, assumptions={"period_start": "2025-03-03"}, curve=[["d1", 3, 0], ["d5", 4, 2]])
+    u = run_js(f"historyCompare({json.dumps([a, b, c])}).chart")
+    bench = [l for l in u["lines"] if l["bench"]]
+    assert [l["data"] for l in bench] == [[0, None, 1, None, 2], [None, 10, None, 11, 12]], "niente linea a zig-zag"
+    assert "prova 1 e 3" in bench[0]["label"] and "prova 2" in bench[1]["label"]
