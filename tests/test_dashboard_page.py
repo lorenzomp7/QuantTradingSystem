@@ -443,6 +443,8 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     sentTo: (part) => calls.filter(c => c.url.includes(part)).length,
     timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
+    // Backtest chiesto dalla persona (pulsante «Esegui backtest»), con la sua risposta e i costi.
+    userRun: async (body, status = 200) => { el("bt-run").click(); await settle(); return backtested(body, status); },
     tick: async () => { interval.f(); await settle(); },
     intervalMs: () => interval.ms,
     fireTimers: async () => { for (const t of timers.splice(0)) t.f(); await settle(); },
@@ -5167,13 +5169,11 @@ def test_page_successful_backtest_is_saved_and_a_failed_one_is_not(page):
     u = page(f"""
       const p = await loaded({{ local: "real" }});
       {SAVED}
-      await p.backtested({hb()});
+      await p.backtested(BT()); await p.userRun({hb()});
       const one = saved();
-      p.run("backtest()"); await p.settle();
-      await p.respond("/api/backtest", 500, {{ detail: "rotto" }});
+      await p.userRun({{ detail: "rotto" }}, 500);
       const still = saved();
-      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
-      await p.backtested({hb(short=10)});
+      p.change("bt-short", "10"); await p.userRun({hb(short=10)});
       return {{ one, still: still.length, two: saved().map(e => e.params.short_window), count: p.el("history-count").textContent,
                table: p.el("history-table").innerHTML, note: p.el("history-note").hidden, metrics: p.bt().metrics.text }};
     """)
@@ -5191,11 +5191,10 @@ def test_page_history_survives_a_reload_and_a_repeated_test_replaces_the_old_one
     u = page(f"""
       const p = await loaded({{ local: "real" }});
       {SAVED}
-      await p.backtested({hb()});
+      await p.backtested(BT()); await p.userRun({hb()});
       const first = saved()[0];
       p.advance(60);
-      p.run("backtest()"); await p.settle();
-      await p.backtested({hb()});
+      await p.userRun({hb()});
       const after = saved();
       const q = await loaded({{ local: "real", localSaved: {{ "{HKEY}": p.localMap.get("{HKEY}") }} }});
       return {{ first: first.saved_at, after: after.map(e => e.saved_at), ids: [first.id, after[0].id],
@@ -5213,12 +5212,11 @@ def test_page_full_quota_drops_the_oldest_then_falls_back_to_memory(page):
       const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
       {SAVED}
       p.quota.chars = {len(stored)};   // sette voci non ci stanno più: si tolgono le più vecchie e si riprova
-      await p.backtested({hb()});
+      await p.backtested(BT()); await p.userRun({hb()});
       const trimmed = saved().map(e => e.id);
       const shown1 = p.el("history-table").innerHTML.match(/data-hid="/g).length;
       p.quota.chars = 0;   // niente ci sta più: lo storico resta in memoria, e la pagina lo dice
-      p.change("bt-short", "11"); p.run("backtest()"); await p.settle();
-      await p.backtested({hb(short=11)});
+      p.change("bt-short", "11"); await p.userRun({hb(short=11)});
       return {{ trimmed, shown1, kept: saved().map(e => e.id), shown2: p.el("history-table").innerHTML.match(/data-hid="/g).length,
                note: p.el("history-note").textContent, hidden: p.el("history-note").hidden, metrics: p.bt().metrics.text,
                costs: p.sentTo("/api/backtest/costs") }};
@@ -5228,19 +5226,19 @@ def test_page_full_quota_drops_the_oldest_then_falls_back_to_memory(page):
     assert u["kept"] == u["trimmed"], "in memoria: il browser resta com'era"
     assert u["shown2"] == 5, "in memoria lo storico continua a crescere"
     assert not u["hidden"] and "Storico non salvato in questo browser: resta solo finché la pagina è aperta." in u["note"]
-    assert "Rendimento" in u["metrics"] and u["costs"] == 2
+    assert "Rendimento" in u["metrics"] and u["costs"] == 3, "apertura e due backtest dal pulsante"
 
 
 def test_page_denied_storage_keeps_the_history_in_memory_with_a_note(page):
     u = page(f"""
       const p = await loaded({{ local: "denied" }});
-      await p.backtested({hb()});
+      await p.backtested(BT()); await p.userRun({hb()});
       return {{ note: p.el("history-note").textContent, hidden: p.el("history-note").hidden,
                rows: (p.el("history-table").innerHTML.match(/data-hid="/g) || []).length, metrics: p.bt().metrics.text,
                costs: p.sentTo("/api/backtest/costs") }};
     """)
     assert not u["hidden"] and u["note"] == "Storico non salvato in questo browser: resta solo finché la pagina è aperta."
-    assert u["rows"] == 1 and "Rendimento" in u["metrics"] and u["costs"] == 1
+    assert u["rows"] == 1 and "Rendimento" in u["metrics"] and u["costs"] == 2
 
 
 def test_page_unreadable_history_is_discarded_and_said(page):
@@ -5249,7 +5247,7 @@ def test_page_unreadable_history_is_discarded_and_said(page):
       {SAVED}
       const gone = saved();
       const note = [p.el("history-note").hidden, p.el("history-note").textContent];
-      await p.backtested({hb()});
+      await p.backtested(BT()); await p.userRun({hb()});
       const q = await loaded({{ local: "real", localSaved: {{ "{HKEY}": JSON.stringify({{ v: 1, entries: [] }}) }} }});
       return {{ gone, note, after: saved().length, other: [q.el("history-note").textContent, q.localMap.has("{HKEY}")] }};
     """)
@@ -5264,9 +5262,8 @@ def test_page_two_picked_tests_show_the_side_by_side_table_and_the_chart(page):
     u = page(f"""
       const p = await loaded({{ local: "real" }});
       {PICK}
-      await p.backtested({hb()});
-      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
-      await p.backtested({hb(short=10, curve=curve2, total=2.5)});
+      await p.backtested(BT()); await p.userRun({hb()});
+      p.change("bt-short", "10"); await p.userRun({hb(short=10, curve=curve2, total=2.5)});
       {OPEN_HISTORY}
       const ids = JSON.parse(p.localMap.get("{HKEY}")).map(e => e.id);
       pick(ids[1]);
@@ -5327,9 +5324,8 @@ def test_page_different_data_fingerprints_are_warned(page):
     u = page(f"""
       const p = await loaded({{ local: "real" }});
       {PICK}
-      await p.backtested({hb(warn=False)});
-      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
-      await p.backtested({hb(short=10, sha=SHA_B, warn=False)});
+      await p.backtested(BT()); await p.userRun({hb(warn=False)});
+      p.change("bt-short", "10"); await p.userRun({hb(short=10, sha=SHA_B, warn=False)});
       {OPEN_HISTORY}
       JSON.parse(p.localMap.get("{HKEY}")).forEach(e => pick(e.id));
       return {{ warn: p.el("history-warn").innerHTML, lines: p.historyChart().datasets.map(d => d.label) }};
@@ -5394,14 +5390,15 @@ def test_page_history_errors_never_stop_backtest_costs_and_studies(page):
     u = page(f"""
       const p = await loaded({{ local: "real" }});
       p.run("historyEntry = () => {{ throw new Error('storico rotto'); }}; drawHistory = () => {{ throw new Error('vista rotta'); }};");
+      await p.backtested(BT());
       p.el("study-holdout").open = true;
-      await p.backtested({hb()});
+      await p.userRun({hb()});
       await p.settle();
       return {{ metrics: p.bt().metrics.text, params: p.bt()["bt-params"].text, costs: p.sentTo("/api/backtest/costs"),
                studies: p.sentTo("/api/backtest/holdout"), chart: p.chart().live }};
     """)
     assert "Rendimento" in u["metrics"] and u["params"].startswith("Risultati per")
-    assert u["costs"] == 1 and u["studies"] == 1 and u["chart"] == 1
+    assert u["costs"] == 2 and u["studies"] == 1 and u["chart"] == 1
 
 
 def test_page_history_shows_nothing_to_compare_without_chartjs(page):
@@ -5430,6 +5427,7 @@ def test_the_two_smoke_scripts_share_the_same_history_check():
     # Il JavaScript sta tra apici singoli in bash: niente apici singoli dentro.
     js_text = re.search(r"HISTORY_LOOK='(.*?)'\n", blocks[0], re.S).group(1)
     assert "'" not in js_text and "localStorage" in js_text and "Chart.getChart" in js_text
+    assert "await backtest()" not in js_text and js_text.count("await backtest(true)") == 3, "si salvano solo i backtest della persona"
 
 
 # ------------------------------------------- Training e test con la ricerca genetica (giro 6, voce 16, contratto I15)
@@ -5525,3 +5523,28 @@ def test_page_seed_rejected_by_the_server_marks_the_seed_field(page):
     """)
     assert u["invalid"] == "true"
     assert u["text"].startswith("Errore: «Seme» deve essere un intero tra 0 e 4294967295") and "Correggi il campo segnato" in u["text"]
+
+
+# ------------------------------------------- Correzioni dopo QA e revisione del giro 6
+def test_page_only_backtests_asked_by_the_person_are_saved(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {SAVED}
+      await p.backtested({hb()});                 // il backtest che parte da solo all'apertura
+      const opening = saved();
+      p.el("bt-bot").click(); await p.settle();   // «Usa la configurazione del bot»
+      await p.backtested({hb()});
+      const bot = saved();
+      p.change("bt-short", "10"); await p.userRun({hb(short=10)});
+      return {{ opening, bot: bot && bot.length, button: saved().map(e => e.params.short_window) }};
+    """)
+    assert u["opening"] is None, "l'apertura della pagina non riempie lo storico"
+    assert u["bot"] == 1 and u["button"] == [10, 20]
+
+
+def test_backtest_remembers_only_when_asked():
+    body = function_body("backtest")
+    assert re.search(r"if \(save\) \{ try \{ rememberBacktest\(body\); \} catch \(e\) \{\} \}", body)
+    assert re.search(r"async function backtest\(byUser = false, save = byUser === true\)", SCRIPT)
+    assert "backtest(false, true);" in function_body("useBotConfig")
+    assert re.search(r"refresh\(\); backtest\(\); setInterval", SCRIPT), "all'apertura: senza salvare"

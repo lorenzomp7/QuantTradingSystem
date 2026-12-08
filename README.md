@@ -86,7 +86,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   **impronta SHA-256 dei dati** con il numero di barre: due backtest con la stessa impronta sono
   fatti sugli stessi dati. Le note sopra le metriche restano.
 - **Storico dei backtest** (giro 6, voce 21; riquadro «Storico dei backtest (in questo browser)» sotto la
-  sensibilità ai costi, chiuso all'apertura): ogni backtest riuscito si salva **solo nel browser** (`localStorage`,
+  sensibilità ai costi, chiuso all'apertura): ogni backtest riuscito **chiesto dalla persona** (pulsante «Esegui
+  backtest» o «Usa la configurazione del bot»; non quello che parte da solo all'apertura della pagina, che dopo una
+  ventina di visite spingerebbe fuori le prove fatte a mano) si salva **solo nel browser** (`localStorage`,
   chiave `qts_backtest_history_v1`; il server è pubblico, ha più utenti e poca memoria, e nel sito senza server non
   c'è). Una voce ha parametri (da `metrics.params`, più la quantità fissa se modellata), motore, simbolo, candele,
   periodo, fonte, ipotesi (periodo valutato, barre, riscaldamento, dati simulati, annualizzazione, impronta SHA-256),

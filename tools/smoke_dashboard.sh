@@ -506,9 +506,9 @@ load_local_libs() {
     return loaded;
   })()"
 }
-# Storico dei backtest nel browser (giro 6, voce 21): due backtest con SMA diverse, riquadro aperto, le due prove più
-# recenti spuntate; salvate in localStorage, confronto affiancato con la prima colonna ferma, grafico con una linea per
-# prova e il Buy & Hold, pagina che non scorre di lato, pulsanti a tutta larghezza sotto i 480 px. Alla seconda finestra
+# Storico dei backtest nel browser (giro 6, voce 21): due backtest con SMA diverse chiesti come dal pulsante (si salvano
+# solo quelli), riquadro aperto, le due prove più recenti spuntate; salvate in localStorage, confronto affiancato con la
+# prima colonna e i nomi dei gruppi fermi, grafico con una linea per prova e il Buy & Hold, pagina che non scorre di lato, pulsanti a tutta larghezza sotto i 480 px. Alla seconda finestra
 # lo storico c'è ancora (la pagina è stata riaperta). Alla fine toglie le spunte, chiude il riquadro e rifà il backtest
 # con SMA 20. Questo blocco, fino alla fine di check_history, è uguale in tools/smoke_dashboard.sh e in
 # tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
@@ -516,8 +516,8 @@ HISTORY_LOOK='(async () => {
   const set = (id, v) => { const e = document.getElementById(id); e.value = v; e.dispatchEvent(new Event("change", { bubbles: true })); };
   const stored = () => { try { const v = JSON.parse(localStorage.getItem("qts_backtest_history_v1")); return Array.isArray(v) ? v.length : -1; } catch (e) { return -1; } };
   const before = stored();
-  set("bt-short", "12"); await backtest();
-  set("bt-short", "15"); await backtest();
+  set("bt-short", "12"); await backtest(true);
+  set("bt-short", "15"); await backtest(true);
   const box = document.getElementById("history-box"); box.open = true;
   for (let k = 0; k < 2; k++) { const b = document.querySelectorAll("#history-table input[data-hid]")[k]; if (b && !b.checked) b.click(); }
   await new Promise(r => setTimeout(r, 400));
@@ -534,7 +534,7 @@ HISTORY_LOOK='(async () => {
     hint: hint ? getComputedStyle(hint).display : null, sticky: rowHead ? getComputedStyle(rowHead).position : null };
   for (let k = 0; k < 10; k++) { const c = document.querySelector("#history-table input[data-hid]:checked"); if (!c) break; c.click(); }
   box.open = false;
-  set("bt-short", "20"); await backtest();
+  set("bt-short", "20"); await backtest(true);
   return out;
 })()'
 check_history() {   # check_history <etichetta> <larghezza della finestra> <1 se è la seconda finestra>

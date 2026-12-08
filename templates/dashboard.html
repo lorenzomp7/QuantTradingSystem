@@ -268,8 +268,8 @@
     </details>
     <details id="history-box" class="fold" style="margin-top:16px;">
       <summary id="history-summary"><h2>Storico dei backtest (in questo browser)</h2></summary>
-      <div class="bt-note" style="margin:0 0 8px;">Ogni backtest riuscito si salva qui, solo in questo browser (localStorage, mai sul server): al massimo 20 prove, le più vecchie si tolgono da sole; la stessa prova ripetuta sostituisce la precedente.</div>
-      <div class="bt-note" id="history-count" style="margin:0 0 8px;">Nessun backtest salvato: ogni backtest riuscito si aggiunge qui.</div>
+      <div class="bt-note" style="margin:0 0 8px;">Ogni backtest riuscito che esegui (pulsante o «Usa la configurazione del bot», non quello dell'apertura della pagina) si salva qui, solo in questo browser (localStorage, mai sul server): al massimo 20 prove, le più vecchie si tolgono da sole; la stessa prova ripetuta sostituisce la precedente.</div>
+      <div class="bt-note" id="history-count" style="margin:0 0 8px;">Nessun backtest salvato: ogni backtest che esegui si aggiunge qui.</div>
       <div class="bt-alert" id="history-note" hidden></div>
       <div id="history-table" class="scroll" tabindex="0" role="region" aria-label="Storico dei backtest"><small>—</small></div>
       <div class="bt-note" id="history-limit">Spunta da 2 a 4 prove per confrontarle (al massimo 4).</div>
@@ -2282,7 +2282,7 @@ function useBotConfig() {
   note.textContent = (got.length === fields.length
     ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${sizeText}${reduced}.`
     : `Configurazione del bot caricata in parte: solo ${listText(got)} (lo stato del bot non dice altro)${reduced}. Il resto del modulo è rimasto com'era.`) + sizing;
-  backtest();
+  backtest(false, true);
 }
 $("bt-bot").addEventListener("click", useBotConfig);
 
@@ -2319,7 +2319,9 @@ function failureText(e) {
 }
 
 // `byUser`: chiesto con il pulsante; se il modulo ha un valore sbagliato il fuoco va su quel campo.
-async function backtest(byUser = false) {
+// `save`: il risultato va nello storico (voce 21): solo i backtest chiesti dalla persona (pulsante e «Usa la
+// configurazione del bot»), non quello che parte da solo all'apertura, che altrimenti spingerebbe fuori le prove fatte a mano.
+async function backtest(byUser = false, save = byUser === true) {
   const seq = ++btSeq;
   const { q, bq, errors } = readForm();
   // L'errore è scritto come testo, mai come markup (può contenere il «detail» del server),
@@ -2368,7 +2370,7 @@ async function backtest(byUser = false) {
     drawMonthly(body);
     drawChart(body);
   } catch (e) { return fail("Errore: risposta non valida."); }
-  try { rememberBacktest(body); } catch (e) {}   // storico (voce 21): un suo errore non ferma grafico, costi e studi
+  if (save) { try { rememberBacktest(body); } catch (e) {} }   // storico (voce 21): un suo errore non ferma grafico, costi e studi
   safeDrawPriceChart(body);   // un errore nel grafico dei prezzi non ferma costi e studi
   costs(q, seq);
   studyQuery = q; studyBody = body;   // gli studi usano i parametri del backtest, senza motore né quantità
@@ -3131,7 +3133,7 @@ function rememberBacktest(body) {
 const historyPickedEntries = () => historyPicked.map(id => historyList.find(e => e.id === id)).filter(Boolean);
 function drawHistory() {
   const n = historyList.length, full = historyPicked.length >= HISTORY_PICK_MAX;
-  $("history-count").textContent = !n ? "Nessun backtest salvato: ogni backtest riuscito si aggiunge qui."
+  $("history-count").textContent = !n ? "Nessun backtest salvato: ogni backtest che esegui si aggiunge qui."
     : `${n === 1 ? "1 prova salvata" : `${n} prove salvate`} in questo browser (al massimo ${HISTORY_MAX}), dalla più recente.`;
   $("history-note").textContent = [...historyNotes].join(" ");
   $("history-note").hidden = !historyNotes.size;
