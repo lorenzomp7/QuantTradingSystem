@@ -635,3 +635,21 @@ def test_holdout_genetic_tie_goes_to_the_first_evaluated_combination(data, monke
     assert out["chosen"] == order[0] and out["chosen_index"] == 0
     assert [r["parameters"] for r in out["candidates"]] == order
     assert out["chosen_reason"] == reason
+
+
+def test_holdout_genetic_search_receives_only_the_training(data, monkeypatch):
+    # La ricerca riceve solo le barre del training: con `evaluate` i dati servono solo ai controlli delle
+    # colonne, quindi senza questo test passare tutti i dati non si vedrebbe.
+    from strategy import optimization
+
+    real, frames = optimization.genetic_search, []
+
+    def spy(strategy_cls, frame, *args, **kwargs):
+        frames.append(frame)
+        return real(strategy_cls, frame, *args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    assert len(frames) == 1 and len(frames[0]) == split
+    assert frames[0].index.equals(data.index[:split])
