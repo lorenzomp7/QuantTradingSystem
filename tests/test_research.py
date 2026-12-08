@@ -418,3 +418,154 @@ def test_holdout_warmup_changes_only_training_not_test(data):
     assert alone["split"]["training_evaluated_from"] != both["split"]["training_evaluated_from"]
     if both["chosen_index"] == 0:
         assert both["test"] == alone["test"]
+
+
+# ------------------------------- Ricerca genetica dentro holdout_validation (giro 6, voce 16)
+SPACE = {"short_window": (5, 50), "long_window": (60, 200)}
+GA = {"method": "genetic", "space": SPACE, "seed": 11, "population": 8, "generations": 4,
+      "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+
+
+def _ga(data, candidates=None, **kwargs):
+    return holdout_validation(MovingAverageCrossover, data, candidates, **{**GA, **kwargs})
+
+
+def test_holdout_grid_says_its_method():
+    data = generate_mock_ohlcv("RESEARCH", period="5y")
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(), bars_per_year=252)
+    assert out["method"] == "grid" and out["genetic"] is None
+    assert out == {**holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(),
+                                        bars_per_year=252, method="grid", seed=99, population=4, shown=1)}
+
+
+def test_holdout_genetic_test_bars_do_not_change_the_search(data):
+    a = _ga(data)
+    changed = data.copy()
+    split = a["split"]["train_bars"]
+    changed.iloc[split:, :] = changed.iloc[split:, :].to_numpy()[::-1] * 0.7    # solo il test cambia
+    b = _ga(changed)
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"]
+    for key in ("history", "evaluations", "valid"):
+        assert a["genetic"][key] == b["genetic"][key]
+    assert a["test"] != b["test"]
+
+
+def test_holdout_genetic_never_reads_past_the_split_before_the_test(data, monkeypatch):
+    lengths = []
+    original = MovingAverageCrossover.generate_signals
+
+    def spy(self, frame):
+        lengths.append(len(frame))
+        return original(self, frame)
+
+    monkeypatch.setattr(MovingAverageCrossover, "generate_signals", spy)
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    assert len(lengths) == out["genetic"]["valid"] + 1                  # una per combinazione valida, poi il test
+    assert all(n <= split for n in lengths[:-1]) and lengths[-1] == len(data)
+
+
+def test_holdout_genetic_scores_are_jesse_on_the_training_only(data):
+    from strategy.research import _HOLDOUT_KEYS, _window_metrics
+
+    out = _ga(data, shown=1000)
+    split, warmup = out["split"]["train_bars"], 199                    # riscaldamento dalla lunga 200
+    assert out["objective"] == "jesse"
+    assert out["split"]["training_evaluated_from"] == data.index[warmup].strftime("%Y-%m-%d")
+    assert len(out["candidates"]) == out["genetic"]["valid"] == out["genetic"]["shown"]
+    for row in out["candidates"]:
+        assert row["training"]["bars"] == split - warmup
+        m, _ = _window_metrics(MovingAverageCrossover(StrategyParams(fee_bps=5, **row["parameters"])),
+                               data, warmup, split, 252)
+        assert row["score"] == jesse_score(m) and row["training"] == {k: m.get(k) for k in _HOLDOUT_KEYS}
+        assert row["usable"] is (row["score"] > 0.0001)
+        lo_hi = [SPACE["short_window"], SPACE["long_window"]]
+        assert all(lo <= v <= hi and type(v) is int for v, (lo, hi) in zip(row["parameters"].values(), lo_hi))
+        assert list(row["parameters"]) == ["short_window", "long_window"]
+
+
+def test_holdout_genetic_test_uses_frozen_parameters_and_buy_and_hold(data):
+    from strategy.research import _HOLDOUT_KEYS, _window_metrics
+
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    chosen = MovingAverageCrossover(StrategyParams(fee_bps=5, **out["chosen"]))
+    m, _ = _window_metrics(chosen, data, split, len(data), 252)
+    assert out["test"] == {k: m.get(k) for k in _HOLDOUT_KEYS}
+    assert out["test"]["buy_and_hold_return_pct"] == m["buy_and_hold_return_pct"] is not None
+    assert out["test"]["bars"] == len(data) - split
+    assert out["degraded"] == _degradation(out["training"]["sharpe_ratio"], out["test"]["sharpe_ratio"], 0.5)[0]
+
+
+def test_holdout_genetic_rows_choice_first_then_by_score(data):
+    full = _ga(data, shown=1000)
+    rows = full["candidates"]
+    assert full["chosen_index"] == 0 and rows[0]["parameters"] == full["chosen"]
+    assert full["training"] == rows[0]["training"]
+    assert rows[0]["score"] == max(r["score"] for r in rows)
+    assert [r["score"] for r in rows[1:]] == sorted((r["score"] for r in rows[1:]), reverse=True)
+    assert len({tuple(r["parameters"].values()) for r in rows}) == len(rows)
+    g = full["genetic"]
+    assert g["history"] == sorted(g["history"]) and g["history"][-1] == rows[0]["score"]
+    assert g["valid"] <= g["evaluations"] <= 8 * (4 + 1)
+    assert full["usable_candidates"] == sum(r["usable"] for r in rows)
+    assert full["usable"] is rows[0]["usable"]
+    ties = sum(r["score"] == rows[0]["score"] for r in rows)
+    assert full["chosen_reason"] == ("best_score" if ties == 1 else
+                                     "tie_first_by_order" if rows[0]["usable"] else "first_by_order")
+    # Con `shown` più piccolo le righe sono le prime, i conteggi restano su tutte le valide.
+    few = _ga(data, shown=3)
+    assert few["candidates"] == rows[:3] and few["genetic"]["shown"] == 3
+    for key in ("usable_candidates", "chosen_reason", "chosen", "test"):
+        assert few[key] == full[key]
+    assert {k: v for k, v in few["genetic"].items() if k != "shown"} == \
+        {k: v for k, v in g.items() if k != "shown"}
+
+
+def test_holdout_genetic_block_and_reproducibility(data):
+    import json
+
+    a, b, c = _ga(data), _ga(data), _ga(data, seed=12)
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    assert a["candidates"] != c["candidates"]
+    g = a["genetic"]
+    assert {k: g[k] for k in ("seed", "population", "generations", "elite", "tournament", "mutation_rate")} == \
+        {"seed": 11, "population": 8, "generations": 4, "elite": 2, "tournament": 3, "mutation_rate": 0.2}
+    assert g["space"] == {"short_window": [5, 50], "long_window": [60, 200]}
+    assert len(g["history"]) == 4 and g["evaluations"] <= 8 * 5
+    assert a["method"] == "genetic" and a["base_params"]["fee_bps"] == 5
+
+
+def test_holdout_genetic_fees_are_applied(data):
+    free = _ga(data, base_params=StrategyParams(fee_bps=0), shown=1000)
+    dear = _ga(data, base_params=StrategyParams(fee_bps=50), shown=1000)
+    by_free = {tuple(r["parameters"].values()): r["training"] for r in free["candidates"]}
+    common = [(by_free[k], r["training"]) for r in dear["candidates"]
+              if (k := tuple(r["parameters"].values())) in by_free]
+    assert common                                       # stesso seme: la prima popolazione coincide
+    for t0, t50 in common:
+        if t0["num_trades"]:
+            assert t50["total_return_pct"] < t0["total_return_pct"]
+    assert free["base_params"]["fee_bps"] == 0 and dear["base_params"]["fee_bps"] == 50
+
+
+def test_holdout_genetic_rejects_bad_arguments(data):
+    with pytest.raises(ValueError, match="method"):
+        holdout_validation(MovingAverageCrossover, data, CANDIDATES, method="random")
+    with pytest.raises(ValueError, match="space"):
+        _ga(data, space=None)
+    with pytest.raises(ValueError, match="candidat"):
+        _ga(data, CANDIDATES)
+    with pytest.raises(ValueError) as exc:
+        _ga(data, space={"short_window": (100, 120), "long_window": (60, 100)})
+    assert str(exc.value) == ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
+                              "(short_windows e long_windows).")
+    with pytest.raises(ValueError, match=r"candidato.*'long_window': 300.*training \(200 barre"):
+        _ga(data.head(400), space={"short_window": (5, 10), "long_window": (50, 300)}, train_frac=0.5)
+    with pytest.raises(ValueError, match="sconosciuti"):
+        _ga(data, space={"short_windw": (5, 10), "long_window": (50, 100)})
+    with pytest.raises(ValueError, match="shown"):
+        _ga(data, shown=0)
+    assert _ga(data, [])["method"] == "genetic"                         # elenco vuoto ammesso
+    one = _ga(data, space={"short_window": (60, 70), "long_window": (60, 70)})   # un solo angolo valido (60, 70)
+    assert one["split"]["training_evaluated_from"] == data.index[69].strftime("%Y-%m-%d")

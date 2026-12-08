@@ -40,7 +40,7 @@ Fonti, solo logica o riscritte da zero (nessun codice copiato):
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -425,10 +425,16 @@ def _degradation(train_sharpe: float | None, test_sharpe: float | None,
     return False, None
 
 
+_HOLDOUT_METHODS = ("grid", "genetic")
+_GENETIC_FIXED = {"elite": 2, "tournament": 3, "mutation_rate": 0.2}     # predefiniti di genetic_search
+NO_GENETIC_COMBINATION = ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
+                          "(short_windows e long_windows).")
+
+
 def holdout_validation(
     strategy_cls: type[BaseStrategy],
     data: pd.DataFrame,
-    candidates: Iterable[dict],
+    candidates: Iterable[dict] | None,
     train_frac: float = 0.7,
     objective: str = "jesse",
     base_params: StrategyParams | None = None,
@@ -436,6 +442,13 @@ def holdout_validation(
     optimal_trades: int = 30,
     jesse_ratio: str = "sharpe",
     bars_per_year: int | None = None,
+    *,
+    method: str = "grid",
+    space: dict | None = None,
+    seed: int = 0,
+    population: int = 16,
+    generations: int = 10,
+    shown: int = 20,
 ) -> dict:
     """
     Scelta dei parametri sul training, verifica sul test con parametri congelati
@@ -473,7 +486,28 @@ def holdout_validation(
     aver visto il test equivale a scegliere sul test: per più periodi usa
     `walk_forward` con `holdout_bars`. Date dello split come nel backtest
     (`metrics.time_formatter`).
+
+    `method="grid"` (predefinito) è quanto sopra; la risposta dice `"method": "grid"` e
+    `"genetic": None`. Con `method="genetic"` (giro 6, voce 16) i candidati non si
+    elencano (`candidates` vuoto o None) e la scelta la fa
+    `optimization.genetic_search` nello spazio `space` ({nome: (minimo, massimo)}), con
+    `population` individui per `generations` generazioni e seme `seed` (al massimo
+    population × (generations + 1) valutazioni). La ricerca riceve solo il training
+    (`data.iloc[:split]`) e ogni combinazione è valutata come i candidati della griglia,
+    con `_window_metrics` sullo stesso tratto del training, dopo il riscaldamento più
+    lungo degli angoli validi di `space` (`optimization.space_extremes`; nessun angolo
+    valido → ValueError). Le combinazioni non valide (es. corta >= lunga) o con punteggio
+    non finito si scartano. `chosen` è la migliore trovata; `candidates` ha prima la
+    scelta (`chosen_index` = 0), poi le altre valide dal punteggio più alto (a parità
+    nell'ordine di valutazione), al massimo `shown`; `usable_candidates` e
+    `chosen_reason` contano tutte le valide. Il test non cambia: parametri congelati
+    sulle barre dopo lo split. Il blocco `genetic` riporta seme, popolazione,
+    generazioni, elite, torneo, mutazione, `space` come [minimo, massimo], `history`
+    (miglior punteggio dopo ogni generazione), `evaluations` (combinazioni provate),
+    `valid` (quelle valide) e `shown` (righe in `candidates`).
     """
+    if method not in _HOLDOUT_METHODS:
+        raise ValueError(f"method deve essere uno di {', '.join(_HOLDOUT_METHODS)}.")
     if objective not in ("jesse", *_OBJECTIVES):
         raise ValueError(f"objective deve essere uno di {sorted(('jesse', *_OBJECTIVES))}")
     if not 0 < train_frac < 1:
@@ -482,17 +516,40 @@ def holdout_validation(
         raise ValueError("degrade_threshold deve essere tra 0 e 1.")
     if objective == "jesse":
         jesse_score({}, optimal_trades, jesse_ratio)          # valida optimal_trades e ratio
-    candidates = [dict(c) for c in candidates]
-    if not candidates:
-        raise ValueError("Serve almeno un candidato.")
+    genetic = method == "genetic"
+    candidates = [dict(c) for c in candidates] if candidates is not None else []
     base = base_params or StrategyParams()
-    for c in candidates:                                       # parametri non validi: errore subito
-        replace(base, **c)
+    if genetic:
+        if space is None:
+            raise ValueError("Con method=genetic serve space ({nome: (minimo, massimo)}).")
+        if candidates:
+            raise ValueError("Con method=genetic i candidati non si elencano: candidates deve essere vuoto o None.")
+        if not 1 <= shown:
+            raise ValueError("shown deve essere almeno 1.")
+        unknown = [k for k in space if k not in {f.name for f in fields(base)}]
+        if unknown:
+            raise ValueError(f"space: parametri sconosciuti {unknown}.")
+        from strategy import optimization
+
+        corners = []
+        for c in optimization.space_extremes(space, base):
+            try:
+                replace(base, **c)
+            except (ValueError, TypeError):
+                continue                                       # angolo non valido (es. corta >= lunga)
+            corners.append(c)
+        if not corners:
+            raise ValueError(NO_GENETIC_COMBINATION)
+    else:
+        if not candidates:
+            raise ValueError("Serve almeno un candidato.")
+        for c in candidates:                                   # parametri non validi: errore subito
+            replace(base, **c)
     n = len(data)
     split = round(n * train_frac)
     if split < 2 or n - split < 2:
         raise ValueError("Training e test devono avere almeno 2 barre ciascuno.")
-    warmup, slowest = _longest_warmup(strategy_cls, base, candidates)
+    warmup, slowest = _longest_warmup(strategy_cls, base, corners if genetic else candidates)
     if split - warmup < 2:
         raise ValueError(f"Il candidato {slowest} non è valutabile sul training ({split} barre su {n}, "
                          f"train_frac={train_frac}): riscaldamento di {warmup} barre.")
@@ -507,27 +564,65 @@ def holdout_validation(
             return value > 0
         return value > 0 and (m.get("round_trips") or 0) >= 1     # total_return
 
-    def score(m: dict) -> float:
+    def raw_score(m: dict) -> float | None:
         if objective == "jesse":
             return jesse_score(m, optimal_trades, jesse_ratio)
         value = m[_OBJECTIVES[objective]]
-        if value is None or not np.isfinite(value):
-            raise ValueError("Un candidato non ha un punteggio finito sul training.")
-        return float(value)
+        return float(value) if value is not None and np.isfinite(value) else None
 
-    rows = []
-    for c in candidates:
+    def score(m: dict) -> float:
+        value = raw_score(m)
+        if value is None:
+            raise ValueError("Un candidato non ha un punteggio finito sul training.")
+        return value
+
+    def training_metrics(c: dict, params: StrategyParams) -> dict:
         try:
-            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, warmup, split, bars_per_year)
+            m, _ = _window_metrics(strategy_cls(params), data, warmup, split, bars_per_year)
         except ValueError as exc:
             raise ValueError(f"Il candidato {c} non è valutabile sul training ({split} barre "
                              f"su {n}, train_frac={train_frac}): {exc}") from exc
-        value = score(m)
-        rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m)})
-    best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
-    chosen = candidates[best]
-    usable_count = sum(r["usable"] for r in rows)
-    if sum(r["score"] == rows[best]["score"] for r in rows) == 1:
+        return m
+
+    ga_block = None
+    if genetic:
+        evaluated: list[dict] = []                             # righe valide, nell'ordine di valutazione
+
+        def evaluate(p: dict) -> dict | None:
+            try:
+                params = replace(base, **p)
+            except ValueError:
+                return None                                    # combinazione non valida
+            m = training_metrics(p, params)                    # solo le barre [warmup, split)
+            value = raw_score(m)
+            if value is None or not np.isfinite(value):
+                return None
+            row = {"parameters": dict(p), "score": value, "usable": usable(m, value), "training": subset(m)}
+            evaluated.append(row)
+            return row
+
+        ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
+                                         generations=generations, seed=seed, evaluate=evaluate)
+        top = ga["best"]
+        others = sorted((r for r in evaluated if r is not top), key=lambda r: r["score"], reverse=True)
+        everything = [top] + others                            # `sorted` è stabile: a parità, l'ordine di valutazione
+        rows = everything[:shown]
+        best = 0
+        chosen = top["parameters"]
+        ga_block = {"seed": seed, "population": population, "generations": generations, **_GENETIC_FIXED,
+                    "space": {k: [v[0], v[1]] for k, v in space.items()}, "history": ga["history"],
+                    "evaluations": ga["evaluations"], "valid": len(evaluated), "shown": len(rows)}
+    else:
+        rows = []
+        for c in candidates:
+            m = training_metrics(c, replace(base, **c))
+            value = score(m)
+            rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m)})
+        everything = rows
+        best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
+        chosen = candidates[best]
+    usable_count = sum(r["usable"] for r in everything)
+    if sum(r["score"] == rows[best]["score"] for r in everything) == 1:
         chosen_reason = "best_score"
     else:
         chosen_reason = "tie_first_by_order" if rows[best]["usable"] else "first_by_order"
@@ -537,6 +632,7 @@ def holdout_validation(
     idx = data.index
     fmt = time_formatter(idx)
     return {
+        "method": method,
         "objective": objective,
         **({"optimal_trades": optimal_trades, "jesse_ratio": jesse_ratio} if objective == "jesse" else {}),
         "split": {"train_start": fmt(idx[0]), "training_evaluated_from": fmt(idx[warmup]),
@@ -554,6 +650,7 @@ def holdout_validation(
         "degraded": degraded,
         "degrade_reason": reason,
         "degrade_threshold": degrade_threshold,
+        "genetic": ga_block,
     }
 
 
