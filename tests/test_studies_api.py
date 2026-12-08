@@ -1139,10 +1139,22 @@ def test_holdout_genetic_choice_ignores_altered_test_bars():
     assert a["test"] != b["test"]
 
 
-def test_holdout_genetic_golden_result():
-    # Risultato «dorato» con il seme predefinito sui dati mock di SPY a 5 anni: se cambia, è cambiato lo
-    # stream di NumPy (default_rng) o il calcolo; uguale con pandas 2.3, pandas 3.0.2 e NumPy 2.4.
+@pytest.mark.parametrize("today", [None, "2026-12-08 15:30", "2027-07-01 09:00", "2025-02-28 23:59"])
+def test_holdout_genetic_golden_result(monkeypatch, today):
+    # Risultato «dorato» con il seme predefinito: se cambia, è cambiato lo stream di NumPy (default_rng)
+    # o il calcolo; uguale con pandas 2.3, pandas 3.0.2 e NumPy 2.4. Dati: la serie mock di SPY a 5 anni
+    # giornaliera (`generate_mock_ohlcv("SPY", "5y", "1d")`, 1260 barre), con i valori fissati dal seme
+    # crc32 del simbolo; dalla data di oggi dipendono solo le date dell'indice, non i numeri. Per questo
+    # il risultato è lo stesso con «oggi» spostato (`utc_now`). Con period=2y tutte le combinazioni
+    # restano al minimo di Jesse (0,0001) e vince la prima valutata: è un altro risultato, non la data.
+    import utils.data_fetcher as fetcher
+
+    if today is not None:
+        monkeypatch.setattr(fetcher, "utc_now", lambda: pd.Timestamp(today))
     out = studies.holdout(GENETIC, None)
+    assert out["data_source"] == "mock" and out["split"]["train_bars"] + out["split"]["test_bars"] == 1260
+    if today is not None:
+        assert out["split"]["test_end"] <= today[:10]                    # le date seguono «oggi»
     g = out["genetic"]
     assert out["chosen"] == {"short_window": 45, "long_window": 64}
     assert (g["evaluations"], g["valid"], out["candidates_count"], out["usable_candidates"]) == (57, 57, 57, 27)
