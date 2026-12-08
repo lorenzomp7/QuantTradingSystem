@@ -135,6 +135,15 @@
   /* Andamento del bot (voce 65): due linee in SVG, senza librerie. */
   #boteq svg { width:100%; height:160px; display:block; background:#0b0f14; border-radius:6px; }
   .legend-bot { color:#60a5fa; } .legend-bh { color:#f59e0b; }
+  /* Storico dei backtest (voce 21): caselle grandi da toccare, prima colonna del confronto ferma, pulsanti larghi sul telefono. */
+  table.hist input[type=checkbox] { width:20px; height:20px; margin:0; vertical-align:middle; accent-color:var(--accent); }
+  table.hist td.pick { text-align:left; } table.hist td.pick .pick-n { margin-left:6px; color:var(--accent); font-weight:600; }
+  table.hist code { font-size:12px; } #history-cmp table th[scope=row], #history-cmp table th:first-child { position:sticky; left:0; z-index:1; background:var(--card); text-align:left; }
+  #history-cmp tr.grp th { color:var(--fg); font-weight:600; text-align:left; padding-top:10px; }
+  #history-cmp th small { display:block; font-weight:400; }
+  #history-status:focus-visible, #history-table:focus-visible, #history-cmp:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  table.hist input[type=checkbox]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  @media (max-width:480px) { #history-actions button { flex:1 1 100%; } #history-cmp th[scope=row], #history-cmp thead th:first-child { white-space:normal; min-width:8.5em; max-width:8.5em; } }
   #server { background:rgba(59,130,246,.15); color:var(--accent); font-weight:500; }
   #server.backup { background:rgba(245,158,11,.15); color:#f59e0b; }
 </style>
@@ -256,6 +265,27 @@
       <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
       <div class="bt-note" id="costs-engine-note" style="margin:0 0 8px;">Sempre con il motore vettorizzato, anche quando il backtest sopra usa quello a eventi.</div>
       <div id="costs" class="scroll" tabindex="0" role="region" aria-label="Sensibilità ai costi"><small>—</small></div>
+    </details>
+    <details id="history-box" class="fold" style="margin-top:16px;">
+      <summary id="history-summary"><h2>Storico dei backtest (in questo browser)</h2></summary>
+      <div class="bt-note" style="margin:0 0 8px;">Ogni backtest riuscito si salva qui, solo in questo browser (localStorage, mai sul server): al massimo 20 prove, le più vecchie si tolgono da sole; la stessa prova ripetuta sostituisce la precedente.</div>
+      <div class="bt-note" id="history-count" style="margin:0 0 8px;">Nessun backtest salvato: ogni backtest riuscito si aggiunge qui.</div>
+      <div class="bt-alert" id="history-note" hidden></div>
+      <div id="history-table" class="scroll" tabindex="0" role="region" aria-label="Storico dei backtest"><small>—</small></div>
+      <div class="bt-note" id="history-limit">Spunta da 2 a 4 prove per confrontarle (al massimo 4).</div>
+      <div class="row bt-actions" id="history-actions">
+        <button id="history-remove" type="button" class="secondary">Togli le selezionate</button>
+        <button id="history-clear" type="button" class="danger">Cancella tutto lo storico</button>
+      </div>
+      <div class="bt-note" id="history-status" role="status" tabindex="-1"></div>
+      <div id="history-compare" hidden>
+        <h2 style="margin-top:12px;">Confronto delle prove scelte</h2>
+        <div id="history-warn"></div>
+        <div id="history-cmp" class="scroll" tabindex="0" role="region" aria-label="Confronto delle prove scelte"></div>
+        <div style="position:relative; height:280px; margin-top:8px;"><canvas id="history-chart" role="img" aria-label="Confronto delle equity: nessun grafico disegnato"></canvas></div>
+        <div class="bt-note" id="history-chart-note" hidden></div>
+        <small style="color:var(--muted)">Equity in % dal capitale iniziale; una linea per prova (colore e tratteggio diversi), <span style="color:#9ca3af">grigio tratteggiato</span> = Buy &amp; Hold degli stessi dati. Dove una prova non ha la data la linea prosegue.</small>
+      </div>
     </details>
     <div class="bt-note" id="studies-note">Studi sui parametri del backtest qui sopra, sempre con il motore vettorizzato: si calcolano quando apri il riquadro.</div>
     <details id="study-holdout" class="fold study">
@@ -1112,6 +1142,184 @@ function parseEquityCsv(text) {
       r[h] = x === "" ? null : numeric.has(h) ? (Number.isFinite(Number(x)) ? Number(x) : null)
         : h === "orders_blocked" ? (/^(true|1)$/i.test(x) ? true : /^(false|0)$/i.test(x) ? false : x) : x; });
     return r; });
+}
+// Storico dei backtest nel browser (giro 6, voce 21). Le voci stanno in localStorage, sull'origine
+// lorenzomp7.github.io condivisa da tutte le pagine GitHub Pages dell'account: ciò che si rilegge non è fidato.
+// historySanitize() ricostruisce ogni voce campo per campo (numeri finiti, testi tagliati, nessuna chiave in più)
+// e chi la mostra passa tutto da esc() o textContent. Voce v1: parametri da metrics.params, ipotesi, metriche,
+// Buy & Hold e la curva in % dal capitale (2 decimali, al massimo HISTORY_POINTS punti con il primo e l'ultimo).
+const HISTORY_KEY = "qts_backtest_history_v1";
+const HISTORY_MAX = 20, HISTORY_BYTES = 256 * 1024, HISTORY_POINTS = 120, HISTORY_PICK_MAX = 4;
+const HISTORY_PARAMS = ["short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "execution", "position_size_pct",
+  "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity"];
+const HISTORY_ASSUMPTIONS = ["period_start", "period_end", "bars", "warmup_bars", "data_warning", "bars_per_year", "annualization_method",
+  "dataset_sha256", "dataset_rows"];
+const HISTORY_METRICS = ["total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct", "annual_volatility_pct",
+  "win_rate_pct", "round_trips", "num_trades", "exposure_pct", "final_equity"];
+const HISTORY_BENCH = ["total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct"];
+const HISTORY_COLORS = ["#3b82f6", "#f59e0b", "#22c55e", "#c084fc"], HISTORY_DASHES = [[], [8, 4], [2, 3], [10, 3, 2, 3]];
+const HISTORY_BENCH_COLOR = "#9ca3af";
+const plainObj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+const finiteOr = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const textOr = (v, max) => (typeof v === "string" ? v.slice(0, max) : null);
+// Al massimo `max` punti, distribuiti sull'intera curva: il primo e l'ultimo ci sono sempre.
+function reduceCurve(points, max = HISTORY_POINTS) {
+  const n = points.length;
+  if (n <= max) return points.slice();
+  return Array.from({ length: max }, (_, k) => points[Math.round(k * (n - 1) / (max - 1))]);
+}
+// Byte del testo in UTF-8 (il limite dello storico è sul JSON salvato).
+function utf8Size(text) {
+  let n = 0;
+  for (const ch of text) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; }
+  return n;
+}
+// Una voce letta (dal browser o appena costruita) ricostruita campo per campo; null se non è una voce v1 valida.
+function cleanHistoryEntry(e) {
+  if (!e || typeof e !== "object" || Array.isArray(e) || e.v !== 1) return null;
+  if (typeof e.id !== "string" || !/^[a-z0-9-]{1,40}$/.test(e.id)) return null;
+  const t = typeof e.saved_at === "string" ? Date.parse(e.saved_at) : NaN;
+  if (!Number.isFinite(t)) return null;
+  const p = plainObj(e.params), a = plainObj(e.assumptions), m = plainObj(e.metrics), b = plainObj(e.benchmark);
+  const params = {};
+  for (const k of HISTORY_PARAMS) {
+    if (k === "execution") params[k] = textOr(p[k], 20);
+    else if (k === "trade_quantity") { if (finiteOr(p[k]) > 0) params[k] = p[k]; }
+    else params[k] = finiteOr(p[k]);
+  }
+  const assumptions = {};
+  for (const k of HISTORY_ASSUMPTIONS) {
+    assumptions[k] = k === "data_warning" ? (typeof a[k] === "boolean" ? a[k] : null)
+      : k === "dataset_sha256" ? (typeof a[k] === "string" && /^[0-9a-f]{64}$/.test(a[k]) ? a[k] : null)
+      : k === "period_start" || k === "period_end" ? textOr(a[k], 32)
+      : k === "annualization_method" ? textOr(a[k], 20) : finiteOr(a[k]);
+  }
+  const pick = (src, keys) => Object.fromEntries(keys.map(k => [k, finiteOr(src[k])]));
+  const curve = Array.isArray(e.curve) ? e.curve.filter(q => Array.isArray(q) && typeof q[0] === "string")
+    .map(q => [q[0].slice(0, 32), finiteOr(q[1]), finiteOr(q[2])]) : [];
+  return { v: 1, id: e.id, saved_at: new Date(t).toISOString(), symbol: textOr(e.symbol, 20), interval: textOr(e.interval, 8),
+    period: textOr(e.period, 8), data_source: textOr(e.data_source, 20), engine: textOr(e.engine, 20), params, assumptions,
+    metrics: pick(m, HISTORY_METRICS), benchmark: pick(b, HISTORY_BENCH), curve: reduceCurve(curve) };
+}
+// Identificativo di una voce: ora e un pezzo casuale, solo [a-z0-9-].
+function historyId(now, rnd = Math.random) {
+  return Math.max(0, Math.floor(now)).toString(36) + "-" + Math.floor(rnd() * 2176782336).toString(36);
+}
+// La voce da salvare per una risposta riuscita di /api/backtest (null se non ha metriche).
+function historyEntry(body, now = Date.now(), id = null) {
+  if (!body || typeof body !== "object" || !body.metrics || typeof body.metrics !== "object") return null;
+  const m = body.metrics, p = plainObj(m.params), a = plainObj(body.assumptions), ann = plainObj(a.annualization);
+  const sizing = plainObj(a.sizing), b = plainObj(body.benchmark_metrics);
+  const capital = finiteOr(m.initial_capital) ?? finiteOr(p.initial_capital) ?? finiteOr(a.initial_capital);
+  const pct = (v) => { const x = finiteOr(v); return x === null || !(capital > 0) ? null : Math.round((x / capital - 1) * 10000) / 100 || 0; };
+  const pts = Array.isArray(body.equity_curve) ? body.equity_curve.filter(q => q && typeof q.date === "string") : [];
+  const params = Object.fromEntries(HISTORY_PARAMS.filter(k => k !== "trade_quantity").map(k => [k, p[k]]));
+  if (sizing.trade_quantity_modeled === true) params.trade_quantity = sizing.trade_quantity;
+  return cleanHistoryEntry({ v: 1, id: id || historyId(now), saved_at: new Date(now).toISOString(),
+    symbol: body.symbol, interval: body.interval, period: body.period, data_source: body.data_source ?? a.data_source, engine: a.engine ?? m.engine,
+    params,
+    assumptions: { period_start: a.period_start ?? m.start, period_end: a.period_end ?? m.end, bars: a.bars ?? m.bars,
+      warmup_bars: a.warmup_bars ?? m.warmup_bars, data_warning: a.data_warning, bars_per_year: ann.bars_per_year ?? m.bars_per_year,
+      annualization_method: ann.method, dataset_sha256: a.dataset_sha256, dataset_rows: a.dataset_rows },
+    metrics: m, benchmark: { ...b, total_return_pct: b.total_return_pct ?? m.buy_and_hold_return_pct },
+    curve: reduceCurve(pts.map(q => [q.date, pct(q.equity), pct(q.benchmark)])) });
+}
+// La stessa prova: parametri, motore, simbolo, candele, periodo e impronta dei dati uguali.
+function historyKey(e) {
+  return JSON.stringify([HISTORY_PARAMS.map(k => e.params[k] ?? null), e.engine, e.symbol, e.interval, e.period, e.assumptions.dataset_sha256]);
+}
+// La voce nuova in cima; una prova ripetuta sostituisce la vecchia; al massimo `max` voci e `bytes` byte di JSON
+// (si tolgono le più vecchie, in fondo).
+function historyAdd(list, entry, { max = HISTORY_MAX, bytes = HISTORY_BYTES } = {}) {
+  const key = historyKey(entry);
+  let out = [entry, ...list.filter(e => historyKey(e) !== key)].slice(0, max);
+  while (out.length > 1 && utf8Size(JSON.stringify(out)) > bytes) out = out.slice(0, -1);
+  return out;
+}
+// Ciò che il browser restituisce (già passato da JSON.parse): null se non è un elenco (illeggibile), altrimenti
+// le voci valide ricostruite, senza id ripetuti, al massimo HISTORY_MAX e HISTORY_BYTES, e quante sono state scartate.
+function historySanitize(raw) {
+  if (!Array.isArray(raw)) return null;
+  const seen = new Set(), entries = [];
+  for (const item of raw) {
+    const e = cleanHistoryEntry(item);
+    if (!e || seen.has(e.id)) continue;
+    seen.add(e.id); entries.push(e);
+  }
+  let kept = entries.slice(0, HISTORY_MAX);
+  while (kept.length > 1 && utf8Size(JSON.stringify(kept)) > HISTORY_BYTES) kept = kept.slice(0, -1);
+  return { entries: kept, dropped: raw.length - entries.length };
+}
+// Ora di salvataggio, corta e nell'ora del browser: «08/12 23:01».
+function savedText(iso) {
+  const d = new Date(iso), two = (n) => String(n).padStart(2, "0");
+  return Number.isFinite(d.getTime()) ? `${two(d.getDate())}/${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}` : "—";
+}
+const smaText = (p) => `SMA ${num(p.short_window)}/${num(p.long_window)}`;
+// Impronta dei dati per il confronto: lo SHA-256 o, da un'API che non lo dà, simbolo, candele, periodo, fonte e date.
+const historyPrint = (e) => e.assumptions.dataset_sha256 ||
+  [e.symbol, e.interval, e.period, e.data_source, e.assumptions.period_start, e.assumptions.period_end].map(txt).join("|");
+const listNumbers = (ns) => ns.length < 2 ? String(ns[0]) : ns.slice(0, -1).join(", ") + " e " + ns[ns.length - 1];
+// Il confronto di 2–4 voci (nell'ordine in cui sono state scelte): intestazioni, righe a gruppi con il testo di ogni
+// cella (cls: "pos"/"neg" secondo il numero come è mostrato), avvisi e i dati del grafico. Solo testo: chi lo mostra
+// lo passa da esc().
+function historyCompare(entries) {
+  const cell = (text, cls = "", title = "") => ({ text, cls, title });
+  const toned = (v, digits) => { const r = shown(v, digits); return cell(signed(v, digits), !r ? "" : r > 0 ? "pos" : "neg"); };
+  const row = (label, f) => ({ label, cells: entries.map(f) });
+  const pct = (e, k) => e.params[k] === null || e.params[k] === undefined ? "spento" : plain(e.params[k]);
+  const gap = (e) => { const r = shown(e.metrics.total_return_pct, 2), b = shown(e.benchmark.total_return_pct, 2);
+    return r === null || b === null ? cell("—") : toned(Math.round((r - b) * 100) / 100, 2); };
+  const groups = [
+    { title: "Metriche", rows: [row("Rendimento %", e => toned(e.metrics.total_return_pct, 2)), row("CAGR %", e => toned(e.metrics.cagr_pct, 2)),
+      row("Sharpe", e => cell(num(e.metrics.sharpe_ratio, 3))), row("Sortino", e => cell(num(e.metrics.sortino_ratio, 3))),
+      row("Max drawdown %", e => cell(num(e.metrics.max_drawdown_pct, 2))), row("Volatilità annua %", e => cell(num(e.metrics.annual_volatility_pct, 2))),
+      row("Win rate %", e => cell(num(e.metrics.win_rate_pct, 1))), row("Trade chiusi", e => cell(num(e.metrics.round_trips))),
+      row("Ordini eseguiti", e => cell(num(e.metrics.num_trades))), row("Esposizione %", e => cell(num(e.metrics.exposure_pct, 2))),
+      row("Equity finale", e => cell(num(e.metrics.final_equity, 2)))] },
+    { title: "Buy & Hold", rows: [row("Buy & Hold rendimento %", e => toned(e.benchmark.total_return_pct, 2)),
+      row("Scarto dal Buy & Hold (punti)", gap), row("Buy & Hold CAGR %", e => toned(e.benchmark.cagr_pct, 2)),
+      row("Buy & Hold Sharpe", e => cell(num(e.benchmark.sharpe_ratio, 3))), row("Buy & Hold max drawdown %", e => cell(num(e.benchmark.max_drawdown_pct, 2)))] },
+    { title: "Parametri", rows: [row("SMA breve / lunga", e => cell(`${num(e.params.short_window)} / ${num(e.params.long_window)}`)),
+      row("Capitale iniziale", e => cell(num(e.params.initial_capital))), row("Commissione (bps)", e => cell(num(e.params.fee_bps))),
+      row("Slippage (bps)", e => cell(num(e.params.slippage_bps))), row("Esecuzione", e => cell(txt(e.params.execution))),
+      row("Quota investita %", e => cell(e.params.trade_quantity ? "—" : shareText(e.params.position_size_pct))),
+      row("Quantità fissa", e => cell(e.params.trade_quantity ? plain(e.params.trade_quantity) : "—")),
+      row("Stop loss %", e => cell(pct(e, "stop_loss_pct"))), row("Take profit %", e => cell(pct(e, "take_profit_pct"))),
+      row("Trailing stop %", e => cell(pct(e, "trailing_pct"))), row("Motore", e => cell(e.engine === "events" ? "a eventi" : e.engine === "vectorized" ? "vettorizzato" : txt(e.engine)))] },
+    { title: "Ipotesi", rows: [row("Simbolo, candele, periodo", e => cell(`${txt(e.symbol)} · ${txt(e.interval)} · ${txt(e.period)}`)),
+      row("Fonte dei dati", e => cell(txt(e.data_source) + (e.assumptions.data_warning === true ? " (simulati)" : ""))),
+      row("Periodo valutato", e => cell(`${when(e.assumptions.period_start)} → ${when(e.assumptions.period_end)}`)),
+      row("Barre valutate", e => cell(num(e.assumptions.bars))), row("Barre di riscaldamento", e => cell(num(e.assumptions.warmup_bars))),
+      row("Barre l'anno", e => cell(num(e.assumptions.bars_per_year))),
+      row("Impronta dei dati", e => e.assumptions.dataset_sha256 ? cell(e.assumptions.dataset_sha256.slice(0, 8), "", e.assumptions.dataset_sha256) : cell("—")),
+      row("Salvata", e => cell(savedText(e.saved_at)))] },
+  ];
+  const warnings = [];
+  if (new Set(entries.map(historyPrint)).size > 1)
+    warnings.push({ badge: "dati diversi", text: "Simbolo, periodo o fonte dei dati non coincidono: confronto tra prove non omogenee." });
+  const mock = entries.map((e, i) => (e.assumptions.data_warning === true ? i + 1 : 0)).filter(Boolean);
+  if (mock.length) warnings.push({ badge: "dati simulati", text: `Prova ${listNumbers(mock)} su dati simulati, non di mercato.` });
+  // Grafico: le date di tutte le prove (unione ordinata), null dove una prova non ha il punto; un Buy & Hold per impronta.
+  const labels = [...new Set(entries.flatMap(e => e.curve.map(q => q[0])))].sort();
+  const series = (curves, col) => { const at = new Map();
+    for (const c of curves) for (const q of c) if (!at.has(q[0]) && q[col] !== null) at.set(q[0], q[col]);
+    return labels.map(d => (at.has(d) ? at.get(d) : null)); };
+  const last = (data) => { for (let i = data.length - 1; i >= 0; i--) if (data[i] !== null) return data[i]; return null; };
+  const lines = entries.map((e, i) => ({ label: `Prova ${i + 1}: ${txt(e.symbol)} ${smaText(e.params)}`, data: series([e.curve], 1),
+    color: HISTORY_COLORS[i % HISTORY_COLORS.length], dash: HISTORY_DASHES[i % HISTORY_DASHES.length], bench: false }));
+  const prints = [...new Set(entries.map(historyPrint))];
+  for (const fp of prints) {
+    const group = entries.map((e, i) => [e, i + 1]).filter(([e]) => historyPrint(e) === fp);
+    const e = group[0][0];
+    lines.push({ label: `Buy & Hold ${txt(e.symbol)} ${txt(e.interval)} ${txt(e.period)}` + (prints.length > 1 ? ` (prova ${listNumbers(group.map(g => g[1]))})` : ""),
+      data: series(group.map(g => g[0].curve), 2), color: HISTORY_BENCH_COLOR, dash: [3, 3], bench: true });
+  }
+  const aria = "Confronto delle equity in % dal capitale iniziale: " +
+    lines.map(l => `${l.label} ${last(l.data) === null ? "—" : signed(last(l.data), 2) + "%"}`).join("; ") +
+    (labels.length ? `, dal ${when(labels[0])} al ${when(labels[labels.length - 1])}.` : ".");
+  return { heads: entries.map((e, i) => ({ title: `Prova ${i + 1}`, sub: `${txt(e.symbol)} ${txt(e.interval)} · ${smaText(e.params)}`, when: savedText(e.saved_at) })),
+    groups, warnings, chart: { labels, lines, aria } };
 }
 // --- funzioni pure: fine ---
 
@@ -2134,6 +2342,7 @@ async function backtest(byUser = false) {
     drawMonthly(body);
     drawChart(body);
   } catch (e) { return fail("Errore: risposta non valida."); }
+  try { rememberBacktest(body); } catch (e) {}   // storico (voce 21): un suo errore non ferma grafico, costi e studi
   safeDrawPriceChart(body);   // un errore nel grafico dei prezzi non ferma costi e studi
   costs(q, seq);
   studyQuery = q; studyBody = body;   // gli studi usano i parametri del backtest, senza motore né quantità
@@ -2825,6 +3034,176 @@ async function costs(q, seq) {
     $("costs").innerHTML = `<table class="costs">${head}${rows}</table>${be}`;
   } catch (e) { $("costs").textContent = "Errore: risposta non valida."; }
 }
+
+// Storico dei backtest nel browser (giro 6, voce 21). localStorage con ripiego in memoria: se il browser nega l'accesso
+// o lo spazio non basta nemmeno dopo aver tolto le prove più vecchie, lo storico resta finché la pagina è aperta e la
+// riga #history-note lo dice. Ogni accesso a localStorage e ogni JSON.parse stanno in un try; tutto ciò che si legge
+// passa da historySanitize() e si mostra con esc() o textContent. Un errore qui non ferma backtest, costi e studi.
+const HISTORY_MEMORY_NOTE = "Storico non salvato in questo browser: resta solo finché la pagina è aperta.";
+const HISTORY_BROKEN_NOTE = "Storico illeggibile: ricominciato da zero.";
+const HISTORY_TRIMMED_NOTE = "Spazio del browser pieno: tolte le prove più vecchie dello storico.";
+const HISTORY_CHART_NONE = "Confronto delle equity: nessun grafico disegnato";
+let historyList = [], historyMemory = false, historyPicked = [], historyChart = null;
+const historyNotes = new Set();
+// window.localStorage: leggerlo può già dare SecurityError (cookie bloccati, iframe in sandbox), quindi chi chiama
+// questa funzione lo fa dentro un try (loadHistory, saveHistory, clearHistory).
+function historyStorage() {
+  const s = window.localStorage;
+  if (!s) throw new Error("localStorage assente");
+  return s;
+}
+function historyToMemory() { historyMemory = true; historyNotes.add(HISTORY_MEMORY_NOTE); }
+function loadHistory() {
+  if (historyMemory) return historyList;
+  let raw;
+  try { raw = historyStorage().getItem(HISTORY_KEY); } catch (e) { historyToMemory(); return historyList; }
+  if (raw === null || raw === undefined) return [];
+  let clean = null;
+  try { clean = historySanitize(JSON.parse(raw)); } catch (e) { clean = null; }
+  if (clean) return clean.entries;
+  try { historyStorage().removeItem(HISTORY_KEY); } catch (e) {}
+  historyNotes.add(HISTORY_BROKEN_NOTE);
+  return [];
+}
+const isQuotaError = (e) => !!e && (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED" || e.code === 22 || e.code === 1014);
+// Scrive l'elenco e restituisce quello che resta: con lo spazio pieno si tolgono le prove più vecchie (metà) e si
+// riprova una volta; se non basta, o per ogni altro errore, si passa alla memoria e l'elenco resta intero.
+function saveHistory(list) {
+  if (historyMemory) return list;
+  try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(list)); return list; }
+  catch (e) {
+    if (isQuotaError(e) && list.length > 1) {
+      const fewer = list.slice(0, Math.ceil(list.length / 2));
+      try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(fewer)); historyNotes.add(HISTORY_TRIMMED_NOTE); return fewer; } catch (e2) {}
+    }
+    historyToMemory();
+    return list;
+  }
+}
+function clearHistory() {
+  historyList = []; historyPicked = [];
+  if (historyMemory) return;
+  try { historyStorage().removeItem(HISTORY_KEY); } catch (e) { historyToMemory(); }
+}
+// Dopo un backtest riuscito: si rilegge il browser (un'altra scheda può aver salvato), si aggiunge e si riscrive.
+function rememberBacktest(body) {
+  const entry = historyEntry(body);
+  if (!entry) return;
+  historyList = saveHistory(historyAdd(loadHistory(), entry));
+  historyPicked = historyPicked.filter(id => historyList.some(e => e.id === id));
+  drawHistory();
+}
+const historyPickedEntries = () => historyPicked.map(id => historyList.find(e => e.id === id)).filter(Boolean);
+function drawHistory() {
+  const n = historyList.length, full = historyPicked.length >= HISTORY_PICK_MAX;
+  $("history-count").textContent = !n ? "Nessun backtest salvato: ogni backtest riuscito si aggiunge qui."
+    : `${n === 1 ? "1 prova salvata" : `${n} prove salvate`} in questo browser (al massimo ${HISTORY_MAX}), dalla più recente.`;
+  $("history-note").textContent = [...historyNotes].join(" ");
+  $("history-note").hidden = !historyNotes.size;
+  $("history-actions").hidden = !n;
+  $("history-limit").textContent = full ? `Già ${HISTORY_PICK_MAX} prove scelte: al massimo ${HISTORY_PICK_MAX}. Togli una spunta per sceglierne un'altra.`
+    : "Spunta da 2 a 4 prove per confrontarle (al massimo 4).";
+  $("history-limit").hidden = n < 2;
+  if (!n) { $("history-table").innerHTML = "<small>—</small>"; drawHistoryCompare(); return; }
+  const head = ["Scegli", "Quando", "Simbolo", "SMA", "Costi (bps)", "Periodo", "Rendimento %", "Buy & Hold %", "Sharpe", "Max DD %", "Dati"];
+  const rows = historyList.map(e => {
+    const at = historyPicked.indexOf(e.id), on = at >= 0, a = e.assumptions, m = e.metrics;
+    const r = shown(m.total_return_pct, 2), b = shown(e.benchmark.total_return_pct, 2);
+    const cls = (v) => (!v ? "" : v > 0 ? ' class="pos"' : ' class="neg"');
+    const label = `Confronta la prova delle ${savedText(e.saved_at)}: ${txt(e.symbol)} ${txt(e.interval)} ${smaText(e.params)}`;
+    const data = (a.data_warning === true ? '<span class="badge danger">dati simulati</span> ' : "") +
+      (a.dataset_sha256 ? `<code title="${esc(a.dataset_sha256)}">${esc(a.dataset_sha256.slice(0, 8))}</code>` : "—");
+    return `<tr><td class="pick"><input type="checkbox" id="hist-pick-${esc(e.id)}" data-hid="${esc(e.id)}"${on ? " checked" : ""}` +
+      `${!on && full ? " disabled" : ""} aria-describedby="history-limit" aria-label="${esc(label)}">${on ? `<span class="pick-n">${at + 1}</span>` : ""}</td>` +
+      `<td title="${esc(fullDate(e.saved_at))}">${esc(savedText(e.saved_at))}</td><td>${esc(txt(e.symbol))} ${esc(txt(e.interval))} ${esc(txt(e.period))}</td>` +
+      `<td>${esc(smaText(e.params))}</td><td>${esc(num(e.params.fee_bps))} + ${esc(num(e.params.slippage_bps))}</td>` +
+      `<td>${esc(when(a.period_start))} → ${esc(when(a.period_end))}</td><td${cls(r)}>${esc(signed(m.total_return_pct, 2))}</td>` +
+      `<td${cls(b)}>${esc(signed(e.benchmark.total_return_pct, 2))}</td><td>${esc(num(m.sharpe_ratio, 3))}</td>` +
+      `<td>${esc(num(m.max_drawdown_pct, 2))}</td><td>${data}</td></tr>`;
+  });
+  $("history-table").innerHTML = SCROLL_HINT + `<table class="study hist"><thead><tr>${head.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>` +
+    `<tbody>${rows.join("")}</tbody></table>`;
+  drawHistoryCompare();
+}
+// Tabella affiancata (una colonna per prova, prima colonna ferma), avvisi e grafico; con meno di 2 prove niente.
+function drawHistoryCompare() {
+  const picked = historyPickedEntries();
+  $("history-compare").hidden = picked.length < 2;
+  if (picked.length < 2) { drawHistoryChart(null); $("history-cmp").innerHTML = ""; $("history-warn").innerHTML = ""; return; }
+  const cmp = historyCompare(picked);
+  $("history-warn").innerHTML = cmp.warnings.map(w => `<div class="bt-alert"><span class="badge warn">${esc(w.badge)}</span><span>${esc(w.text)}</span></div>`).join("");
+  const span = picked.length + 1;
+  const head = `<tr><th scope="col">Prova</th>${cmp.heads.map(h => `<th scope="col">${esc(h.title)}<small>${esc(h.sub)}</small><small>${esc(h.when)}</small></th>`).join("")}</tr>`;
+  const body = cmp.groups.map(g => `<tr class="grp"><th scope="rowgroup" colspan="${span}">${esc(g.title)}</th></tr>` + g.rows.map(r =>
+    `<tr><th scope="row">${esc(r.label)}</th>${r.cells.map(c => `<td${c.cls === "pos" || c.cls === "neg" ? ` class="${c.cls}"` : ""}` +
+      `${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.text)}</td>`).join("")}</tr>`).join("")).join("");
+  $("history-cmp").innerHTML = SCROLL_HINT + `<table class="study hist-cmp"><thead>${head}</thead><tbody>${body}</tbody></table>`;
+  drawHistoryChart($("history-box").open ? cmp : null);
+}
+// Il grafico del confronto (Chart.js): solo con il riquadro aperto (in un riquadro chiuso il canvas non ha misure).
+function drawHistoryChart(cmp) {
+  if (historyChart) { historyChart.destroy(); historyChart = null; }
+  const note = $("history-chart-note");
+  if (!cmp || !window.Chart) {
+    $("history-chart").setAttribute("aria-label", HISTORY_CHART_NONE);
+    note.textContent = cmp ? "Grafico del confronto non disponibile: la libreria Chart.js non si è caricata (CDN non raggiungibile o file rifiutato dal controllo d'integrità)." : "";
+    note.hidden = !note.textContent;
+    return;
+  }
+  note.textContent = ""; note.hidden = true;
+  $("history-chart").setAttribute("aria-label", cmp.chart.aria);
+  historyChart = new Chart($("history-chart"), { type: "line",
+    data: { labels: cmp.chart.labels.map(when), datasets: cmp.chart.lines.map(l => ({ label: l.label, data: l.data, borderColor: l.color,
+      backgroundColor: l.color, borderDash: l.dash, borderWidth: l.bench ? 1.5 : 2, pointRadius: 0, pointHoverRadius: 4, spanGaps: true })) },
+    options: { maintainAspectRatio: false, animation: false, interaction: { mode: "index", intersect: false },
+      scales: { x: { ticks: { color: "#8b95a1", maxTicksLimit: 6 } },
+                y: { ticks: { color: "#8b95a1", callback: (v) => num(v) + "%" }, title: { display: true, text: "% dal capitale iniziale", color: "#8b95a1" } } },
+      plugins: { legend: { labels: { color: "#e6e9ed", boxHeight: 2 } },
+        tooltip: { callbacks: { label: (item) => `${item.dataset.label}: ${signed(item.parsed.y, 2)}%` } } } } });
+}
+function historyAnnounce(text) { $("history-status").textContent = text; $("history-status").focus(); }
+function pickHistory(id, on) {
+  historyPicked = historyPicked.filter(x => x !== id);
+  if (on && historyPicked.length < HISTORY_PICK_MAX && historyList.some(e => e.id === id)) historyPicked.push(id);
+  drawHistory();
+  const again = $("hist-pick-" + id);   // la tabella è stata ridisegnata: il fuoco torna sulla stessa casella
+  if (again && typeof again.focus === "function") again.focus();
+}
+$("history-table").addEventListener("change", (e) => {
+  try {
+    const box = e && e.target && typeof e.target.closest === "function" ? e.target.closest("input[data-hid]") : null;
+    if (box) pickHistory(String(box.dataset.hid), !!box.checked);
+  } catch (err) {}
+});
+$("history-remove").addEventListener("click", () => {
+  const n = historyPickedEntries().length;
+  if (!n) return historyAnnounce("Nessuna prova scelta: spunta quelle da togliere.");
+  if (!window.confirm(`Togliere ${n === 1 ? "la prova scelta" : `le ${n} prove scelte`} dallo storico di questo browser?`)) return;
+  const gone = new Set(historyPicked);
+  historyList = saveHistory(historyList.filter(e => !gone.has(e.id)));
+  historyPicked = [];
+  drawHistory();
+  const left = historyList.length;
+  historyAnnounce(`${n === 1 ? "Tolta 1 prova" : `Tolte ${n} prove`} dallo storico: ${left === 1 ? "ne resta 1" : `ne restano ${left}`}.`);
+});
+$("history-clear").addEventListener("click", () => {
+  if (!historyList.length) return historyAnnounce("Lo storico è già vuoto.");
+  if (!window.confirm("Cancellare tutto lo storico dei backtest di questo browser? Non si può annullare.")) return;
+  clearHistory();
+  drawHistory();
+  historyAnnounce("Storico cancellato.");
+});
+$("history-box").addEventListener("toggle", () => { try { if ($("history-box").open) drawHistoryCompare(); } catch (e) {} });
+// Un'altra scheda aperta sulla stessa origine ha cambiato lo storico: si rilegge.
+window.addEventListener("storage", (e) => {
+  try {
+    if (historyMemory || (e && e.key !== HISTORY_KEY && e.key !== null)) return;
+    historyList = loadHistory();
+    historyPicked = historyPicked.filter(id => historyList.some(x => x.id === id));
+    drawHistory();
+  } catch (err) {}
+});
+try { historyList = loadHistory(); drawHistory(); } catch (e) {}
 
 // Riquadri richiudibili (Piano 57): costi e log chiusi sotto i 600 px e aperti su schermi larghi;
 // un'apertura o chiusura fatta dalla persona (clic o tastiera sul titolo) vale per tutta la scheda

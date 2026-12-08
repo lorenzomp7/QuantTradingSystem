@@ -34,6 +34,8 @@
 # Giro 4: grafico dei prezzi con Lightweight Charts (candele, medie, un segno per ordine, drawdown, clic su una
 # riga dei trade che porta il grafico su quel tratto), Subresource Integrity sui due script del CDN (una copia
 # alterata viene rifiutata dal browser) e un backtest con il motore a eventi uguale a /api/backtest?engine=events.
+# Giro 6: storico dei backtest nel browser (voce 21), per finestra: due backtest con SMA diverse, confronto di due
+# prove con tabella e grafico, storico ancora presente alla seconda finestra, pagina che non scorre di lato.
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
@@ -504,6 +506,62 @@ load_local_libs() {
     return loaded;
   })()"
 }
+# Storico dei backtest nel browser (giro 6, voce 21): due backtest con SMA diverse, riquadro aperto, le due prove più
+# recenti spuntate; salvate in localStorage, confronto affiancato con la prima colonna ferma, grafico con una linea per
+# prova e il Buy & Hold, pagina che non scorre di lato, pulsanti a tutta larghezza sotto i 480 px. Alla seconda finestra
+# lo storico c'è ancora (la pagina è stata riaperta). Alla fine toglie le spunte, chiude il riquadro e rifà il backtest
+# con SMA 20. Questo blocco, fino alla fine di check_history, è uguale in tools/smoke_dashboard.sh e in
+# tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
+HISTORY_LOOK='(async () => {
+  const set = (id, v) => { const e = document.getElementById(id); e.value = v; e.dispatchEvent(new Event("change", { bubbles: true })); };
+  const stored = () => { try { const v = JSON.parse(localStorage.getItem("qts_backtest_history_v1")); return Array.isArray(v) ? v.length : -1; } catch (e) { return -1; } };
+  const before = stored();
+  set("bt-short", "12"); await backtest();
+  set("bt-short", "15"); await backtest();
+  const box = document.getElementById("history-box"); box.open = true;
+  for (let k = 0; k < 2; k++) { const b = document.querySelectorAll("#history-table input[data-hid]")[k]; if (b && !b.checked) b.click(); }
+  await new Promise(r => setTimeout(r, 400));
+  const cmp = document.getElementById("history-cmp"), canvas = document.getElementById("history-chart");
+  const ch = window.Chart && Chart.getChart ? Chart.getChart(canvas) : null;
+  const hint = cmp.querySelector(".scroll-hint"), rowHead = cmp.querySelector("tbody th[scope=row]");
+  const out = { before, after: stored(), rows: document.querySelectorAll("#history-table tbody tr").length,
+    shown: !document.getElementById("history-compare").hidden, heads: [...cmp.querySelectorAll("thead th")].map(t => t.textContent),
+    lib: !!window.Chart, lines: ch ? ch.data.datasets.length : 0, spanGaps: ch ? ch.data.datasets.every(d => d.spanGaps === true) : null,
+    height: canvas.clientHeight, aria: canvas.getAttribute("aria-label"), chartNote: document.getElementById("history-chart-note").textContent,
+    note: document.getElementById("history-note").textContent, scrollWidth: document.documentElement.scrollWidth, innerWidth,
+    buttons: [...document.querySelectorAll("#history-actions button")].map(b => Math.round(b.getBoundingClientRect().width)),
+    actions: Math.round(document.getElementById("history-actions").getBoundingClientRect().width),
+    hint: hint ? getComputedStyle(hint).display : null, sticky: rowHead ? getComputedStyle(rowHead).position : null };
+  for (let k = 0; k < 10; k++) { const c = document.querySelector("#history-table input[data-hid]:checked"); if (!c) break; c.click(); }
+  box.open = false;
+  set("bt-short", "20"); await backtest();
+  return out;
+})()'
+check_history() {   # check_history <etichetta> <larghezza della finestra> <1 se è la seconda finestra>
+  local label="$1" width="$2" again="$3" got
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=180000 js "$HISTORY_LOOK")" || fail "$label storico dei backtest: prova non eseguita"
+  python3 - "$got" "$width" "$again" "${ALLOW_NO_CHARTJS:-0}" <<'EOF' || fail "$label storico dei backtest: $got"
+import json, sys
+g, wide, again, allow = json.loads(sys.argv[1]), int(sys.argv[2]) >= 600, sys.argv[3] == "1", sys.argv[4] == "1"
+assert g["after"] >= 2 and g["rows"] == g["after"], "prove salvate in localStorage e mostrate: %s" % g
+assert not again or g["before"] >= 2, "riaperta la pagina lo storico deve esserci ancora: %s" % g
+assert g["note"] == "", g["note"]
+assert g["shown"] and len(g["heads"]) == 3, g["heads"]
+assert g["heads"][1].startswith("Prova 1") and "SMA 15/50" in g["heads"][1] and "SMA 12/50" in g["heads"][2], g["heads"]
+if g["lib"]:
+    assert g["lines"] >= 3 and g["spanGaps"] and g["height"] >= 200 and "Prova 1" in g["aria"], g
+elif not allow:
+    sys.exit("Chart.js non caricato dal CDN (ALLOW_NO_CHARTJS=1 o CHARTJS_FILE=…)")
+else:
+    assert g["chartNote"].startswith("Grafico del confronto non disponibile"), g
+assert g["scrollWidth"] <= g["innerWidth"], "la pagina scorre di lato: %s" % g
+assert g["sticky"] == "sticky" and g["hint"] == ("none" if wide else "block"), g
+if int(sys.argv[2]) <= 480:
+    assert g["buttons"] and all(b >= g["actions"] - 2 for b in g["buttons"]), "pulsanti a tutta larghezza: %s" % g
+print("%d prove nel browser, confronto di 2 con %d linee nel grafico, la pagina non scorre di lato" % (g["after"], g["lines"]))
+EOF
+  ok "$label storico dei backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("%d prove salvate, 2 confrontate, %d linee, larghezza %d su %d px" % (g["after"], g["lines"], g["scrollWidth"], g["innerWidth"]))' "$got")"
+}
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -568,6 +626,8 @@ for vp in "1280 800" "390 844"; do
     ok "[$W×$H] grafico dei prezzi: $(python3 -c 'import json,sys; p=json.loads(sys.argv[1])["price"]; print("%d candele, %d segni (uno per ordine), drawdown fino a %.2f%%, logo TradingView;" % (p["candles"], p["markers"], p["ddMin"]))' "$card") clic sulla riga → tratto del trade ($OUT_DIR/prezzi-${W}x${H}.png)"
   fi
   ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
+
+  check_history "[$W×$H]" "$W" "$([[ "$W" -lt 600 ]] && echo 1 || echo 0)"
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
   # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.

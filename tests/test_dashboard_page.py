@@ -232,7 +232,8 @@ const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
 // Valori e attributi scritti nell'HTML della pagina (value dei campi, aria-label del canvas).
 const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
-function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined, apis = null } = {}) {
+function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined, apis = null,
+                   local = "empty", localSaved = {}, quotaChars = Infinity } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
   const net = { online, confirm: confirmAnswer };
@@ -272,11 +273,18 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
   const memory = new Map(Object.entries(saved));
   const store = { getItem: (k) => (memory.has(k) ? memory.get(k) : null), setItem: (k, v) => memory.set(k, String(v)), removeItem: (k) => memory.delete(k) };
   const empty = { getItem: () => null, setItem() {}, removeItem() {} };
+  // localStorage (storico dei backtest, voce 21): `local` "empty" (niente si conserva), "real" (una mappa con dentro
+  // `localSaved`; oltre `quota.chars` caratteri setItem dà QuotaExceededError come il browser pieno) oppure
+  // "denied" (leggere window.localStorage dà SecurityError, come con i cookie bloccati).
+  const localMap = new Map(Object.entries(localSaved)), quota = { chars: quotaChars };
+  const realLocal = { getItem: (k) => (localMap.has(k) ? localMap.get(k) : null), removeItem: (k) => localMap.delete(k),
+    setItem: (k, v) => { v = String(v); if (v.length > quota.chars) { const e = new Error("quota"); e.name = "QuotaExceededError"; e.code = 22; throw e; }
+      localMap.set(k, v); } };
   const asked = [];
   // Finto Chart.js: conserva la configurazione ricevuta, così le prove leggono marker,
   // colori dei segmenti e testi del tooltip che il grafico vero disegnerebbe.
   const charts = [];
-  class FakeChart { constructor(canvas, config) { this.config = config; this.destroyed = false; charts.push(this); }
+  class FakeChart { constructor(canvas, config) { this.canvas = canvas; this.config = config; this.destroyed = false; charts.push(this); }
     destroy() { this.destroyed = true; } }
   // Finto Lightweight Charts: controlla ciò che la libreria vera rifiuterebbe (tempi non crescenti, marker fuori
   // ordine o su un tempo senza candela) e conserva serie, pannelli, marker e tratto visibile per le prove.
@@ -316,6 +324,8 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
         call.done = true; const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
     }),
     __now: () => now };
+  if (local === "real") ctx.localStorage = realLocal;
+  if (local === "denied") Object.defineProperty(ctx, "localStorage", { get() { const e = new Error("accesso negato"); e.name = "SecurityError"; throw e; } });
   ctx.window = ctx;
   if (staticSite) ctx.QTS_STATIC = { pyodide: "http://pagina.test/pyodide/", actions_url: "" };
   if (apis) ctx.QTS_APIS = apis;   // più server (config.js in modalità VM): prima la VM, poi Render
@@ -386,8 +396,8 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
   const invalid = () => Object.entries(FORM).filter(([, id]) => el(id).getAttribute("aria-invalid") === "true").map(([k]) => k);
   // Il grafico in pagina (l'ultimo non distrutto), letto dalla configurazione data a Chart.
   const chart = () => {
-    const live = charts.filter(c => !c.destroyed);
-    if (!live.length) return { live: 0, made: charts.length };
+    const mine = charts.filter(c => c.canvas === el("chart")), live = mine.filter(c => !c.destroyed);
+    if (!live.length) return { live: 0, made: mine.length };
     const c = live[live.length - 1].config, d = c.data.datasets[0], o = c.options, n = d.data.length;
     const each = (f) => Array.from({ length: n }, (_, i) => f(i));
     return { live: live.length, made: charts.length, labels: c.data.labels, equity: d.data, benchmark: c.data.datasets[1].data,
@@ -418,7 +428,18 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
       area: by("Area").map(s => ({ title: s.opts.title, pane: s.pane, data: s.data, tick: s.opts.priceFormat.formatter(-12.345) })),
       aria: el("price-box").getAttribute("aria-label") };
   };
+  // Il grafico del confronto nello storico (canvas#history-chart): i dataset come li riceve Chart.js.
+  const historyChart = () => {
+    const mine = charts.filter(c => c.canvas === el("history-chart")), live = mine.filter(c => !c.destroyed);
+    if (!live.length) return { live: 0, made: mine.length };
+    const c = live[live.length - 1].config;
+    return { live: live.length, made: mine.length, type: c.type, labels: c.data.labels,
+      datasets: c.data.datasets.map(d => ({ label: d.label, data: d.data, color: d.borderColor, dash: d.borderDash, spanGaps: d.spanGaps, radius: d.pointRadius })),
+      aria: el("history-chart").getAttribute("aria-label"), tick: c.options.scales.y.ticks.callback(-1.5),
+      tip: c.options.plugins.tooltip.callbacks.label({ dataset: { label: "Prova 1" }, parsed: { y: 2.346 } }) };
+  };
   return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, lwc, form, query, change, input, invalid, memory, asked, calls,
+    localMap, quota, historyChart,
     sentTo: (part) => calls.filter(c => c.url.includes(part)).length,
     timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
@@ -2496,9 +2517,11 @@ def test_period_changed_by_the_page_is_said_in_a_visible_line_that_is_not_live(p
     assert back["bt-period-auto"]["hidden"]
     tag = re.search(r'<div[^>]*id="bt-period-auto"[^>]*>', HTML).group(0)
     assert "aria-live" not in tag and "role=" not in tag and "hidden" in tag
-    # Una sola regione viva nella scheda del backtest: la riga breve.
+    # Una sola regione viva per il backtest: la riga breve. L'altra è il riepilogo dello storico (voce 21), che cambia
+    # solo dopo un'azione della persona (togliere o cancellare prove) e riceve il fuoco.
     card = re.search(r"<h2>Backtest.*?</section>", HTML, re.S).group(0)
-    assert re.findall(r'id="([\w-]+)"[^>]*(?:role="status"|aria-live)', card) == ["bt-params"]
+    assert re.findall(r'id="([\w-]+)"[^>]*(?:role="status"|aria-live)', card) == ["bt-params", "history-status"]
+    assert "history-status" not in function_body("drawHistory") and "history-status" not in function_body("rememberBacktest")
     assert 'role="status"' not in re.search(r'<div[^>]*id="bt-pending"[^>]*>', HTML).group(0)
 
 
@@ -4902,3 +4925,508 @@ def test_page_wide_study_tables_say_they_scroll(page):
     for h in u:
         assert '<p class="scroll-hint" aria-hidden="true">Scorri la tabella di lato →</p>' in h
     assert re.search(r"\.scroll-hint \{ display:none;[^}]*\}\s*@media \(max-width:600px\) \{ \.scroll-hint \{ display:block; \} \}", HTML)
+
+
+# ------------------------------------------- Storico dei backtest nel browser (giro 6, voce 21)
+# localStorage del browser con ripiego in memoria: i dati letti non sono fidati (l'origine lorenzomp7.github.io è condivisa).
+SHA_A, SHA_B = "a" * 64, "b" * 64
+HPARAMS = {"short_window": 20, "long_window": 50, "initial_capital": 10000.0, "fee_bps": 5.0, "risk_free_rate": 0.0,
+           "execution": "next_open", "slippage_bps": 0.0, "position_size_pct": 100.0, "stop_loss_pct": None,
+           "take_profit_pct": None, "trailing_pct": None}
+HASSUME = {"data_source": "mock", "data_warning": True, "period_start": "2025-03-03", "period_end": "2026-11-27",
+           "data_start": "2024-12-24", "warmup_bars": 49, "bars": 455, "sizing": {"position_size_pct": 100.0, "trade_quantity_modeled": False},
+           "annualization": {"bars_per_year": 252, "method": "market"}, "initial_capital": 10000.0, "engine": "vectorized",
+           "dataset_sha256": SHA_A, "dataset_rows": 504}
+HBENCH = {"total_return_pct": 13.96, "cagr_pct": 7.51, "annual_volatility_pct": 20.23, "sharpe_ratio": 0.459, "max_drawdown_pct": -22.25}
+HCURVE = [{"date": "2025-03-03", "equity": 10000.0, "benchmark": 10000.0, "in_market": 0},
+          {"date": "2025-03-04", "equity": 9882.91, "benchmark": 9999.46, "in_market": 1},
+          {"date": "2025-03-05", "equity": 10106.37, "benchmark": 11396.0, "in_market": 0}]
+HBODY = {"symbol": "SPY", "interval": "1d", "period": "2y", "data_source": "mock",
+         "metrics": {"initial_capital": 10000.0, "final_equity": 10106.37, "total_return_pct": 1.06, "cagr_pct": 0.59,
+                     "annual_volatility_pct": 13.87, "sharpe_ratio": 0.112, "sortino_ratio": 0.161, "max_drawdown_pct": -14.48,
+                     "exposure_pct": 49.01, "win_rate_pct": 25.0, "round_trips": 4, "num_trades": 9, "buy_and_hold_return_pct": 13.96,
+                     "start": "2025-03-03", "end": "2026-11-27", "bars": 455, "bars_per_year": 252, "params": HPARAMS},
+         "assumptions": HASSUME, "benchmark_metrics": HBENCH, "equity_curve": HCURVE}
+
+
+def hb(short=20, long=50, sha=SHA_A, curve=None, total=1.06, warn=True, **extra):
+    """Risposta di /api/backtest (in JavaScript) con ipotesi, Buy & Hold e curva, per lo storico."""
+    params = {**HPARAMS, "short_window": short, "long_window": long}
+    assume = {**HASSUME, "dataset_sha256": sha, "data_warning": warn}
+    return (f"BT({{ params: {json.dumps(params)}, total_return_pct: {json.dumps(total)}, final_equity: 10106.37 }}, "
+            f"{{ assumptions: {json.dumps(assume)}, benchmark_metrics: {json.dumps(HBENCH)}, "
+            f"equity_curve: {json.dumps(curve or HCURVE)}, ...{json.dumps(extra)} }})")
+
+
+def hist_entry(i, **changes):
+    """Voce dello storico già salvata (forma v1), con id e ora diversi per `i`."""
+    e = {"v": 1, "id": f"k{i}-x", "saved_at": f"2026-12-0{1 + i % 8}T10:{i:02d}:00.000Z", "symbol": "SPY", "interval": "1d", "period": "2y",
+         "data_source": "mock", "engine": "vectorized",
+         "params": {**{k: v for k, v in HPARAMS.items() if k != "risk_free_rate"}, "short_window": 5 + i},
+         "assumptions": {"period_start": "2025-03-03", "period_end": "2026-11-27", "bars": 455, "warmup_bars": 49, "data_warning": True,
+                         "bars_per_year": 252, "annualization_method": "market", "dataset_sha256": SHA_A, "dataset_rows": 504},
+         "metrics": {k: 1.0 for k in ("total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct",
+                                      "annual_volatility_pct", "win_rate_pct", "round_trips", "num_trades", "exposure_pct", "final_equity")},
+         "benchmark": {"total_return_pct": 13.96, "cagr_pct": 7.51, "sharpe_ratio": 0.459, "max_drawdown_pct": -22.25},
+         "curve": [["2025-03-03", 0, 0], ["2025-03-04", -1.17, -0.01]]}
+    for k, v in changes.items():
+        if isinstance(v, dict) and isinstance(e.get(k), dict):
+            e[k] = {**e[k], **v}
+        else:
+            e[k] = v
+    return e
+
+
+HKEY = "qts_backtest_history_v1"
+OPEN_HISTORY = 'p.el("history-box").open = true; (p.el("history-box").listeners.toggle || []).forEach(f => f({})); await p.settle();'
+# Spunta (o toglie) una prova: il cambio arriva al riquadro della tabella (delegato) con la casella come bersaglio.
+PICK = """const pick = (id, on = true) => p.el("history-table").listeners.change.forEach(f => f({ target: { closest: (sel) =>
+  sel === "input[data-hid]" ? { dataset: { hid: id }, checked: on } : null } }));"""
+SAVED = "const saved = () => { const v = p.localMap.get(\"qts_backtest_history_v1\"); return v === undefined ? null : JSON.parse(v); };"
+
+
+@needs_node
+def test_reduce_curve_keeps_the_ends_and_at_most_120_points():
+    u = run_js("""(() => { const pts = (n) => Array.from({ length: n }, (_, i) => ["d" + i, i, -i]);
+      const long = reduceCurve(pts(500)), edge = reduceCurve(pts(121)), short = reduceCurve(pts(50));
+      const idx = (l) => l.map(p => p[1]);
+      return { long: long.length, first: long[0], last: long.at(-1), up: idx(long).every((v, i, a) => !i || v > a[i - 1]),
+               edge: edge.length, edgeLast: edge.at(-1)[1], short: short.length, same: JSON.stringify(short) === JSON.stringify(pts(50)),
+               tiny: reduceCurve(pts(3), 2).map(p => p[1]), none: reduceCurve([]) }; })()""")
+    assert u["long"] == 120 and u["first"] == ["d0", 0, 0] and u["last"] == ["d499", 499, -499] and u["up"]
+    assert u["edge"] == 120 and u["edgeLast"] == 120
+    assert u["short"] == 50 and u["same"]
+    assert u["tiny"] == [0, 2] and u["none"] == []
+
+
+@needs_node
+def test_history_entry_takes_parameters_assumptions_metrics_and_a_percent_curve():
+    e = run_js(f"historyEntry({json.dumps(HBODY)}, Date.parse('2026-12-08T10:00:00Z'), 'abc-1')")
+    assert e["v"] == 1 and e["id"] == "abc-1" and e["saved_at"] == "2026-12-08T10:00:00.000Z"
+    assert (e["symbol"], e["interval"], e["period"], e["data_source"], e["engine"]) == ("SPY", "1d", "2y", "mock", "vectorized")
+    assert e["params"] == {"short_window": 20, "long_window": 50, "initial_capital": 10000, "fee_bps": 5, "slippage_bps": 0,
+                           "execution": "next_open", "position_size_pct": 100, "stop_loss_pct": None, "take_profit_pct": None,
+                           "trailing_pct": None}, "dai metrics.params, senza risk_free_rate; quantità fissa solo se modellata"
+    assert e["assumptions"] == {"period_start": "2025-03-03", "period_end": "2026-11-27", "bars": 455, "warmup_bars": 49,
+                                "data_warning": True, "bars_per_year": 252, "annualization_method": "market",
+                                "dataset_sha256": SHA_A, "dataset_rows": 504}
+    assert e["metrics"]["total_return_pct"] == 1.06 and e["metrics"]["round_trips"] == 4 and e["metrics"]["final_equity"] == 10106.37
+    assert e["benchmark"] == {"total_return_pct": 13.96, "cagr_pct": 7.51, "sharpe_ratio": 0.459, "max_drawdown_pct": -22.25}
+    assert e["curve"] == [["2025-03-03", 0, 0], ["2025-03-04", -1.17, -0.01], ["2025-03-05", 1.06, 13.96]], "% dal capitale, 2 decimali"
+    # Motore a eventi con quantità fissa: la quantità c'è; simbolo tagliato a 20 caratteri; curva lunga ridotta.
+    events = {**HBODY, "symbol": "X" * 30, "assumptions": {**HASSUME, "engine": "events",
+              "sizing": {"position_size_pct": None, "trade_quantity": 2.0, "trade_quantity_modeled": True}},
+              "equity_curve": [{"date": f"2025-01-{i:03d}", "equity": 10000 + i, "benchmark": 10000} for i in range(300)]}
+    e2 = run_js(f"historyEntry({json.dumps(events)}, 0, 'b')")
+    assert e2["params"]["trade_quantity"] == 2 and e2["engine"] == "events" and e2["symbol"] == "X" * 20
+    assert len(e2["curve"]) == 120 and e2["curve"][0][0] == "2025-01-000" and e2["curve"][-1] == ["2025-01-299", 2.99, 0]
+    # Senza capitale la curva non si può esprimere in %; una risposta senza metriche non si salva.
+    no_capital = {**HBODY, "metrics": {**HBODY["metrics"], "initial_capital": None, "params": {}}, "assumptions": {**HASSUME, "initial_capital": None}}
+    assert run_js(f"historyEntry({json.dumps(no_capital)}, 0, 'c').curve[1]") == ["2025-03-04", None, None]
+    assert run_js("[historyEntry(null), historyEntry({}), historyEntry({ metrics: null })]") == [None, None, None]
+
+
+@needs_node
+def test_history_add_keeps_twenty_newest_replaces_a_repeated_test_and_stays_under_the_size_limit():
+    u = run_js(f"""(() => {{
+      const body = {json.dumps(HBODY)};
+      const make = (s, sha = "{SHA_A}", t = 0) => historyEntry({{ ...body, metrics: {{ ...body.metrics, params: {{ ...body.metrics.params, short_window: s }} }},
+        assumptions: {{ ...body.assumptions, dataset_sha256: sha }} }}, t, "id" + s + "-" + t);
+      let list = [];
+      for (let s = 1; s <= 25; s++) list = historyAdd(list, make(s));
+      const twenty = list.map(e => e.params.short_window);
+      const again = historyAdd(list, make(10, "{SHA_A}", 99));
+      const other = historyAdd(list, make(10, "{SHA_B}", 99));
+      // Limite in byte: con 2000 byte restano solo le voci che ci stanno, le più nuove.
+      const small = historyAdd(list, make(30), {{ bytes: 2000 }});
+      // Venti voci della taglia massima (120 punti con date lunghe) stanno nei 256 KB.
+      const big = (s) => historyEntry({{ ...body, symbol: "S".repeat(20), equity_curve: Array.from({{ length: 400 }}, (_, i) =>
+        ({{ date: "2026-11-27T13:35:00.000000+00:00".slice(0, 26) + i, equity: 12345.678 + i, benchmark: 9876.543 - i }})),
+        metrics: {{ ...body.metrics, params: {{ ...body.metrics.params, short_window: s }} }} }}, 0, "big" + s);
+      let full = []; for (let s = 1; s <= 20; s++) full = historyAdd(full, big(s));
+      return {{ twenty, again: [again.length, again[0].id, again.filter(e => e.params.short_window === 10).length],
+               other: [other.length, other[0].assumptions.dataset_sha256], small: [small.length, JSON.stringify(small).length <= 2000, small[0].params.short_window],
+               keys: [historyKey(make(3)) === historyKey(make(3, "{SHA_A}", 5)), historyKey(make(3)) === historyKey(make(4))],
+               full: [full.length, JSON.stringify(full).length <= 256 * 1024, full[0].curve.length] }}; }})()""")
+    assert u["twenty"] == list(range(25, 5, -1)), "le 20 più nuove, dalla più recente"
+    assert u["again"] == [20, "id10-99", 1], "stessa prova: sostituita e portata in cima"
+    assert u["other"] == [20, SHA_B], "dati diversi: è un'altra prova (si toglie la più vecchia)"
+    assert u["small"][0] >= 1 and u["small"][1] and u["small"][2] == 30
+    assert u["keys"] == [True, False]
+    assert u["full"] == [20, True, 120]
+
+
+@needs_node
+def test_history_sanitize_rebuilds_every_entry_from_untrusted_data():
+    good = hist_entry(1)
+    raw = [good,
+           hist_entry(2, v=2), hist_entry(3, id="<img src=x>"), hist_entry(4, saved_at="ieri"), "testo", None, [1, 2],
+           hist_entry(5, symbol="<script>alert(1)</script>-------", extra="via",
+                      params={"short_window": "20", "fee_bps": "1e999", "execution": "<b>x</b>", "trade_quantity": -3},
+                      metrics={"total_return_pct": {"valueOf": 1}, "sharpe_ratio": True},
+                      assumptions={"dataset_sha256": "ZZ", "data_warning": "sì", "period_start": "<i>" * 20},
+                      curve=[["2025-01-01", 1, 2], "x", [3, 4, 5], ["2025-01-02", "7", None]] + [[f"d{i}", i, i] for i in range(200)]),
+           hist_entry(1)]   # stesso id: una volta sola
+    code = f"""(() => {{ const raw = JSON.parse({json.dumps(json.dumps(raw))}.replace('"fee_bps":"1e999"', '"fee_bps":1e999'));
+      const out = historySanitize(raw);
+      return {{ n: out.entries.length, ids: out.entries.map(e => e.id), dropped: out.dropped, five: out.entries[1],
+               keys: Object.keys(out.entries[1]).sort(), notArray: [historySanitize({{}}), historySanitize("x"), historySanitize(null)],
+               many: historySanitize(Array.from({{ length: 30 }}, (_, i) => ({{ ...raw[0], id: "m" + i }}))).entries.length }}; }})()"""
+    u = run_js(code)
+    assert u["ids"] == ["k1-x", "k5-x"] and u["dropped"] == 7
+    five = u["five"]
+    assert u["keys"] == sorted(["v", "id", "saved_at", "symbol", "interval", "period", "data_source", "engine", "params",
+                                "assumptions", "metrics", "benchmark", "curve"]), "nessuna chiave in più"
+    assert five["symbol"] == "<script>alert(1)</sc" and len(five["symbol"]) == 20, "testo tagliato, non interpretato (lo fa esc())"
+    assert five["params"]["short_window"] is None and five["params"]["fee_bps"] is None, "solo numeri finiti"
+    assert five["params"]["execution"] == "<b>x</b>" and "trade_quantity" not in five["params"]
+    assert five["metrics"]["total_return_pct"] is None and five["metrics"]["sharpe_ratio"] is None
+    assert five["assumptions"]["dataset_sha256"] is None and five["assumptions"]["data_warning"] is None
+    assert len(five["assumptions"]["period_start"]) == 32
+    assert five["curve"][0] == ["2025-01-01", 1, 2] and len(five["curve"]) == 120
+    assert all(len(q) == 3 and isinstance(q[0], str) and all(x is None or isinstance(x, (int, float)) for x in q[1:]) for q in five["curve"])
+    short = {**good, "curve": [["a", 1, 2], "x", [3, 4, 5], ["b", "7", None], ["c" * 40, 1e308, -1]]}
+    assert run_js(f"historySanitize([{json.dumps(short)}]).entries[0].curve") == [["a", 1, 2], ["b", None, None], ["c" * 32, 1e308, -1]]
+    assert u["notArray"] == [None, None, None], "non è un elenco: illeggibile"
+    assert u["many"] == 20
+
+
+@needs_node
+def test_history_compare_rows_warnings_and_chart_data():
+    a = hist_entry(1, curve=[["2025-03-03", 0, 0], ["2025-03-05", 2.5, 1]])
+    b = hist_entry(2, curve=[["2025-03-04", -1, 0.5], ["2025-03-05", -2, 1]], metrics={"total_return_pct": -2, "sharpe_ratio": 0.1234})
+    c = hist_entry(3, assumptions={"dataset_sha256": SHA_B, "data_warning": False}, symbol="QQQ")
+    u = run_js(f"[historyCompare({json.dumps([a, b])}), historyCompare({json.dumps([a, b, c])})]")
+    same, mixed = u
+    rows = {r["label"]: r["cells"] for g in same["groups"] for r in g["rows"]}
+    assert [g["title"] for g in same["groups"]] == ["Metriche", "Buy & Hold", "Parametri", "Ipotesi"]
+    assert [h["title"] for h in same["heads"]] == ["Prova 1", "Prova 2"]
+    assert [x["text"] for x in rows["Rendimento %"]] == ["+1,00", "-2,00"] and [x["cls"] for x in rows["Rendimento %"]] == ["pos", "neg"]
+    assert [x["text"] for x in rows["Scarto dal Buy & Hold (punti)"]] == ["-12,96", "-15,96"]
+    assert [x["text"] for x in rows["Sharpe"]] == ["1,000", "0,123"]
+    assert [x["text"] for x in rows["SMA breve / lunga"]] == ["6 / 50", "7 / 50"]
+    assert [x["text"] for x in rows["Impronta dei dati"]] == ["aaaaaaaa", "aaaaaaaa"] and rows["Impronta dei dati"][0]["title"] == SHA_A
+    assert [w["badge"] for w in same["warnings"]] == ["dati simulati"]
+    assert [w["badge"] for w in mixed["warnings"]] == ["dati diversi", "dati simulati"]
+    assert "confronto tra prove non omogenee" in mixed["warnings"][0]["text"]
+    assert "Prova 1 e 2" in mixed["warnings"][1]["text"]
+    ch = same["chart"]
+    assert ch["labels"] == ["2025-03-03", "2025-03-04", "2025-03-05"], "unione ordinata delle date"
+    lines = ch["lines"]
+    assert [l["data"] for l in lines] == [[0, None, 2.5], [None, -1, -2], [0, 0.5, 1]]
+    assert [l["bench"] for l in lines] == [False, False, True], "un Buy & Hold per impronta"
+    assert len({json.dumps(l["dash"]) for l in lines[:2]}) == 2 and len({l["color"] for l in lines[:2]}) == 2
+    assert lines[2]["color"] == "#9ca3af" and lines[2]["dash"]
+    assert "Prova 1" in ch["aria"] and "+2,50%" in ch["aria"] and "-2,00%" in ch["aria"] and "Buy & Hold" in ch["aria"]
+    assert sum(l["bench"] for l in mixed["chart"]["lines"]) == 2
+
+
+def test_history_box_and_its_places_are_in_the_page():
+    box = re.search(r'<details id="history-box" class="fold"[^>]*>(.*?)</details>', HTML, re.S)
+    assert box, "riquadro dello storico mancante"
+    assert HTML.index('id="costs-box"') < HTML.index('id="history-box"') < HTML.index('id="studies-note"')
+    h = box.group(1)
+    assert "Storico dei backtest (in questo browser)" in h
+    assert re.search(r'<div id="history-table" class="scroll" tabindex="0" role="region" aria-label="[^"]+"', h)
+    assert re.search(r'<div id="history-cmp" class="scroll" tabindex="0" role="region" aria-label="[^"]+"', h)
+    assert re.search(r'<canvas id="history-chart" role="img" aria-label="[^"]+"', h)
+    assert re.search(r'<div[^>]*id="history-status"[^>]*role="status"[^>]*tabindex="-1"', h)
+    assert 'id="history-limit"' in h and "al massimo 4" in h
+    assert re.search(r'<button id="history-remove" type="button"[^>]*>Togli le selezionate</button>', h)
+    assert re.search(r'<button id="history-clear" type="button"[^>]*>Cancella tutto lo storico</button>', h)
+    # Caselle con un'area da toccare e pulsanti a tutta larghezza sul telefono.
+    assert re.search(r"table\.hist input\[type=checkbox\] \{ width:20px; height:20px;", HTML), "non la larghezza piena degli input"
+    assert re.search(r"@media \(max-width:480px\) \{ #history-actions button \{[^}]*flex:1 1 100%", HTML)
+    assert 'HISTORY_KEY = "qts_backtest_history_v1"' in SCRIPT
+
+
+def test_history_storage_and_json_are_always_inside_try():
+    bt_body = function_body("backtest")
+    assert re.search(r"drawChart\(body\);.*?\}\s*catch.*?try \{ rememberBacktest\(body\); \} catch \(e\) \{\}", bt_body, re.S), \
+        "lo storico dopo il grafico, in un try suo"
+    assert bt_body.index("rememberBacktest(body)") < bt_body.index("costs(q, seq)")
+    def body_or_empty(name):   # function_body() non legge le firme con parentesi nei valori predefiniti (historyEntry)
+        try:
+            return function_body(name)
+        except AssertionError:
+            return ""
+    callers = [n for n in re.findall(r"function (\w*[Hh]istory\w*)\(", SCRIPT) if n != "historyStorage" and "historyStorage()" in body_or_empty(n)]
+    assert sorted(callers) == ["clearHistory", "loadHistory", "saveHistory"], callers
+    assert SCRIPT.count("historyStorage()") - SCRIPT.count("function historyStorage()") == sum(function_body(n).count("historyStorage()") for n in callers), "chiamata fuori da queste tre"
+    for name in callers:
+        body = function_body(name)
+        for m in re.finditer(r"localStorage|JSON\.parse|historyStorage\(\)", body):
+            assert "try {" in body[:m.start()], f"{name}: {m.group(0)} fuori da un try"
+    # Fuori dalle funzioni dello storico localStorage si usa solo per togliere la vecchia chiave API, dentro un try.
+    outside = SCRIPT.replace(function_body("historyStorage"), "")
+    code = [l.strip() for l in outside.splitlines() if "localStorage" in l and not l.strip().startswith("//")]
+    assert len(code) == 1 and code[0].startswith('try { localStorage.removeItem("qts_api_key");'), code
+
+
+def test_page_successful_backtest_is_saved_and_a_failed_one_is_not(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {SAVED}
+      await p.backtested({hb()});
+      const one = saved();
+      p.run("backtest()"); await p.settle();
+      await p.respond("/api/backtest", 500, {{ detail: "rotto" }});
+      const still = saved();
+      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
+      await p.backtested({hb(short=10)});
+      return {{ one, still: still.length, two: saved().map(e => e.params.short_window), count: p.el("history-count").textContent,
+               table: p.el("history-table").innerHTML, note: p.el("history-note").hidden, metrics: p.bt().metrics.text }};
+    """)
+    assert len(u["one"]) == 1 and u["one"][0]["symbol"] == "SPY" and u["one"][0]["curve"][1] == ["2025-03-04", -1.17, -0.01]
+    assert u["still"] == 1, "un backtest fallito non si salva"
+    assert u["two"] == [10, 20], "il più recente in cima"
+    assert u["count"].startswith("2 prove salvate in questo browser") and u["note"]
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", u["table"], re.S)[1:]
+    assert len(rows) == 2 and "SMA 10/50" in text_of(rows[0]) and "dati simulati" in text_of(rows[0])
+    assert re.search(r'<code title="a{64}">a{8}</code>', rows[0])
+    assert "Rendimento" in u["metrics"]
+
+
+def test_page_history_survives_a_reload_and_a_repeated_test_replaces_the_old_one(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {SAVED}
+      await p.backtested({hb()});
+      const first = saved()[0];
+      p.advance(60);
+      p.run("backtest()"); await p.settle();
+      await p.backtested({hb()});
+      const after = saved();
+      const q = await loaded({{ local: "real", localSaved: {{ "{HKEY}": p.localMap.get("{HKEY}") }} }});
+      return {{ first: first.saved_at, after: after.map(e => e.saved_at), ids: [first.id, after[0].id],
+               reload: q.el("history-table").innerHTML, count: q.el("history-count").textContent }};
+    """)
+    assert len(u["after"]) == 1 and u["after"][0] > u["first"], "stessa prova: sostituita, con l'ora nuova"
+    assert u["ids"][0] != u["ids"][1]
+    assert "SMA 20/50" in text_of(u["reload"]) and u["count"].startswith("1 prova salvata")
+
+
+def test_page_full_quota_drops_the_oldest_then_falls_back_to_memory(page):
+    entries = [hist_entry(i) for i in range(6)]
+    stored = json.dumps(entries)
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      {SAVED}
+      p.quota.chars = {len(stored)};   // sette voci non ci stanno più: si tolgono le più vecchie e si riprova
+      await p.backtested({hb()});
+      const trimmed = saved().map(e => e.id);
+      const shown1 = p.el("history-table").innerHTML.match(/data-hid="/g).length;
+      p.quota.chars = 0;   // niente ci sta più: lo storico resta in memoria, e la pagina lo dice
+      p.change("bt-short", "11"); p.run("backtest()"); await p.settle();
+      await p.backtested({hb(short=11)});
+      return {{ trimmed, shown1, kept: saved().map(e => e.id), shown2: p.el("history-table").innerHTML.match(/data-hid="/g).length,
+               note: p.el("history-note").textContent, hidden: p.el("history-note").hidden, metrics: p.bt().metrics.text,
+               costs: p.sentTo("/api/backtest/costs") }};
+    """)
+    assert len(u["trimmed"]) == 4 and u["trimmed"][1:] == ["k0-x", "k1-x", "k2-x"], "tolte le più vecchie, tenuta la nuova"
+    assert u["shown1"] == 4
+    assert u["kept"] == u["trimmed"], "in memoria: il browser resta com'era"
+    assert u["shown2"] == 5, "in memoria lo storico continua a crescere"
+    assert not u["hidden"] and "Storico non salvato in questo browser: resta solo finché la pagina è aperta." in u["note"]
+    assert "Rendimento" in u["metrics"] and u["costs"] == 2
+
+
+def test_page_denied_storage_keeps_the_history_in_memory_with_a_note(page):
+    u = page(f"""
+      const p = await loaded({{ local: "denied" }});
+      await p.backtested({hb()});
+      return {{ note: p.el("history-note").textContent, hidden: p.el("history-note").hidden,
+               rows: (p.el("history-table").innerHTML.match(/data-hid="/g) || []).length, metrics: p.bt().metrics.text,
+               costs: p.sentTo("/api/backtest/costs") }};
+    """)
+    assert not u["hidden"] and u["note"] == "Storico non salvato in questo browser: resta solo finché la pagina è aperta."
+    assert u["rows"] == 1 and "Rendimento" in u["metrics"] and u["costs"] == 1
+
+
+def test_page_unreadable_history_is_discarded_and_said(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": "{{non è json" }} }});
+      {SAVED}
+      const gone = saved();
+      const note = [p.el("history-note").hidden, p.el("history-note").textContent];
+      await p.backtested({hb()});
+      const q = await loaded({{ local: "real", localSaved: {{ "{HKEY}": JSON.stringify({{ v: 1, entries: [] }}) }} }});
+      return {{ gone, note, after: saved().length, other: [q.el("history-note").textContent, q.localMap.has("{HKEY}")] }};
+    """)
+    assert u["gone"] is None, "la chiave illeggibile si toglie"
+    assert u["note"] == [False, "Storico illeggibile: ricominciato da zero."]
+    assert u["after"] == 1
+    assert u["other"] == ["Storico illeggibile: ricominciato da zero.", False], "anche un JSON che non è un elenco"
+
+
+def test_page_two_picked_tests_show_the_side_by_side_table_and_the_chart(page):
+    curve2 = [{"date": "2025-03-04", "equity": 10100, "benchmark": 9999.46}, {"date": "2025-03-06", "equity": 10250, "benchmark": 11500}]
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {PICK}
+      await p.backtested({hb()});
+      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
+      await p.backtested({hb(short=10, curve=curve2, total=2.5)});
+      {OPEN_HISTORY}
+      const ids = JSON.parse(p.localMap.get("{HKEY}")).map(e => e.id);
+      pick(ids[1]);
+      const one = {{ hidden: p.el("history-compare").hidden, chart: p.historyChart().live, focus: p.ctx.document.activeElement.id }};
+      pick(ids[0]);
+      return {{ one, hidden: p.el("history-compare").hidden, cmp: p.el("history-cmp").innerHTML, warn: p.el("history-warn").innerHTML,
+               chart: p.historyChart(), table: p.el("history-table").innerHTML, equity: p.chart().live, ids }};
+    """)
+    assert u["one"]["hidden"] and u["one"]["chart"] == 0, "con una sola prova niente confronto"
+    assert u["one"]["focus"] == "hist-pick-" + u["ids"][1], "il fuoco resta sulla casella appena spuntata"
+    assert not u["hidden"]
+    cmp = u["cmp"]
+    heads = re.findall(r'<th scope="col"[^>]*>(.*?)</th>', cmp)
+    assert text_of(heads[1]).startswith("Prova 1") and "SMA 20/50" in text_of(heads[1]) and "SMA 10/50" in text_of(heads[2])
+    assert re.search(r'<th scope="row"[^>]*>Rendimento %</th><td class="pos">\+1,06</td><td class="pos">\+2,50</td>', cmp)
+    assert '<p class="scroll-hint" aria-hidden="true">' in cmp
+    assert "dati simulati" in text_of(u["warn"]) and "dati diversi" not in text_of(u["warn"])
+    ch = u["chart"]
+    assert ch["live"] == 1 and ch["type"] == "line" and u["equity"] == 1, "il grafico dell'equity resta"
+    assert ch["labels"] == ["2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06"]
+    data = [d["data"] for d in ch["datasets"]]
+    assert data[0] == [0, -1.17, 1.06, None] and data[1] == [None, 1, None, 2.5]
+    assert all(d["spanGaps"] is True and d["radius"] == 0 for d in ch["datasets"])
+    assert ch["datasets"][0]["dash"] != ch["datasets"][1]["dash"] and ch["datasets"][0]["color"] != ch["datasets"][1]["color"]
+    assert len(ch["datasets"]) == 3 and ch["datasets"][2]["label"].startswith("Buy & Hold") and ch["datasets"][2]["color"] == "#9ca3af"
+    assert "Prova 1" in ch["aria"] and "+1,06%" in ch["aria"] and "+2,50%" in ch["aria"]
+    assert ch["tick"] == "-1,5%" and ch["tip"] == "Prova 1: +2,35%"
+    assert re.search(r'<input type="checkbox" id="hist-pick-[^"]+" data-hid="[^"]+" checked', u["table"])
+
+
+def test_page_fifth_checkbox_is_disabled_after_four(page):
+    stored = json.dumps([hist_entry(i) for i in range(5)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      {PICK}
+      {OPEN_HISTORY}
+      for (const i of [0, 1, 2, 3]) pick("k" + i + "-x");
+      const html = p.el("history-table").innerHTML;
+      pick("k4-x");
+      const cols = (p.el("history-cmp").innerHTML.match(/<th scope="col"/g) || []).length;
+      pick("k1-x", false);
+      return {{ html, cols, after: p.el("history-table").innerHTML, limit: p.el("history-limit").textContent,
+               lines: p.historyChart().datasets.length }};
+    """)
+    boxes = re.findall(r"<input [^>]*>", u["html"])
+    assert len(boxes) == 5 and all('aria-describedby="history-limit"' in b for b in boxes)
+    assert all('aria-label="' in b for b in boxes)
+    fifth = [b for b in boxes if 'data-hid="k4-x"' in b][0]
+    assert " disabled" in fifth and " checked" not in fifth
+    assert all(" disabled" not in b for b in boxes if 'data-hid="k4-x"' not in b)
+    assert u["cols"] == 5, "metrica + 4 prove: la quinta non entra"
+    assert " disabled" not in re.search(r'<input [^>]*data-hid="k4-x"[^>]*>', u["after"]).group(0), "tolta una, la quinta si può scegliere"
+    assert "al massimo 4" in u["limit"]
+    assert u["lines"] == 3 + 1
+
+
+def test_page_different_data_fingerprints_are_warned(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {PICK}
+      await p.backtested({hb(warn=False)});
+      p.change("bt-short", "10"); p.run("backtest()"); await p.settle();
+      await p.backtested({hb(short=10, sha=SHA_B, warn=False)});
+      {OPEN_HISTORY}
+      JSON.parse(p.localMap.get("{HKEY}")).forEach(e => pick(e.id));
+      return {{ warn: p.el("history-warn").innerHTML, lines: p.historyChart().datasets.map(d => d.label) }};
+    """)
+    w = text_of(u["warn"])
+    assert "dati diversi" in w and "confronto tra prove non omogenee" in w and "dati simulati" not in w
+    assert 'class="badge warn"' in u["warn"]
+    assert sum(l.startswith("Buy & Hold") for l in u["lines"]) == 2, "un Buy & Hold per impronta"
+
+
+def test_page_deleting_asks_first_and_moves_the_focus_to_the_summary(page):
+    stored = json.dumps([hist_entry(i) for i in range(3)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }}, confirmAnswer: false }});
+      {SAVED} {PICK}
+      {OPEN_HISTORY}
+      pick("k0-x"); pick("k2-x");
+      p.el("history-remove").click(); await p.settle();
+      const refused = {{ ids: saved().map(e => e.id), asked: p.asked.slice(), status: p.el("history-status").textContent }};
+      p.net.confirm = true;
+      p.el("history-remove").click(); await p.settle();
+      const removed = {{ ids: saved().map(e => e.id), status: p.el("history-status").textContent, focus: p.ctx.document.activeElement.id,
+                        cmp: p.el("history-compare").hidden }};
+      p.net.confirm = false; p.el("history-clear").click(); await p.settle();
+      const kept = saved().length;
+      p.net.confirm = true; p.el("history-clear").click(); await p.settle();
+      return {{ refused, removed, kept, cleared: p.localMap.has("{HKEY}"), status: p.el("history-status").textContent,
+               focus: p.ctx.document.activeElement.id, count: p.el("history-count").textContent, asked: p.asked }};
+    """)
+    assert u["refused"]["ids"] == ["k0-x", "k1-x", "k2-x"] and u["refused"]["status"] == "", "Annulla non toglie nulla"
+    assert u["refused"]["asked"] == ["Togliere le 2 prove scelte dallo storico di questo browser?"]
+    assert u["removed"]["ids"] == ["k1-x"] and u["removed"]["focus"] == "history-status" and u["removed"]["cmp"]
+    assert u["removed"]["status"] == "Tolte 2 prove dallo storico: ne resta 1."
+    assert u["kept"] == 1
+    assert u["cleared"] is False and u["status"] == "Storico cancellato." and u["focus"] == "history-status"
+    assert u["count"].startswith("Nessun backtest salvato")
+    assert u["asked"][-1] == "Cancellare tutto lo storico dei backtest di questo browser? Non si può annullare."
+
+
+def test_page_history_text_from_storage_is_never_markup(page):
+    bad = hist_entry(1, symbol="<img src=x>", interval='"><b>', period="<i>2y",
+                     params={"execution": "<script>x()</script>"}, data_source="<u>mock",
+                     assumptions={"period_start": "<svg onload=1>", "period_end": "2026-11-27"},
+                     curve=[["<b>2025</b>", 1, 2], ["2025-03-04", 2, 3]])
+    other = hist_entry(2, engine="<marquee>")
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(json.dumps([bad, other]))} }} }});
+      {PICK}
+      {OPEN_HISTORY}
+      pick("k1-x"); pick("k2-x");
+      return {{ html: [p.el("history-table").innerHTML, p.el("history-cmp").innerHTML, p.el("history-warn").innerHTML].join("\\n"),
+               chart: p.historyChart() }};
+    """)
+    h = u["html"]
+    for raw in ("<img", "<b>", "<i>", "<script", "<u>", "<svg", "<marquee", '"><b>'):
+        assert raw not in h, raw
+    assert "&lt;img src=x&gt;" in h and "&lt;script&gt;x()&lt;/script&gt;" in h
+    assert "<b>2025</b>" in u["chart"]["labels"], "le etichette del grafico sono testo per Chart.js (canvas), non markup"
+
+
+def test_page_history_errors_never_stop_backtest_costs_and_studies(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      p.run("historyEntry = () => {{ throw new Error('storico rotto'); }}; drawHistory = () => {{ throw new Error('vista rotta'); }};");
+      p.el("study-holdout").open = true;
+      await p.backtested({hb()});
+      await p.settle();
+      return {{ metrics: p.bt().metrics.text, params: p.bt()["bt-params"].text, costs: p.sentTo("/api/backtest/costs"),
+               studies: p.sentTo("/api/backtest/holdout"), chart: p.chart().live }};
+    """)
+    assert "Rendimento" in u["metrics"] and u["params"].startswith("Risultati per")
+    assert u["costs"] == 1 and u["studies"] == 1 and u["chart"] == 1
+
+
+def test_page_history_shows_nothing_to_compare_without_chartjs(page):
+    stored = json.dumps([hist_entry(i) for i in range(2)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", chartLib: false, localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      {PICK}
+      {OPEN_HISTORY}
+      pick("k0-x"); pick("k1-x");
+      return {{ note: p.el("history-chart-note").textContent, hidden: p.el("history-chart-note").hidden,
+               aria: p.el("history-chart").getAttribute("aria-label"), table: p.el("history-cmp").innerHTML.length > 0 }};
+    """)
+    assert not u["hidden"] and u["note"].startswith("Grafico del confronto non disponibile")
+    assert "nessun grafico" in u["aria"] and u["table"]
+
+
+def test_the_two_smoke_scripts_share_the_same_history_check():
+    blocks = []
+    for name in ("smoke_dashboard.sh", "smoke_static.sh"):
+        text = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        m = re.search(r"^# Storico dei backtest nel browser \(giro 6, voce 21\).*?^check_history\(\) \{.*?^\}\n", text, re.S | re.M)
+        assert m, f"blocco dello storico non trovato in {name}"
+        blocks.append(m.group(0))
+        assert re.search(r'^  check_history "\[\$W×\$H\]" "\$W" ', text, re.M), f"{name}: check_history non chiamato per finestra"
+    assert blocks[0] == blocks[1]
+    # Il JavaScript sta tra apici singoli in bash: niente apici singoli dentro.
+    js_text = re.search(r"HISTORY_LOOK='(.*?)'\n", blocks[0], re.S).group(1)
+    assert "'" not in js_text and "localStorage" in js_text and "Chart.getChart" in js_text

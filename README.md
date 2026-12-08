@@ -85,6 +85,26 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   del PaperBroker, barra per barra come il bot») e
   **impronta SHA-256 dei dati** con il numero di barre: due backtest con la stessa impronta sono
   fatti sugli stessi dati. Le note sopra le metriche restano.
+- **Storico dei backtest** (giro 6, voce 21; riquadro «Storico dei backtest (in questo browser)» sotto la
+  sensibilità ai costi, chiuso all'apertura): ogni backtest riuscito si salva **solo nel browser** (`localStorage`,
+  chiave `qts_backtest_history_v1`; il server è pubblico, ha più utenti e poca memoria, e nel sito senza server non
+  c'è). Una voce ha parametri (da `metrics.params`, più la quantità fissa se modellata), motore, simbolo, candele,
+  periodo, fonte, ipotesi (periodo valutato, barre, riscaldamento, dati simulati, annualizzazione, impronta SHA-256),
+  le metriche principali, il Buy & Hold e la curva in % dal capitale (2 decimali, al massimo 120 punti con il primo e
+  l'ultimo). Al massimo 20 prove e 256 KB: le più vecchie si tolgono da sole; la stessa prova ripetuta (parametri,
+  motore, simbolo, candele, periodo e impronta uguali) sostituisce la vecchia e va in cima. Un backtest fallito non si
+  salva. Spuntando da 2 a 4 prove (dalla quarta le altre caselle si disattivano) compare il confronto: una tabella
+  affiancata (metriche, Buy & Hold e scarto in punti, parametri, ipotesi; la prima colonna resta ferma quando si
+  scorre) con gli avvisi «dati diversi» (impronte diverse: confronto non omogeneo) e «dati simulati», e un grafico con
+  una linea per prova (colore e tratteggio diversi) e il Buy & Hold grigio tratteggiato per ogni impronta, sulle date
+  di tutte le prove. «Togli le selezionate» e «Cancella tutto lo storico» chiedono conferma; dopo, il fuoco va al
+  riepilogo che lo annuncia. L'origine `lorenzomp7.github.io` è condivisa da tutte le pagine Pages dell'account,
+  quindi ciò che si rilegge non è fidato: ogni voce si ricostruisce campo per campo (numeri finiti, testi tagliati,
+  nessuna chiave in più) e si mostra come testo. Se il browser nega `localStorage` o lo spazio non basta neanche dopo
+  aver tolto le prove più vecchie, lo storico resta in memoria e la pagina dice «Storico non salvato in questo
+  browser: resta solo finché la pagina è aperta»; un JSON illeggibile si scarta («Storico illeggibile: ricominciato
+  da zero»). Un errore dello storico non ferma mai backtest, costi e studi. Le altre schede aperte si aggiornano da
+  sole (evento `storage`).
 - **Comandi del bot** (Piano 54): il pulsante premuto si disattiva e dice cosa sta facendo («Ciclo in
   corso…») finché non arrivano la risposta e i dati aggiornati, e comunque per almeno 800 ms: un
   doppio tocco (anche a 150–300 ms, quando un ciclo mock ha già risposto) manda una richiesta sola. Gli
@@ -1125,6 +1145,8 @@ verso il CDN: `CHARTJS_FILE=…/chart.umd.js` e `LWC_FILE=…/lightweight-charts
 (da `npm pack chart.js@4.4.1` e `npm pack lightweight-charts@5.3.0`), che la pagina carica con lo
 stesso `integrity` dei suoi tag (il browser verifica l'hash), oppure `ALLOW_NO_CHARTJS=1` e
 `ALLOW_NO_LWC=1` per saltare quei controlli.
+Entrambi provano anche lo storico dei backtest (voce 21): a 1280 e a 390 px due backtest con SMA diverse, due
+prove spuntate, confronto e grafico presenti, storico ancora lì dopo la riapertura e pagina che non scorre di lato.
 `tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
