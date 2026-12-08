@@ -560,7 +560,7 @@ def test_holdout_genetic_rejects_bad_arguments(data):
         _ga(data, space={"short_window": (100, 120), "long_window": (60, 100)})
     assert str(exc.value) == ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
                               "(short_windows e long_windows).")
-    with pytest.raises(ValueError, match=r"candidato.*'long_window': 300.*training \(200 barre"):
+    with pytest.raises(ValueError, match=r"^L'angolo dello spazio .*'long_window': 300.*training \(200 barre"):
         _ga(data.head(400), space={"short_window": (5, 10), "long_window": (50, 300)}, train_frac=0.5)
     with pytest.raises(ValueError, match="sconosciuti"):
         _ga(data, space={"short_windw": (5, 10), "long_window": (50, 100)})
@@ -569,3 +569,105 @@ def test_holdout_genetic_rejects_bad_arguments(data):
     assert _ga(data, [])["method"] == "genetic"                         # elenco vuoto ammesso
     one = _ga(data, space={"short_window": (60, 70), "long_window": (60, 70)})   # un solo angolo valido (60, 70)
     assert one["split"]["training_evaluated_from"] == data.index[69].strftime("%Y-%m-%d")
+
+
+# ------------------------- Spazio valido solo in parte (revisione della voce 16)
+SKEWED = {"short_window": (5, 400), "long_window": (6, 7)}               # quasi tutto corta >= lunga
+
+
+def test_holdout_genetic_history_is_null_until_the_first_valid_generation(data):
+    # Seme 0: nelle prime 3 generazioni nessuna combinazione valida. `history` non ha −∞ (non è JSON):
+    # null fino alla prima generazione con una valida, poi il miglior punteggio, che non scende.
+    out = _ga(data, space=SKEWED, seed=0)
+    h = out["genetic"]["history"]
+    assert len(h) == GA["generations"]
+    assert h[:3] == [None, None, None] and h[3] == out["candidates"][0]["score"] == 0.0001
+    first = next(i for i, v in enumerate(h) if v is not None)
+    assert all(v is not None and np.isfinite(v) for v in h[first:]) and h[first:] == sorted(h[first:])
+
+
+def test_holdout_genetic_without_any_valid_combination_says_which_lists(data):
+    from strategy.research import NO_GENETIC_VALID
+
+    with pytest.raises(ValueError) as exc:
+        _ga(data, space=SKEWED, seed=1)                                 # nessuna corta < lunga in 40 prove
+    assert str(exc.value) == NO_GENETIC_VALID
+    assert "short_windows" in NO_GENETIC_VALID and "long_windows" in NO_GENETIC_VALID
+
+
+def test_holdout_genetic_passes_the_reported_constants_to_the_search(data, monkeypatch):
+    # elite, tournament e mutation_rate del blocco `genetic` sono quelli passati davvero alla ricerca,
+    # non i predefiniti di genetic_search (che potrebbero cambiare).
+    from strategy import optimization
+
+    real, seen = optimization.genetic_search, {}
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    g = _ga(data)["genetic"]
+    for key in ("elite", "tournament", "mutation_rate", "population", "generations", "seed"):
+        assert seen[key] == g[key], key
+
+
+@pytest.mark.parametrize(("value", "reason"), [(0.5, "tie_first_by_order"), (0.0001, "first_by_order")])
+def test_holdout_genetic_tie_goes_to_the_first_evaluated_combination(data, monkeypatch, value, reason):
+    # Punteggio uguale per tutte: vince la prima combinazione valutata, le altre seguono nell'ordine di
+    # valutazione; chosen_reason dice la parità (utilizzabili con 0.5, al minimo di Jesse con 0.0001).
+    import strategy.research as research
+    from strategy import optimization
+
+    real, order = optimization.genetic_search, []
+
+    def spy(*args, evaluate, **kwargs):
+        def recording(params):
+            row = evaluate(params)
+            if row is not None:
+                order.append(row["parameters"])
+            return row
+        return real(*args, evaluate=recording, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    monkeypatch.setattr(research, "jesse_score", lambda *args, **kwargs: value)
+    out = _ga(data, shown=1000)
+    assert out["chosen"] == order[0] and out["chosen_index"] == 0
+    assert [r["parameters"] for r in out["candidates"]] == order
+    assert out["chosen_reason"] == reason
+
+
+def test_holdout_genetic_search_receives_only_the_training(data, monkeypatch):
+    # La ricerca riceve solo le barre del training: con `evaluate` i dati servono solo ai controlli delle
+    # colonne, quindi senza questo test passare tutti i dati non si vedrebbe.
+    from strategy import optimization
+
+    real, frames = optimization.genetic_search, []
+
+    def spy(strategy_cls, frame, *args, **kwargs):
+        frames.append(frame)
+        return real(strategy_cls, frame, *args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    assert len(frames) == 1 and len(frames[0]) == split
+    assert frames[0].index.equals(data.index[:split])
+
+
+def test_holdout_genetic_type_error_in_parameters_means_invalid(data, monkeypatch):
+    # Una combinazione che i parametri rifiutano con TypeError (non solo ValueError) è non valida, come
+    # negli angoli dello spazio: niente errore dello studio, nessuna riga per lei.
+    import strategy.research as research
+
+    real = research.replace
+
+    def picky(obj, **changes):
+        if changes.get("short_window", 0) % 2 == 1:                     # corte dispari
+            raise TypeError("short_window rifiutata")
+        return real(obj, **changes)
+
+    monkeypatch.setattr(research, "replace", picky)
+    out = _ga(data, shown=1000)
+    assert out["candidates"] and all(r["parameters"]["short_window"] % 2 == 0 for r in out["candidates"])
+    assert out["genetic"]["evaluations"] > out["genetic"]["valid"]

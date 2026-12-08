@@ -39,6 +39,10 @@ from strategy.quant_model import (
 _KEPT = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
 
 
+class NoValidCombination(ValueError):
+    """`genetic_search` non ha trovato nessuna combinazione valida (tutte −∞) in tutta la ricerca."""
+
+
 def _score(metrics: dict, objective: str) -> float:
     if objective == "sharpe":
         return float(metrics["sharpe_ratio"])
@@ -206,6 +210,8 @@ def genetic_search(
     Un parametro è intero se il campo di `base_params` è intero. Le combinazioni
     non valide hanno punteggio −∞ e vengono scartate dalla selezione. `history`
     è il miglior punteggio dopo ogni generazione (non scende, grazie all'elitismo).
+    A parità di punteggio `best` è la prima combinazione valutata: l'ordinamento
+    dell'elite è stabile e la scelta finale prende il primo massimo della popolazione.
 
     Come nella griglia, tutti i candidati sono valutati dallo stesso inizio
     (riportato in `start`): la più tarda tra `start` e il riscaldamento più
@@ -267,7 +273,7 @@ def genetic_search(
 
     best_score, best = fitness(pop[int(np.argmax(scores))])
     if best is None:
-        raise ValueError("Nessuna combinazione valida trovata nello spazio indicato.")
+        raise NoValidCombination("Nessuna combinazione valida trovata nello spazio indicato.")
     return {"best": best, "history": history, "evaluations": len(cache), "objective": objective,
             "start": None if common is None else time_formatter(data.index)(common)}
 

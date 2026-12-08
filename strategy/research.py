@@ -426,9 +426,11 @@ def _degradation(train_sharpe: float | None, test_sharpe: float | None,
 
 
 _HOLDOUT_METHODS = ("grid", "genetic")
-_GENETIC_FIXED = {"elite": 2, "tournament": 3, "mutation_rate": 0.2}     # predefiniti di genetic_search
+_GENETIC_FIXED = {"elite": 2, "tournament": 3, "mutation_rate": 0.2}     # passati a genetic_search
 NO_GENETIC_COMBINATION = ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
                           "(short_windows e long_windows).")
+NO_GENETIC_VALID = ("Nessuna combinazione valida trovata dalla ricerca genetica: allarga gli intervalli di "
+                    "short_windows e long_windows (serve corta < lunga) o cambia seed.")
 
 
 def holdout_validation(
@@ -497,14 +499,18 @@ def holdout_validation(
     con `_window_metrics` sullo stesso tratto del training, dopo il riscaldamento più
     lungo degli angoli validi di `space` (`optimization.space_extremes`; nessun angolo
     valido → ValueError). Le combinazioni non valide (es. corta >= lunga) o con punteggio
-    non finito si scartano. `chosen` è la migliore trovata; `candidates` ha prima la
-    scelta (`chosen_index` = 0), poi le altre valide dal punteggio più alto (a parità
+    non finito si scartano. `chosen` è la migliore trovata; a parità di punteggio vince
+    la prima combinazione valutata (`chosen_reason` come sopra, con l'ordine di
+    valutazione al posto di quello dell'elenco). `candidates` ha prima la scelta
+    (`chosen_index` = 0), poi le altre valide dal punteggio più alto (a parità
     nell'ordine di valutazione), al massimo `shown`; `usable_candidates` e
     `chosen_reason` contano tutte le valide. Il test non cambia: parametri congelati
     sulle barre dopo lo split. Il blocco `genetic` riporta seme, popolazione,
     generazioni, elite, torneo, mutazione, `space` come [minimo, massimo], `history`
-    (miglior punteggio dopo ogni generazione), `evaluations` (combinazioni provate),
-    `valid` (quelle valide) e `shown` (righe in `candidates`).
+    (miglior punteggio dopo ogni generazione, None finché nessuna combinazione valida
+    è stata trovata; con l'elitismo poi non scende), `evaluations` (combinazioni
+    provate), `valid` (quelle valide) e `shown` (righe in `candidates`). Se in tutta
+    la ricerca non c'è nessuna combinazione valida: ValueError `NO_GENETIC_VALID`.
     """
     if method not in _HOLDOUT_METHODS:
         raise ValueError(f"method deve essere uno di {', '.join(_HOLDOUT_METHODS)}.")
@@ -551,7 +557,8 @@ def holdout_validation(
         raise ValueError("Training e test devono avere almeno 2 barre ciascuno.")
     warmup, slowest = _longest_warmup(strategy_cls, base, corners if genetic else candidates)
     if split - warmup < 2:
-        raise ValueError(f"Il candidato {slowest} non è valutabile sul training ({split} barre su {n}, "
+        who = "L'angolo dello spazio" if genetic else "Il candidato"
+        raise ValueError(f"{who} {slowest} non è valutabile sul training ({split} barre su {n}, "
                          f"train_frac={train_frac}): riscaldamento di {warmup} barre.")
 
     def subset(m: dict) -> dict:
@@ -591,8 +598,8 @@ def holdout_validation(
         def evaluate(p: dict) -> dict | None:
             try:
                 params = replace(base, **p)
-            except ValueError:
-                return None                                    # combinazione non valida
+            except (ValueError, TypeError):
+                return None                                    # combinazione non valida, come negli angoli
             m = training_metrics(p, params)                    # solo le barre [warmup, split)
             value = raw_score(m)
             if value is None or not np.isfinite(value):
@@ -601,8 +608,12 @@ def holdout_validation(
             evaluated.append(row)
             return row
 
-        ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
-                                         generations=generations, seed=seed, evaluate=evaluate)
+        try:
+            ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
+                                             generations=generations, seed=seed, evaluate=evaluate,
+                                             **_GENETIC_FIXED)
+        except optimization.NoValidCombination:
+            raise ValueError(NO_GENETIC_VALID) from None
         top = ga["best"]
         others = sorted((r for r in evaluated if r is not top), key=lambda r: r["score"], reverse=True)
         everything = [top] + others                            # `sorted` è stabile: a parità, l'ordine di valutazione
@@ -610,7 +621,9 @@ def holdout_validation(
         best = 0
         chosen = top["parameters"]
         ga_block = {"seed": seed, "population": population, "generations": generations, **_GENETIC_FIXED,
-                    "space": {k: [v[0], v[1]] for k, v in space.items()}, "history": ga["history"],
+                    "space": {k: [v[0], v[1]] for k, v in space.items()},
+                    # −∞ (nessuna valida fino a quella generazione) non è JSON: None.
+                    "history": [h if np.isfinite(h) else None for h in ga["history"]],
                     "evaluations": ga["evaluations"], "valid": len(evaluated), "shown": len(rows)}
     else:
         rows = []

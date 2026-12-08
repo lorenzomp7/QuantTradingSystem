@@ -265,6 +265,28 @@ def test_genetic_search_evaluate_none_means_invalid_and_best_is_its_dict(data):
                        population=4, generations=1, evaluate=lambda p: None)
 
 
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("rule", ["constant", "ties"])
+def test_genetic_search_tie_goes_to_the_first_evaluated_combination(data, seed, rule):
+    # A parità di punteggio vince la prima combinazione valutata: con punteggio costante la prima in
+    # assoluto, con molte parità la prima valutata tra quelle con il punteggio massimo.
+    calls = []
+
+    def score(params):
+        return 1.0 if rule == "constant" else float(params["short_window"] % 3 == 0) + params["long_window"] // 25
+
+    def evaluate(params):
+        calls.append(dict(params))
+        return {"parameters": dict(params), "score": score(params)}
+
+    out = genetic_search(_MA, data, {"short_window": (3, 30), "long_window": (31, 120)}, StrategyParams(),
+                         population=10, generations=5, seed=seed, evaluate=evaluate)
+    first = next(c for c in calls if score(c) == out["best"]["score"])
+    assert out["best"]["parameters"] == first
+    if rule == "constant":
+        assert first == calls[0]
+
+
 # ----------------------------------------------- Griglia SMA vettorizzata
 @pytest.mark.parametrize("bpy", [252, None])
 def test_vectorized_sma_grid_matches_loop(data, bpy):

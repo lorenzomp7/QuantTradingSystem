@@ -1025,6 +1025,14 @@ Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
   (`below_threshold`). **Rilanciarla cambiando i candidati dopo aver visto il test equivale a
   scegliere sul test**: per una verifica onesta usa `walk_forward` con il periodo finale riservato
   (`holdout_bars`), valutato una volta sola.
+  Con `method="genetic"` (giro 6, voce 16) i candidati non si elencano: la ricerca genetica di
+  `optimization.genetic_search` sceglie solo sul training nello spazio min–max di `short_windows` e
+  `long_windows` (ristretto alle coppie che possono avere corta < lunga), con 16 individui × 10
+  generazioni e seme fisso (`seed`), quindi al massimo 176 valutazioni; a parità di punteggio vince la
+  prima combinazione valutata. La risposta ha il blocco `genetic` (seme, popolazione, generazioni,
+  elite, torneo, mutazione, `space`, `history` con il miglior punteggio per generazione,
+  `evaluations`, `valid`, `shown`), `candidates` con le prime 20 righe (la scelta in testa) e
+  `candidates_count` = `valid`; con la griglia `method` è `"grid"` e `genetic` è `null`.
 - `monte_carlo` (punto 17): rimescola (`shuffle`) o ricampiona (`bootstrap`) i trade chiusi della
   tabella `round_trips` e dà i percentili 5/25/50/75/95 di rendimento finale e drawdown. Con
   `shuffle` il rendimento finale non cambia (cambia solo il drawdown). Il drawdown è sull'equity a
@@ -1060,7 +1068,7 @@ studio, e solo con il motore vettorizzato:
 
 | Endpoint | Opzioni (predefinito) | Limiti |
 |---|---|---|
-| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200) | `train_frac` 0,5–0,9; candidati = coppie con corta < lunga, da 1 a 40 |
+| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `method` (`grid` o `genetic`), `seed` (12345, solo con `genetic`) | `train_frac` 0,5–0,9; con `grid` candidati = coppie con corta < lunga, da 1 a 40; con `genetic` le liste danno gli intervalli (serve corta minima < lunga massima), al massimo 176 valutazioni, `seed` 0–4294967295 |
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
 | `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400; al massimo 40 con stop o quota diversa da 100 |
@@ -1068,6 +1076,7 @@ studio, e solo con il motore vettorizzato:
 
 ```bash
 curl "http://localhost:10000/api/backtest/holdout?symbol=SPY&period=5y&objective=sharpe&short_windows=5,20&long_windows=50,100"
+curl "http://localhost:10000/api/backtest/holdout?symbol=SPY&period=5y&method=genetic&seed=7&short_windows=5,50&long_windows=60,200"
 curl "http://localhost:10000/api/backtest/monte-carlo?symbol=SPY&period=5y&n=500&method=bootstrap"
 curl "http://localhost:10000/api/backtest/signal-study?symbol=SPY&period=5y&horizons=1,5,20"
 curl "http://localhost:10000/api/backtest/grid?symbol=SPY&period=5y&short_windows=5,10,20&long_windows=50,100&metric=sharpe"
@@ -1075,8 +1084,9 @@ curl "http://localhost:10000/api/backtest/multi?symbols=SPY,QQQ,BTC-USD&period=5
 ```
 
 La risposta è il risultato della funzione di `research.py` (solo tipi JSON: valori non finiti come
-`null`) più `symbol`, `interval`, `period` e `data_source`; l'holdout ha anche `candidates_count` e la
-nota «rilanciarlo dopo aver visto il test equivale a scegliere sul test». Nello studio del segnale la
+`null`) più `symbol`, `interval`, `period` e `data_source`; l'holdout ha anche `candidates_count` (con
+`method=genetic` le combinazioni valide valutate) e la nota «rilanciarlo dopo aver visto il test
+equivale a scegliere sul test». Nello studio del segnale la
 lista `events` ha al massimo gli ultimi 500 eventi (`events_total` li conta tutti, `events_truncated`
 dice se è tagliata; le statistiche per orizzonte usano sempre tutti): così la risposta resta sotto i
 65 KB anche con 5 orizzonti. Un'opzione non valida dà 422 con lo stesso messaggio del sito senza
