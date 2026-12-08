@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import fields, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -146,6 +146,44 @@ def grid_search(
     return sorted(out, key=lambda r: r["score"], reverse=True)
 
 
+def _space_decoder(space: Mapping[str, tuple[float, float]], base_params):
+    """
+    Nomi, minimi, massimi e decodifica dei geni di `space`: un parametro è intero se il campo di
+    `base_params` è intero (arrotondato), altrimenti decimale a 6 cifre; i geni si tagliano ai limiti.
+    """
+    names = list(space)
+    types = {f.name: f.type for f in fields(base_params)}
+    is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
+    lo = np.array([float(space[n][0]) for n in names])
+    hi = np.array([float(space[n][1]) for n in names])
+    if np.any(lo > hi):
+        raise ValueError("Ogni intervallo deve avere minimo <= massimo.")
+
+    def decode(genes: np.ndarray) -> dict:
+        vals = np.clip(genes, lo, hi)
+        return {n: int(round(v)) if i else float(round(v, 6)) for n, v, i in zip(names, vals, is_int)}
+
+    return names, lo, hi, decode
+
+
+def _extremes(names, lo, hi, decode) -> list[dict]:
+    """Estremi dello spazio: tutti gli angoli se i parametri sono pochi, altrimenti un parametro alla volta."""
+    if len(names) <= 10:
+        return [decode(np.array(corner)) for corner in itertools.product(*zip(lo, hi))]
+    return [{n: decode(np.where(np.arange(len(names)) == i, bound, lo))[n]}
+            for i, n in enumerate(names) for bound in (lo, hi)]
+
+
+def space_extremes(space: Mapping[str, tuple[float, float]], base_params) -> list[dict]:
+    """
+    Estremi di `space` decodificati come nel genetico: con al massimo 10 parametri tutti gli angoli
+    (nell'ordine di `itertools.product`, dal minimo al massimo di ogni parametro), oltre un
+    parametro alla volta al minimo e al massimo. `genetic_search` li usa per il riscaldamento più
+    lungo dello spazio; un angolo può essere una combinazione non valida (es. corta >= lunga).
+    """
+    return _extremes(*_space_decoder(space, base_params))
+
+
 def genetic_search(
     strategy_cls: type[BaseStrategy],
     data: pd.DataFrame,
@@ -160,6 +198,7 @@ def genetic_search(
     objective: str = "sharpe",
     bars_per_year: int | None = None,
     start: str | pd.Timestamp | None = None,
+    evaluate: Callable[[dict], dict | None] | None = None,
 ) -> dict:
     """
     Algoritmo genetico sui parametri di `space` ({nome: (minimo, massimo)}).
@@ -173,6 +212,14 @@ def genetic_search(
     lungo dello spazio, cercato agli estremi di ogni intervallo (si assume che
     il riscaldamento cresca o cali in modo monotòno con ogni parametro, come
     per le finestre di medie e indicatori).
+
+    `evaluate` (facoltativa) sostituisce la valutazione interna: riceve i parametri
+    decodificati (un dizionario nell'ordine di `space`) e restituisce None per una
+    combinazione non valida (punteggio −∞) oppure un dizionario con `score` finito,
+    che diventa `best` se vince. Con `evaluate` l'inizio comune non si calcola
+    (`start` è None): periodo e dati li sceglie chi la passa (es.
+    `research.holdout_validation`, solo sul training). Si chiama una volta per
+    combinazione, come la valutazione interna. Senza `evaluate` niente cambia.
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
@@ -180,33 +227,21 @@ def genetic_search(
     _require_open(data, [getattr(base_params, "execution", "next_open")])
     # Chiavi dello spazio (sempre un numero) più quelle della base che lo spazio non sovrascrive.
     _require_high_low(data, any(k in space or getattr(base_params, k, None) is not None for k in EXIT_LIMITS))
-    names = list(space)
-    types = {f.name: f.type for f in fields(base_params)}
-    is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
-    lo = np.array([float(space[n][0]) for n in names])
-    hi = np.array([float(space[n][1]) for n in names])
-    if np.any(lo > hi):
-        raise ValueError("Ogni intervallo deve avere minimo <= massimo.")
+    names, lo, hi, decode = _space_decoder(space, base_params)
     rng = np.random.default_rng(seed)
     cache: dict[tuple, dict | None] = {}
-
-    def decode(genes: np.ndarray) -> dict:
-        vals = np.clip(genes, lo, hi)
-        return {n: int(round(v)) if i else float(round(v, 6)) for n, v, i in zip(names, vals, is_int)}
-
-    # Estremi dello spazio: tutti gli angoli se i parametri sono pochi, altrimenti un parametro alla volta.
-    if len(names) <= 10:
-        extremes = [decode(np.array(corner)) for corner in itertools.product(*zip(lo, hi))]
-    else:
-        extremes = [{n: decode(np.where(np.arange(len(names)) == i, bound, lo))[n]}
-                    for i, n in enumerate(names) for bound in (lo, hi)]
-    common = _common_start(strategy_cls, base_params, data, [{}] + extremes, start)
+    common = None
+    if evaluate is None:
+        common = _common_start(strategy_cls, base_params, data, [{}] + _extremes(names, lo, hi, decode), start)
 
     def fitness(genes: np.ndarray) -> tuple[float, dict | None]:
         params = decode(genes)
         key = tuple(params.values())
         if key not in cache:
-            cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common)
+            if evaluate is None:
+                cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common)
+            else:
+                cache[key] = evaluate(dict(params))
         r = cache[key]
         return (r["score"] if r else -np.inf), r
 
@@ -234,7 +269,7 @@ def genetic_search(
     if best is None:
         raise ValueError("Nessuna combinazione valida trovata nello spazio indicato.")
     return {"best": best, "history": history, "evaluations": len(cache), "objective": objective,
-            "start": time_formatter(data.index)(common)}
+            "start": None if common is None else time_formatter(data.index)(common)}
 
 
 def sma_grid_vectorized(

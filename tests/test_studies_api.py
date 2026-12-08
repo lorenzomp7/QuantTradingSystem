@@ -47,6 +47,9 @@ PARITY = [
     ("holdout", {"objective": "sharpe", "train_frac": "0.6", "short_windows": "5,20", "long_windows": "50,100",
                  "degrade_threshold": "0.3"}),
     ("holdout", {"objective": "total_return", "position_size_pct": "50", "execution": "close"}),
+    ("holdout", {"method": "genetic"}),
+    ("holdout", {"method": "genetic", "seed": "7", "objective": "sharpe", "train_frac": "0.6",
+                 "short_windows": "5,30", "long_windows": "40,150"}),
     ("monte_carlo", {}),
     ("monte_carlo", {"n": "300", "seed": "7", "method": "bootstrap"}),
     ("monte_carlo", {"bands": "false", "position_size_pct": "40", "fee_bps": "10"}),
@@ -82,6 +85,11 @@ BAD = [
     ("holdout", {"short_windows": "100", "long_windows": "50"}),                         # nessuna corta < lunga
     ("holdout", {"short_windows": ",".join(map(str, range(1, 11))), "long_windows": "11,12,13,14,15"}),  # 50
     ("holdout", {"short_windows": "10", "long_windows": "500", "period": "1y"}),        # training troppo corto
+    ("holdout", {"method": "random"}),
+    ("holdout", {"method": "genetic", "seed": "-1"}),
+    ("holdout", {"method": "genetic", "seed": str(2**32)}),
+    ("holdout", {"method": "genetic", "short_windows": "100", "long_windows": "50"}),
+    ("holdout", {"method": "genetic", "short_windows": "10", "long_windows": "500", "period": "1y"}),
     ("monte_carlo", {"n": "0"}),
     ("monte_carlo", {"n": "2001"}),
     ("monte_carlo", {"n": "1.5"}),
@@ -1039,3 +1047,105 @@ def test_slow_grid_limit_uses_the_bot_default_position_size(monkeypatch):
     assert "41 celle" in r.json()["detail"] and "al massimo 40" in r.json()["detail"]
     assert not main._STUDY_GATE.locked()
     assert _api(ENDPOINTS["grid"], {**BASE, **_CELLS_41, "position_size_pct": "100"}).status_code == 200
+
+
+# ------------------------------------- Ricerca genetica nell'holdout (giro 6, voce 16, contratto I15)
+GENETIC = {**BASE, "method": "genetic"}
+
+
+@pytest.mark.parametrize(("extra", "detail"), [
+    ({"method": "random"}, "method deve essere uno di grid, genetic, ricevuto 'random'"),
+    ({"method": "genetic", "seed": "-1"}, "seed deve essere un intero tra 0 e 4294967295, ricevuto '-1'"),
+    ({"method": "genetic", "seed": "4294967296"}, "seed deve essere un intero tra 0 e 4294967295, ricevuto '4294967296'"),
+    ({"method": "genetic", "short_windows": "100,60", "long_windows": "50,60"},
+     "Nessuna combinazione: con method=genetic serve corta minima < lunga massima (short_windows e long_windows)."),
+])
+def test_holdout_genetic_errors_have_the_contract_text(extra, detail):
+    q = {**BASE, **extra}
+    assert _both_reject("holdout", q, q) == detail
+
+
+def test_holdout_genetic_contract_i15():
+    out = studies.holdout(GENETIC, None)
+    assert out["method"] == "genetic" and out["objective"] == "jesse"
+    g = out["genetic"]
+    assert set(g) == {"seed", "population", "generations", "elite", "tournament", "mutation_rate", "space",
+                      "history", "evaluations", "valid", "shown"}
+    assert (g["seed"], g["population"], g["generations"], g["elite"], g["tournament"], g["mutation_rate"]) == \
+        (studies.HOLDOUT_SEED_DEFAULT, 16, 10, 2, 3, 0.2) == (12345, studies.GENETIC_POPULATION,
+                                                              studies.GENETIC_GENERATIONS, 2, 3, 0.2)
+    # Intervalli dalle liste predefinite: corte 5–50, lunghe 50–200.
+    assert g["space"] == {"short_window": [5, 50], "long_window": [50, 200]}
+    assert len(g["history"]) == 10 and g["valid"] <= g["evaluations"] <= 16 * 11
+    assert out["candidates_count"] == g["valid"] and g["shown"] == len(out["candidates"]) <= studies.GENETIC_SHOWN
+    assert out["chosen_index"] == 0 and out["candidates"][0]["parameters"] == out["chosen"]
+    assert "equivale a scegliere sul test" in out["note"]
+    # Stesse chiavi della griglia, più method e genetic.
+    grid = studies.holdout(BASE, None)
+    assert set(out) == set(grid) and grid["method"] == "grid" and grid["genetic"] is None
+
+
+def test_holdout_grid_is_byte_identical_to_round_5_plus_method():
+    # Impronte del JSON di studies.holdout prima della voce 16 (uguali con pandas 2.3, pandas 3.0.2 e
+    # NumPy 2.4): la griglia non cambia, si aggiungono solo "method": "grid" e "genetic": null.
+    import hashlib
+
+    for extra, digest in [
+        ({}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
+        ({"objective": "sharpe", "train_frac": "0.6", "short_windows": "5,20", "long_windows": "50,100",
+          "degrade_threshold": "0.3"}, "47333178e746d2aa62fce3cb3b599b44b95861ff466cbbfaa99d609bab5d4713"),
+        ({"seed": "-1"}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),   # seed ignorato
+        ({"method": "grid", "seed": "7"}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
+    ]:
+        out = studies.holdout({**BASE, **extra}, None)
+        assert out.pop("method") == "grid" and out.pop("genetic") is None
+        assert hashlib.sha256(_dump(out).encode()).hexdigest() == digest, extra
+
+
+def test_holdout_genetic_accepts_long_lists_without_the_40_candidates_limit():
+    shorts = ",".join(map(str, range(1, 46)))                           # 45 valori, 45 × 5 coppie
+    q = {**GENETIC, "short_windows": shorts, "long_windows": "46,60,80,100,120"}
+    r = _api(ENDPOINTS["holdout"], q)
+    assert r.status_code == 200, r.text
+    assert "Troppi candidati" not in r.text
+    out = studies.holdout(q, None)
+    assert _dump(r.json()) == _dump(out)
+    assert out["genetic"]["space"] == {"short_window": [1, 45], "long_window": [46, 120]}
+    # La stessa richiesta con la griglia è rifiutata come oggi.
+    assert "Troppi candidati" in _both_reject("holdout", {**BASE, "short_windows": "1,2,3,4,5,6,7,8,9,10",
+                                                          "long_windows": "11,12,13,14,15"},
+                                              {**BASE, "short_windows": "1,2,3,4,5,6,7,8,9,10",
+                                               "long_windows": "11,12,13,14,15"})
+
+
+def test_holdout_genetic_seed_changes_the_search_and_is_repeatable():
+    a, b, c = (studies.holdout({**GENETIC, "seed": s}, None) for s in ("7", "7", "8"))
+    assert _dump(a) == _dump(b) and a["genetic"]["seed"] == 7
+    assert a["candidates"] != c["candidates"]
+
+
+def test_holdout_genetic_choice_ignores_altered_test_bars():
+    from strategy.quant_model import StrategyParams
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    data = generate_mock_ohlcv("SPY", "5y", "1d")
+    opts = studies.parse_holdout_options({"method": "genetic"})
+    a = studies.run_holdout(StrategyParams(fee_bps=5), data, 252, opts)
+    changed = data.copy()
+    split = a["split"]["train_bars"]
+    changed.iloc[split:, :] = changed.iloc[split:, :].to_numpy()[::-1] * 0.5
+    b = studies.run_holdout(StrategyParams(fee_bps=5), changed, 252, opts)
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"] and a["genetic"] == b["genetic"]
+    assert a["test"] != b["test"]
+
+
+def test_holdout_genetic_golden_result():
+    # Risultato «dorato» con il seme predefinito sui dati mock di SPY a 5 anni: se cambia, è cambiato lo
+    # stream di NumPy (default_rng) o il calcolo; uguale con pandas 2.3, pandas 3.0.2 e NumPy 2.4.
+    out = studies.holdout(GENETIC, None)
+    g = out["genetic"]
+    assert out["chosen"] == {"short_window": 45, "long_window": 64}
+    assert (g["evaluations"], g["valid"], out["candidates_count"], out["usable_candidates"]) == (57, 57, 57, 27)
+    assert g["history"] == pytest.approx([0.16507398814330998] * 8 + [0.166540153162096] * 2, rel=1e-12, abs=0)
+    assert [tuple(r["parameters"].values()) for r in out["candidates"][:3]] == [(45, 64), (35, 64), (36, 64)]
+    assert out["chosen_reason"] == "best_score" and out["test"]["sharpe_ratio"] == 0.457

@@ -4,7 +4,8 @@ web/studies.py
 Studi fuori campione per l'API e per il sito senza server: validazione
 training/test (punto 16 del Piano), Monte Carlo sui trade chiusi (punto 17) e
 studio del segnale (punto 34); dal giro 5 anche la griglia SMA in campione
-(voce 15, contratto I10) e lo stesso backtest su più simboli (voce 18, contratto I11).
+(voce 15, contratto I10) e lo stesso backtest su più simboli (voce 18, contratto I11);
+dal giro 6 la ricerca genetica nella validazione training/test (voce 16, contratto I15).
 
 Lo stesso codice serve `main.py` (GET /api/backtest/holdout, /monte-carlo,
 /signal-study, /grid e /multi) e la dashboard su GitHub Pages, che lo esegue con Pyodide come
@@ -64,8 +65,22 @@ Ogni riga riuscita ha le metriche di /api/backtest per quel simbolo (`metrics` e
 (mock): quelle righe restano fuori dalla media se almeno un simbolo ha dati veri (nel sito statico
 un simbolo senza snapshot usa il mock e vale la stessa regola).
 
+Contratto I15, `holdout` e GET /api/backtest/holdout con `method` (grid predefinito | genetic) e
+`seed` (0–4294967295, predefinito 12345, letto solo con genetic; con grid si ignora):
+    risposta di oggi più "method": "grid" | "genetic" e "genetic": null | {
+        "seed", "population": 16, "generations": 10, "elite": 2, "tournament": 3, "mutation_rate": 0.2,
+        "space": {"short_window": [min, max], "long_window": [min, max]},   # da short_windows e long_windows
+        "history": [miglior punteggio dopo ogni generazione], "evaluations", "valid", "shown"}
+Con genetic la scelta la fa `optimization.genetic_search` solo sul training (al massimo 16 × 11 = 176
+valutazioni, nessun limite di 40 candidati); `candidates` sono le prime 20 righe, la scelta in testa
+(`chosen_index` = 0) e poi le altre valide dal punteggio più alto; `candidates_count` = `genetic.valid`.
+Errori 422, stesso testo per API e sito statico: «method deve essere uno di grid, genetic, ricevuto …»,
+«seed deve essere un intero tra 0 e 4294967295, ricevuto …», «Nessuna combinazione: con method=genetic
+serve corta minima < lunga massima (short_windows e long_windows).». Una risposta senza `method` (server
+di prima del giro 6) è una griglia.
+
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
-al massimo 40 candidati, n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
+al massimo 40 candidati (con la ricerca genetica 176 valutazioni), n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
 2 000 000, vedi `research.monte_carlo`), al massimo 5 orizzonti ≤ 250 barre e,
 nella risposta dello studio del segnale, gli ultimi 500 eventi (`events_total`
 li conta tutti, `events_truncated` dice se sono stati tagliati; le statistiche
@@ -97,6 +112,13 @@ LONG_WINDOWS_DEFAULT = (50, 100, 150, 200)
 SHORT_WINDOW_RANGE = (1, 400)         # come i Query di /api/backtest
 LONG_WINDOW_RANGE = (2, 500)
 MAX_CANDIDATES = 40
+# Ricerca genetica nell'holdout (giro 6, voce 16, contratto I15): popolazione e generazioni fisse, non
+# esposte (al massimo 16 × 11 = 176 valutazioni sul training); seme come il Monte Carlo.
+METHODS = ("grid", "genetic")
+HOLDOUT_SEED_DEFAULT = 12345
+GENETIC_POPULATION = 16
+GENETIC_GENERATIONS = 10
+GENETIC_SHOWN = 20
 HOLDOUT_NOTE = ("un solo taglio training/test: rilanciarlo dopo aver visto il test equivale a scegliere "
                 "sul test; per una verifica onesta usa walk_forward con il periodo finale riservato")
 
@@ -272,23 +294,41 @@ def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int,
 
 def parse_holdout_options(raw: dict) -> dict:
     """
-    Opzioni di /api/backtest/holdout: `train_frac` (0,5–0,9, predefinito 0,7),
-    `objective` (jesse, sharpe o total_return; predefinito jesse), `degrade_threshold`
-    (0–1, predefinito 0,5), `short_windows` e `long_windows` (interi separati da
-    virgole; predefiniti 5,10,20,30,50 e 50,100,150,200). I candidati sono le coppie
-    con corta < lunga, nell'ordine delle liste (a parità di punteggio vince la prima):
-    almeno 1, al massimo 40.
+    Opzioni di /api/backtest/holdout: `method` (grid o genetic, predefinito grid),
+    `train_frac` (0,5–0,9, predefinito 0,7), `objective` (jesse, sharpe o total_return;
+    predefinito jesse), `degrade_threshold` (0–1, predefinito 0,5), `short_windows` e
+    `long_windows` (interi separati da virgole; predefiniti 5,10,20,30,50 e
+    50,100,150,200).
+
+    Con grid i candidati sono le coppie con corta < lunga, nell'ordine delle liste (a
+    parità di punteggio vince la prima): almeno 1, al massimo 40; `seed` si ignora.
+    Con genetic le liste danno gli intervalli della ricerca (dal minimo al massimo di
+    ciascuna, nessun limite sul numero di coppie), serve corta minima < lunga massima e
+    `seed` (0 – 2**32 − 1, predefinito 12345) fissa la ricerca.
     """
-    shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, MAX_CANDIDATES)
-    longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, MAX_CANDIDATES)
-    candidates = [{"short_window": s, "long_window": lw} for s in shorts for lw in longs if s < lw]
-    if not candidates:
-        raise ValueError("Nessun candidato: serve almeno una coppia con finestra corta < lunga "
-                         "(short_windows e long_windows).")
-    if len(candidates) > MAX_CANDIDATES:
-        raise ValueError(f"Troppi candidati: {len(candidates)} coppie con corta < lunga, al massimo "
-                         f"{MAX_CANDIDATES}; riduci short_windows o long_windows.")
+    method = _choice(raw, "method", "grid", METHODS)
+    genetic = method == "genetic"
+    limit = None if genetic else MAX_CANDIDATES
+    shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, limit)
+    longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, limit)
+    if genetic:
+        if min(shorts) >= max(longs):
+            raise ValueError(research.NO_GENETIC_COMBINATION)
+        candidates: list[dict] = []
+        extra = {"seed": _int(raw, "seed", HOLDOUT_SEED_DEFAULT, 0, 2**32 - 1),
+                 "space": {"short_window": (min(shorts), max(shorts)), "long_window": (min(longs), max(longs))}}
+    else:
+        candidates = [{"short_window": s, "long_window": lw} for s in shorts for lw in longs if s < lw]
+        if not candidates:
+            raise ValueError("Nessun candidato: serve almeno una coppia con finestra corta < lunga "
+                             "(short_windows e long_windows).")
+        if len(candidates) > MAX_CANDIDATES:
+            raise ValueError(f"Troppi candidati: {len(candidates)} coppie con corta < lunga, al massimo "
+                             f"{MAX_CANDIDATES}; riduci short_windows o long_windows.")
+        extra = {}
     return {
+        "method": method,
+        **extra,
         "train_frac": _float(raw, "train_frac", TRAIN_FRAC_DEFAULT, TRAIN_FRAC_MIN, TRAIN_FRAC_MAX),
         "objective": _choice(raw, "objective", "jesse", OBJECTIVES),
         "degrade_threshold": _float(raw, "degrade_threshold", DEGRADE_THRESHOLD_DEFAULT, 0.0, 1.0),
@@ -404,13 +444,21 @@ def plain(obj):
 
 # ------------------------------------------------------------------------ Studi
 def run_holdout(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | None, options: dict) -> dict:
-    """`research.holdout_validation` con i candidati delle opzioni, più `candidates_count` e la nota."""
+    """
+    `research.holdout_validation` con i candidati delle opzioni (griglia) o con la ricerca genetica
+    nello spazio delle opzioni (16 individui × 10 generazioni, prime 20 righe), più
+    `candidates_count` (candidati della griglia, combinazioni valide valutate dal genetico) e la nota.
+    """
+    genetic = options.get("method", "grid") == "genetic"
+    search = ({"method": "genetic", "space": options["space"], "seed": options["seed"],
+               "population": GENETIC_POPULATION, "generations": GENETIC_GENERATIONS, "shown": GENETIC_SHOWN}
+              if genetic else {"method": "grid"})
     out = research.holdout_validation(
         MovingAverageCrossover, data, options["candidates"], train_frac=options["train_frac"],
         objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
-        bars_per_year=bars_per_year,
+        bars_per_year=bars_per_year, **search,
     )
-    out["candidates_count"] = len(options["candidates"])
+    out["candidates_count"] = out["genetic"]["valid"] if genetic else len(options["candidates"])
     out["note"] = HOLDOUT_NOTE
     return plain(out)
 
