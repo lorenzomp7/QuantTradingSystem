@@ -5430,3 +5430,98 @@ def test_the_two_smoke_scripts_share_the_same_history_check():
     # Il JavaScript sta tra apici singoli in bash: niente apici singoli dentro.
     js_text = re.search(r"HISTORY_LOOK='(.*?)'\n", blocks[0], re.S).group(1)
     assert "'" not in js_text and "localStorage" in js_text and "Chart.getChart" in js_text
+
+
+# ------------------------------------------- Training e test con la ricerca genetica (giro 6, voce 16, contratto I15)
+GENETIC = {**HOLDOUT, "method": "genetic", "chosen_index": 0, "candidates_count": 91,
+           "genetic": {"seed": 7, "population": 16, "generations": 10, "elite": 2, "tournament": 3, "mutation_rate": 0.2,
+                       "space": {"short_window": [5, 50], "long_window": [50, 200]}, "history": [0.1, 0.2],
+                       "evaluations": 91, "valid": 91, "shown": 20}}
+
+
+@needs_node
+def test_check_holdout_sends_method_and_seed_only_with_the_genetic_search():
+    u = run_js("""[checkHoldout("grid", "abc"), checkHoldout("genetic", " 7 "), checkHoldout("genetic", "0"),
+                   checkHoldout("genetic", "4294967295"), checkHoldout("genetic", "4294967296"), checkHoldout("genetic", "-1"),
+                   checkHoldout("genetic", "1,5"), checkHoldout("genetic", ""), checkHoldout("altro", "x")]""")
+    assert u[0] == {"value": {}} and u[8] == {"value": {}}, "griglia: la richiesta di sempre, il seme non conta"
+    assert u[1] == {"value": {"method": "genetic", "seed": "7"}}
+    assert u[2]["value"]["seed"] == "0" and u[3]["value"]["seed"] == "4294967295"
+    for bad in u[4:8]:
+        assert bad == {"error": "Seme: scrivi un numero intero tra 0 e 4294967295.", "field": "ho-seed"}, bad
+
+
+def test_holdout_panel_has_the_method_and_the_seed():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    row = re.search(r'<div class="row study-controls">(.*?)</div>', box, re.S)
+    assert row and '<select id="ho-method"' in row.group(1)
+    assert re.search(r'<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off"[^>]*value="12345"', row.group(1))
+    assert row.start() < box.index('id="study-holdout-body"')
+    assert 'fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid")' in SCRIPT
+
+
+def test_page_genetic_holdout_sends_method_and_seed_and_grid_sends_neither(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const grid = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      const seedOff = p.el("ho-seed").disabled;
+      p.change("ho-method", "genetic"); await p.settle();
+      const gen = p.query("/api/backtest/holdout");
+      const seedOn = p.el("ho-seed").disabled;
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-seed", " 7 "); await p.settle();
+      const seven = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      // Seme sbagliato: campo segnato, nessuna richiesta.
+      const before = p.sentTo("/api/backtest/holdout");
+      p.change("ho-seed", "12,5"); await p.settle();
+      const bad = {{ sent: p.sentTo("/api/backtest/holdout") - before, invalid: p.el("ho-seed").getAttribute("aria-invalid"),
+                    text: p.el("study-holdout-body").textContent }};
+      p.change("ho-method", "grid"); await p.settle();
+      const back = p.query("/api/backtest/holdout");
+      return {{ grid, gen, seven, back, bad, html, seedOff, seedOn, valid: p.el("ho-seed").getAttribute("aria-invalid") }};
+    """)
+    assert u["grid"] == FIRST_QUERY and u["back"] == FIRST_QUERY, "griglia: la richiesta di sempre"
+    assert u["gen"] == {**FIRST_QUERY, "method": "genetic", "seed": "12345"}
+    assert u["seven"] == {**FIRST_QUERY, "method": "genetic", "seed": "7"}
+    assert u["bad"] == {"sent": 0, "invalid": "true", "text": "Errore: Seme: scrivi un numero intero tra 0 e 4294967295."}
+    assert u["valid"] is None, "con la griglia il seme non conta: niente segno"
+    assert u["seedOff"] is True and u["seedOn"] is False, "il seme si scrive solo con la ricerca genetica"
+    h = text_of(u["html"])
+    assert ("Ricerca genetica solo sul training: 16 individui × 10 generazioni, seme 7, 91 combinazioni valutate, "
+            "SMA brevi 5–50, lunghe 50–200.") in h
+    assert "Migliori combinazioni valutate (prime 20)" in h and "Candidati: 91" in h
+    assert "utilizzabile sul training (0 su 91)" in h, "contate tutte le combinazioni valide, non le 20 mostrate"
+    assert "questo server non ha la ricerca genetica" not in h
+
+
+def test_page_genetic_asked_to_an_old_server_says_it_used_the_grid(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.change("ho-method", "genetic");
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      return p.el("study-holdout-body").innerHTML;
+    """)
+    h = text_of(u)
+    assert "Questo server non ha la ricerca genetica: risultato con la griglia." in h
+    assert "Ricerca genetica solo sul training" not in h and "Migliori combinazioni" not in h
+
+
+def test_page_seed_rejected_by_the_server_marks_the_seed_field(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.change("ho-method", "genetic");
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({})); await p.settle();
+      await p.respond("/api/backtest/holdout", 422, { detail: "seed deve essere un intero tra 0 e 4294967295, ricevuto '99999999999'" });
+      return { text: p.el("study-holdout-body").textContent, invalid: p.el("ho-seed").getAttribute("aria-invalid") };
+    """)
+    assert u["invalid"] == "true"
+    assert u["text"].startswith("Errore: «Seme» deve essere un intero tra 0 e 4294967295") and "Correggi il campo segnato" in u["text"]

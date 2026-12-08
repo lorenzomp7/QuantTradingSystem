@@ -290,6 +290,11 @@
     <div class="bt-note" id="studies-note">Studi sui parametri del backtest qui sopra, sempre con il motore vettorizzato: si calcolano quando apri il riquadro.</div>
     <details id="study-holdout" class="fold study">
       <summary><h2>Training e test (holdout)</h2></summary>
+      <div class="row study-controls">
+        <label>Scelta dei parametri sul training<select id="ho-method" aria-describedby="ho-method-note"></select></label>
+        <label>Seme (solo ricerca genetica)<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" value="12345"></label>
+      </div>
+      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato.</div>
       <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
     </details>
     <details id="study-mc" class="fold study">
@@ -809,8 +814,19 @@ function sentence(v) {
   const t = txt(v).trim();
   return t === "—" ? t : t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
 }
-function holdoutHtml(o) {
+// `asked`: le opzioni mandate (checkHoldout). Una risposta senza method è della griglia (server di prima del giro 6).
+function holdoutHtml(o, asked = {}) {
   const sp = o.split || {}, isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const g = o.method === "genetic" && o.genetic && typeof o.genetic === "object" ? o.genetic : null;
+  const range = (r) => Array.isArray(r) && r.length === 2 ? `${num(r[0])}–${num(r[1])}` : "—";
+  const space = g && g.space && typeof g.space === "object" ? g.space : {};
+  const gHead = g ? `<p class="bt-note">Ricerca genetica solo sul training: ${esc(num(g.population))} individui × ${esc(num(g.generations))} generazioni, ` +
+    `seme ${esc(txt(g.seed))}, ${esc(num(g.evaluations))} combinazioni valutate` +
+    (isNum(g.valid) && isNum(g.evaluations) && g.valid !== g.evaluations ? ` (${esc(num(g.valid))} valide)` : "") +
+    `, SMA brevi ${esc(range(space.short_window))}, lunghe ${esc(range(space.long_window))}.</p>` : "";
+  const fallback = asked.method === "genetic" && !g ? `<div class="bt-alert"><span class="badge warn">griglia</span>` +
+    `<span>Questo server non ha la ricerca genetica: risultato con la griglia.</span></div>` : "";
+  const listTitle = g ? `<p class="bt-note">Migliori combinazioni valutate (prime ${esc(num(isNum(g.shown) ? g.shown : 20))}), la scelta in testa.</p>` : "";
   const rows = Array.isArray(o.candidates) ? o.candidates : [];
   const pair = (p) => p && isNum(p.short_window) && isNum(p.long_window) ? `SMA ${num(p.short_window)}/${num(p.long_window)}` : "—";
   const head = `<p class="bt-note">Training dal ${esc(when(sp.training_evaluated_from))} al ${esc(when(sp.train_end))} ` +
@@ -820,7 +836,7 @@ function holdoutHtml(o) {
   // Avvisi: «non utilizzabile» e «degradato» possono stare insieme; «tenuto» solo con una scelta utilizzabile.
   const alerts = [];
   if (o.usable === false) alerts.push(`<div class="bt-alert"><span class="badge warn">non utilizzabile</span><span>Nessun candidato è ` +
-    `utilizzabile sul training (${esc(num(o.usable_candidates ?? 0))} su ${esc(num(rows.length))}): la scelta c'è, ma non va usata.</span></div>`);
+    `utilizzabile sul training (${esc(num(o.usable_candidates ?? 0))} su ${esc(num(isNum(o.candidates_count) ? o.candidates_count : rows.length))}): la scelta c'è, ma non va usata.</span></div>`);
   if (o.degraded === true) alerts.push(`<div class="bt-alert"><span class="badge warn">degradato</span><span>${esc(HOLDOUT_REASONS[o.degrade_reason] || txt(o.degrade_reason))}` +
     (o.degrade_reason === "below_threshold" && isNum(o.degrade_threshold) ? ` (soglia ${esc(num(o.degrade_threshold * 100))}%)` : "") + ".</span></div>");
   else if (o.degraded === false && o.usable !== false) alerts.push(`<div class="bt-alert" style="color:var(--fg)"><span class="badge on">tenuto</span><span>Lo Sharpe di test ` +
@@ -837,7 +853,7 @@ function holdoutHtml(o) {
   const vs = studyTable(["Parametri scelti", "Training", "Test"], [metric("Rendimento %", "total_return_pct", 2, true),
     metric("CAGR %", "cagr_pct", 2, true), metric("Sharpe", "sharpe_ratio", 3), metric("Sortino", "sortino_ratio", 3),
     metric("Max DD %", "max_drawdown_pct", 2), metric("Trade chiusi", "round_trips"), metric("Buy & Hold %", "buy_and_hold_return_pct", 2, true)]);
-  return head + alerts.join("") + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
+  return gHead + head + fallback + alerts.join("") + listTitle + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
     `${esc(sentence(typeof o.note === "string" && o.note ? o.note : "rilanciarlo con altri candidati equivale a scegliere sul test"))}</p>`;
 }
 // `engine`: motore del backtest sopra (assumptions.engine). La banda si disegna solo sull'equity vettorizzata.
@@ -882,6 +898,16 @@ function checkHorizons(text) {
   if (values.some(v => v < 1 || v > 250)) return { error: "Orizzonti: ogni valore tra 1 e 250 barre." };
   if (new Set(values).size !== values.length) return { error: "Orizzonti: senza ripetizioni." };
   return { value: t };
+}
+// Metodo e seme di «Training e test» (voce 16, contratto I15): con la griglia la richiesta resta quella di sempre
+// (nessun method né seed); con la ricerca genetica method e un seme intero tra 0 e 4294967295. { value } o { error, field }.
+const HOLDOUT_SEED_MAX = 4294967295;
+function checkHoldout(method, seedText) {
+  if (method !== "genetic") return { value: {} };
+  const t = typeof seedText === "string" ? seedText.trim() : "";
+  if (!/^\d{1,10}$/.test(t) || Number(t) > HOLDOUT_SEED_MAX)
+    return { error: `Seme: scrivi un numero intero tra 0 e ${HOLDOUT_SEED_MAX}.`, field: "ho-seed" };
+  return { value: { method: "genetic", seed: String(Number(t)) } };
 }
 // Banda Monte Carlo (I5) sui punti della curva: step 0 = inizio della curva, step k = il k-esimo trade chiuso
 // (round_trips in ordine), sulla barra della sua exit_time con next_open e sulla barra dopo con close (lì l'equity
@@ -1079,7 +1105,7 @@ function checkGrid(shortText, longText, slow = false) {
 // con il sito senza server) dicono i nomi della query, e la pagina li traduce.
 const USER_NAMES = [["position_size_pct", "«Quota investita»"], ["stop_loss_pct", "«Stop loss»"], ["take_profit_pct", "«Take profit»"],
   ["trailing_pct", "«Trailing stop»"], ["short_windows", "«SMA brevi»"], ["long_windows", "«SMA lunghe»"], ["symbols", "«Simboli»"],
-  ["horizons", "«Orizzonti»"]];
+  ["horizons", "«Orizzonti»"], ["seed", "«Seme»"]];
 function userNames(text) {
   let out = String(text);
   for (const [k, v] of USER_NAMES) out = out.replace(new RegExp(`\\b${k}\\b`, "g"), v);
@@ -2720,8 +2746,15 @@ function drawChart(body) {
 // riquadro è aperto, sui parametri dell'ultimo backtest riuscito (la richiesta dei costi: motore vettorizzato).
 // Come per backtest e costi, una risposta superata (nuovo backtest, nuovo calcolo dello stesso studio) si scarta.
 fillSelect("mc-method", { shuffle: "ordine dei trade rimescolato", bootstrap: "trade ricampionati (bootstrap)" }, "shuffle");
+fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid");
+// Il seme conta solo con la ricerca genetica: con la griglia il campo è spento.
+const syncHoldoutSeed = () => { $("ho-seed").disabled = $("ho-method").value !== "genetic"; };
+syncHoldoutSeed();
 const STUDIES = {
-  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", extra: () => ({}), html: holdoutHtml },
+  // Giro 6 (voce 16, I15): griglia (richiesta di sempre) o ricerca genetica con il seme.
+  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed"],
+             check: () => checkHoldout($("ho-method").value, $("ho-seed").value), extra: () => checkHoldout($("ho-method").value, $("ho-seed").value).value,
+             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : null },
   mc: { title: "Monte Carlo sui trade", box: "study-mc", body: "study-mc-body", path: "/api/backtest/monte-carlo", extra: () => ({ method: $("mc-method").value }),
         html: (o) => monteCarloHtml(o, studyEngine()), after: drawMcBand },
   signal: { title: "Studio del segnale", box: "study-signal", body: "study-signal-body", path: "/api/backtest/signal-study", field: "sig-horizons",
@@ -2820,7 +2853,7 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
   }
   try {
     if (!r.body || typeof r.body !== "object") throw new Error("forma");
-    body.innerHTML = st.html(r.body);
+    body.innerHTML = st.html(r.body, extra);
     if (st.after) st.after(r.body);
   } catch (e) { return studyError(name, "Errore: risposta non valida."); }
   studyDone[name] = bt;
@@ -2832,6 +2865,8 @@ for (const [name, st] of Object.entries(STUDIES)) {
   });
 }
 $("mc-method").addEventListener("change", () => { if ($("study-mc").open) queueStudy("mc"); });
+$("ho-method").addEventListener("change", () => { syncHoldoutSeed(); if ($("study-holdout").open) queueStudy("holdout"); });
+$("ho-seed").addEventListener("change", () => { if ($("study-holdout").open) queueStudy("holdout"); });
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
