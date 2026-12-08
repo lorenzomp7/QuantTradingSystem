@@ -593,3 +593,20 @@ def test_holdout_genetic_without_any_valid_combination_says_which_lists(data):
         _ga(data, space=SKEWED, seed=1)                                 # nessuna corta < lunga in 40 prove
     assert str(exc.value) == NO_GENETIC_VALID
     assert "short_windows" in NO_GENETIC_VALID and "long_windows" in NO_GENETIC_VALID
+
+
+def test_holdout_genetic_passes_the_reported_constants_to_the_search(data, monkeypatch):
+    # elite, tournament e mutation_rate del blocco `genetic` sono quelli passati davvero alla ricerca,
+    # non i predefiniti di genetic_search (che potrebbero cambiare).
+    from strategy import optimization
+
+    real, seen = optimization.genetic_search, {}
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    g = _ga(data)["genetic"]
+    for key in ("elite", "tournament", "mutation_rate", "population", "generations", "seed"):
+        assert seen[key] == g[key], key

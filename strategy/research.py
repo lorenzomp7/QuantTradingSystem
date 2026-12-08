@@ -426,7 +426,7 @@ def _degradation(train_sharpe: float | None, test_sharpe: float | None,
 
 
 _HOLDOUT_METHODS = ("grid", "genetic")
-_GENETIC_FIXED = {"elite": 2, "tournament": 3, "mutation_rate": 0.2}     # predefiniti di genetic_search
+_GENETIC_FIXED = {"elite": 2, "tournament": 3, "mutation_rate": 0.2}     # passati a genetic_search
 NO_GENETIC_COMBINATION = ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
                           "(short_windows e long_windows).")
 NO_GENETIC_VALID = ("Nessuna combinazione valida trovata dalla ricerca genetica: allarga gli intervalli di "
@@ -607,7 +607,8 @@ def holdout_validation(
 
         try:
             ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
-                                             generations=generations, seed=seed, evaluate=evaluate)
+                                             generations=generations, seed=seed, evaluate=evaluate,
+                                             **_GENETIC_FIXED)
         except optimization.NoValidCombination:
             raise ValueError(NO_GENETIC_VALID) from None
         top = ga["best"]
