@@ -455,7 +455,7 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     advance: (seconds) => { now += seconds * 1000; },
     isoAgo: (seconds) => new Date(now - seconds * 1000).toISOString(),
     click: async (id) => { el(id + "-note").querySelector("button").click(); await settle(); },
-    emit: async (type) => { (winListeners[type] || []).forEach(f => f({})); await settle(); } };
+    emit: async (type, ev = {}) => { (winListeners[type] || []).forEach(f => f(ev)); await settle(); } };
 }
 
 const STATUS = (extra = {}) => ({ running: false, symbol: "SPY", strategy: "moving_average_crossover",
@@ -5561,3 +5561,34 @@ def test_history_compare_keeps_one_buy_and_hold_per_data_and_period():
     bench = [l for l in u["lines"] if l["bench"]]
     assert [l["data"] for l in bench] == [[0, None, 1, None, 2], [None, 10, None, 11, 12]], "niente linea a zig-zag"
     assert "prova 1 e 3" in bench[0]["label"] and "prova 2" in bench[1]["label"]
+
+
+def test_page_storage_event_reloads_the_history_and_keeps_the_picks(page):
+    stored = json.dumps([hist_entry(i) for i in range(2)])
+    three = json.dumps([hist_entry(9), hist_entry(0), hist_entry(1)])
+    only_nine = json.dumps([hist_entry(9)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      {PICK}
+      {OPEN_HISTORY}
+      pick("k0-x"); pick("k1-x");
+      const rows = () => (p.el("history-table").innerHTML.match(/data-hid="/g) || []).length;
+      p.localMap.set("{HKEY}", {json.dumps(three)});
+      await p.emit("storage", {{ key: "altra_chiave" }});
+      const other = rows();
+      await p.emit("storage", {{ key: "{HKEY}" }});
+      const keyed = {{ rows: rows(), checked: (p.el("history-table").innerHTML.match(/ checked/g) || []).length, cmp: p.el("history-compare").hidden }};
+      p.localMap.set("{HKEY}", {json.dumps(only_nine)});
+      await p.emit("storage", {{ key: null }});
+      const cleared = {{ rows: rows(), checked: (p.el("history-table").innerHTML.match(/ checked/g) || []).length, cmp: p.el("history-compare").hidden }};
+      // In memoria (spazio finito): l'evento non tocca lo storico della pagina.
+      p.quota.chars = 0; await p.backtested(BT()); await p.userRun({hb()});
+      const mem = rows();
+      p.localMap.set("{HKEY}", {json.dumps(stored)});
+      await p.emit("storage", {{ key: "{HKEY}" }});
+      return {{ other, keyed, cleared, mem, after: rows() }};
+    """)
+    assert u["other"] == 2, "un'altra chiave non conta"
+    assert u["keyed"] == {"rows": 3, "checked": 2, "cmp": False}
+    assert u["cleared"] == {"rows": 1, "checked": 0, "cmp": True}
+    assert u["mem"] == 2 and u["after"] == 2
