@@ -569,3 +569,27 @@ def test_holdout_genetic_rejects_bad_arguments(data):
     assert _ga(data, [])["method"] == "genetic"                         # elenco vuoto ammesso
     one = _ga(data, space={"short_window": (60, 70), "long_window": (60, 70)})   # un solo angolo valido (60, 70)
     assert one["split"]["training_evaluated_from"] == data.index[69].strftime("%Y-%m-%d")
+
+
+# ------------------------- Spazio valido solo in parte (revisione della voce 16)
+SKEWED = {"short_window": (5, 400), "long_window": (6, 7)}               # quasi tutto corta >= lunga
+
+
+def test_holdout_genetic_history_is_null_until_the_first_valid_generation(data):
+    # Seme 0: nelle prime 3 generazioni nessuna combinazione valida. `history` non ha −∞ (non è JSON):
+    # null fino alla prima generazione con una valida, poi il miglior punteggio, che non scende.
+    out = _ga(data, space=SKEWED, seed=0)
+    h = out["genetic"]["history"]
+    assert len(h) == GA["generations"]
+    assert h[:3] == [None, None, None] and h[3] == out["candidates"][0]["score"] == 0.0001
+    first = next(i for i, v in enumerate(h) if v is not None)
+    assert all(v is not None and np.isfinite(v) for v in h[first:]) and h[first:] == sorted(h[first:])
+
+
+def test_holdout_genetic_without_any_valid_combination_says_which_lists(data):
+    from strategy.research import NO_GENETIC_VALID
+
+    with pytest.raises(ValueError) as exc:
+        _ga(data, space=SKEWED, seed=1)                                 # nessuna corta < lunga in 40 prove
+    assert str(exc.value) == NO_GENETIC_VALID
+    assert "short_windows" in NO_GENETIC_VALID and "long_windows" in NO_GENETIC_VALID

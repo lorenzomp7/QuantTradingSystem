@@ -69,15 +69,21 @@ Contratto I15, `holdout` e GET /api/backtest/holdout con `method` (grid predefin
 `seed` (0–4294967295, predefinito 12345, letto solo con genetic; con grid si ignora):
     risposta di oggi più "method": "grid" | "genetic" e "genetic": null | {
         "seed", "population": 16, "generations": 10, "elite": 2, "tournament": 3, "mutation_rate": 0.2,
-        "space": {"short_window": [min, max], "long_window": [min, max]},   # da short_windows e long_windows
-        "history": [miglior punteggio dopo ogni generazione], "evaluations", "valid", "shown"}
+        "space": {"short_window": [min, max], "long_window": [min, max]},
+        "history": [miglior punteggio dopo ogni generazione | null], "evaluations", "valid", "shown"}
+`space` viene da short_windows e long_windows, ristretto ai valori che possono stare in una coppia
+valida: corte da min(short_windows) a min(max(short_windows), max(long_windows) − 1), lunghe da
+max(min(long_windows), min(short_windows) + 1) a max(long_windows). `history` ha una voce per
+generazione: null finché la ricerca non ha trovato nessuna combinazione valida (raro, solo all'inizio),
+poi il miglior punteggio, che non scende.
 Con genetic la scelta la fa `optimization.genetic_search` solo sul training (al massimo 16 × 11 = 176
 valutazioni, nessun limite di 40 candidati); `candidates` sono le prime 20 righe, la scelta in testa
 (`chosen_index` = 0) e poi le altre valide dal punteggio più alto; `candidates_count` = `genetic.valid`.
 Errori 422, stesso testo per API e sito statico: «method deve essere uno di grid, genetic, ricevuto …»,
 «seed deve essere un intero tra 0 e 4294967295, ricevuto …», «Nessuna combinazione: con method=genetic
-serve corta minima < lunga massima (short_windows e long_windows).». Una risposta senza `method` (server
-di prima del giro 6) è una griglia.
+serve corta minima < lunga massima (short_windows e long_windows).», «Nessuna combinazione valida
+trovata dalla ricerca genetica: allarga gli intervalli di short_windows e long_windows (serve corta <
+lunga) o cambia seed.». Una risposta senza `method` (server di prima del giro 6) è una griglia.
 
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
 al massimo 40 candidati (con la ricerca genetica 176 valutazioni), n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
@@ -303,8 +309,9 @@ def parse_holdout_options(raw: dict) -> dict:
     Con grid i candidati sono le coppie con corta < lunga, nell'ordine delle liste (a
     parità di punteggio vince la prima): almeno 1, al massimo 40; `seed` si ignora.
     Con genetic le liste danno gli intervalli della ricerca (dal minimo al massimo di
-    ciascuna, nessun limite sul numero di coppie), serve corta minima < lunga massima e
-    `seed` (0 – 2**32 − 1, predefinito 12345) fissa la ricerca.
+    ciascuna, ristretti alle coppie che possono essere valide: corte fino a lunga massima
+    − 1, lunghe da corta minima + 1; nessun limite sul numero di coppie), serve corta
+    minima < lunga massima e `seed` (0 – 2**32 − 1, predefinito 12345) fissa la ricerca.
     """
     method = _choice(raw, "method", "grid", METHODS)
     genetic = method == "genetic"
@@ -315,8 +322,12 @@ def parse_holdout_options(raw: dict) -> dict:
         if min(shorts) >= max(longs):
             raise ValueError(research.NO_GENETIC_COMBINATION)
         candidates: list[dict] = []
-        extra = {"seed": _int(raw, "seed", HOLDOUT_SEED_DEFAULT, 0, 2**32 - 1),
-                 "space": {"short_window": (min(shorts), max(shorts)), "long_window": (min(longs), max(longs))}}
+        # Solo valori che possono stare in una coppia valida: corte fino a lunga massima − 1, lunghe da
+        # corta minima + 1. Con liste sbilanciate (es. 399,400 e 2,400) lo spazio min–max sarebbe quasi
+        # tutto corta >= lunga e la ricerca potrebbe non trovare nessuna coppia valida.
+        space = {"short_window": (min(shorts), min(max(shorts), max(longs) - 1)),
+                 "long_window": (max(min(longs), min(shorts) + 1), max(longs))}
+        extra = {"seed": _int(raw, "seed", HOLDOUT_SEED_DEFAULT, 0, 2**32 - 1), "space": space}
     else:
         candidates = [{"short_window": s, "long_window": lw} for s in shorts for lw in longs if s < lw]
         if not candidates:
