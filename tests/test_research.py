@@ -653,3 +653,21 @@ def test_holdout_genetic_search_receives_only_the_training(data, monkeypatch):
     split = out["split"]["train_bars"]
     assert len(frames) == 1 and len(frames[0]) == split
     assert frames[0].index.equals(data.index[:split])
+
+
+def test_holdout_genetic_type_error_in_parameters_means_invalid(data, monkeypatch):
+    # Una combinazione che i parametri rifiutano con TypeError (non solo ValueError) è non valida, come
+    # negli angoli dello spazio: niente errore dello studio, nessuna riga per lei.
+    import strategy.research as research
+
+    real = research.replace
+
+    def picky(obj, **changes):
+        if changes.get("short_window", 0) % 2 == 1:                     # corte dispari
+            raise TypeError("short_window rifiutata")
+        return real(obj, **changes)
+
+    monkeypatch.setattr(research, "replace", picky)
+    out = _ga(data, shown=1000)
+    assert out["candidates"] and all(r["parameters"]["short_window"] % 2 == 0 for r in out["candidates"])
+    assert out["genetic"]["evaluations"] > out["genetic"]["valid"]

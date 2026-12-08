@@ -598,8 +598,8 @@ def holdout_validation(
         def evaluate(p: dict) -> dict | None:
             try:
                 params = replace(base, **p)
-            except ValueError:
-                return None                                    # combinazione non valida
+            except (ValueError, TypeError):
+                return None                                    # combinazione non valida, come negli angoli
             m = training_metrics(p, params)                    # solo le barre [warmup, split)
             value = raw_score(m)
             if value is None or not np.isfinite(value):
