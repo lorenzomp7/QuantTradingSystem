@@ -491,9 +491,10 @@ async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
 # con le funzioni di web/studies.py, le stesse del sito senza server: un'opzione non valida, un
 # parametro ripetuto con valori diversi o uno sconosciuto che somiglia a un parametro noto danno
 # 422 con lo stesso testo (`studies.check_query`). Endpoint pubblici e pesanti su una VM da 1 GB: oltre ai limiti di
-# web/studies.py (holdout 40 candidati; Monte Carlo n ≤ 2000, bande solo se n·(trade+1) ≤ 2 000 000; segnale
-# 5 orizzonti ≤ 250; griglia ≤ 400 celle a blocchi di 1 000 000 di elementi, ≤ 40 celle e 800 000 celle × barre
-# con quota < 100% o uscite, almeno 30 barre valutate; multi ≤ 6 simboli, scaricati dentro la coda)
+# web/studies.py (holdout 40 candidati, oppure con method=genetic e seed al massimo 176 valutazioni sul
+# training; Monte Carlo n ≤ 2000, bande solo se n·(trade+1) ≤ 2 000 000; segnale 5 orizzonti ≤ 250;
+# griglia ≤ 400 celle a blocchi di 1 000 000 di elementi, ≤ 40 celle e 800 000 celle × barre con quota
+# < 100% o uscite, almeno 30 barre valutate; multi ≤ 6 simboli, scaricati dentro la coda)
 # gira uno studio alla volta nel processo; mentre uno è in corso gli altri ricevono 503 «occupato»
 # con Retry-After. Il blocco si prende e si rilascia nel thread del calcolo: una richiesta annullata
 # non lo libera prima che il calcolo finisca. Import qui per tenere il blocco separato dal resto.
@@ -538,8 +539,11 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     """
     Un taglio training/test (punto 16): candidati `short_windows` × `long_windows` (corta < lunga, max 40)
     scelti solo sul training, verifica sul test. Opzioni: train_frac (0,5–0,9; 0,7), objective
-    (jesse|sharpe|total_return), degrade_threshold (0,5). Rilanciarlo dopo aver visto il test equivale a
-    scegliere sul test.
+    (jesse|sharpe|total_return), degrade_threshold (0,5), method (grid|genetic; grid). Con method=genetic
+    (contratto I15) le liste danno gli intervalli min–max e la ricerca genetica sceglie solo sul training
+    (16 individui × 10 generazioni, al massimo 176 valutazioni; seed 0–4294967295, predefinito 12345);
+    la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
+    visto il test equivale a scegliere sul test.
     """
     return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout")
 
