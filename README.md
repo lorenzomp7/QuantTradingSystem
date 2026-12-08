@@ -103,11 +103,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   si mescolano), sulle date di tutte le prove. «Togli le selezionate» e «Cancella tutto lo storico» chiedono conferma; dopo, il fuoco va al
   riepilogo che lo annuncia. L'origine `lorenzomp7.github.io` è condivisa da tutte le pagine Pages dell'account,
   quindi ciò che si rilegge non è fidato: ogni voce si ricostruisce campo per campo (numeri finiti, testi tagliati,
-  nessuna chiave in più) e si mostra come testo. Se il browser nega `localStorage` o lo spazio non basta neanche dopo
+  nessuna chiave in più, `saved_at` solo nel formato ISO che scrive la pagina) e si mostra come testo; le voci
+  scartate si contano («2 voci illeggibili scartate»). Se il browser nega `localStorage` o lo spazio non basta neanche dopo
   aver tolto le prove più vecchie, lo storico resta in memoria e la pagina dice «Storico non salvato in questo
   browser: resta solo finché la pagina è aperta»; un JSON illeggibile si scarta («Storico illeggibile: ricominciato
-  da zero»). Un errore dello storico non ferma mai backtest, costi e studi. Le altre schede aperte si aggiornano da
-  sole (evento `storage`).
+  da zero»). Le note «illeggibile», «voci scartate» e «spazio pieno» spariscono al primo salvataggio riuscito. Un errore dello storico non ferma mai backtest, costi e studi. Le altre schede aperte si aggiornano da
+  sole (evento `storage`, ignorato quando lo storico è solo in memoria).
 - **Comandi del bot** (Piano 54): il pulsante premuto si disattiva e dice cosa sta facendo («Ciclo in
   corso…») finché non arrivano la risposta e i dati aggiornati, e comunque per almeno 800 ms: un
   doppio tocco (anche a 150–300 ms, quando un ciclo mock ha già risposto) manda una richiesta sola. Gli

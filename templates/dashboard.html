@@ -1204,8 +1204,10 @@ function utf8Size(text) {
 function cleanHistoryEntry(e) {
   if (!e || typeof e !== "object" || Array.isArray(e) || e.v !== 1) return null;
   if (typeof e.id !== "string" || !/^[a-z0-9-]{1,40}$/.test(e.id)) return null;
-  const t = typeof e.saved_at === "string" ? Date.parse(e.saved_at) : NaN;
-  if (!Number.isFinite(t)) return null;
+  // Solo l'ISO che scrive la pagina (UTC, con o senza millisecondi) e una data che esiste: niente Date.parse su testo libero.
+  const iso = typeof e.saved_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(e.saved_at) ? e.saved_at : null;
+  const t = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(t) || new Date(t).toISOString().slice(0, 19) !== iso.slice(0, 19)) return null;
   const p = plainObj(e.params), a = plainObj(e.assumptions), m = plainObj(e.metrics), b = plainObj(e.benchmark);
   const params = {};
   for (const k of HISTORY_PARAMS) {
@@ -3083,6 +3085,12 @@ const HISTORY_MEMORY_NOTE = "Storico non salvato in questo browser: resta solo f
 const HISTORY_BROKEN_NOTE = "Storico illeggibile: ricominciato da zero.";
 const HISTORY_TRIMMED_NOTE = "Spazio del browser pieno: tolte le prove più vecchie dello storico.";
 const HISTORY_CHART_NONE = "Confronto delle equity: nessun grafico disegnato";
+// Note che valgono finché lo storico nel browser non è stato riscritto pulito (salvataggio riuscito).
+const historyDroppedNote = (n) => (n === 1 ? "1 voce illeggibile scartata." : `${n} voci illeggibili scartate.`);
+function clearHistoryNotes() {
+  historyNotes.delete(HISTORY_BROKEN_NOTE); historyNotes.delete(HISTORY_TRIMMED_NOTE);
+  for (const n of [...historyNotes]) if (/illeggibil[ei] scartat[ae]\.$/.test(n)) historyNotes.delete(n);
+}
 let historyList = [], historyMemory = false, historyPicked = [], historyChart = null;
 const historyNotes = new Set();
 // window.localStorage: leggerlo può già dare SecurityError (cookie bloccati, iframe in sandbox), quindi chi chiama
@@ -3100,7 +3108,10 @@ function loadHistory() {
   if (raw === null || raw === undefined) return [];
   let clean = null;
   try { clean = historySanitize(JSON.parse(raw)); } catch (e) { clean = null; }
-  if (clean) return clean.entries;
+  if (clean) {
+    if (clean.dropped > 0) historyNotes.add(historyDroppedNote(clean.dropped));
+    return clean.entries;
+  }
   try { historyStorage().removeItem(HISTORY_KEY); } catch (e) {}
   historyNotes.add(HISTORY_BROKEN_NOTE);
   return [];
@@ -3110,11 +3121,11 @@ const isQuotaError = (e) => !!e && (e.name === "QuotaExceededError" || e.name ==
 // riprova una volta; se non basta, o per ogni altro errore, si passa alla memoria e l'elenco resta intero.
 function saveHistory(list) {
   if (historyMemory) return list;
-  try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(list)); return list; }
+  try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(list)); clearHistoryNotes(); return list; }
   catch (e) {
     if (isQuotaError(e) && list.length > 1) {
       const fewer = list.slice(0, Math.ceil(list.length / 2));
-      try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(fewer)); historyNotes.add(HISTORY_TRIMMED_NOTE); return fewer; } catch (e2) {}
+      try { historyStorage().setItem(HISTORY_KEY, JSON.stringify(fewer)); clearHistoryNotes(); historyNotes.add(HISTORY_TRIMMED_NOTE); return fewer; } catch (e2) {}
     }
     historyToMemory();
     return list;

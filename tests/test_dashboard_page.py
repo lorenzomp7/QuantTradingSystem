@@ -5592,3 +5592,45 @@ def test_page_storage_event_reloads_the_history_and_keeps_the_picks(page):
     assert u["keyed"] == {"rows": 3, "checked": 2, "cmp": False}
     assert u["cleared"] == {"rows": 1, "checked": 0, "cmp": True}
     assert u["mem"] == 2 and u["after"] == 2
+
+
+def test_page_unreadable_entries_are_counted_and_notes_go_away_after_a_good_save(page):
+    stored = json.dumps([hist_entry(1), hist_entry(2, v=9), "x"])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      const first = [p.el("history-note").hidden, p.el("history-note").textContent];
+      await p.backtested(BT()); await p.userRun({hb()});
+      const after = [p.el("history-note").hidden, p.el("history-note").textContent];
+      const q = await loaded({{ local: "real", localSaved: {{ "{HKEY}": "rotto" }} }});
+      const broken = q.el("history-note").textContent;
+      await q.backtested(BT()); await q.userRun({hb()});
+      return {{ first, after, broken, fixed: [q.el("history-note").hidden, q.el("history-note").textContent] }};
+    """)
+    assert u["first"] == [False, "2 voci illeggibili scartate."]
+    assert u["after"] == [True, ""], "dopo un salvataggio riuscito lo storico è pulito"
+    assert u["broken"] == "Storico illeggibile: ricominciato da zero."
+    assert u["fixed"] == [True, ""]
+
+
+def test_page_trimmed_note_goes_away_after_the_next_full_save(page):
+    stored = json.dumps([hist_entry(i) for i in range(6)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      p.quota.chars = {len(stored)};
+      await p.backtested(BT()); await p.userRun({hb()});
+      const trimmed = p.el("history-note").textContent;
+      p.quota.chars = Infinity;
+      p.change("bt-short", "11"); await p.userRun({hb(short=11)});
+      return {{ trimmed, after: [p.el("history-note").hidden, p.el("history-note").textContent] }};
+    """)
+    assert u["trimmed"] == "Spazio del browser pieno: tolte le prove più vecchie dello storico."
+    assert u["after"] == [True, ""]
+
+
+@needs_node
+def test_saved_at_must_be_a_strict_iso_time():
+    good = hist_entry(1)
+    cases = ["2026-12-01T10:00:00.000Z", "2026-12-01T10:00:00Z", "2026-12-01", "Tue Dec 01 2026 10:00:00", "2026-02-30T10:00:00Z",
+             "2026-12-01T10:00:00+01:00", " 2026-12-01T10:00:00Z"]
+    u = run_js(f"{json.dumps(cases)}.map(s => historySanitize([{{ ...{json.dumps(good)}, saved_at: s }}]).entries.length)")
+    assert u == [1, 1, 0, 0, 0, 0, 0]
