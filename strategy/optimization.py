@@ -210,6 +210,8 @@ def genetic_search(
     Un parametro è intero se il campo di `base_params` è intero. Le combinazioni
     non valide hanno punteggio −∞ e vengono scartate dalla selezione. `history`
     è il miglior punteggio dopo ogni generazione (non scende, grazie all'elitismo).
+    A parità di punteggio `best` è la prima combinazione valutata: l'ordinamento
+    dell'elite è stabile e la scelta finale prende il primo massimo della popolazione.
 
     Come nella griglia, tutti i candidati sono valutati dallo stesso inizio
     (riportato in `start`): la più tarda tra `start` e il riscaldamento più

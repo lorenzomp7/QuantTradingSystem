@@ -499,8 +499,10 @@ def holdout_validation(
     con `_window_metrics` sullo stesso tratto del training, dopo il riscaldamento più
     lungo degli angoli validi di `space` (`optimization.space_extremes`; nessun angolo
     valido → ValueError). Le combinazioni non valide (es. corta >= lunga) o con punteggio
-    non finito si scartano. `chosen` è la migliore trovata; `candidates` ha prima la
-    scelta (`chosen_index` = 0), poi le altre valide dal punteggio più alto (a parità
+    non finito si scartano. `chosen` è la migliore trovata; a parità di punteggio vince
+    la prima combinazione valutata (`chosen_reason` come sopra, con l'ordine di
+    valutazione al posto di quello dell'elenco). `candidates` ha prima la scelta
+    (`chosen_index` = 0), poi le altre valide dal punteggio più alto (a parità
     nell'ordine di valutazione), al massimo `shown`; `usable_candidates` e
     `chosen_reason` contano tutte le valide. Il test non cambia: parametri congelati
     sulle barre dopo lo split. Il blocco `genetic` riporta seme, popolazione,
@@ -555,7 +557,8 @@ def holdout_validation(
         raise ValueError("Training e test devono avere almeno 2 barre ciascuno.")
     warmup, slowest = _longest_warmup(strategy_cls, base, corners if genetic else candidates)
     if split - warmup < 2:
-        raise ValueError(f"Il candidato {slowest} non è valutabile sul training ({split} barre su {n}, "
+        who = "L'angolo dello spazio" if genetic else "Il candidato"
+        raise ValueError(f"{who} {slowest} non è valutabile sul training ({split} barre su {n}, "
                          f"train_frac={train_frac}): riscaldamento di {warmup} barre.")
 
     def subset(m: dict) -> dict:

@@ -560,7 +560,7 @@ def test_holdout_genetic_rejects_bad_arguments(data):
         _ga(data, space={"short_window": (100, 120), "long_window": (60, 100)})
     assert str(exc.value) == ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
                               "(short_windows e long_windows).")
-    with pytest.raises(ValueError, match=r"candidato.*'long_window': 300.*training \(200 barre"):
+    with pytest.raises(ValueError, match=r"^L'angolo dello spazio .*'long_window': 300.*training \(200 barre"):
         _ga(data.head(400), space={"short_window": (5, 10), "long_window": (50, 300)}, train_frac=0.5)
     with pytest.raises(ValueError, match="sconosciuti"):
         _ga(data, space={"short_windw": (5, 10), "long_window": (50, 100)})
@@ -610,3 +610,28 @@ def test_holdout_genetic_passes_the_reported_constants_to_the_search(data, monke
     g = _ga(data)["genetic"]
     for key in ("elite", "tournament", "mutation_rate", "population", "generations", "seed"):
         assert seen[key] == g[key], key
+
+
+@pytest.mark.parametrize(("value", "reason"), [(0.5, "tie_first_by_order"), (0.0001, "first_by_order")])
+def test_holdout_genetic_tie_goes_to_the_first_evaluated_combination(data, monkeypatch, value, reason):
+    # Punteggio uguale per tutte: vince la prima combinazione valutata, le altre seguono nell'ordine di
+    # valutazione; chosen_reason dice la parità (utilizzabili con 0.5, al minimo di Jesse con 0.0001).
+    import strategy.research as research
+    from strategy import optimization
+
+    real, order = optimization.genetic_search, []
+
+    def spy(*args, evaluate, **kwargs):
+        def recording(params):
+            row = evaluate(params)
+            if row is not None:
+                order.append(row["parameters"])
+            return row
+        return real(*args, evaluate=recording, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    monkeypatch.setattr(research, "jesse_score", lambda *args, **kwargs: value)
+    out = _ga(data, shown=1000)
+    assert out["chosen"] == order[0] and out["chosen_index"] == 0
+    assert [r["parameters"] for r in out["candidates"]] == order
+    assert out["chosen_reason"] == reason

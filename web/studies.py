@@ -77,8 +77,9 @@ max(min(long_windows), min(short_windows) + 1) a max(long_windows). `history` ha
 generazione: null finché la ricerca non ha trovato nessuna combinazione valida (raro, solo all'inizio),
 poi il miglior punteggio, che non scende.
 Con genetic la scelta la fa `optimization.genetic_search` solo sul training (al massimo 16 × 11 = 176
-valutazioni, nessun limite di 40 candidati); `candidates` sono le prime 20 righe, la scelta in testa
-(`chosen_index` = 0) e poi le altre valide dal punteggio più alto; `candidates_count` = `genetic.valid`.
+valutazioni, nessun limite di 40 candidati); a parità di punteggio vince la prima combinazione valutata.
+`candidates` sono le prime 20 righe, la scelta in testa (`chosen_index` = 0) e poi le altre valide dal
+punteggio più alto (a parità nell'ordine di valutazione); `candidates_count` = `genetic.valid`.
 Errori 422, stesso testo per API e sito statico: «method deve essere uno di grid, genetic, ricevuto …»,
 «seed deve essere un intero tra 0 e 4294967295, ricevuto …», «Nessuna combinazione: con method=genetic
 serve corta minima < lunga massima (short_windows e long_windows).», «Nessuna combinazione valida
