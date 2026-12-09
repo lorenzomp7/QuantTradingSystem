@@ -553,7 +553,7 @@ EOF
 # Giro 9 (voce 42). Senza server il consenso tecnico ha solo il giornaliero: 15m e 1h dicono «solo con il server»; il
 # giornaliero si calcola da solo quando Python c'è già (dopo il backtest dell'apertura), così il pulsante «Calcola il consenso
 # giornaliero (carica Python)» (#rating-load) sparisce, e il risultato è quello del Python locale sullo stesso snapshot
-# (web/static_api.rating con la stessa ora). I pivot classici dopo il backtest: 7 linee con i prezzi del Python locale.
+# (web/static_api.rating con la stessa ora e fetched_at = updated_at dello snapshot). I pivot classici dopo il backtest: 7 linee con i prezzi del Python locale.
 check_round9_static() {   # check_round9_static <etichetta>
   local label="$1" rating
   AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '[...document.querySelectorAll("#rating-badges li")].some(li => /^1d · /.test(li.textContent.trim()) && !/da calcolare/.test(li.textContent))
@@ -564,13 +564,15 @@ check_round9_static() {   # check_round9_static <etichetta>
     pivots: window.LightweightCharts && priceChart && priceChart.pivotLines ? priceChart.pivotLines.map(l => l.options().price) : null,
     legend: document.getElementById("price-pivots-note").textContent, choice: document.getElementById("price-pivots").value,
     overflow: document.documentElement.scrollWidth - innerWidth })')"
-  python - "$rating" "$OUT_DIR/state/data/SPY.csv" "${ALLOW_NO_LWC:-0}" <<'PYEOF' || fail "$label consenso tecnico o pivot diversi dal Python locale: $rating"
+  python - "$rating" "$OUT_DIR/state/data/SPY.csv" "${ALLOW_NO_LWC:-0}" "$SITE/data/index.json" <<'PYEOF' || fail "$label consenso tecnico o pivot diversi dal Python locale: $rating"
 import json, sys
 from pathlib import Path
 import pandas as pd
 from web import static_api
 u, csv, allow = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8"), sys.argv[3] == "1"
-local = static_api.rating({"symbol": "SPY"}, csv, now=pd.Timestamp(u["evaluated"]))
+# Come la pagina: l'ora dello snapshot (data/index.json → updated_at) come ora del download (contratto I20).
+fetched = json.load(open(sys.argv[4]))["symbols"]["SPY"].get("updated_at")
+local = static_api.rating({"symbol": "SPY"}, csv, now=pd.Timestamp(u["evaluated"]), fetched_at=fetched)
 d = local["timeframes"]["1d"]
 want = ["15m · solo con il server", "1h · solo con il server", "1d · " + (d["label_text"] if d.get("label") else "dati insufficienti")]
 assert u["badges"] == want, (u["badges"], want)
