@@ -1001,7 +1001,7 @@ function qualityText(q) {
   const gaps = q.window && typeof q.window === "object" && q.window.recent_gaps && typeof q.window.recent_gaps === "object" ? q.window.recent_gaps : null;
   const last = gaps && gaps.last && typeof gaps.last === "object" ? gaps.last : null;
   const gapsText = gaps && typeof gaps.gaps === "number" && Number.isFinite(gaps.gaps) && gaps.gaps > 0
-    ? ` (${num(gaps.gaps)}${last ? `, ultimo da ${when(last.from)} a ${when(last.to)}` : ""})` : "";
+    ? ` (${num(gaps.gaps)}${last ? `, ultimo da ${when(last.from)} a ${when(last.to)}${timeKind(last.to) === "utc" ? " UTC" : ""}` : ""})` : "";
   const reasons = list(q.block_reasons).filter(r => has(BLOCK_REASONS, r))
     .map(r => BLOCK_REASONS[r] + (r === "recent_gaps" ? gapsText : ""));
   return [base, calText, reasons.length ? `nuovi BUY sospesi: ${reasons.join("; ")}` : ""].filter(Boolean).join(" · ");
@@ -2995,7 +2995,12 @@ const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown"];   // 
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const JOB_SLOW_AFTER_MS = 10000, JOB_SLOW_POLL_S = 2, JOB_POLL_MISSES = 3;
 const JOB_CANCELLED = "Calcolo annullato.";
-const JOB_LOST = "Il server ha perso il calcolo (riavvio o cambio di server).";
+// Un risultato resta sul server 10 minuti, e solo fra gli ultimi 5 lavori finiti; si perde a ogni riavvio.
+const JOB_LOST = "Il server non ha più questo calcolo: si è riavviato, oppure il risultato è già stato tolto " +
+  "(resta 10 minuti e solo per gli ultimi 5 calcoli finiti). Rifallo con «Riprova».";
+// 503 della POST con JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY vuota (web/jobs.KEY_MISSING_DETAIL): lavori chiusi su
+// quel server finché non lo si riconfigura, anche se /api/jobs/stats dice enabled. Non è la coda piena: niente nuovo tentativo.
+const JOB_KEY_MISSING = /CONTROL_API_KEY/;
 const jobsByServer = {};   // indirizzo del server → true (lavori accesi) o false (GET)
 const studyJobs = {};      // studio → il suo lavoro in corso ({ wake }): svegliato, si accorge di essere superato
 function wakeJob(name) { if (studyJobs[name]) studyJobs[name].wake(); }
@@ -3042,6 +3047,7 @@ async function runJob(name, q, live) {
   const sent = (await readJson(r)) ?? {};
   if (r.status === 404 || r.status === 405) { jobsByServer[b.url] = false; return null; }
   if (r.status === 401 || r.status === 403) return null;   // lavori protetti dalla chiave: la GET pubblica
+  if (r.status === 503 && typeof sent.detail === "string" && JOB_KEY_MISSING.test(sent.detail)) { jobsByServer[b.url] = false; return null; }
   if (r.status !== 202) {
     if (r.ok) throw new LoadError("invalid", "risposta non valida");
     return { ok: false, status: r.status, body: sent };    // 422 dei parametri, 503 coda piena (nuovo tentativo come per la GET)

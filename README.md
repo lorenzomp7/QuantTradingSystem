@@ -253,7 +253,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   Un nuovo backtest, o un nuovo calcolo dello stesso studio, annulla da solo il lavoro superato. Il risultato è lo stesso
   JSON della GET e si disegna allo stesso modo; gli errori hanno codice e testo della GET (422 senza «Riprova»; tempo
   scaduto 504, abbandono 410 e gli altri con «Riprova»). Coda piena (503): un nuovo tentativo dopo 5 s, come per la GET.
-  Lavoro sconosciuto al server (riavvio): «Il server ha perso il calcolo (riavvio o cambio di server).» con «Riprova». Il
+  Lavoro che il server non ha più (riavvio, oppure risultato già tolto: resta 10 minuti e solo fra gli ultimi 5 lavori
+  finiti): «Il server non ha più questo calcolo: …» con «Riprova». Con `JOBS_REQUIRE_API_KEY=true` e `CONTROL_API_KEY`
+  vuota la POST dà 503 (`KEY_MISSING_DETAIL`, senza `Retry-After`): la pagina torna subito alle GET su quel server. Il
   lavoro resta sul server su cui è nato, anche se intanto la pagina passa a quello di riserva. La POST non ha header propri
   (niente preflight CORS da GitHub Pages) tranne `X-API-Key` se la casella è compilata. Si torna alle GET di prima con un
   server senza lavori (404 o 405: server di prima o `JOBS_ENABLED=false`), con una POST che chiede la chiave (401, 403:
@@ -295,7 +297,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   righe dicono anche con che calendario si contano i buchi («calendario NYSE/Nasdaq, festività fino al 2027», «calendario
   Crypto 24/7», oppure «regola generica» per le borse senza tabella), e nello stato del bot, con `DATA_QUALITY_BLOCK=true`,
   perché i nuovi BUY sono sospesi («nuovi BUY sospesi: buchi nelle candele dell'ultima ora (2, ultimo da 2026-12-09 09:20
-  a 2026-12-09 09:40)», oppure «candele con errori»); la riga «Nuovi BUY sospesi da» dice da quando (`blocked_since`).
+  a 2026-12-09 09:40 UTC)», oppure «candele con errori»); la riga «Nuovi BUY sospesi da» dice da quando (`blocked_since`,
+  ISO con `+00:00`, mostrato come «2026-12-09 08:15 UTC»; gli orari delle candele arrivano senza fuso e sono UTC).
   Una risposta senza queste chiavi (server di prima) dà le righe di prima. La riga «Staffetta» dice anche
   fra quanto parte il bot (`take_in_seconds`), lo stop a mano (`manual_stop`) e gli ordini non partiti perché
   la VM rispondeva (`gate_skips`, con l'ora dell'ultima sonda del cancello, `last_gate_at`).

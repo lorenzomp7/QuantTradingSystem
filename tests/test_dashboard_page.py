@@ -5954,6 +5954,41 @@ def test_jobs_fall_back_to_the_get_on_old_servers_switched_off_or_protected_jobs
         assert u[name] == {"get": 1, "stats": 1, "posts": 2, "mcGet": 1, "ok": True}, (name, u[name])
 
 
+def test_jobs_closed_without_the_server_key_fall_back_to_the_get(page):
+    # JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY vuota: stats dice enabled ma la POST dà 503 senza Retry-After (I16).
+    key_missing = ("Calcoli in background protetti da chiave (JOBS_REQUIRE_API_KEY=true), ma CONTROL_API_KEY non è "
+                   "impostata sul server: lavori non disponibili, usa gli endpoint GET.")
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-signal");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 503, {{ detail: {json.dumps(key_missing)} }});
+      const get = p.open("/api/backtest/signal-study").length, timers = p.timers();
+      await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
+      await openBox(p, "study-mc");
+      return {{ get, retry: timers.includes(5000), posts: p.sentTo("/api/jobs?"), mcGet: p.open("/api/backtest/monte-carlo").length,
+               ok: p.el("study-signal-body").textContent.includes("passaggi") }};
+    """)
+    assert u == {"get": 1, "retry": False, "posts": 1, "mcGet": 1, "ok": True}, "subito la GET, e da lì solo GET su quel server"
+
+
+def test_server_errors_of_a_job_are_shown_with_retry(page):
+    garbled = "Il processo del calcolo è finito (codice 0) senza una risposta leggibile: errore interno dei calcoli in background."
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, SUBMIT);
+      await poll(p, JOB({{ status: "failed", phase: null, error: {{ status_code: 502, detail: {json.dumps(garbled)} }} }}));
+      return p.el("study-holdout-body").textContent;
+    """)
+    assert u == f"Errore: {garbled} Riprova"
+
+
 def test_static_site_never_asks_for_jobs(page):
     u = page("""
       const s = makePage({ staticSite: true, jobs: "manual" }); await s.settle();
@@ -6078,7 +6113,9 @@ def test_lost_job_busy_queue_and_failed_job(page):
     """)
     assert u["full"]["text"] == "Server occupato con un altro calcolo: nuovo tentativo tra 5 secondi…" and 5000 in u["full"]["timers"]
     assert u["again"] == 1
-    assert u["lost"] == {"text": "Il server ha perso il calcolo (riavvio o cambio di server). Riprova", "button": "Riprova"}
+    assert u["lost"] == {"text": "Il server non ha più questo calcolo: si è riavviato, oppure il risultato è già stato tolto "
+                                 "(resta 10 minuti e solo per gli ultimi 5 calcoli finiti). Rifallo con «Riprova». Riprova",
+                         "button": "Riprova"}
     assert u["timeout"] == "Errore: Tempo scaduto: il calcolo ha superato 120 s ed è stato interrotto. Riprova"
     assert u["abandoned"] == "Errore: Annullato: nessuno ha chiesto lo stato del calcolo per 120 s. Riprova"
     assert u["bad"].startswith("Errore: n deve essere tra 10 e 2000") and not u["retry"]
@@ -6293,7 +6330,7 @@ def test_quality_text_with_calendar_and_block_reasons():
     assert got[2] == "nessun problema su 50 candele · calendario Crypto 24/7"
     assert got[3] == "nessun problema su 50 candele", "un calendario che non è un oggetto si ignora"
     assert got[4] == ("avvisi: 2 buchi nella serie · nuovi BUY sospesi: buchi nelle candele dell'ultima ora "
-                      "(2, ultimo da 2026-12-09 09:20 a 2026-12-09 09:40)")
+                      "(2, ultimo da 2026-12-09 09:20 a 2026-12-09 09:40 UTC)")
     assert got[5] == ("errori: 1 candele con high < low (dati sbagliati) · nuovi BUY sospesi: candele con errori; "
                       "buchi nelle candele dell'ultima ora")
     assert got[6] == "nessun problema su 120 candele"
