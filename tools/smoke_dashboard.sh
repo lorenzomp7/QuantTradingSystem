@@ -523,7 +523,7 @@ HISTORY_LOOK='(async () => {
   await new Promise(r => setTimeout(r, 400));
   const cmp = document.getElementById("history-cmp"), canvas = document.getElementById("history-chart");
   const ch = window.Chart && Chart.getChart ? Chart.getChart(canvas) : null;
-  const hint = cmp.querySelector(".scroll-hint"), rowHead = cmp.querySelector("tbody th[scope=row]");
+  const hint = cmp.querySelector(".scroll-hint"), rowHead = cmp.querySelector("tbody th[scope=row]"), grp = cmp.querySelector("tr.grp th");
   const out = { before, after: stored(), rows: document.querySelectorAll("#history-table tbody tr").length,
     shown: !document.getElementById("history-compare").hidden, heads: [...cmp.querySelectorAll("thead th")].map(t => t.textContent),
     lib: !!window.Chart, lines: ch ? ch.data.datasets.length : 0, spanGaps: ch ? ch.data.datasets.every(d => d.spanGaps === true) : null,
@@ -531,7 +531,8 @@ HISTORY_LOOK='(async () => {
     note: document.getElementById("history-note").textContent, scrollWidth: document.documentElement.scrollWidth, innerWidth,
     buttons: [...document.querySelectorAll("#history-actions button")].map(b => Math.round(b.getBoundingClientRect().width)),
     actions: Math.round(document.getElementById("history-actions").getBoundingClientRect().width),
-    hint: hint ? getComputedStyle(hint).display : null, sticky: rowHead ? getComputedStyle(rowHead).position : null };
+    hint: hint ? getComputedStyle(hint).display : null, sticky: rowHead ? getComputedStyle(rowHead).position : null,
+    grpSticky: grp ? getComputedStyle(grp).position : null };
   for (let k = 0; k < 10; k++) { const c = document.querySelector("#history-table input[data-hid]:checked"); if (!c) break; c.click(); }
   box.open = false;
   set("bt-short", "20"); await backtest(true);
@@ -555,7 +556,7 @@ elif not allow:
 else:
     assert g["chartNote"].startswith("Grafico del confronto non disponibile"), g
 assert g["scrollWidth"] <= g["innerWidth"], "la pagina scorre di lato: %s" % g
-assert g["sticky"] == "sticky" and g["hint"] == ("none" if wide else "block"), g
+assert g["sticky"] == g["grpSticky"] == "sticky" and g["hint"] == ("none" if wide else "block"), g
 if int(sys.argv[2]) <= 480:
     assert g["buttons"] and all(b >= g["actions"] - 2 for b in g["buttons"]), "pulsanti a tutta larghezza: %s" % g
 print("%d prove nel browser, confronto di 2 con %d linee nel grafico, la pagina non scorre di lato" % (g["after"], g["lines"]))

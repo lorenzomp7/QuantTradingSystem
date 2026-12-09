@@ -139,11 +139,12 @@
   table.hist input[type=checkbox] { width:20px; height:20px; margin:0; vertical-align:middle; accent-color:var(--accent); }
   table.hist td.pick { text-align:left; } table.hist td.pick .pick-n { margin-left:6px; color:var(--accent); font-weight:600; }
   table.hist code { font-size:12px; } #history-cmp table th[scope=row], #history-cmp table th:first-child { position:sticky; left:0; z-index:1; background:var(--card); text-align:left; }
+  /* Righe di gruppo (Metriche, Buy & Hold…): il nome sta nella prima cella, ferma come le altre etichette. */
   #history-cmp tr.grp th { color:var(--fg); font-weight:600; text-align:left; padding-top:10px; }
   #history-cmp th small { display:block; font-weight:400; }
   #history-status:focus-visible, #history-table:focus-visible, #history-cmp:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   table.hist input[type=checkbox]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-  @media (max-width:480px) { #history-actions button { flex:1 1 100%; } #history-cmp th[scope=row], #history-cmp thead th:first-child { white-space:normal; min-width:8.5em; max-width:8.5em; } }
+  @media (max-width:480px) { #history-actions button { flex:1 1 100%; } #history-cmp th[scope=row], #history-cmp thead th:first-child, #history-cmp tr.grp th { white-space:normal; min-width:8.5em; max-width:8.5em; } }
   #server { background:rgba(59,130,246,.15); color:var(--accent); font-weight:500; }
   #server.backup { background:rgba(245,158,11,.15); color:#f59e0b; }
 </style>
@@ -3140,7 +3141,11 @@ function clearHistory() {
 function rememberBacktest(body) {
   const entry = historyEntry(body);
   if (!entry) return;
-  historyList = saveHistory(historyAdd(loadHistory(), entry));
+  const before = loadHistory(), key = historyKey(entry);
+  // La stessa prova rifatta sostituisce la vecchia: se quella era spuntata, la nuova resta spuntata al suo posto.
+  const old = before.find(e => historyKey(e) === key);
+  if (old) historyPicked = historyPicked.map(id => (id === old.id ? entry.id : id));
+  historyList = saveHistory(historyAdd(before, entry));
   historyPicked = historyPicked.filter(id => historyList.some(e => e.id === id));
   drawHistory();
 }
@@ -3185,7 +3190,7 @@ function drawHistoryCompare() {
   $("history-warn").innerHTML = cmp.warnings.map(w => `<div class="bt-alert"><span class="badge warn">${esc(w.badge)}</span><span>${esc(w.text)}</span></div>`).join("");
   const span = picked.length + 1;
   const head = `<tr><th scope="col">Prova</th>${cmp.heads.map(h => `<th scope="col">${esc(h.title)}<small>${esc(h.sub)}</small><small>${esc(h.when)}</small></th>`).join("")}</tr>`;
-  const body = cmp.groups.map(g => `<tr class="grp"><th scope="rowgroup" colspan="${span}">${esc(g.title)}</th></tr>` + g.rows.map(r =>
+  const body = cmp.groups.map(g => `<tr class="grp"><th scope="rowgroup">${esc(g.title)}</th><td colspan="${span - 1}"></td></tr>` + g.rows.map(r =>
     `<tr><th scope="row">${esc(r.label)}</th>${r.cells.map(c => `<td${c.cls === "pos" || c.cls === "neg" ? ` class="${c.cls}"` : ""}` +
       `${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.text)}</td>`).join("")}</tr>`).join("")).join("");
   $("history-cmp").innerHTML = SCROLL_HINT + `<table class="study hist-cmp"><thead>${head}</thead><tbody>${body}</tbody></table>`;

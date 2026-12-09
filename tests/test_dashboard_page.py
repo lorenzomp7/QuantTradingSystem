@@ -5634,3 +5634,37 @@ def test_saved_at_must_be_a_strict_iso_time():
              "2026-12-01T10:00:00+01:00", " 2026-12-01T10:00:00Z"]
     u = run_js(f"{json.dumps(cases)}.map(s => historySanitize([{{ ...{json.dumps(good)}, saved_at: s }}]).entries.length)")
     assert u == [1, 1, 0, 0, 0, 0, 0]
+
+
+def test_page_repeated_picked_test_stays_picked(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      {PICK}
+      await p.backtested(BT()); await p.userRun({hb()});
+      p.change("bt-short", "10"); await p.userRun({hb(short=10)});
+      {OPEN_HISTORY}
+      const ids = JSON.parse(p.localMap.get("{HKEY}")).map(e => e.id);
+      pick(ids[1]); pick(ids[0]);
+      p.change("bt-short", "20"); await p.userRun({hb()});
+      const now = JSON.parse(p.localMap.get("{HKEY}")).map(e => e.id);
+      return {{ ids, now, picked: p.run("historyPicked"), cmp: p.el("history-compare").hidden,
+               heads: (p.el("history-cmp").innerHTML.match(/<th scope="col">Prova \\d/g) || []).length }};
+    """)
+    assert u["now"][0] != u["ids"][1] and u["now"][1] == u["ids"][0]
+    assert u["picked"] == [u["now"][0], u["ids"][0]], "la prova rifatta resta spuntata, al suo posto"
+    assert u["cmp"] is False and u["heads"] == 2
+
+
+def test_page_group_rows_of_the_comparison_keep_their_name_on_the_left(page):
+    stored = json.dumps([hist_entry(i) for i in range(2)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      {PICK}
+      {OPEN_HISTORY}
+      pick("k0-x"); pick("k1-x");
+      return p.el("history-cmp").innerHTML;
+    """)
+    assert '<tr class="grp"><th scope="rowgroup">Metriche</th><td colspan="2"></td></tr>' in u
+    narrow = re.search(r"@media \(max-width:480px\) \{ #history-actions button \{[^}]*\}(.*?)\}\n", HTML).group(1)
+    assert "#history-cmp tr.grp th" in narrow
+    assert re.search(r"#history-cmp table th\[scope=row\], #history-cmp table th:first-child \{ position:sticky; left:0;", HTML)
