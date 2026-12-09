@@ -578,6 +578,10 @@ class ProtectionRisk:
 # nuovi BUY: vendite, stop e `review(None, …)` di /api/status passano senza chiamare il provider.
 # Consenso non disponibile (errore, dati di ripiego, dati insufficienti) → niente BUY (regola prudente).
 # Un BUY negato è un `RiskDecision(None, None, nota)`: «saltato» con la nota, mai un blocco degli ordini.
+# Il motore lo chiama fuori dalla catena del rischio, per ultimo, solo per un BUY che partirebbe davvero
+# (dopo il blocco per la qualità delle candele e l'attesa dell'incrocio): altrimenti nessun download e
+# nessun `signal["rating_filter"]`. Nella nota il saldo ha 3 decimali con il segno (−0,238; +0,095; 0,000):
+# con al massimo 21 votanti così non si confonde mai con le soglie ±0,1 e ±0,5.
 #
 # `/api/status["rating_filter"]` (null con il filtro spento)::
 #
