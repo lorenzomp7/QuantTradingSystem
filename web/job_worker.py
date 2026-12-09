@@ -105,6 +105,37 @@ def execute(payload: dict, extra_allowed=()) -> dict:
         _LOG.reset(token)
 
 
+WATCH_OS_NAME = os.name                  # sostituibile nei test per simulare Windows
+
+
+def _alive(pid: int) -> bool:
+    """Il processo `pid` esiste? (solo POSIX: su Windows os.kill(pid, 0) lo terminerebbe)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:                # esiste, ma di un altro utente
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _watch_reference(expected: int | None, start: int, alive=_alive) -> int:
+    """
+    Il pid da sorvegliare. `expected` è il pid scritto dal padre (QTS_JOBS_PARENT_PID), `start` il padre
+    diretto all'avvio. Di norma coincidono. Se il padre era già morto all'avvio (`expected` non esiste più)
+    si sorveglia `expected`, e il figlio esce subito. Se c'è un lanciatore intermedio vivo (per esempio uno
+    shim che rilancia l'interprete) si sorveglia il padre diretto, che altrimenti farebbe uscire il figlio
+    a ogni lavoro.
+    """
+    if expected is None:
+        return start
+    if start != expected and alive(expected):
+        return start
+    return expected
+
+
 def _watch_parent(parent: int, every: float = 1.0) -> None:
     """Se il padre muore (SIGKILL, OOM) il figlio non resta orfano a consumare CPU: esce da solo."""
     while True:
@@ -113,15 +144,29 @@ def _watch_parent(parent: int, every: float = 1.0) -> None:
         time.sleep(every)
 
 
+def _start_parent_watch(os_name: str | None = None) -> threading.Thread | None:
+    """
+    Avvia la sorveglianza del padre solo su POSIX. Su Windows `getppid()` non cambia quando il padre muore
+    e, in un venv, il padre diretto è il redirector `Scripts\\python.exe`, non il server: il controllo
+    farebbe uscire il figlio a ogni lavoro (502). Lì il figlio lo ferma il padre (terminate/kill).
+    """
+    if (os_name or WATCH_OS_NAME) != "posix":
+        return None
+    try:
+        expected = int(os.environ.get(PARENT_PID_ENV, ""))
+    except ValueError:
+        expected = None
+    parent = _watch_reference(expected, os.getppid())
+    thread = threading.Thread(target=_watch_parent, args=(parent,), name="qts-job-parent", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> int:
     # Ctrl-C (o un SIGINT al gruppo) non deve uccidere il calcolo con un traceback: lo ferma il padre,
     # che chiude il lavoro come annullato (lifespan → JobManager.shutdown).
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:                                  # il pid scritto dal padre: se è già morto all'avvio lo si vede subito
-        parent = int(os.environ.get(PARENT_PID_ENV, ""))
-    except ValueError:
-        parent = os.getppid()
-    threading.Thread(target=_watch_parent, args=(parent,), name="qts-job-parent", daemon=True).start()
+    _start_parent_watch()
     try:
         os.nice(10)                       # dopo il bot e gli altri progetti sulle 2 OCPU condivise
     except (AttributeError, OSError):     # Windows o permessi

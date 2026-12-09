@@ -578,6 +578,41 @@ def test_child_exits_by_itself_when_the_parent_dies():
             os.kill(pid, signal.SIGKILL)
 
 
+def test_parent_watch_starts_only_on_posix():
+    before = {t.ident for t in threading.enumerate() if t.name == "qts-job-parent"}
+    assert job_worker._start_parent_watch("nt") is None
+    after = {t.ident for t in threading.enumerate() if t.name == "qts-job-parent"}
+    assert after == before
+
+
+def test_parent_watch_reference():
+    alive = {10: True, 20: False}.get
+    assert job_worker._watch_reference(None, 7, alive) == 7          # nessun pid dal padre: quello all'avvio
+    assert job_worker._watch_reference(7, 7, alive) == 7             # caso normale
+    assert job_worker._watch_reference(10, 7, alive) == 7            # lanciatore intermedio vivo: si guarda lui
+    assert job_worker._watch_reference(20, 1, alive) == 20           # padre già morto: si esce subito
+
+
+WRAPPED_WORKER = """
+import sys
+from web import job_worker
+job_worker.WATCH_OS_NAME = sys.argv[1]
+sys.exit(job_worker.main())
+"""
+
+
+@pytest.mark.parametrize("os_name", ["nt", "posix"])
+def test_child_answers_when_its_parent_is_not_the_pid_it_was_given(os_name):
+    """Come su Windows in un venv (Scripts\\python.exe rilancia l'interprete): il padre diretto non è il server."""
+    payload = pickle.dumps({"func": "tests.job_helpers:sleep", "args": (1.5,), "kwargs": {}, "what": "Prova"})
+    env = {**os.environ, job_worker.EXTRA_FUNCS_ENV: "tests.job_helpers:sleep",
+           job_worker.PARENT_PID_ENV: str(os.getppid())}               # vivo, ma non il padre diretto
+    out = subprocess.run([sys.executable, "-c", WRAPPED_WORKER, os_name], input=payload, capture_output=True,
+                         cwd=ROOT, env=env, timeout=60, check=False)
+    assert out.returncode == 0, out.stderr
+    assert pickle.loads(out.stdout) == {"ok": True, "result": {"slept": 1.5}, "log": []}
+
+
 def test_process_value_error_gives_422(mgr_factory):
     mgr = mgr_factory(runner="process")
     st = done(mgr, mgr.submit("holdout", spec("tests.job_helpers:fail_value", "n deve essere tra 1 e 2000"))["id"])
