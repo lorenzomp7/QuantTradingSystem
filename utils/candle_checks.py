@@ -17,7 +17,14 @@ Qualità delle candele OHLCV (voce 25 del Piano, contratto I14): una funzione pu
       "last_bad_bar": str | None,    # ultima candela con un errore (ISO)
       "errors": [str],               # prezzi ≤ 0 o non numerici, high < low
       "warnings": [str],             # buchi, volume a zero
+      "calendar": {"name", "label", "holidays_through"},   # giro 7, contratto I18 (utils/market_calendar.py)
     }
+
+Giro 7 (contratto I18): `validate_ohlcv(data, interval, market, symbol=None)`; con `symbol` e un calendario
+noto (`utils.market_calendar.exchange_for`) i buchi intraday e giornalieri si contano con le sedute della
+borsa (pause pranzo, notti, fine settimana, festività e mezze giornate non sono buchi). In più
+`recent_gaps(data, interval, market, symbol=None, window_minutes=60)` conta i buchi dell'ultima ora prima
+dell'ultima candela (forma nel docstring di `utils/market_calendar.py`).
 
 Errori e avvisi:
 

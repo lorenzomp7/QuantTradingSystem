@@ -92,6 +92,20 @@ def _naive_utc(value) -> pd.Timestamp:
 # invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
 SIGNAL_KEY_VERSION = 2
 
+# Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
+# `/api/data-health` → `quality`) ha in più:
+#   "block_reasons": [ "candle_errors" | "recent_gaps" ]   # solo con DATA_QUALITY_BLOCK=true, altrimenti []
+#   "blocked_since": ISO | None      # prima volta, di fila, con block_reasons non vuoto
+#   "window": {..., "recent_gaps": {window_minutes, since, gaps, last} | None}
+# Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
+QUALITY_BLOCK_REASONS = ("candle_errors", "recent_gaps")
+# Testo del blocco per i buchi recenti (in `orders_blocked`, unito agli altri con «; »).
+RECENT_GAPS_BLOCK_TEXT = ("buchi nelle candele dell'ultima ora ({n}, ultimo da {start} a {end}): nessun nuovo "
+                          "BUY (DATA_QUALITY_BLOCK; le uscite passano)")
+# ERROR nei log (e avviso giallo nel bot senza VM) se i nuovi BUY restano sospesi a lungo, poi ogni 2 ore.
+QUALITY_ALERT_AFTER = pd.Timedelta(hours=2)
+QUALITY_ALERT_TEXT = "nuovi BUY sospesi da più di 2 ore per la qualità delle candele: {reason}"
+
 # Una candela 5d di Yahoo copre 5 giorni di borsa, cioè fino a 7 di calendario: per non
 # considerarla chiusa prima del tempo (look-ahead) il bot le dà 7 giorni.
 _BOT_CANDLE_DURATION = {"5d": pd.Timedelta(days=7)}
