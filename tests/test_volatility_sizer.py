@@ -12,6 +12,7 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
 from backtest.event_driven import parity_report, run_event_backtest
 from config import Settings
@@ -33,6 +34,8 @@ from execution.broker import PaperBroker
 from strategy.indicators import atr
 from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
 from utils.data_fetcher import DataInfo, generate_mock_ohlcv
+from web import static_api
+from web.report import SIZER_CHOICES, check_sizing
 
 
 def _account(cash=10_000.0, fee=0.0, slip=0.0) -> AccountView:
@@ -508,3 +511,202 @@ def test_round_trip_pnl_adds_up_to_the_equity_change(execution, cap):
     assert (spent <= before.loc[buys.index] * cap / 100 + 1e-6).all()
     assert (spent < before.loc[buys.index] * cap / 100 * 0.999).any()          # il rischio, non solo il tetto
     assert ev.metrics["buy_and_hold_return_pct"] == run_event_backtest(strat, data).metrics["buy_and_hold_return_pct"]
+
+
+# ------------------------------------------------------------------ 8. Richiesta: check_sizing, API e sito senza server
+
+_Q = {"symbol": "SPY", "short_window": "10", "long_window": "30", "period": "2y"}
+_VOL_Q = {"sizer": "volatility", "risk_pct": "0.5", "atr_mult": "3", "atr_window": "10"}
+_RULE = ("quantità = cassa × risk_pct / 100 / (atr_mult × ATR di Wilder della candela del segnale), al massimo "
+         "position_size_pct% della cassa, per difetto a 6 decimali")
+
+
+def test_check_sizing_resolves_the_engine():
+    assert SIZER_CHOICES == ("auto", "percent", "fixed", "volatility")
+    assert check_sizing("auto", 0.0) == ("vectorized", {"sizer": "percent", "trade_quantity": 0.0, "volatility": None})
+    assert check_sizing("auto", 2.0) == ("events", {"sizer": "fixed", "trade_quantity": 2.0, "volatility": None})
+    assert check_sizing("auto", 2, "fixed") == ("events", {"sizer": "fixed", "trade_quantity": 2.0, "volatility": None})
+    assert check_sizing("events", 0.0, "percent")[1]["sizer"] == "percent"
+    assert check_sizing("auto", 0.0, "volatility", 0.5, 3, 10) == (
+        "events", {"sizer": "volatility", "trade_quantity": 0.0,
+                   "volatility": {"risk_pct": 0.5, "atr_mult": 3.0, "atr_window": 10}})
+    assert check_sizing("events", 0, "volatility")[1]["volatility"] == {"risk_pct": 1.0, "atr_mult": 2.0,
+                                                                         "atr_window": 14}
+
+
+@pytest.mark.parametrize("args, text", [
+    (("rocket", 0.0), "engine deve essere uno di ['auto', 'vectorized', 'events'], ricevuto 'rocket'"),
+    (("vectorized", 2.0), "trade_quantity > 0 richiede engine=events: il backtest vettorizzato non modella "
+                          "la quantità fissa"),
+    (("auto", 0.0, "x"), "sizer deve essere uno di ['auto', 'percent', 'fixed', 'volatility'], ricevuto 'x'"),
+    (("auto", 0.0, "auto", 0.0), "risk_pct deve essere un numero finito maggiore di 0 e al massimo 100, ricevuto 0.0"),
+    (("auto", 0.0, "auto", 101.0), "risk_pct deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                   "ricevuto 101.0"),
+    (("auto", 0.0, "auto", float("nan")), "risk_pct deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                          "ricevuto nan"),
+    (("auto", 0.0, "auto", 1.0, -2.0), "atr_mult deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                       "ricevuto -2.0"),
+    (("auto", 0.0, "auto", 1.0, 2.0, 0), "atr_window deve essere un intero tra 1 e 500, ricevuto 0"),
+    (("auto", 0.0, "auto", 1.0, 2.0, 501), "atr_window deve essere un intero tra 1 e 500, ricevuto 501"),
+    (("auto", 0.0, "fixed"), "sizer=fixed richiede trade_quantity > 0"),
+    (("events", 2.0, "volatility"), "trade_quantity > 0 vale solo con sizer=auto o fixed, ricevuto sizer=volatility"),
+    (("events", 2.0, "percent"), "trade_quantity > 0 vale solo con sizer=auto o fixed, ricevuto sizer=percent"),
+    (("vectorized", 0.0, "volatility"), "sizer=volatility richiede engine=events: il backtest vettorizzato non "
+                                        "modella la quantità in base alla volatilità"),
+    # Ordine dei controlli: il nome del dimensionamento prima dei numeri, i numeri prima delle combinazioni.
+    (("vectorized", 0.0, "x", 0.0), "sizer deve essere uno di ['auto', 'percent', 'fixed', 'volatility'], "
+                                    "ricevuto 'x'"),
+    (("vectorized", 0.0, "volatility", 1.0, 2.0, 0), "atr_window deve essere un intero tra 1 e 500, ricevuto 0"),
+])
+def test_check_sizing_errors(args, text):
+    with pytest.raises(ValueError) as err:
+        check_sizing(*args)
+    assert str(err.value) == text
+
+
+@pytest.mark.parametrize("engine", [None, "events"])
+def test_static_volatility_backtest_matches_the_api(engine):
+    import main
+
+    q = {**_Q, **_VOL_Q, **({"engine": engine} if engine else {})}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 200, r.text
+    api = r.json()
+    mine = static_api.backtest(q, None)
+    assert mine == api
+    assert api["assumptions"]["engine"] == "events" and api["metrics"]["sizing"] == "volatility"
+    assert api["assumptions"]["sizing"] == {"sizer": "volatility", "position_size_pct": 100.0, "trade_quantity": 0.0,
+                                            "trade_quantity_modeled": True, "risk_pct": 0.5, "atr_mult": 3.0,
+                                            "atr_window": 10, "rule": _RULE}
+    # Rischio 0,5% con stop a 3 × ATR(10): ogni BUY spende meno della cassa (il rischio comanda, non il tetto).
+    assert api["trades"] and all(t["quantity"] * t["price"] < 9_000 for t in api["trades"] if t["side"] == "BUY")
+
+
+def test_volatility_costs_breakdown_uses_the_same_sizer():
+    import main
+
+    q = {**_Q, **_VOL_Q, "costs_breakdown": "true", "slippage_bps": "5"}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+    assert static_api.backtest(q, None) == api
+    c = api["costs_breakdown"]
+    assert c["gross_pnl"] - c["fees"] - c["slippage"] == pytest.approx(c["net_pnl"], abs=1e-6)
+    assert c["fees"] > 0 and c["slippage"] > 0
+
+
+@pytest.mark.parametrize("bad", [
+    {"risk_pct": "0"}, {"risk_pct": "101"}, {"risk_pct": "nan"}, {"atr_mult": "0"}, {"atr_mult": "inf"},
+    {"atr_window": "0"}, {"atr_window": "501"}, {"sizer": "x"}, {"sizer": "fixed"},
+    {"sizer": "volatility", "engine": "vectorized"}, {"sizer": "volatility", "trade_quantity": "2"},
+    {"sizer": "percent", "trade_quantity": "2"}, {"sizer": " volatility"},
+])
+def test_same_422_text_from_api_and_static(bad):
+    import main
+
+    q = {**_Q, **bad}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError) as err:
+        static_api.backtest(q, None)
+    assert r.json()["detail"] == str(err.value)
+
+
+@pytest.mark.parametrize("bad, text", [({"risk_pct": "uno"}, "risk_pct deve essere un numero"),
+                                       ({"atr_mult": "x"}, "atr_mult deve essere un numero"),
+                                       ({"atr_window": "2.5"}, "atr_window deve essere un intero, ricevuto '2.5'"),
+                                       ({"atr_window": "x"}, "atr_window deve essere un intero, ricevuto 'x'")])
+def test_non_numeric_text_is_422_on_both_sides(bad, text):
+    import main
+
+    q = {**_Q, **bad}
+    with TestClient(main.app) as client:
+        assert client.get("/api/backtest", params=q).status_code == 422
+    with pytest.raises(ValueError) as err:
+        static_api.backtest(q, None)
+    assert str(err.value) == text
+
+
+def test_static_window_parsing_follows_the_api():
+    import main
+
+    q = {**_Q, "sizer": "volatility", "atr_window": "10.0"}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+    assert static_api.backtest(q, None) == api and api["assumptions"]["sizing"]["atr_window"] == 10
+
+
+def test_static_defaults_match_settings(clean_env):
+    cfg = Settings()
+    assert (static_api.DEFAULT_SIZER, static_api.DEFAULT_RISK_PCT, static_api.DEFAULT_ATR_MULT,
+            static_api.DEFAULT_ATR_WINDOW) == (cfg.sizer, cfg.sizer_risk_pct, cfg.sizer_atr_mult, cfg.sizer_atr_window)
+
+
+# ------------------------------------------------------------------ 10. Predefiniti: risposta di sempre più `sizer`
+@pytest.mark.parametrize("extra, sizing", [
+    ({}, {"sizer": "percent", "position_size_pct": 100.0, "trade_quantity_modeled": False}),
+    ({"engine": "events"}, {"sizer": "percent", "position_size_pct": 100.0, "trade_quantity": 0.0,
+                            "trade_quantity_modeled": True}),
+    ({"trade_quantity": "2"}, {"sizer": "fixed", "position_size_pct": None, "trade_quantity": 2.0,
+                               "trade_quantity_modeled": True}),
+    ({"sizer": "percent", "engine": "events", "position_size_pct": "30"},
+     {"sizer": "percent", "position_size_pct": 30.0, "trade_quantity": 0.0, "trade_quantity_modeled": True}),
+])
+def test_assumptions_always_say_the_sizer(extra, sizing):
+    import main
+
+    q = {**_Q, **extra}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+    assert api["assumptions"]["sizing"] == sizing
+    assert static_api.backtest(q, None) == api
+
+
+def test_api_defaults_follow_a_volatility_bot(monkeypatch):
+    import main
+
+    bot = replace(main.settings, symbol="SPY", data_interval="1d", data_period="2y", sizer="volatility",
+                  sizer_risk_pct=0.5, sizer_atr_mult=3.0, sizer_atr_window=10, trade_quantity=0.0)
+    monkeypatch.setattr(main, "settings", bot)
+    with TestClient(main.app) as client:
+        own = client.get("/api/backtest", params={**_Q, "engine": "events"}).json()
+        auto = client.get("/api/backtest", params=_Q).json()
+        other = client.get("/api/backtest", params={**_Q, "symbol": "QQQ", "engine": "events"}).json()
+        asked = client.get("/api/backtest", params={**_Q, "sizer": "volatility"}).json()
+    # Simbolo e candele del bot con engine=events: il dimensionamento del bot, con i suoi SIZER_*.
+    assert own["assumptions"]["sizing"]["sizer"] == "volatility"
+    assert {k: own["assumptions"]["sizing"][k] for k in ("risk_pct", "atr_mult", "atr_window")} == \
+        {"risk_pct": 0.5, "atr_mult": 3.0, "atr_window": 10}
+    assert auto["assumptions"]["sizing"]["sizer"] == "percent" and auto["assumptions"]["engine"] == "vectorized"
+    assert other["assumptions"]["sizing"]["sizer"] == "percent"
+    # sizer=volatility senza numeri: quelli del bot (nel sito senza server i predefiniti di Settings).
+    assert asked["assumptions"]["sizing"]["risk_pct"] == 0.5 and asked["assumptions"]["engine"] == "events"
+
+
+def test_explicit_sizer_does_not_take_the_bot_quantity(monkeypatch):
+    import main
+
+    bot = replace(main.settings, symbol="SPY", data_interval="1d", data_period="2y", trade_quantity=3.0)
+    monkeypatch.setattr(main, "settings", bot)
+    with TestClient(main.app) as client:
+        fixed = client.get("/api/backtest", params={**_Q, "engine": "events"}).json()
+        vol = client.get("/api/backtest", params={**_Q, "engine": "events", "sizer": "volatility"})
+        pct = client.get("/api/backtest", params={**_Q, "engine": "events", "sizer": "percent"})
+    assert fixed["assumptions"]["sizing"]["sizer"] == "fixed" and fixed["assumptions"]["sizing"]["trade_quantity"] == 3
+    assert vol.status_code == 200 and vol.json()["assumptions"]["sizing"]["sizer"] == "volatility"
+    assert pct.status_code == 200 and pct.json()["assumptions"]["sizing"]["sizer"] == "percent"
+
+
+def test_status_params_of_a_volatility_bot_are_a_valid_backtest_query():
+    import main
+
+    cfg = replace(main.settings, symbol="SPY", data_interval="1d", data_period="2y", sizer="volatility",
+                  sizer_risk_pct=0.5, sizer_atr_mult=3.0, sizer_atr_window=10)
+    params = TradingEngine(cfg, fetcher=main.engine.fetcher).status()["params"]
+    q = {"symbol": "SPY", **{k: str(v) for k, v in params.items()}}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 200, r.text
+    assert r.json()["assumptions"]["sizing"]["sizer"] == "volatility" and r.json()["assumptions"]["engine"] == "events"
+    assert static_api.backtest(q, None) == r.json()

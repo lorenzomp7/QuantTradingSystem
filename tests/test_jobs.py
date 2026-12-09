@@ -640,6 +640,9 @@ def _get(client, kind: str, params: dict):
 PARITY = [
     ("backtest", {}),
     ("backtest", {"engine": "events", "trade_quantity": "2", "costs_breakdown": "true"}),
+    # Rischio fisso per trade (giro 9, contratto I19): stesso risultato della GET, anche con engine=auto.
+    ("backtest", {"sizer": "volatility", "risk_pct": "0.5", "atr_mult": "3", "atr_window": "10"}),
+    ("backtest", {"sizer": "volatility", "engine": "events", "costs_breakdown": "true", "slippage_bps": "4"}),
     ("costs", {}),
     ("holdout", {"short_windows": "5,10", "long_windows": "30,50"}),
     ("monte-carlo", {"n": "200"}),
@@ -760,6 +763,12 @@ BAD = [
     ("backtest", {"short_window": "60", "long_window": "30"}),
     ("backtest", {"engine": "rocket"}),
     ("backtest", {"engine": "vectorized", "trade_quantity": "3"}),
+    ("backtest", {"sizer": "volatility", "engine": "vectorized"}),
+    ("backtest", {"sizer": "x"}),
+    ("backtest", {"risk_pct": "0"}),
+    ("backtest", {"atr_window": "501"}),
+    ("backtest", {"sizer": "fixed"}),
+    ("backtest", {"sizer": "volatility", "trade_quantity": "2"}),
     ("costs", {"period": "9y"}),
     ("holdout", {"train_frac": "0.95"}),
     ("monte-carlo", {"n": "5000"}),
@@ -794,6 +803,13 @@ BACKTEST_ONLY_BAD = [
     {"costs_breakdown": "maybe"},
     {"costs_breakdown": ""},
     {"engine": "e" * 25, "trade_quantity": "abc", "costs_breakdown": "maybe"},
+    {"sizer": "s" * 25},
+    {"risk_pct": "uno"},
+    {"atr_mult": ""},
+    {"atr_window": "2.5"},
+    {"atr_window": "x"},
+    {"engine": "e" * 25, "trade_quantity": "abc", "costs_breakdown": "maybe", "sizer": "s" * 25, "risk_pct": "a",
+     "atr_mult": "b", "atr_window": "c"},
 ]
 
 

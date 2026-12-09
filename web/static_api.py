@@ -177,32 +177,60 @@ def _run(params: dict, csv_text: str | None):
     return MovingAverageCrossover(strat), data, bpy, tail
 
 
-def parse_engine(params: dict) -> tuple[str, float]:
+def _window(raw) -> int:
+    """`atr_window` come lo converte il Query `int` dell'API (pydantic): spazi ai bordi, «10.0» = 10, «2.5» no."""
+    text = str(raw).strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value.is_integer() and "e" not in text.lower():
+        return int(value)
+    raise ValueError(f"atr_window deve essere un intero, ricevuto {raw!r}")
+
+
+def parse_engine(params: dict) -> tuple[str, float, dict]:
     """
-    `engine` e `trade_quantity` di GET /api/backtest (solo lì: costi e studi restano
-    vettorizzati). Motore predefinito `auto` (events con una quantità > 0), nessuna pulizia
-    del testo, come il Query dell'API; la quantità predefinita è `DEFAULT_TRADE_QUANTITY`,
-    come `Settings` senza variabili d'ambiente.
-    I limiti li controlla `web.report.check_engine`, lo stesso codice dell'API.
+    `engine`, `trade_quantity` e dimensionamento (contratto I19: `sizer`, `risk_pct`, `atr_mult`,
+    `atr_window`) di GET /api/backtest (solo lì: costi e studi restano vettorizzati). Motore
+    predefinito `auto` (events con una quantità > 0 o con sizer=volatility), nessuna pulizia del testo
+    di engine e sizer, come i Query dell'API; i predefiniti sono quelli di `Settings` senza variabili
+    d'ambiente (`DEFAULT_*`). Un testo che non è un numero è un errore qui (l'API dà il 422 di pydantic);
+    i limiti e le combinazioni li controlla `web.report.check_sizing`, lo stesso codice dell'API.
+    Restituisce (engine, quantità, dimensionamento grezzo per `backtest_response`).
     """
     engine = str(params.get("engine", "auto"))
     raw = params.get("trade_quantity")
-    if raw is None:
-        return engine, DEFAULT_TRADE_QUANTITY
-    try:
-        quantity = float(raw)
-    except ValueError as exc:
-        raise ValueError("trade_quantity deve essere un numero") from exc
-    return engine, quantity
+    quantity = DEFAULT_TRADE_QUANTITY
+    if raw is not None:
+        try:
+            quantity = float(raw)
+        except ValueError as exc:
+            raise ValueError("trade_quantity deve essere un numero") from exc
+    sizing = {"sizer": str(params.get("sizer", DEFAULT_SIZER)), "risk_pct": DEFAULT_RISK_PCT,
+              "atr_mult": DEFAULT_ATR_MULT, "atr_window": DEFAULT_ATR_WINDOW}
+    for name in ("risk_pct", "atr_mult"):
+        if params.get(name) is not None:
+            try:
+                sizing[name] = float(params[name])
+            except ValueError as exc:
+                raise ValueError(f"{name} deve essere un numero") from exc
+    if params.get("atr_window") is not None:
+        sizing["atr_window"] = _window(params["atr_window"])
+    return engine, quantity, sizing
 
 
 def backtest(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest (anche con `engine=events`)."""
-    engine, quantity = parse_engine(params)
+    engine, quantity, sizing = parse_engine(params)
     costs = parse_flag(params.get("costs_breakdown"), "costs_breakdown")   # dettaglio dei costi solo a richiesta
     strategy, data, bpy, tail = _run(params, csv_text)
     # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
-    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs)
+    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs, sizing)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:

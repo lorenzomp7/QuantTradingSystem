@@ -48,6 +48,13 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 
+from core.pipeline import (
+    VOLATILITY_DEFAULTS,
+    VOLATILITY_MAX_ATR_MULT,
+    VOLATILITY_MAX_RISK_PCT,
+    check_volatility_number,
+    check_volatility_window,
+)
 from strategy.metrics import infer_market, time_formatter, trade_confidence
 from strategy.quant_model import BacktestResult, BaseStrategy, compute_metrics
 
@@ -137,6 +144,10 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
     motore che ha prodotto `result`: con `events` il dimensionamento dice anche la
     quantità fissa (`trade_quantity`, 0 = quota della cassa), che quel motore modella.
 
+    `sizing` dice sempre `sizer`, il dimensionamento usato (contratto I19): `percent` col vettorizzato;
+    col motore a eventi quello delle metriche (`percent`, `fixed` o `volatility`), e con `volatility` anche
+    `risk_pct`, `atr_mult`, `atr_window` e la regola (`VOLATILITY_RULE`); `position_size_pct` è il tetto.
+
     `data_warning` è vero quando i dati sono la serie simulata (`mock`),
     chiesta o usata come ripiego perché Yahoo non risponde. `candle_quality` è il controllo
     delle candele di `data` (`candle_quality`, contratto I14; None se non si può fare).
@@ -156,9 +167,7 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
         "execution": {"mode": execution, "rule": EXECUTION_RULES.get(execution, execution)},
         "fee_bps": p.get("fee_bps"),
         "slippage_bps": p.get("slippage_bps"),
-        "sizing": ({"position_size_pct": m.get("position_size_pct"), "trade_quantity": m.get("trade_quantity", 0.0),
-                    "trade_quantity_modeled": True} if engine == "events"
-                   else {"position_size_pct": p.get("position_size_pct", 100.0), "trade_quantity_modeled": False}),
+        "sizing": _sizing_assumption(m, p, engine),
         "stops": {k: p.get(k) for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")},
         "annualization": {"bars_per_year": m.get("bars_per_year"), "method": "market" if bars_per_year else "measured"},
         "initial_capital": m.get("initial_capital"),
@@ -167,6 +176,20 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
         "dataset_rows": int(len(data)),
         "candle_quality": candle_quality(data, tail.get("interval"), tail.get("symbol")),
     }
+
+
+def _sizing_assumption(m: dict, p: dict, engine: str) -> dict:
+    """`assumptions["sizing"]` (contratto I19) dalle metriche del risultato: vedi `backtest_assumptions`."""
+    if engine != "events":
+        return {"sizer": "percent", "position_size_pct": p.get("position_size_pct", 100.0),
+                "trade_quantity_modeled": False}
+    sizer = m.get("sizing", "percent")
+    out = {"sizer": sizer, "position_size_pct": m.get("position_size_pct"), "trade_quantity": m.get("trade_quantity", 0.0),
+           "trade_quantity_modeled": True}
+    if sizer == "volatility":
+        out.update(m.get("volatility_sizing") or {})
+        out["rule"] = VOLATILITY_RULE
+    return out
 
 
 def benchmark_metrics(result) -> dict:
@@ -343,6 +366,43 @@ def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
     return engine, float(trade_quantity)
 
 
+def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLATILITY_DEFAULTS["risk_pct"],
+                 atr_mult=VOLATILITY_DEFAULTS["atr_mult"], atr_window=VOLATILITY_DEFAULTS["atr_window"]) -> tuple[str, dict]:
+    """
+    Motore e dimensionamento di una richiesta di backtest (contratto I19), come li accettano l'API e il sito
+    senza server; `ValueError` (422) con lo stesso testo nei due. Controlli in quest'ordine:
+
+    1. `engine` e `trade_quantity` come `check_engine` (stessi testi);
+    2. `sizer` tra `SIZER_CHOICES` (nessuna pulizia del testo);
+    3. `risk_pct`, poi `atr_mult`: numeri finiti, 0 < x <= 100 (validati sempre, anche con un altro sizer);
+    4. `atr_window`: intero tra 1 e 500;
+    5. `sizer=fixed` richiede `trade_quantity` > 0;
+    6. `trade_quantity` > 0 solo con `sizer` auto o fixed;
+    7. `sizer=volatility` richiede il motore a eventi: `engine=auto` diventa `events`, `vectorized` è un errore.
+
+    Restituisce (motore usato, spec) con spec = {"sizer": percent|fixed|volatility (quello usato),
+    "trade_quantity": float, "volatility": {"risk_pct", "atr_mult", "atr_window"} o None}.
+    """
+    used, quantity = check_engine(engine, trade_quantity)
+    if sizer not in SIZER_CHOICES:
+        raise ValueError(SIZER_CHOICE_TEXT.format(choices=list(SIZER_CHOICES), received=sizer))
+    risk = check_volatility_number("risk_pct", risk_pct, VOLATILITY_MAX_RISK_PCT)
+    mult = check_volatility_number("atr_mult", atr_mult, VOLATILITY_MAX_ATR_MULT)
+    window = check_volatility_window("atr_window", atr_window)
+    if sizer == "fixed" and not quantity > 0:
+        raise ValueError(SIZER_FIXED_TEXT)
+    if sizer in ("percent", "volatility") and quantity > 0:
+        raise ValueError(SIZER_QUANTITY_TEXT.format(sizer=sizer))
+    volatility = None
+    if sizer == "volatility":
+        if engine == "vectorized":
+            raise ValueError(SIZER_VECTORIZED_TEXT)
+        used = "events"
+        volatility = {"risk_pct": risk, "atr_mult": mult, "atr_window": window}
+    effective = "volatility" if volatility else ("fixed" if quantity > 0 else "percent")
+    return used, {"sizer": effective, "trade_quantity": quantity, "volatility": volatility}
+
+
 COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commissioni né slippage; "
                 "commissioni = lordo − stesso backtest con le sole commissioni; slippage = il resto fino al netto. "
                 "Con stop o ordini rifiutati le parti dipendono dal percorso (i costi possono cambiare uscite e "
@@ -350,7 +410,8 @@ COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commis
 
 
 def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, result,
-                    engine: str = ENGINE, trade_quantity: float = 0.0, symbol: str = "ASSET") -> dict:
+                    engine: str = ENGINE, trade_quantity: float = 0.0, symbol: str = "ASSET",
+                    volatility: dict | None = None) -> dict:
     """
     Quanto del risultato se ne va in commissioni e quanto in slippage (voce 50), in valuta e in %
     del capitale iniziale. `result` è il backtest con i costi veri (il netto); lo stesso backtest,
@@ -359,7 +420,8 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
     dei float, sotto 1e-9 relativo). Commissioni e slippage sono positivi quando tolgono.
 
     Senza slippage il backtest con le sole commissioni è `result` stesso, e senza costi anche il
-    lordo: nessun backtest in più. I numeri non sono arrotondati, perché la somma torni.
+    lordo: nessun backtest in più. I numeri non sono arrotondati, perché la somma torni. Le varianti usano lo
+    stesso dimensionamento (`trade_quantity`, `volatility` del contratto I19).
     """
     p = strategy.params
     capital = float(p.initial_capital)
@@ -370,7 +432,7 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
     def variant(fee_bps: float, slippage_bps: float) -> float:
         other = type(strategy)(replace(p, fee_bps=fee_bps, slippage_bps=slippage_bps))
-        return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol))
+        return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol, volatility))
 
     net = final(result)
     fees_only = net if slip == 0 else variant(fee, 0.0)
@@ -383,11 +445,12 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
 
 def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, engine: str,
-               trade_quantity: float = 0.0, symbol: str = "ASSET"):
+               trade_quantity: float = 0.0, symbol: str = "ASSET", volatility: dict | None = None):
     """
-    Un backtest con il motore già controllato da `check_engine`: `vectorized` (`BaseStrategy.backtest`) o
-    `events` (`run_event_backtest` con `strict=False`, la quantità fissa `trade_quantity`, il simbolo
-    `symbol` nei motivi degli ordini e senza log degli ordini, `quiet_orders`).
+    Un backtest con il motore già controllato da `check_engine` / `check_sizing`: `vectorized`
+    (`BaseStrategy.backtest`) o `events` (`run_event_backtest` con `strict=False`, la quantità fissa
+    `trade_quantity` o il rischio fisso `volatility`, il simbolo `symbol` nei motivi degli ordini e senza log
+    degli ordini, `quiet_orders`).
     """
     if engine != "events":
         return strategy.backtest(data, bars_per_year=bars_per_year)
@@ -396,11 +459,12 @@ def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | 
 
     with quiet_orders():
         return run_event_backtest(strategy, data, symbol=symbol, trade_quantity=trade_quantity,
-                                  bars_per_year=bars_per_year, strict=False)
+                                  bars_per_year=bars_per_year, strict=False, volatility=volatility)
 
 
 def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
-                      engine: str = "auto", trade_quantity: float = 0.0, costs: bool = False) -> dict:
+                      engine: str = "auto", trade_quantity: float = 0.0, costs: bool = False,
+                      sizing: dict | None = None) -> dict:
     """
     Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
     scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
@@ -409,24 +473,27 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     simbolo della richiesta (nei motivi degli ordini) e senza log degli ordini (`quiet_orders`):
     il broker del backtest non deve riempire il registro del bot. `costs` (parametro `costs_breakdown`)
     chiede il dettaglio dei costi, che costa fino a due backtest in più: senza, `costs_breakdown` è None.
+    `sizing` (contratto I19): il dimensionamento chiesto, chiavi facoltative `sizer`, `risk_pct`, `atr_mult`,
+    `atr_window` (mancanti = predefiniti di `check_sizing`), controllato con `check_sizing`.
     """
-    engine, trade_quantity = check_engine(engine, trade_quantity)
+    engine, spec = check_sizing(engine, trade_quantity, **(sizing or {}))
     symbol = str(tail.get("symbol") or "ASSET")
-    result = run_engine(strategy, data, bars_per_year, engine, trade_quantity, symbol)
+    result = run_engine(strategy, data, bars_per_year, engine, spec["trade_quantity"], symbol, spec["volatility"])
     out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
     out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
-                      trade_quantity=trade_quantity, costs=costs))
+                      trade_quantity=spec["trade_quantity"], costs=costs, sizing=spec))
     return out
 
 
 def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
-           strategy: BaseStrategy | None = None, trade_quantity: float = 0.0, costs: bool = False) -> dict:
+           strategy: BaseStrategy | None = None, trade_quantity: float = 0.0, costs: bool = False,
+           sizing: dict | None = None) -> dict:
     """
     I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server): ipotesi, metriche del
     Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e il dettaglio dei costi
     (`costs_breakdown`): solo se chiesto (`costs`) e con la strategia, perché rifà il backtest senza costi;
-    altrimenti None.
+    altrimenti None. `sizing` è lo spec di `check_sizing`: le varianti dei costi usano lo stesso dimensionamento.
     """
     capital = float(strategy.params.initial_capital) if strategy is not None else float(result.metrics["initial_capital"])
     out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
@@ -434,7 +501,7 @@ def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, en
            "bars": price_bars(result, data, strategy),
            "monthly_returns": monthly_returns(result.equity_curve, capital, _benchmark_curve(result))}
     out["costs_breakdown"] = (costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
-                                              str(tail.get("symbol") or "ASSET"))
+                                              str(tail.get("symbol") or "ASSET"), (sizing or {}).get("volatility"))
                               if costs and strategy is not None else None)
     return out
 
