@@ -212,6 +212,26 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   libreria (CDN non raggiungibile o file rifiutato dal controllo d'integrità) o con un'API più vecchia
   senza `bars`, una riga dice perché manca. Chart.js resta per l'equity; il passaggio completo a
   Lightweight Charts è nel giro 5.
+- **Dimensionamento** (giro 9, voce 39) in «Opzioni avanzate»: «Quota della cassa» (come prima) o «Rischio fisso per
+  trade (ATR)», che mostra rischio per trade (% della cassa, predefinito 1), stop teorico (× ATR, 2) e finestra dell'ATR
+  (14), controllati nel browser con i limiti dell'API, e porta il motore a eventi; la richiesta di `/api/backtest` manda
+  `sizer=volatility`, `risk_pct`, `atr_mult` e `atr_window` (costi e studi restano vettorizzati, senza). Col motore a
+  eventi la pagina manda sempre il `sizer` (`fixed` con la quantità fissa, altrimenti `percent`), così l'API non usa
+  quello del bot al posto del modulo. «Usa la configurazione del bot» porta nel modulo anche il rischio fisso del bot
+  (`status.params.sizer`), le ipotesi lo dicono a parole («rischio 1% della cassa per trade, stop teorico a 2 × ATR(14)
+  della candela del segnale, al massimo 100% della cassa»), «Rifai con gli stessi dati» e lo storico lo rimettono nel
+  modulo. Con il filtro del consenso del bot acceso una riga dice che il backtest non lo simula.
+- **Consenso tecnico** (giro 9, voce 42), riquadro accanto allo stato del bot: tre badge con il testo
+  («15m · acquisto forte», non solo il colore) da `GET /api/rating`, e per timeframe una riga «12 compra · 5 vende ·
+  4 neutri · saldo +0,33 · candela chiusa 09/12 14:30 UTC». Si aggiorna ogni 5 minuti; un errore si dice nella riga
+  annunciata (`role=status`) con «Riprova» e i badge di prima restano. Senza server 15m e 1h sono «solo con il
+  server» e il giornaliero si calcola con Python nel browser quando c'è già (dopo un backtest) o con «Calcola il
+  consenso giornaliero (carica Python)». Lo stato del bot ha la riga «Filtro del consenso» (`status.rating_filter`:
+  spento, oppure la regola con l'ultimo consenso e l'errore).
+- **Pivot sul grafico dei prezzi** (giro 9): dopo ogni backtest la pagina chiede `/api/rating?symbol=…&timeframes=1d` e
+  disegna sulle candele 7 linee tratteggiate (R3…S3) dei pivot dell'ultima candela giornaliera chiusa; «Pivot sul
+  grafico» sceglie nessuno, classici (predefinito) o Fibonacci senza scaricare di nuovo, la legenda dice la candela e
+  H, L, C. Sotto i 600 px le linee non hanno titolo né etichetta sull'asse (l'ordine dall'alto è nella legenda).
 - **Studi** (Piano 16, 17 e 34): tre riquadri chiusi sotto i costi, calcolati solo quando si aprono e
   sui parametri dell'ultimo backtest (motore vettorizzato), **uno alla volta** (sul server ogni studio
   occupa la VM). Uno studio finito in errore ha «Riprova» e si ricalcola alla prossima apertura; con il
@@ -1261,6 +1281,10 @@ l'annullamento `/api/jobs/stats` non abbia calcoli in corso entro 5 s. Con `PAGE
 da un'altra origine passi senza preflight e che il preflight con `X-API-Key` sia autorizzato. `tools/smoke_static.sh`
 controlla in più che il sito non chieda mai `/api/jobs` e che `py/manifest.json` contenga `utils/market_calendar.py`.
 Contro una dashboard pubblicata (`BASE_URL`) i controlli dei dati ripetibili richiedono un server con `dataset=`.
+Dal giro 9 (`check_round9`) i tre badge del consenso tecnico uguali a `/api/rating`, la pagina che non scorre di lato a
+390 px, le 7 linee dei pivot classici con i prezzi di `/api/rating?symbol=SPY&timeframes=1d` e un backtest col rischio
+fisso per trade uguale a `/api/backtest?…&sizer=volatility`; nel sito senza server (`check_round9_static`) 15m e 1h
+«solo con il server», il giornaliero calcolato in Pyodide e i pivot uguali al Python locale.
 `tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
