@@ -359,6 +359,8 @@ class TradingEngine:
         self._quality_blocked_since: str | None = None
         self._quality_reasons: tuple = ()
         self._quality_alerted_at: str | None = None
+        self._quality_info_at: pd.Timestamp | None = None    # ultimo INFO «sospesi» (al massimo uno all'ora)
+        self._calendar_stale_warned = False                  # WARNING delle tabelle scadute: una volta sola
         self.quality_alert: str | None = None
         # Sospensione vera dell'ultimo ciclo (dati, archivio, controllo del rischio), senza il blocco della
         # qualità delle candele, che ferma solo i nuovi BUY: la usa blocked_cycles di tools/bot_once.py.
@@ -623,8 +625,9 @@ class TradingEngine:
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             self.last_hard_block = hard_block
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
-            if signal["signal"] == 0 and not info.fallback and not blocked:
-                # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi.
+            if signal["signal"] == 0 and not info.fallback and not hard_block:
+                # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi (il blocco della
+                # qualità delle candele sospende solo i nuovi BUY: non conta qui).
                 self._await_cross = False
             # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
             # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
@@ -640,7 +643,7 @@ class TradingEngine:
             self.last_data_info = info
             self._short_data = short
             self._quality = quality
-            self._track_quality_block(quality)
+            self._track_quality_block(quality, hard_block)
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
             if hard_block:
@@ -739,6 +742,7 @@ class TradingEngine:
                     "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                     "window": {"bars": None, "ok": None, "errors": [], "recent_gaps": None},
                     "block_reasons": [], "blocked_since": None}
+        self._warn_stale_calendar(out.get("calendar"), data)
         out["block"] = block
         out["window"] = {"bars": win["bars"], "ok": win["ok"], "errors": win["errors"], "recent_gaps": recent}
         reasons = []
@@ -780,31 +784,62 @@ class TradingEngine:
             texts.append(RECENT_GAPS_BLOCK_TEXT.format(n=recent.get("gaps"), start=last.get("from"), end=last.get("to")))
         return "; ".join(texts) or None
 
-    def _track_quality_block(self, quality: dict | None) -> None:
+    def _warn_stale_calendar(self, calendar: dict | None, data) -> None:
+        """WARNING, una volta sola, quando i dati superano l'ultimo anno delle tabelle delle festività."""
+        through = (calendar or {}).get("holidays_through")
+        if self._calendar_stale_warned or not through or not len(data):
+            return
+        year = pd.Timestamp(data.index[-1]).year
+        if year > int(through):
+            self._calendar_stale_warned = True
+            logger.warning("Calendario %s di %s: festività note fino al %s, dati del %s. Fuori dalle tabelle i buchi "
+                           "contano solo dentro lo stesso giorno di borsa: aggiorna utils/market_calendar.py.",
+                           calendar.get("name"), self.symbol, through, year)
+
+    @property
+    def quality_alert_after(self) -> pd.Timedelta:
+        """Dopo quanto il blocco per la qualità delle candele diventa un ERROR: max(2 ore, 2 candele)."""
+        return max(QUALITY_ALERT_AFTER, 2 * candle_duration(self.cfg.data_interval))
+
+    def _track_quality_block(self, quality: dict | None, hard_block: str | None = None) -> None:
         """
         Stato del blocco per la qualità delle candele dopo un ciclo: `blocked_since` (azzerato allo sblocco),
-        WARNING quando i motivi cambiano e INFO quando si ripetono; ERROR se i nuovi BUY restano sospesi da più
-        di 2 ore (`QUALITY_ALERT_AFTER`), poi ogni 2 ore, con il testo anche in `quality_alert`.
+        WARNING quando i motivi cambiano e INFO al massimo una volta all'ora quando si ripetono; ERROR se i nuovi
+        BUY restano sospesi da più di `quality_alert_after` (max(2 ore, 2 candele)), poi con la stessa cadenza, con
+        il testo anche in `quality_alert`. Con un'altra sospensione in corso (`hard_block`: dati vecchi o mercato
+        chiuso, dati insufficienti, archivio) niente avviso e l'attesa riparte da questo ciclo.
         """
         self.quality_alert = None
+        now = self._now()
         reasons = tuple((quality or {}).get("block_reasons") or ())
         if not reasons:
             if self._quality_blocked_since is not None:
-                logger.info("Nuovi BUY di nuovo consentiti su %s: qualità delle candele a posto.", self.symbol)
-            self._quality_blocked_since = self._quality_alerted_at = None
+                if (quality or {}).get("error"):
+                    logger.warning("Controllo della qualità delle candele di %s non riuscito: il blocco dei nuovi BUY "
+                                   "non si applica in questo ciclo (%s).", self.symbol, quality.get("error"))
+                else:
+                    logger.info("Nuovi BUY di nuovo consentiti su %s: qualità delle candele a posto.", self.symbol)
+            self._quality_blocked_since = self._quality_alerted_at = self._quality_info_at = None
             self._quality_reasons = ()
             return
         text = self.quality_block(quality) or ", ".join(reasons)
-        level = logger.warning if reasons != self._quality_reasons else logger.info
-        level("Nuovi BUY sospesi su %s per la qualità delle candele: %s", self.symbol, text)
+        if reasons != self._quality_reasons:
+            logger.warning("Nuovi BUY sospesi su %s per la qualità delle candele: %s", self.symbol, text)
+            self._quality_info_at = now
+        elif self._quality_info_at is None or now - self._quality_info_at >= pd.Timedelta(hours=1):
+            logger.info("Nuovi BUY sospesi su %s per la qualità delle candele: %s", self.symbol, text)
+            self._quality_info_at = now
         self._quality_reasons = reasons
-        self._quality_blocked_since = quality.get("blocked_since") or _utc_iso(self._now())
-        now = self._now()
+        self._quality_blocked_since = quality.get("blocked_since") or _utc_iso(now)
+        if hard_block:
+            # Un'altra sospensione ha la precedenza (e il suo log): l'avviso non avanza, l'attesa riparte da qui.
+            self._quality_alerted_at = _utc_iso(now)
+            return
+        after = self.quality_alert_after
         since = _naive_or_none(self._quality_blocked_since)
         alerted = _naive_or_none(self._quality_alerted_at)
-        if since is not None and now - since > QUALITY_ALERT_AFTER and (
-                alerted is None or now - alerted >= QUALITY_ALERT_AFTER):
-            self.quality_alert = QUALITY_ALERT_TEXT.format(after=_duration_text(QUALITY_ALERT_AFTER), reason=text)
+        if since is not None and now - since > after and (alerted is None or now - alerted >= after):
+            self.quality_alert = QUALITY_ALERT_TEXT.format(after=_duration_text(after), reason=text)
             self._quality_alerted_at = _utc_iso(now)
             logger.error("Qualità delle candele di %s: %s", self.symbol, self.quality_alert)
 

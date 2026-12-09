@@ -43,9 +43,9 @@ class _Reveal:
 K = 200          # candele scaricate; il segnale (incrocio 20/50) usa le ultime 50 chiuse
 
 
-def _engine(monkeypatch, full, block=False, symbol="BTC-USD", signals=None):
-    cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval="1h", data_period="60d",
-                  broker="paper", state_db_path="", data_quality_block=block)
+def _engine(monkeypatch, full, block=False, symbol="BTC-USD", signals=None, interval="1h", **extra):
+    cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval=interval, data_period="60d",
+                  broker="paper", state_db_path="", data_quality_block=block, **extra)
     fetcher = _Reveal(full, K)
     eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
     seq = list(signals or [1])
@@ -384,3 +384,113 @@ def test_data_health_503_with_a_recent_gap_and_the_block_on(monkeypatch):
         assert on.status_code == 503 and body["ok"] is False
         assert "buchi nelle candele dell'ultima ora" in body["orders_blocked"]
         assert body["quality"]["block_reasons"] == ["recent_gaps"] and body["quality"]["blocked_since"]
+
+
+# ------------------------------------------------------------- correzioni dopo QA e revisione (giro 7)
+def _quality_errors(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "ERROR" and "qualità delle candele" in r.getMessage()]
+
+
+def test_no_quality_alert_while_another_block_is_on_and_the_wait_restarts(monkeypatch, caplog):
+    """Mercato chiuso, dati vecchi o altro: l'altra sospensione ha la precedenza e l'attesa dell'avviso riparte."""
+    import core.engine as ce
+
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    hard = {"on": False}
+    real = ce._block_reason
+    monkeypatch.setattr(ce, "_block_reason", lambda info, now=None: "fermo per prova" if hard["on"] else real(info, now))
+    caplog.set_level("INFO")
+    for minutes, on, alert in ((0, False, False), (180, True, False), (240, False, False), (301, False, True)):
+        hard["on"] = on
+        eng.clock = lambda m=minutes: t0 + pd.Timedelta(minutes=m)
+        caplog.clear()
+        sig = eng.run_cycle()
+        assert bool(_quality_errors(caplog)) is alert, minutes
+        assert (eng.quality_alert is not None) is alert, minutes
+        if on:
+            assert "fermo per prova" in sig["orders_blocked"]
+
+
+def test_stale_data_three_hours_later_give_only_the_stale_block(monkeypatch, caplog):
+    full = generate_mock_ohlcv("BTC-USD", "60d", "5m")
+    eng, fetcher = _engine(monkeypatch, _recent_gap(full=full), block=True, interval="5m")
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    assert "buchi nelle candele" in eng.run_cycle()["orders_blocked"]
+    eng.clock = lambda: t0 + pd.Timedelta(hours=3)                 # dati fermi: vecchi per le candele da 5 minuti
+    caplog.clear()
+    sig = eng.run_cycle()
+    assert "dati vecchi" in sig["orders_blocked"]
+    assert _quality_errors(caplog) == [] and eng.quality_alert is None
+
+
+def test_daily_alert_waits_two_candles(monkeypatch, caplog):
+    full = generate_mock_ohlcv("BTC-USD", "2y", "1d")
+    # giornaliere: la finestra è l'ultima coppia, quindi manca la candela subito prima dell'ultima
+    eng, fetcher = _engine(monkeypatch, _recent_gap(at=K - 1, full=full), block=True, interval="1d")
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    alerts = []
+    for hours in (0, 3, 25, 49):
+        eng.clock = lambda h=hours: t0 + pd.Timedelta(hours=h)
+        caplog.clear()
+        sig = eng.run_cycle()
+        assert "buchi nelle candele" in sig["orders_blocked"]
+        alerts.append(_quality_errors(caplog))
+    assert [bool(a) for a in alerts] == [False, False, False, True]
+    assert "nuovi BUY sospesi da più di 2 giorni per la qualità delle candele" in alerts[-1][0]
+
+
+def test_info_at_most_once_an_hour(monkeypatch, caplog):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    levels = []
+    for minutes in (0, 10, 20, 70, 80):
+        eng.clock = lambda m=minutes: t0 + pd.Timedelta(minutes=m)
+        caplog.clear()
+        eng.run_cycle()
+        levels.append([r.levelname for r in caplog.records if "Nuovi BUY sospesi" in r.getMessage()])
+    assert levels == [["WARNING"], [], [], ["INFO"], []]
+
+
+def test_failed_check_is_not_reported_as_quality_back_to_normal(monkeypatch, caplog):
+    import core.engine as ce
+
+    eng, _ = _engine(monkeypatch, _recent_gap(), block=True)
+    eng.run_cycle()
+    assert eng.status()["data"]["quality"]["blocked_since"]
+
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(ce, "validate_ohlcv", boom)
+    caplog.set_level("INFO")
+    caplog.clear()
+    eng.run_cycle()
+    text = caplog.text
+    assert "non riuscito" in text and "a posto" not in text
+
+
+def test_entry_after_new_cross_is_armed_by_a_zero_with_only_the_quality_block(monkeypatch):
+    """ENTRY_AFTER_NEW_CROSS: lo 0 arma l'incrocio anche con il blocco della qualità (sospende solo i BUY)."""
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True, signals=[0, 1], entry_after_new_cross=True)
+    sig = eng.run_cycle()
+    assert sig["signal"] == 0 and "buchi nelle candele" in sig["orders_blocked"] and eng.last_hard_block is None
+    assert eng._await_cross is False
+    fetcher.k += 3
+    eng.clock = fetcher.now
+    sig = eng.run_cycle()
+    assert sig["signal"] == 1 and sig["action"] == "BUY", sig
+
+
+def test_warning_once_when_data_go_past_the_holiday_tables(monkeypatch, caplog):
+    idx = pd.date_range("2028-03-06 14:30", periods=80, freq="5min")
+    data = _series(idx)
+    eng, _ = _engine(monkeypatch, generate_mock_ohlcv("SPY", "60d", "5m"), symbol="SPY", interval="5m")
+    caplog.set_level("INFO")
+    eng.candle_quality(data)
+    eng.candle_quality(data)
+    hits = [r for r in caplog.records if "utils/market_calendar.py" in r.getMessage()]
+    assert len(hits) == 1 and hits[0].levelname == "WARNING" and "2027" in hits[0].getMessage()
