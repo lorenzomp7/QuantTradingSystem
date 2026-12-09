@@ -78,6 +78,20 @@ def _env_risk_int(name: str) -> int:
                          f"ricevuto {raw!r}") from exc
 
 
+def _env_limit(name: str, default: int, lo: int, hi: int) -> int:
+    """Intero in [lo, hi]; vuoto o assente = predefinito; altro = errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = None
+    if value is None or not lo <= value <= hi:
+        raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {raw!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -146,6 +160,15 @@ class Settings:
     # --- Archivio facoltativo (voce 14) -------------------------------------
     # File SQLite con conto, ordini, equity e segnali del bot. Vuoto = spento (stato solo in memoria).
     state_db_path: str = field(default_factory=lambda: os.getenv("STATE_DB_PATH", "").strip())
+
+    # --- Dati ripetibili dei backtest (voce 24, contratto I17) ----------------
+    # Cartella dei dati delle ultime prove, per rifarle con `dataset=<impronta>` senza riscaricarli
+    # (utils/dataset_store.py). `auto` (predefinito) = cartella temporanea del sistema + qts-datasets
+    # (/tmp/qts-datasets nel container: si perde a ogni deploy); vuoto o `off` = spento.
+    dataset_dir: str = field(default_factory=lambda: os.getenv("DATASET_DIR", "auto").strip())
+    # Limiti dell'archivio: oltre si tolgono i file usati meno di recente. Fuori dai limiti = errore all'avvio.
+    dataset_max_files: int = field(default_factory=lambda: _env_limit("DATASET_MAX_FILES", 50, 1, 1000))
+    dataset_max_mb: int = field(default_factory=lambda: _env_limit("DATASET_MAX_MB", 100, 1, 10_000))
 
     # --- Staffetta (solo sul server di riserva, Render) --------------------
     # /health della VM Oracle: se impostato (e AUTO_START_BOT=false) il bot parte qui solo quando la VM non

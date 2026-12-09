@@ -1460,6 +1460,9 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero da 0 a 10000) |
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
+| `DATASET_DIR` | no | `auto` | Cartella dei dati delle ultime prove per `dataset=` (voce 24): `auto` = cartella temporanea del sistema + `qts-datasets` (`/tmp/qts-datasets` nel container, permessi 0700, si perde a ogni deploy); vuota o `off` = spento. Vedi «Dati ripetibili» sotto la tabella |
+| `DATASET_MAX_FILES` | no | `50` | Numero massimo di file dell'archivio dei dati (da 1 a 1000; oltre si tolgono i meno usati). Fuori dai limiti o non intero blocca l'avvio |
+| `DATASET_MAX_MB` | no | `100` | Spazio massimo dell'archivio dei dati, in MB (da 1 a 10000). Fuori dai limiti o non intero blocca l'avvio |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py` e `utils/market_calendar.py`): con `true` sospende i nuovi BUY per candele non valide fra quelle che decidono gli ordini o per buchi nell'ultima ora; le uscite passano. Vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
@@ -1571,6 +1574,42 @@ con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini
 - **Sulla VM non si attiva da solo**: servono la variabile e un volume per il file in
   `deploy/compose.yml`, che non si cambia senza una richiesta esplicita dell'utente; finché non c'è, lo
   stato resta in memoria come descritto sotto.
+
+**Dati ripetibili (`dataset=`, voce 24, contratto I17).** Ogni risposta del backtest ha in
+`assumptions.dataset_sha256` l'impronta dei dati usati. Passandola come `dataset=<impronta>` a
+`/api/backtest`, `/api/backtest/costs`, `/holdout`, `/monte-carlo`, `/signal-study` e `/grid` (e ai lavori
+`POST /api/jobs`) la prova si rifà sugli stessi dati: la risposta ha la stessa forma, e con gli stessi
+parametri è identica byte per byte alla prima.
+
+- **Dove stanno i dati**: a ogni backtest o studio il server salva le candele usate in
+  `DATASET_DIR` (`<impronta>.npz`, numpy compresso letto senza pickle; circa 20 KB per due anni
+  giornalieri, 0,6 MB per 60 giorni a 5 minuti). Con `dataset=` si usano quei dati se hanno lo stesso
+  simbolo, intervallo e periodo, senza scaricare nulla; altrimenti i dati di oggi, se hanno ancora
+  quell'impronta; altrimenti la risposta è **404** con il motivo («Dati con impronta … non disponibili per
+  …»). Un file rovinato si toglie e si riscarica; un errore di scrittura finisce nei log (una volta per
+  tipo) e non ferma mai la richiesta.
+- **Limiti**: al massimo `DATASET_MAX_FILES` file e `DATASET_MAX_MB` MB; oltre si tolgono quelli usati
+  meno di recente. Il nome del file nasce solo dall'impronta validata (64 caratteri 0-9 a-f), quindi
+  il parametro non può indicare altri percorsi. L'archivio legge, conta e cancella solo i suoi file
+  (`<impronta>.npz` e i temporanei `<impronta>.<16 esadecimali>.tmp`): ogni altro file nella cartella resta.
+- **Cartella**: se non c'è la crea l'archivio con permessi 0700 (anche se sparisce mentre il server gira).
+  Una cartella che esiste già si usa solo se è dell'utente del server e senza permessi per gruppo e altri
+  (0700 o più stretti); altrimenti l'archivio si spegne, il motivo è nel log all'avvio («Archivio dei dati
+  dei backtest spento: … servono 0700 …») e i permessi non si toccano: si correggono a mano
+  (`chmod 700`) o si sceglie un'altra `DATASET_DIR`. I backtest continuano a funzionare, senza `dataset=`
+  dall'archivio.
+- **Stessa impronta, metadati diversi**: un file salvato si usa solo con lo stesso simbolo, intervallo e
+  periodo; per esempio una prova fatta con `period=max` non si rifà con `period=10y` anche se i dati
+  fossero gli stessi.
+- **Non persistente**: sulla VM la cartella è `/tmp/qts-datasets` nel container e si svuota a ogni deploy
+  (un volume richiederebbe di cambiare `deploy/compose.yml`, decisione dell'utente, come per
+  `STATE_DB_PATH`). Il sito senza server non ha l'archivio: `dataset=` vale finché lo snapshot (o il
+  mock) del giorno ha la stessa impronta, poi dà lo stesso testo del 404.
+- **Errori 422**: un'impronta malformata («dataset deve essere un'impronta SHA-256 di 64 caratteri
+  esadecimali …») e `dataset` con più simboli (`/api/backtest/multi`: «dataset non vale con più simboli …»).
+  In `/api/backtest/multi` il controllo di `dataset` viene prima di quello di `symbols`. Un `dataset`
+  ripetuto nella query segue la regola degli altri parametri: negli studi (e in multi) valori diversi sono
+  un 422 «ripetuto con valori diversi», in `/api/backtest` e `/costs` vale l'ultimo.
 
 ### Note operative
 

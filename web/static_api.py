@@ -9,7 +9,8 @@ I prezzi arrivano dallo snapshot giornaliero pubblicato con il sito
 (`data/<SIMBOLO>.csv`, aggiornato da GitHub Actions); per un simbolo senza
 snapshot, o per un intervallo diverso da `1d`, si usa la serie mock, come fa
 il server quando Yahoo non risponde. Stessi parametri, predefiniti, limiti ed
-errori degli endpoint (ValueError -> messaggio di errore).
+errori degli endpoint (ValueError -> messaggio di errore; `DatasetUnavailableError`
+-> il 404 di `dataset=` quando i dati di oggi non hanno l'impronta chiesta, contratto I17).
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import backtest_response, parse_flag
+from web.report import backtest_response, check_dataset, parse_dataset, parse_flag
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -160,8 +161,12 @@ def load_data(symbol: str, period: str, csv_text: str | None, interval: str = "1
 
 def _run(params: dict, csv_text: str | None):
     symbol, period, interval, strat = parse_params(params)
+    # `dataset` (contratto I17): stesso ordine degli errori dell'API (dopo i parametri del backtest);
+    # il sito ha solo i dati di oggi, quindi un'impronta diversa è DatasetUnavailableError (404).
+    dataset = parse_dataset(params.get("dataset"))
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)
+    check_dataset(dataset, data, symbol.upper(), interval, period)
     bpy = backtest_bars_per_year(symbol, interval, source)
     tail = {"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source}
     return MovingAverageCrossover(strat), data, bpy, tail
