@@ -570,6 +570,61 @@ def test_bad_parameters_get_the_same_422_as_the_get(kind, extra, api_jobs):
     assert main.jobs.stats()["queued"] == 0
 
 
+BACKTEST_ONLY_BAD = [
+    {"engine": "e" * 25},
+    {"trade_quantity": "abc"},
+    {"trade_quantity": ""},
+    {"trade_quantity": "nan"},
+    {"trade_quantity": "-1"},
+    {"costs_breakdown": "maybe"},
+    {"costs_breakdown": ""},
+    {"engine": "e" * 25, "trade_quantity": "abc", "costs_breakdown": "maybe"},
+]
+
+
+@pytest.mark.parametrize("extra", BACKTEST_ONLY_BAD)
+def test_backtest_only_parameters_are_checked_like_the_get(extra, api_jobs):
+    import main
+
+    api_jobs()
+    q = {**BASE, **extra}
+    with TestClient(main.app) as client:
+        r = post_job(client, "backtest", q)
+        get = _get(client, "backtest", q)
+    assert get.status_code == 422, get.text
+    assert r.status_code == 422 and r.json() == get.json()
+
+
+@pytest.mark.parametrize("kind", ["costs", "holdout", "grid"])
+@pytest.mark.parametrize("extra", BACKTEST_ONLY_BAD[-1:])
+def test_backtest_only_parameters_are_ignored_by_the_other_kinds(kind, extra, api_jobs):
+    import main
+
+    api_jobs()
+    q = {**BASE, **extra, "short_windows": "5,10", "long_windows": "30,50"}
+    with TestClient(main.app) as client:
+        r = post_job(client, kind, q)
+        assert r.status_code == 202, r.text
+        st = poll_done(client, r.json()["id"])
+        get = _get(client, kind, q)
+    assert get.status_code == 200 and st["result"] == get.json()
+
+
+def test_repeated_backtest_parameters_take_the_last_value_like_the_get(api_jobs):
+    import main
+
+    api_jobs()
+    params = [*BASE.items(), ("engine", "rocket"), ("engine", "events"), ("trade_quantity", "x"),
+              ("trade_quantity", "2"), ("costs_breakdown", "maybe"), ("costs_breakdown", "true")]
+    with TestClient(main.app) as client:
+        r = client.post("/api/jobs", params=[("kind", "backtest"), *params])
+        assert r.status_code == 202, r.text
+        st = poll_done(client, r.json()["id"])
+        get = client.get("/api/backtest", params=params)
+    assert get.status_code == 200 and st["result"] == get.json()
+    assert st["result"]["costs_breakdown"] is not None
+
+
 def test_bad_kind_is_422_with_the_list():
     import main
 

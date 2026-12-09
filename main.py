@@ -636,6 +636,11 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
 # (web/jobs.py, web/job_worker.py), uno alla volta, sullo stesso posto degli studi GET. Il nome della
 # funzione da eseguire non arriva mai dalla richiesta: JOB_KINDS mappa kind → (testo, preparazione).
 # Parametri in query e nessun corpo: dalla dashboard su GitHub Pages è una «simple request» CORS.
+from typing import Annotated  # noqa: E402
+
+from fastapi.exceptions import RequestValidationError  # noqa: E402
+from pydantic import Field, TypeAdapter, ValidationError  # noqa: E402
+
 from web import jobs as jobs_api  # noqa: E402
 from web.jobs import JobManager, JobsFull, JobsOff, JobSpec  # noqa: E402
 
@@ -742,6 +747,32 @@ def _jobs_on() -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOBS_OFF_DETAIL)
 
 
+# Come i Query di GET /api/backtest (engine max 20 caratteri, trade_quantity float, costs_breakdown bool):
+# stessa validazione di FastAPI (pydantic in modalità python) e stesso corpo del 422.
+_BACKTEST_EXTRAS = {
+    "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
+    "trade_quantity": (TypeAdapter(float | None), None),
+    "costs_breakdown": (TypeAdapter(bool), False),
+}
+
+
+def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None) -> dict:
+    """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
+    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown}
+    out, errors = {}, []
+    for name, (adapter, default) in _BACKTEST_EXTRAS.items():
+        if raw[name] is None:
+            out[name] = default
+            continue
+        try:
+            out[name] = adapter.validate_python(raw[name], from_attributes=True)
+        except ValidationError as exc:
+            errors += [{**err, "loc": ("query", name, *err.get("loc", ()))} for err in exc.errors(include_url=False)]
+    if errors:
+        raise RequestValidationError(errors)
+    return out
+
+
 def _kind_text(kind: str | None) -> str:
     return repr(kind if kind is None or len(kind) <= 40 else kind[:40] + "…")
 
@@ -752,19 +783,21 @@ async def submit_job(
     request: Request,
     req: BacktestRequest = Depends(),
     kind: str | None = Query(None, description="backtest, costs, holdout, monte-carlo, signal-study, grid o multi"),
-    engine: str = Query("auto", max_length=20, description="Solo kind=backtest, come GET /api/backtest"),
-    trade_quantity: float | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
-    costs_breakdown: bool = Query(False, description="Solo kind=backtest, come GET /api/backtest"),
+    engine: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (predefinito auto)"),
+    trade_quantity: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    costs_breakdown: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
 ) -> JSONResponse:
     """
     Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
     cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
+    `engine`, `trade_quantity` e `costs_breakdown` arrivano come testo e si controllano solo con
+    kind=backtest, con le regole e gli errori della GET; gli altri kind li ignorano, come le loro GET.
     """
     prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
     if prepare is None:
         raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
-    spec = prepare(req, request, {"engine": engine, "trade_quantity": trade_quantity,
-                                  "costs_breakdown": costs_breakdown})
+    bt = _backtest_extras(engine, trade_quantity, costs_breakdown) if kind == "backtest" else {}
+    spec = prepare(req, request, bt)
     try:
         view = jobs.submit(kind, spec)
     except JobsOff as exc:

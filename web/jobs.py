@@ -18,7 +18,9 @@ validazione e stessi testi d'errore; la POST da GitHub Pages resta una «simple 
 
 POST /api/jobs?kind=<kind>&<parametri della GET corrispondente>
     kind = backtest | costs | holdout | monte-carlo | signal-study | grid | multi
-    (per backtest anche engine, trade_quantity e costs_breakdown, come GET /api/backtest)
+    (per backtest anche engine, trade_quantity e costs_breakdown, controllati come GET /api/backtest
+    e con lo stesso 422; gli altri kind li ignorano, come le loro GET. Unica differenza: se anche un
+    parametro comune è malformato, il 422 elenca solo quello, mentre la GET li elencherebbe insieme)
     -> 202 {"id", "kind", "status": "queued", "queue_position", "created_at", "timeout_seconds",
             "poll_after_seconds": 1, "status_url": "/api/jobs/<id>", "cancel_url": "/api/jobs/<id>/cancel"}
     id: 22 caratteri [A-Za-z0-9_-] (`secrets.token_urlsafe(16)`), vale da capability: chi lo conosce
