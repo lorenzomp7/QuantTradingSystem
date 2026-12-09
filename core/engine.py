@@ -40,6 +40,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     DataGuard,
     Executor,
     ProtectionRisk,
+    RatingFilter,
     RiskContext,
     RiskManager,
     Sizer,
@@ -47,6 +48,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     account_view,
     exit_intent,
     find_protection,
+    find_rating_filter,
     fit_quantity,
     sizer_from_settings,
     target_from_signal,
@@ -54,6 +56,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
 from strategy.metrics import infer_market
+from strategy.rating import TIMEFRAME_PERIODS, last_closed, technical_rating
 from utils import data_fetcher as _data_fetcher
 from utils.candle_checks import recent_gaps, report_skeleton, validate_ohlcv
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
@@ -138,6 +141,10 @@ def _duration_text(delta: pd.Timedelta) -> str:
     else:
         n, one, many = minutes, "minuto", "minuti"
     return f"{n} {one if n == 1 else many}"
+
+# Filtro del consenso tecnico (RATING_FILTER, voce 42): il consenso 1d si riusa per 15 minuti (i cicli del bot
+# sono di norma ogni 60 s; la candela giornaliera chiusa cambia una volta al giorno).
+RATING_FILTER_TTL = 900
 
 # Una candela 5d di Yahoo copre 5 giorni di borsa, cioè fino a 7 di calendario: per non
 # considerarla chiusa prima del tempo (look-ahead) il bot le dà 7 giorni.
@@ -340,13 +347,20 @@ class TradingEngine:
             protection = ProtectionRisk.from_settings(cfg)
             guard = DataGuard(self._block_reason)
             risk = ChainedRisk(guard, protection) if protection is not None else guard
+            # Filtro del consenso tecnico (RATING_FILTER, voce 42): ultimo della catena, solo se acceso.
+            mode = getattr(cfg, "rating_filter", "off") or "off"
+            if mode != "off":
+                steps = [guard] + ([protection] if protection is not None else [])
+                risk = ChainedRisk(*steps, RatingFilter(mode, self._daily_rating))
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
-        # Consenso tecnico (/api/rating, voce 42): un fetcher a parte, creato al primo uso, così
-        # `last_source_used` del bot non cambia.
+        # Il filtro del consenso dentro `risk` (None se spento) e i suoi dati: un fetcher a parte (creato al
+        # primo uso, anche da /api/rating), così `last_source_used` del bot non cambia; consenso in cache.
+        self.rating_filter: RatingFilter | None = find_rating_filter(risk)
         self._rating_fetcher = rating_fetcher
         self._rating_fetcher_lock = threading.Lock()
+        self._rating_cache: tuple | None = None       # (ora del calcolo, consenso)
         # Archivio facoltativo (voce 14, core/state_store.py): acceso da STATE_DB_PATH alla fine
         # del costruttore, solo se il motore crea da sé il broker paper.
         self.state_store = None
@@ -555,6 +569,8 @@ class TradingEngine:
             "strategy_params": json.loads(json.dumps(strategy_params, default=str)),
             # Protezioni (voce 23) e archivio (voce 14): None se spenti.
             "risk": self.protection.status() if self.protection is not None else None,
+            # Filtro del consenso tecnico (voce 42, contratto I20): None se spento.
+            "rating_filter": self.rating_filter.status() if self.rating_filter is not None else None,
             "state_db": (self.state_store.status() if self.state_store is not None else self._state_db_off),
         }
 
@@ -625,6 +641,8 @@ class TradingEngine:
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
             # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
+            if self.rating_filter is not None:
+                self.rating_filter.last_check = None   # esito del filtro solo se valuta in questo ciclo
             decision = self.risk.review(target, self._risk_context(info, price, position, closed))
             # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
@@ -692,10 +710,13 @@ class TradingEngine:
             signal["evaluated_at"] = _now()
             signal["signal_key"] = signal_key
             signal["signal_reused"] = reused
-            if self.protection is not None or decision.note is not None:
-                # Solo con le protezioni accese (o un controllo che scrive note): senza, il segnale
-                # resta quello di sempre.
+            if self.protection is not None or self.rating_filter is not None or decision.note is not None:
+                # Solo con le protezioni o il filtro del consenso accesi (o un controllo che scrive note):
+                # senza, il segnale resta quello di sempre.
                 signal["risk_note"] = decision.note
+            if self.rating_filter is not None and self.rating_filter.last_check is not None:
+                # Il filtro ha valutato un BUY dovuto in questo ciclo: etichetta, saldo, candela e se è passato.
+                signal["rating_filter"] = dict(self.rating_filter.last_check)
 
             self.last_signal = signal
             self.signal_history.append(signal)
@@ -1130,6 +1151,33 @@ class TradingEngine:
             if self._rating_fetcher is None:
                 self._rating_fetcher = MarketDataFetcher(source=self.cfg.data_source, cache_ttl_seconds=300)
             return self._rating_fetcher
+
+    def _daily_rating(self) -> dict:
+        """
+        Consenso 1d del simbolo del bot per `RatingFilter`: candele giornaliere (2 anni) dal fetcher del
+        consenso, solo quelle chiuse sia adesso sia all'ora del download (senza l'ora del download l'ultima
+        resta aperta, come nel ciclo). Dati di ripiego (mock al posto di Yahoo) → `ValueError`: il filtro
+        lo tratta come «non disponibile». Il risultato si riusa per `RATING_FILTER_TTL` secondi; gli
+        errori no (il fetcher ha già la sua cache di 5 minuti).
+        """
+        now = self._now()
+        cached = self._rating_cache
+        if cached is not None and pd.Timedelta(0) <= now - cached[0] < pd.Timedelta(seconds=RATING_FILTER_TTL):
+            return dict(cached[1])
+        data, info = self.rating_fetcher.get_ohlcv_with_info(self.symbol, TIMEFRAME_PERIODS["1d"], "1d")
+        data = _check_index(data)
+        info = _naive_info(info)
+        if info.fallback:
+            raise ValueError(f"dati di ripiego: {info.source} al posto di {info.requested_source}")
+        fetched = _fetched_time(info)
+        closed = last_closed(data, "1d", min(now, fetched)) if fetched is not None else data.iloc[:-1]
+        rated = technical_rating(closed)
+        out = {k: rated.get(k) for k in ("label", "label_text", "score", "bar")}
+        if rated.get("reason"):
+            out["reason"] = rated["reason"]
+        out.update(data_source=info.source, checked_at=now.isoformat())
+        self._rating_cache = (now, out)
+        return dict(out)
 
     def _cash(self) -> float | None:
         return self.executor.cash()

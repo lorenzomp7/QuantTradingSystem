@@ -291,10 +291,10 @@ SIGNAL_KEYS = {"action", "close", "crossover", "data_source", "evaluated_at", "o
                "signal", "signal_bar_close", "signal_key", "signal_reused", "skipped", "sma_long", "sma_short",
                "timestamp"}
 # Giro 4: `risk` (protezioni, voce 23) e `state_db` (archivio, voce 14), None se spenti, e
-# `strategy_params` (tutti i parametri della strategia).
+# `strategy_params` (tutti i parametri della strategia). Giro 9: `rating_filter` (filtro del consenso, None se spento).
 STATUS_KEYS = {"account", "cycles", "data", "data_interval", "data_period", "data_source", "last_data_source_used",
                "last_error", "last_run_at", "last_signal", "loop_interval_seconds", "params", "running",
-               "started_at", "strategy", "symbol", "risk", "state_db", "strategy_params"}
+               "started_at", "strategy", "symbol", "risk", "state_db", "strategy_params", "rating_filter"}
 
 
 def test_run_cycle_signal_dict_keys_unchanged():

@@ -179,6 +179,11 @@ class Settings:
     # iniziato. Spento per predefinito.
     entry_after_new_cross: bool = field(default_factory=lambda: _env_bool("ENTRY_AFTER_NEW_CROSS", False))
 
+    # Filtro del consenso tecnico giornaliero (voce 42, contratto I20): off (vuota, predefinito: nessun download),
+    # not_sell (BUY solo se il consenso 1d non è «vendita» né «vendita forte») o buy (BUY solo con «acquisto» o
+    # «acquisto forte»). Solo i nuovi BUY: vendite e stop passano sempre. Valore sconosciuto = errore all'avvio.
+    rating_filter: str = field(default_factory=lambda: (os.getenv("RATING_FILTER") or "").strip().lower() or "off")
+
     # --- Qualità delle candele (voce 25) --------------------------------------
     # Il controllo (utils/candle_checks.py) gira sempre e va in /api/status["data"]["quality"]; con true gli
     # ordini si sospendono quando le candele hanno errori (prezzi ≤ 0 o non numerici, high < low). Spento
@@ -296,5 +301,9 @@ class Settings:
                                     ("JOBS_MAX_QUEUED", self.jobs_max_queued, 0, 10)):
             if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
                 raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {value!r}")
+        # Filtro del consenso tecnico (voce 42): un valore sconosciuto non diventa «spento» in silenzio.
+        if self.rating_filter not in ("off", "not_sell", "buy"):
+            raise ValueError("RATING_FILTER deve essere off, not_sell o buy (vuota = off), "
+                             f"ricevuto {self.rating_filter!r}")
 
 settings = Settings()
