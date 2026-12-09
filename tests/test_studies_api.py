@@ -1085,21 +1085,49 @@ def test_holdout_genetic_contract_i15():
     assert set(out) == set(grid) and grid["method"] == "grid" and grid["genetic"] is None
 
 
-def test_holdout_grid_is_byte_identical_to_round_5_plus_method():
+# Date dello split con «oggi» = 08/12/2026, il giorno in cui sono state scritte le impronte qui sotto.
+_DATES_DEFAULT_SPLIT = {"train_start": "2022-02-09", "training_evaluated_from": "2022-11-15",
+                        "train_end": "2025-06-26", "test_start": "2025-06-27", "test_end": "2026-12-08"}
+_DATES_SPLIT_0_6 = {"train_start": "2022-02-09", "training_evaluated_from": "2022-06-28",
+                    "train_end": "2025-01-01", "test_start": "2025-01-02", "test_end": "2026-12-08"}
+
+
+@pytest.mark.parametrize("today", ["2026-12-08 15:30", "2026-12-08 00:00", None, "2027-07-01 09:00",
+                                   "2025-02-28 23:59", "2026-12-06 12:00"])
+def test_holdout_grid_is_byte_identical_to_round_5_plus_method(monkeypatch, today):
     # Impronte del JSON di studies.holdout prima della voce 16 (uguali con pandas 2.3, pandas 3.0.2 e
     # NumPy 2.4): la griglia non cambia, si aggiungono solo "method": "grid" e "genetic": null.
+    # Il JSON confrontato contiene le cinque date dello split, che seguono «oggi» (l'indice della serie
+    # mock finisce alla data corrente): le impronte valgono solo con «oggi» = 08/12/2026, il giorno in
+    # cui sono state scritte, e dal 09/12/2026 il test falliva ovunque. Con quella data (`utc_now`
+    # spostato come nel test dorato genetico) il JSON è confrontato byte per byte così com'è; con le
+    # altre (None = oggi vero) si controlla che cambino solo quelle date: rimesse quelle
+    # dell'08/12/2026, l'impronta è la stessa. Le impronte non vanno riscritte.
     import hashlib
 
-    for extra, digest in [
-        ({}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
+    import utils.data_fetcher as fetcher
+
+    if today is not None:
+        monkeypatch.setattr(fetcher, "utc_now", lambda: pd.Timestamp(today))
+    for extra, dates_at_2026_12_08, digest in [
+        ({}, _DATES_DEFAULT_SPLIT, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
         ({"objective": "sharpe", "train_frac": "0.6", "short_windows": "5,20", "long_windows": "50,100",
-          "degrade_threshold": "0.3"}, "47333178e746d2aa62fce3cb3b599b44b95861ff466cbbfaa99d609bab5d4713"),
-        ({"seed": "-1"}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),   # seed ignorato
-        ({"method": "grid", "seed": "7"}, "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
+          "degrade_threshold": "0.3"}, _DATES_SPLIT_0_6,
+         "47333178e746d2aa62fce3cb3b599b44b95861ff466cbbfaa99d609bab5d4713"),
+        ({"seed": "-1"}, _DATES_DEFAULT_SPLIT,                                          # seed ignorato
+         "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
+        ({"method": "grid", "seed": "7"}, _DATES_DEFAULT_SPLIT,
+         "2e38f72ae9814871d8fa92334bf51007e8e3331626c199d8614e39d056b3c696"),
     ]:
         out = studies.holdout({**BASE, **extra}, None)
         assert out.pop("method") == "grid" and out.pop("genetic") is None
-        assert hashlib.sha256(_dump(out).encode()).hexdigest() == digest, extra
+        dates = {k: out["split"][k] for k in dates_at_2026_12_08}
+        if today is not None and today.startswith("2026-12-08"):
+            assert dates == dates_at_2026_12_08                            # nessuna sostituzione
+        elif today is not None:                                            # le date seguono «oggi»
+            assert dates["test_end"] <= today[:10] and dates != dates_at_2026_12_08
+        out["split"].update(dates_at_2026_12_08)
+        assert hashlib.sha256(_dump(out).encode()).hexdigest() == digest, (extra, today)
 
 
 def test_holdout_genetic_accepts_long_lists_without_the_40_candidates_limit():
