@@ -904,6 +904,40 @@ async def job_cancel(job_id: str) -> dict:
     return out
 
 
+@app.get("/api/rating", tags=["strategy"])
+async def technical_rating(
+    symbol: str | None = Query(None, description="Simbolo (1-20 caratteri). Predefinito: simbolo del bot"),
+    timeframes: str | None = Query(None, description="15m, 1h e/o 1d separati da virgola. Vuoto: tutti"),
+) -> dict:
+    """
+    Riepilogo tecnico a consenso (voce 42, contratto I20): 21 indicatori votano sull'ultima candela
+    chiusa di ogni timeframe, più i pivot dall'ultima candela giornaliera chiusa. Calcolo leggero:
+    fuori dal blocco degli studi. I dati vengono da un fetcher a parte (`engine.rating_fetcher`,
+    cache di 5 minuti), così la fonte dell'ultimo download del bot non cambia. Un timeframe che non
+    si scarica resta `available: false` con il motivo; parametri non validi → 422 con lo stesso
+    testo del sito senza server (`web/rating.py`).
+    """
+    from strategy.rating import TIMEFRAME_PERIODS
+    from web.rating import download_reason, parse_rating_query, rating_response
+
+    def _job() -> dict:
+        sym, wanted = parse_rating_query(symbol, timeframes, settings.symbol)
+        now = engine._now()
+        frames: dict = {}
+        for tf in wanted:
+            period = TIMEFRAME_PERIODS[tf]
+            try:
+                data, info = engine.rating_fetcher.get_ohlcv_with_info(sym, period, tf)
+                frames[tf] = (data, info.source, period)
+            except Exception as exc:       # rete, Yahoo, dati illeggibili: solo quel timeframe manca
+                logger.warning("Consenso tecnico: %s %s non disponibile (%s: %s)", sym.upper(), tf,
+                               type(exc).__name__, str(exc)[:200])
+                frames[tf] = download_reason(exc)
+        return rating_response(sym, frames, now)
+
+    return await run_job(_job, "Consenso tecnico")
+
+
 @app.get("/api/data-health", tags=["system"])
 async def data_health() -> JSONResponse:
     """

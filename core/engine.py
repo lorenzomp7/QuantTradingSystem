@@ -313,6 +313,7 @@ class TradingEngine:
         sizer: Sizer | None = None,
         risk: RiskManager | None = None,
         clock: Callable[[], pd.Timestamp] | None = None,
+        rating_fetcher: MarketDataFetcher | None = None,
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
@@ -342,6 +343,10 @@ class TradingEngine:
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
+        # Consenso tecnico (/api/rating, voce 42): un fetcher a parte, creato al primo uso, così
+        # `last_source_used` del bot non cambia.
+        self._rating_fetcher = rating_fetcher
+        self._rating_fetcher_lock = threading.Lock()
         # Archivio facoltativo (voce 14, core/state_store.py): acceso da STATE_DB_PATH alla fine
         # del costruttore, solo se il motore crea da sé il broker paper.
         self.state_store = None
@@ -1113,6 +1118,18 @@ class TradingEngine:
             out["orders_blocked"] = "; ".join(
                 r for r in (self._short_data, self._store_block, quality_block, out["orders_blocked"]) if r)
         return out
+
+    # ------------------------------------ Consenso tecnico (voce 42, contratto I20)
+    @property
+    def rating_fetcher(self) -> MarketDataFetcher:
+        """
+        Fetcher del consenso tecnico (/api/rating e filtro del bot), separato da quello del bot: i suoi
+        download non cambiano `last_source_used` né la cache della serie del bot. Creato al primo uso.
+        """
+        with self._rating_fetcher_lock:
+            if self._rating_fetcher is None:
+                self._rating_fetcher = MarketDataFetcher(source=self.cfg.data_source, cache_ttl_seconds=300)
+            return self._rating_fetcher
 
     def _cash(self) -> float | None:
         return self.executor.cash()

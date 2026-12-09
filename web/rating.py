@@ -51,3 +51,71 @@ DOWNLOAD_REASON = "dati non disponibili: {kind}: {message}"
 # Sito senza server: solo lo snapshot giornaliero.
 STATIC_INTRADAY_REASON = "senza server ci sono solo le candele giornaliere: 15m e 1h si calcolano con l'API"
 NO_CLOSED_REASON = "dati insufficienti: nessuna candela chiusa"
+
+
+def parse_rating_query(symbol_raw, timeframes_raw, default_symbol: str) -> tuple[str, list[str]]:
+    """
+    (simbolo, timeframe) dai parametri di /api/rating. Simbolo: quello del bot se manca; la
+    lunghezza (1-20) si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi, come il
+    backtest. `timeframes`: vuoto o assente = tutti; valori fra 15m, 1h e 1d separati da virgola
+    (spazi ai bordi tollerati), duplicati tolti, nell'ordine di `TIMEFRAMES`.
+    """
+    from strategy.rating import TIMEFRAMES
+
+    raw_symbol = str(default_symbol if symbol_raw is None else symbol_raw)
+    symbol = raw_symbol.strip()
+    if not (1 <= len(raw_symbol) <= 20 and symbol):
+        raise ValueError(SYMBOL_ERROR)
+    raw = "" if timeframes_raw is None else str(timeframes_raw)
+    if not raw.strip():
+        return symbol, list(TIMEFRAMES)
+    wanted = [part.strip() for part in raw.split(",")]
+    if any(part not in TIMEFRAMES for part in wanted):
+        raise ValueError(TIMEFRAMES_ERROR.format(raw=raw))
+    return symbol, [tf for tf in TIMEFRAMES if tf in wanted]
+
+
+def download_reason(exc: BaseException) -> str:
+    """Motivo di un timeframe il cui download non è riuscito (tipo e messaggio, 200 caratteri)."""
+    return DOWNLOAD_REASON.format(kind=type(exc).__name__, message=str(exc)[:200])
+
+
+def _timeframe(tf: str, frame, now) -> tuple[dict, object]:
+    """(voce del timeframe, candele chiuse o None) per `frames[tf]`."""
+    from strategy.rating import last_closed, technical_rating
+
+    if isinstance(frame, str):
+        return {"available": False, "interval": tf, "reason": frame}, None
+    data, source, period = frame
+    try:
+        closed = last_closed(data, tf, now)
+        rated = technical_rating(closed)
+    except ValueError as exc:            # nessuna candela chiusa, colonne mancanti
+        return {"available": False, "interval": tf, "reason": str(exc)}, None
+    entry = {"available": True, "interval": tf, "period": period, "data_source": source,
+             "data_warning": source == "mock"}
+    entry.update(rated)
+    return entry, closed
+
+
+def rating_response(symbol: str, frames: dict, now) -> dict:
+    """
+    Risposta di /api/rating (contratto I20). `frames[tf]` = (dati, fonte, periodo) oppure il testo
+    del motivo per cui il timeframe non c'è; `now` (UTC senza fuso) decide quali candele sono chiuse.
+    `pivots` dall'ultima candela giornaliera chiusa, solo se 1d è fra i timeframe calcolati.
+    """
+    import pandas as pd
+
+    from strategy.rating import METHOD_TEXT, TIMEFRAMES, pivots
+
+    now = pd.Timestamp(now)
+    out = {"symbol": symbol.strip().upper(), "evaluated_at": now.isoformat(), "method": METHOD_TEXT,
+           "timeframes": {}, "pivots": None}
+    for tf in TIMEFRAMES:
+        if tf not in frames:
+            continue
+        entry, closed = _timeframe(tf, frames[tf], now)
+        out["timeframes"][tf] = entry
+        if tf == "1d" and closed is not None:
+            out["pivots"] = pivots(closed)
+    return out
