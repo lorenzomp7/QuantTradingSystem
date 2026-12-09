@@ -108,6 +108,10 @@ from strategy.quant_model import (
 )
 
 ENGINE = "events"
+# Contratto I19 (giro 9, voce 39): quantità per volatilità (`volatility=` di `run_event_backtest`).
+VOLATILITY_FIXED_TEXT = "trade_quantity > 0 e il dimensionamento per volatilità si escludono"
+VOLATILITY_PARITY_TEXT = ("sizer=volatility: il vettorizzato non modella la quantità in base alla volatilità, "
+                          "nessun confronto.")
 TRADE_COLUMNS = ["side", "price", "quantity", "fee", "reason", "order_id"]
 REJECTED_COLUMNS = ["side", "price", "quantity", "reason", "order_id"]
 SKIPPED_COLUMNS = ["side", "price", "quantity", "reason"]

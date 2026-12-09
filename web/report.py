@@ -22,6 +22,15 @@ Ciò che la risposta di `/api/backtest` dice oltre ai numeri della strategia:
 `BaseStrategy.backtest`) o `events` (`backtest/event_driven.py`: ordini veri del
 `PaperBroker`, anche a quantità fissa con `trade_quantity` > 0).
 
+Contratto I19 (giro 9, voce 39): dimensionamento (`check_sizing`, `SIZER_CHOICES`). Parametri di GET
+/api/backtest, dei lavori `kind=backtest` e di `static_api.backtest`: `sizer` (auto, percent, fixed,
+volatility; predefinito auto), `risk_pct`, `atr_mult`, `atr_window` (predefiniti 1, 2, 14; nell'API, senza
+parametri, i SIZER_* del bot). `auto` = quantità fissa con `trade_quantity` > 0, altrimenti quota della cassa;
+`volatility` = rischio fisso per trade (`core.pipeline.VolatilitySizer`), solo con il motore a eventi:
+`engine=auto` diventa `events`, `engine=vectorized` è un 422 (SIZER_VECTORIZED_TEXT). `assumptions["sizing"]`
+ha sempre `sizer` (quello usato davvero: percent, fixed o volatility); con volatility anche `risk_pct`,
+`atr_mult`, `atr_window` e `rule` (VOLATILITY_RULE), e `position_size_pct` è il tetto della quota.
+
 Modulo puro (solo numpy e pandas): lo usano sia main.py sia web/static_api.py
 nel browser (Pyodide), così API e sito senza server danno la stessa risposta.
 Lavora sul risultato del backtest e sui dati, non sul JSON già arrotondato.
@@ -47,6 +56,15 @@ ENGINE = "vectorized"
 ENGINES = ("vectorized", "events")
 ENGINE_CHOICES = ("auto", *ENGINES)    # auto: events con una quantità fissa > 0, altrimenti vectorized
 LISTED_ORDERS = 50                     # ordini rifiutati e saltati elencati nella risposta (gli altri contati)
+# Contratto I19: dimensionamento chiesto (`sizer`) e testi dei 422 (uguali per API e sito senza server).
+SIZER_CHOICES = ("auto", "percent", "fixed", "volatility")
+SIZER_CHOICE_TEXT = "sizer deve essere uno di {choices}, ricevuto {received!r}"
+SIZER_FIXED_TEXT = "sizer=fixed richiede trade_quantity > 0"
+SIZER_QUANTITY_TEXT = "trade_quantity > 0 vale solo con sizer=auto o fixed, ricevuto sizer={sizer}"
+SIZER_VECTORIZED_TEXT = ("sizer=volatility richiede engine=events: il backtest vettorizzato non modella la quantità "
+                         "in base alla volatilità")
+VOLATILITY_RULE = ("quantità = cassa × risk_pct / 100 / (atr_mult × ATR di Wilder della candela del segnale), al "
+                   "massimo position_size_pct% della cassa, per difetto a 6 decimali")
 EXECUTION_RULES = {
     "next_open": "Segnale calcolato al close della barra; ordine eseguito all'apertura della barra successiva "
                  "(nessun look-ahead), con commissione e slippage a ogni cambio di posizione.",
