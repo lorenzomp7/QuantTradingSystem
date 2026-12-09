@@ -6632,7 +6632,7 @@ def test_rating_texts():
     last = {"label": "sell", "label_text": "vendita", "score": -0.238095, "bar": "2026-12-08T00:00:00", "data_source": "yahoo",
             "checked_at": "2026-12-09T14:00:00"}
     assert f({**FILTER, "last": last}) == ("acceso: nuovi BUY solo se il consenso 1d non è «vendita» né «vendita forte» "
-                                           "(RATING_FILTER=not_sell); ultimo consenso «vendita» (saldo -0,24, candela del 08/12/2026)")
+                                           "(RATING_FILTER=not_sell); ultimo consenso «vendita» (saldo -0,238, candela del 08/12/2026)")
     assert f({**FILTER, "error": "dati di ripiego"}).endswith("; consenso non disponibile: dati di ripiego")
 
 
@@ -6641,9 +6641,9 @@ def test_rating_view_has_a_text_badge_and_a_detail_line_per_timeframe():
     v = rjs("ratingView(RATING(), false)")
     assert [b["text"] for b in v["badges"]] == ["15m · acquisto forte", "1h · acquisto", "1d · vendita"]
     assert [b["kind"] for b in v["badges"]] == ["buy", "buy", "sell"]
-    assert v["details"] == ["15m: 14 compra · 2 vende · 5 neutri · saldo +0,57 · candela chiusa 09/12 14:30 UTC",
-                            "1h: 12 compra · 5 vende · 4 neutri · saldo +0,33 · candela chiusa 09/12 13:00 UTC",
-                            "1d: 4 compra · 9 vende · 8 neutri · saldo -0,24 · candela chiusa 08/12/2026"]
+    assert v["details"] == ["15m: 14 compra · 2 vende · 5 neutri · saldo +0,571 · candela chiusa 09/12 14:30 UTC",
+                            "1h: 12 compra · 5 vende · 4 neutri · saldo +0,333 · candela chiusa 09/12 13:00 UTC",
+                            "1d: 4 compra · 9 vende · 8 neutri · saldo -0,238 · candela chiusa 08/12/2026"]
     odd = rjs("""ratingView(RATING({ "15m": { available: false, interval: "15m", reason: "dati non disponibili: HTTPError: 429" },
       "1h": TF("1h", { label: null, label_text: "dati insufficienti", score: null, buy: 3, sell: 1, neutral: 2, total: 6, missing: 15,
                        reason: "dati insufficienti: 6 indicatori calcolabili su 21, ne servono almeno 8" }),
@@ -6653,7 +6653,7 @@ def test_rating_view_has_a_text_badge_and_a_detail_line_per_timeframe():
     assert [b["kind"] for b in odd["badges"]] == ["none", "none", "neutral"]
     assert odd["details"] == ["15m: dati non disponibili: HTTPError: 429",
                               "1h: dati insufficienti: 6 indicatori calcolabili su 21, ne servono almeno 8",
-                              "1d: 5 compra · 5 vende · 10 neutri · saldo 0,00 · candela chiusa 08/12/2026 · 1 non calcolabile · dati simulati"]
+                              "1d: 5 compra · 5 vende · 10 neutri · saldo 0,000 · candela chiusa 08/12/2026 · 1 non calcolabile · dati simulati"]
     # Senza server: 15m e 1h solo con il server; prima di Python il giornaliero è da calcolare.
     s = rjs("""ratingView(RATING({ "15m": { available: false, interval: "15m", reason: STATIC_REASON },
                                               "1h": { available: false, interval: "1h", reason: STATIC_REASON } }), true)""")
@@ -6802,7 +6802,7 @@ def test_page_rating_card_draws_text_badges_and_reloads_every_five_minutes(page)
     assert u["q"] == {}, "sul server simbolo e timeframe predefiniti: quelli del bot, tutti e tre"
     items = re.findall(r'<li role="listitem"[^>]*>(.*?)</li>', u["first"]["badges"])
     assert [text_of(i).strip() for i in items] == ["15m · acquisto forte", "1h · acquisto", "1d · vendita"]
-    assert "12 compra · 5 vende · 4 neutri · saldo +0,33 · candela chiusa 09/12 13:00 UTC" in u["first"]["details"]
+    assert "12 compra · 5 vende · 4 neutri · saldo +0,333 · candela chiusa 09/12 13:00 UTC" in u["first"]["details"]
     assert u["first"]["meta"].startswith("SPY · calcolato ") and u["first"]["note"] == "" and u["first"]["load"] is True
     assert u["early"] == 1 and u["late"] == 2
 
@@ -6997,3 +6997,68 @@ def test_static_get_sends_rating_to_static_api_rating(page):
     assert u["ok"]["body"] == {"got": {"symbol": "SPY", "timeframes": "1d"}, "csv": None}, "parametri passati come arrivano"
     assert u["bad"] == {"ok": False, "status": 422,
                         "body": {"detail": "timeframes deve contenere solo 15m, 1h e 1d separati da virgola, ricevuto 'x'"}}
+
+
+# ------------------------------------------- Giro 9, correzioni del contratto I20 (c8ccc02)
+BUSY = "Consenso tecnico occupato: già 2 richieste in corso (ognuna scarica fino a tre serie). Riprova tra qualche secondo."
+
+
+def test_static_rating_passes_the_snapshot_time_as_fetched_at(page):
+    # Senza server l'ultima candela giornaliera è chiusa solo se lo dice l'ora dello snapshot (data/index.json →
+    # symbols[SIMBOLO].updated_at): la pagina la passa a static_api.rating come fetched_at; senza snapshot o senza ora, None.
+    u = page("""
+      const out = {};
+      const index = { symbols: { SPY: { file: "SPY.csv", last: "2026-12-08", updated_at: "2026-12-09T06:12:00+00:00" },
+                                 QQQ: { file: "QQQ.csv", last: "2026-12-08" } } };
+      for (const sym of ["SPY", "QQQ", "BTC-USD"]) {
+        const s = makePage({ staticSite: true }); await s.settle();
+        s.ctx.__index = index;
+        s.run(`csvCache["SPY.csv"] = "date,open,high,low,close,volume\\\\n"; csvCache["QQQ.csv"] = "date,open,high,low,close,volume\\\\n";
+          loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+            api: { snapshot_name: (sym) => sym + ".csv", rating: (p, csv, now, fetched) => ({ p, csv: csv !== null, now: now ?? null, fetched: fetched ?? null }) },
+            index: __index })`);
+        out[sym] = (await s.run(`staticGet("/api/rating", new URLSearchParams({ symbol: "${sym}" }))`)).body;
+      }
+      return out;
+    """)
+    assert u["SPY"] == {"p": {"symbol": "SPY"}, "csv": True, "now": None, "fetched": "2026-12-09T06:12:00+00:00"}
+    assert u["QQQ"] == {"p": {"symbol": "QQQ"}, "csv": True, "now": None, "fetched": None}, "indice senza l'ora: candela aperta"
+    assert u["BTC-USD"] == {"p": {"symbol": "BTC-USD"}, "csv": False, "now": None, "fetched": None}, "serie mock: niente ora"
+
+
+def test_page_rating_503_shows_the_server_text_and_retries_once(page):
+    u = r9(page, """
+      const p = await loaded({ rating: "manual" });
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const note = p.el("rating-note");
+      const first = { text: note.textContent, button: !!note.querySelector("button"), timers: p.timers(), sent: p.sentTo("/api/rating") };
+      await p.fireTimersOf(5000);
+      const again = p.open("/api/rating").length;
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const second = { text: note.textContent, button: (note.querySelector("button") || {}).textContent || null, timers: p.timers() };
+      // Un 503 seguito da una risposta buona: badge e riga vuota.
+      const q = await loaded({ rating: "manual" });
+      await q.respond("/api/rating", 503, { detail: "%s" });
+      await q.fireTimersOf(5000);
+      await q.respond("/api/rating", 200, RATING());
+      return { first, again, second, ok: { text: q.el("rating-note").textContent, badges: q.el("rating-badges").textContent } };
+    """ % (BUSY, BUSY, BUSY))
+    assert u["first"] == {"text": BUSY + " Nuovo tentativo tra 5 secondi…", "button": False, "timers": u["first"]["timers"], "sent": 1}
+    assert 5000 in u["first"]["timers"] and u["again"] == 1
+    assert u["second"]["text"].startswith(f"Consenso tecnico: caricamento non riuscito (errore 503: {BUSY}).")
+    assert u["second"]["button"] == "Riprova" and 5000 not in u["second"]["timers"], "un solo tentativo automatico"
+    assert u["ok"]["text"] == "" and "1d · vendita" in u["ok"]["badges"]
+
+
+def test_page_pivots_503_retries_once_after_five_seconds(page):
+    u = r9(page, PIVOT_SCENARIO % "" + """
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const busy = { note: p.el("price-pivots-note").textContent, lines: p.lwc().priceLines.length, timers: p.timers() };
+      await p.fireTimersOf(5000);
+      const q = p.query("/api/rating");
+      await p.respond("/api/rating", 200, RATING());
+      return { busy, q, lines: p.lwc().priceLines.length, note: p.el("price-pivots-note").textContent };
+    """ % BUSY)
+    assert u["busy"]["note"] == "Pivot: server occupato, nuovo tentativo tra 5 secondi…" and u["busy"]["lines"] == 0
+    assert 5000 in u["busy"]["timers"]
+    assert u["q"] == {"symbol": "SPY", "timeframes": "1d"} and u["lines"] == 7 and u["note"].startswith("Pivot classici")

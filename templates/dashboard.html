@@ -1493,10 +1493,11 @@ function ratingFilterText(rf) {
         : rf.mode === "buy" ? "acceso: nuovi BUY solo con consenso 1d «acquisto» o «acquisto forte» (RATING_FILTER=buy)"
         : `acceso (RATING_FILTER=${txt(rf.mode)})`;
   const last = rf.last && typeof rf.last === "object" ? rf.last : null;
-  if (last) t += `; ultimo consenso «${txt(last.label_text)}» (saldo ${signed(last.score, 2)}, candela del ${ratingBarText(last.bar, "1d")})`;
+  if (last) t += `; ultimo consenso «${txt(last.label_text)}» (saldo ${signed(last.score, 3)}, candela del ${ratingBarText(last.bar, "1d")})`;
   if (typeof rf.error === "string" && rf.error) t += `; consenso non disponibile: ${rf.error}`;
   return t;
 }
+// Saldo con 3 decimali, come la nota del filtro del bot: con al massimo 21 votanti non si confonde con le soglie ±0,1 e ±0,5.
 // Badge (testo «15m · acquisto forte» e tipo per il colore) e riga di dettaglio per timeframe, solo testo: chi li mostra li
 // passa da esc(). `staticSite`: senza server 15m e 1h si dicono «solo con il server»; body null = Python non ancora caricato.
 function ratingView(body, staticSite = false) {
@@ -1519,7 +1520,7 @@ function ratingView(body, staticSite = false) {
     } else {
       const missing = typeof f.missing === "number" && f.missing > 0 ? ` · ${num(f.missing)} ${f.missing === 1 ? "non calcolabile" : "non calcolabili"}` : "";
       badges.push({ tf, text: `${tf} · ${txt(f.label_text)}`, kind: kindOf(f.label) });
-      details.push(`${tf}: ${num(f.buy)} compra · ${num(f.sell)} vende · ${num(f.neutral)} neutri · saldo ${signed(f.score, 2)} · ` +
+      details.push(`${tf}: ${num(f.buy)} compra · ${num(f.sell)} vende · ${num(f.neutral)} neutri · saldo ${signed(f.score, 3)} · ` +
         `candela chiusa ${ratingBarText(f.bar, tf)}${missing}${f.data_warning === true ? " · dati simulati" : ""}`);
     }
   }
@@ -1843,7 +1844,12 @@ async function staticGet(path, q, ms = 0) {
       return { ok: true, status: 200, body: out };
     }
     const snap = await snapshotFor(ctx, params.symbol || "");
-    const out = JSON.parse(ctx.json.dumps(study ? ctx.studies[study](ctx.py.toPy(params), snap.csv) : ctx.api[fn](ctx.py.toPy(params), snap.csv)));
+    // Consenso tecnico (I20): l'ora dello snapshot (data/index.json → updated_at) chiude l'ultima candela giornaliera; senza
+    // (serie mock, indice senza l'ora) resta aperta. undefined diventa None in Python.
+    const fetchedAt = snap.csv && snap.info && typeof snap.info.updated_at === "string" && snap.info.updated_at ? snap.info.updated_at : undefined;
+    const out = JSON.parse(ctx.json.dumps(study ? ctx.studies[study](ctx.py.toPy(params), snap.csv)
+      : fn === "rating" ? ctx.api.rating(ctx.py.toPy(params), snap.csv, undefined, fetchedAt)
+      : ctx.api[fn](ctx.py.toPy(params), snap.csv)));
     // La data dello snapshot vale solo se il calcolo l'ha usato (con candele non giornaliere usa la serie mock).
     if (snap.info && snap.csv && out.data_source === "snapshot") out.data_as_of = snap.info.last;
     return { ok: true, status: 200, body: out };
@@ -2197,6 +2203,7 @@ RETRY.logs = () => loadLogs(true);
 // questo: 15m e 1h si dicono «solo con il server» e il giornaliero si calcola quando Python c'è già (dopo un backtest) o col
 // pulsante. Gli errori stanno nella riga #rating-note (role=status), con «Riprova»; i badge di prima restano.
 const RATING_EVERY_MS = 5 * 60 * 1000;
+const RATING_RETRY_MS = 5000;   // Retry-After del 503 di /api/rating (web/rating.RATING_BUSY_DETAIL)
 const RATING_CLASS = { buy: "on", sell: "off", neutral: "neutral", none: "none" };
 let ratingSeq = 0, ratingPending = null, ratingAt = 0, ratingBody = null, ratingAsked = false, ratingNoteKey = "";
 const utcIso = (v) => (typeof v === "string" && STAMP.test(v) && !/(Z|[+-]\d{2}:?\d{2})$/.test(v) ? v + "Z" : v);
@@ -2225,7 +2232,7 @@ function ratingSay(text, retry = false) {
   button.addEventListener("click", retryRating);
   note.append(button);
 }
-function loadRating(force = false) {
+function loadRating(force = false, retried = false) {
   if (ratingPending && !force) return ratingPending;
   if (STATIC && !pyLoaded && !ratingAsked) { if (!ratingBody) drawRating(null); return Promise.resolve("idle"); }
   if (!force && ratingAt && Date.now() - ratingAt < RATING_EVERY_MS) return Promise.resolve("idle");
@@ -2247,6 +2254,13 @@ function loadRating(force = false) {
       try { drawRating(r.body); ratingBody = r.body; ratingSay(""); return "ok"; } catch (e) { why = "risposta non valida"; }
     }
     if (why === null && r.status === 404 && !STATIC) { ratingSay("Consenso tecnico non disponibile: questo server non ha /api/rating."); return "error"; }
+    // Server occupato (già 2 richieste di /api/rating in corso): il suo testo e un solo nuovo tentativo dopo 5 s.
+    if (why === null && r.status === 503 && !retried) {
+      const d = r.body && typeof r.body.detail === "string" && r.body.detail ? r.body.detail + " " : "";
+      ratingSay(`${d}Nuovo tentativo tra ${RATING_RETRY_MS / 1000} secondi…`);
+      setTimeout(() => { if (seq === ratingSeq) loadRating(true, true); }, RATING_RETRY_MS);
+      return "busy";
+    }
     if (why === null) { const d = r.body && r.body.detail; why = `errore ${r.status}` + (typeof d === "string" && d ? `: ${d}` : ""); }
     ratingSay(`Consenso tecnico: caricamento non riuscito (${why}).` + (ratingBody ? " Dati mostrati: quelli di prima." : ""), true);
     return "error";
@@ -3520,7 +3534,7 @@ function drawPivots() {
   note.textContent = text; note.hidden = !text;
 }
 $("price-pivots").addEventListener("change", drawPivots);
-async function loadPivots(body) {
+async function loadPivots(body, retried = false) {
   if (!priceChart || !priceChart.candles || typeof body.symbol !== "string" || !body.symbol) return;
   const seq = btSeq, mine = priceChart;
   let r = null, why = null;
@@ -3530,6 +3544,12 @@ async function loadPivots(body) {
     r = STATIC ? await within(sent, SECTION_TIMEOUT_MS) : await sent;
   } catch (e) { why = errorText(e, navigator.onLine !== false); }
   if (seq !== btSeq || priceChart !== mine) return;   // nel frattempo è partito un altro backtest
+  if (why === null && r.status === 503 && !retried) {   // server occupato: un solo nuovo tentativo dopo 5 s
+    pivotError = `Pivot: server occupato, nuovo tentativo tra ${RATING_RETRY_MS / 1000} secondi…`;
+    drawPivots();
+    setTimeout(() => { if (seq === btSeq && priceChart === mine) loadPivots(body, true).catch(() => {}); }, RATING_RETRY_MS);
+    return;
+  }
   if (why === null && !r.ok) {
     const d = r.body && r.body.detail;
     why = r.status === 404 && !STATIC ? "questo server non ha /api/rating" : `errore ${r.status}` + (typeof d === "string" && d ? `: ${d}` : "");
