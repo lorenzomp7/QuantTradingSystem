@@ -23,6 +23,10 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
                                  dataset=<impronta> (backtest, costi e studi tranne multi): stessi dati di una
                                  prova precedente, senza scaricarli; 404 se non più disponibili (contratto I17)
+    POST /api/jobs?kind=…     -> calcolo in background (stessi parametri della GET), 202 con l'id (contratto I16)
+    GET  /api/jobs/{id}       -> stato, avanzamento, errore o risultato (JSON identico alla GET)
+    POST /api/jobs/{id}/cancel -> annulla il calcolo (processo figlio fermato davvero)
+    GET  /api/jobs/stats      -> lavori accesi, runner, in corso e in coda (nessun id)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
