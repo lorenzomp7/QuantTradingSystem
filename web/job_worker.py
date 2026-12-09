@@ -1,0 +1,130 @@
+"""
+web/job_worker.py
+=================
+Processo figlio dei calcoli in background (voce 22, contratto I16): `python -m web.job_worker`.
+
+Solo server: NON è in `PY_FILES`. Il padre (`web.jobs.JobManager`) scrive su stdin un payload
+pickle `{"func": "modulo:nome", "args", "kwargs", "what"}` e legge da stdout la risposta pickle
+`{"ok": True, "result", "log"}` oppure `{"ok": False, "status_code", "detail", "log"}`, con le regole
+d'errore di `main.run_job` (`web.jobs.error_for`). `log` porta i traceback degli errori inattesi, che
+il padre scrive nel suo log (lo stderr del figlio finisce nel log solo se il figlio muore).
+
+Il nome della funzione non arriva mai dalla richiesta HTTP (il padre mappa `kind` → funzione); qui si
+ricontrolla comunque l'elenco fisso `ALLOWED_FUNCS`, per difesa in profondità. I test aggiungono le loro
+funzioni di prova con la variabile `QTS_JOBS_EXTRA_FUNCS`, che il padre imposta solo se gliele passano.
+
+Durante il calcolo `sys.stdout` punta a stderr: una `print` di una libreria non sporca la risposta.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import importlib
+import os
+import pickle
+import sys
+import traceback
+
+from web.jobs import error_for
+
+ALLOWED_FUNCS = frozenset({
+    "web.report:backtest_response",
+    "strategy.research:cost_sensitivity",
+    "web.studies:run_holdout",
+    "web.studies:run_monte_carlo",
+    "web.studies:run_signal_study",
+    "web.studies:run_grid",
+    "web.job_worker:run_multi_preloaded",
+})
+EXTRA_FUNCS_ENV = "QTS_JOBS_EXTRA_FUNCS"
+REFUSED_DETAIL = "Funzione non ammessa nei calcoli in background: {func!r}"
+
+_LOG: contextvars.ContextVar[list | None] = contextvars.ContextVar("qts_job_log", default=None)
+
+
+class PreloadedError(ValueError):
+    """
+    Errore di un simbolo già caricato (e già registrato) dal padre, con il testo finale della riga
+    (`studies._error_text`). È un ValueError: `run_multi` ne ripete il testo così com'è e non lo
+    registra una seconda volta.
+    """
+
+
+def preloaded_error(exc: BaseException) -> PreloadedError:
+    """Il testo della riga per un simbolo che il padre non è riuscito a caricare (picklable sempre)."""
+    from web.studies import _error_text
+
+    return PreloadedError(_error_text(exc))
+
+
+def run_multi_preloaded(params, options: dict, frames: dict) -> dict:
+    """
+    `studies.run_multi` con i dati già caricati dal padre: `frames` = {simbolo: (dati, barre per anno,
+    fonte) oppure PreloadedError}. Gli errori inattesi del calcolo finiscono nel log come nella GET.
+    """
+    from web.studies import run_multi
+
+    def load(symbol: str):
+        entry = frames[symbol]
+        if isinstance(entry, BaseException):
+            raise entry
+        return entry
+
+    def on_error(symbol: str, exc: Exception) -> None:
+        log = _LOG.get()
+        if log is not None:
+            log.append(f"Backtest su più simboli: {symbol} non riuscito\n{traceback.format_exc()}")
+
+    return run_multi(params, options, load, on_error=on_error)
+
+
+def execute(payload: dict, extra_allowed=()) -> dict:
+    """Esegue il payload in questo processo (runner `thread`, o `main()` nel figlio) e restituisce la risposta."""
+    log: list[str] = []
+    func = payload.get("func")
+    what = str(payload.get("what") or "Calcolo")
+    if func not in ALLOWED_FUNCS and func not in set(extra_allowed):
+        return {"ok": False, "status_code": 502, "detail": REFUSED_DETAIL.format(func=func), "log": log}
+    token = _LOG.set(log)
+    try:
+        module, _, name = func.partition(":")
+        fn = getattr(importlib.import_module(module), name)
+        result = fn(*payload.get("args", ()), **payload.get("kwargs", {}))
+        return {"ok": True, "result": result, "log": log}
+    except Exception as exc:  # noqa: BLE001 — stesse regole di main.run_job
+        code, detail = error_for(exc, what)
+        if code == 502:
+            log.append(f"{what} non riuscito\n{traceback.format_exc()}")
+        return {"ok": False, "status_code": code, "detail": detail, "log": log}
+    finally:
+        _LOG.reset(token)
+
+
+def main() -> int:
+    try:
+        os.nice(10)                       # dopo il bot e gli altri progetti sulle 2 OCPU condivise
+    except (AttributeError, OSError):     # Windows o permessi
+        pass
+    out = sys.stdout.buffer
+    data = sys.stdin.buffer.read()
+    sys.stdout = sys.stderr
+    extra = [f for f in os.environ.get(EXTRA_FUNCS_ENV, "").split(",") if f]
+    try:
+        reply = execute(pickle.loads(data), extra_allowed=extra)
+    except Exception as exc:  # noqa: BLE001 — payload illeggibile
+        reply = {"ok": False, "status_code": 502, "detail": f"Calcolo non riuscito: {type(exc).__name__}",
+                 "log": [traceback.format_exc()]}
+    try:
+        blob = pickle.dumps(reply, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as exc:  # noqa: BLE001 — risultato non serializzabile
+        what = "Calcolo"
+        blob = pickle.dumps({"ok": False, "status_code": 502,
+                             "detail": f"{what} non riuscito: {type(exc).__name__}: {str(exc)[:200]}",
+                             "log": [traceback.format_exc()]})
+    out.write(blob)
+    out.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
