@@ -22,6 +22,7 @@ anche a un backtest a eventi con orologio simulato. `TradingEngine.run_cycle`
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
@@ -139,6 +140,18 @@ class Sizing:
     skipped: str | None = None
 
 
+@dataclass(frozen=True)
+class MarketView:
+    """
+    Volatilità della candela del segnale per il dimensionamento (contratto I19): `atr` = ATR di Wilder
+    dell'ultima candela chiusa su cui si decide (None se non c'è o non è finito), `bar` = la sua data ISO.
+    Mai la candela in formazione (bot) né quella d'esecuzione (backtest con `next_open`): niente look-ahead.
+    """
+
+    atr: float | None = None
+    bar: str | None = None
+
+
 def exit_intent(target: Target, position: float, price: float) -> OrderIntent:
     """Uscita completa (target a peso 0 con posizione aperta): si vende tutto, long-only."""
     return OrderIntent(target.symbol, "SELL", position, price, target.reason)
@@ -149,8 +162,13 @@ class Sizer(Protocol):
     # Facoltativo: False se il dimensionatore non usa la cassa (il motore allora non la legge).
     needs_cash: bool
 
-    def size(self, target: Target, price: float, account: AccountView) -> Sizing:
-        """Quantità da comprare per entrare in `target` al prezzo `price`."""
+    def size(self, target: Target, price: float, account: AccountView,
+             market: MarketView | None = None) -> Sizing:
+        """
+        Quantità da comprare per entrare in `target` al prezzo `price`. `market` (volatilità della candela
+        del segnale) lo passa chi chiama solo se il dimensionatore ha `market_view` (`VolatilitySizer`): i
+        dimensionatori a tre argomenti continuano a funzionare.
+        """
         ...
 
 
@@ -176,6 +194,36 @@ def fit_quantity(qty: float, fill: float, fee_bps: float, budget: float) -> floa
     return 0.0
 
 
+_NO_CASH_TEXT = "BUY saltato: il broker non espone la liquidità disponibile"
+
+
+def _cash_cap(cash: float, pct: float, target: Target, price: float,
+              account: AccountView) -> tuple[float, float, float, float]:
+    """
+    (prezzo eseguito, fee_bps, budget, quantità massima non arrotondata) per la quota `pct`% della cassa
+    (limitata a 0-100) per il peso del target. Il prezzo eseguito è price·(1 + slippage) e la commissione si
+    paga su quello, quindi un'unità costa price·(1 + s)·(1 + fee).
+    """
+    share = min(max(pct, 0.0), 100.0) / 100
+    fee_bps = account.fee_bps
+    fill = price * (1 + account.slippage_bps / 10_000)
+    budget = cash * share * target.weight
+    return fill, fee_bps, budget, budget / (fill * (1 + fee_bps / 10_000))
+
+
+def _no_liquidity(target: Target, price: float, budget: float) -> str:
+    return f"Liquidità insufficiente per comprare {target.symbol} @ {price!r}: disponibili {budget:.2f}"
+
+
+def _fitted(fit, target: Target, price: float, qty: float, fill: float, fee_bps: float, budget: float) -> Sizing:
+    """Stesso conto del broker: se l'arrotondamento in virgola mobile sfora il budget, si scende di poco."""
+    fitted = fit(qty, fill, fee_bps, budget)
+    if fitted <= 0:
+        return Sizing(None, f"BUY non dimensionabile: la quantità {qty!r} di {target.symbol} @ {fill!r} "
+                            f"(fee {fee_bps} bps) non entra in {budget!r} dopo {_MAX_FIT_STEPS} riduzioni")
+    return Sizing(OrderIntent(target.symbol, "BUY", fitted, price, target.reason))
+
+
 class PercentOfCashSizer:
     """
     Compra con `pct`% della cassa (limitata a 0-100), moltiplicata per il peso
@@ -190,27 +238,17 @@ class PercentOfCashSizer:
         self.pct = pct
         self._fit = fit or fit_quantity
 
-    def size(self, target: Target, price: float, account: AccountView) -> Sizing:
+    def size(self, target: Target, price: float, account: AccountView,
+             market: MarketView | None = None) -> Sizing:
+        # `market` non serve: la quota della cassa non dipende dalla volatilità.
         cash = account.cash
         if cash is None:
-            return Sizing(None, "BUY saltato: il broker non espone la liquidità disponibile")
-        pct = min(max(self.pct, 0.0), 100.0) / 100
-        # Il prezzo eseguito è price·(1 + slippage) e la commissione si paga su quello,
-        # quindi un'unità costa price·(1 + s)·(1 + fee).
-        fee_bps = account.fee_bps
-        slip = account.slippage_bps / 10_000
-        fill = price * (1 + slip)
-        budget = cash * pct * target.weight
-        qty = int(budget / (fill * (1 + fee_bps / 10_000)) * 1e6) / 1e6
+            return Sizing(None, _NO_CASH_TEXT)
+        fill, fee_bps, budget, cap_qty = _cash_cap(cash, self.pct, target, price, account)
+        qty = int(cap_qty * 1e6) / 1e6
         if qty <= 0:
-            return Sizing(None, f"Liquidità insufficiente per comprare {target.symbol} @ {price!r}: "
-                                f"disponibili {budget:.2f}")
-        # Stesso conto del broker: se l'arrotondamento in virgola mobile sfora, si scende di poco.
-        fitted = self._fit(qty, fill, fee_bps, budget)
-        if fitted <= 0:
-            return Sizing(None, f"BUY non dimensionabile: la quantità {qty!r} di {target.symbol} @ {fill!r} "
-                                f"(fee {fee_bps} bps) non entra in {budget!r} dopo {_MAX_FIT_STEPS} riduzioni")
-        return Sizing(OrderIntent(target.symbol, "BUY", fitted, price, target.reason))
+            return Sizing(None, _no_liquidity(target, price, budget))
+        return _fitted(self._fit, target, price, qty, fill, fee_bps, budget)
 
 
 class FixedQuantitySizer:
@@ -224,16 +262,134 @@ class FixedQuantitySizer:
             raise ValueError(f"Quantità fissa non valida: {quantity!r} (atteso un numero finito > 0)")
         self.quantity = quantity
 
-    def size(self, target: Target, price: float, account: AccountView) -> Sizing:
+    def size(self, target: Target, price: float, account: AccountView,
+             market: MarketView | None = None) -> Sizing:
         qty = self.quantity if target.weight == 1 else self.quantity * target.weight
         if qty <= 0:
             return Sizing(None, f"BUY saltato: quantità nulla per {target.symbol}")
         return Sizing(OrderIntent(target.symbol, "BUY", qty, price, target.reason))
 
 
+def _real_number(value) -> bool:
+    """Numero reale (anche NumPy), non booleano né testo."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and type(value).__name__ != "bool_"
+
+
+def check_volatility_number(name: str, value, hi: float) -> float:
+    """`value` finito, 0 < value <= hi; altrimenti `ValueError` con VOLATILITY_NUMBER_TEXT e il nome."""
+    ok = _real_number(value)
+    if ok:
+        try:
+            ok = math.isfinite(value) and 0 < value <= hi
+        except (OverflowError, TypeError):
+            ok = False
+    if not ok:
+        raise ValueError(VOLATILITY_NUMBER_TEXT.format(name=name, hi=hi, value=value))
+    return float(value)
+
+
+def check_volatility_window(name: str, value, hi: int = VOLATILITY_MAX_ATR_WINDOW) -> int:
+    """Intero (anche NumPy) in [1, hi], niente booleani né decimali (14.0 compreso); altrimenti `ValueError`."""
+    ok = isinstance(value, numbers.Integral) and not isinstance(value, bool) and type(value).__name__ != "bool_"
+    if not (ok and 1 <= value <= hi):
+        raise ValueError(VOLATILITY_WINDOW_TEXT.format(name=name, hi=hi, value=value))
+    return int(value)
+
+
+class VolatilitySizer:
+    """
+    Rischio fisso per trade (voce 39, contratto I19; `SIZER=volatility`): a ogni BUY si rischia `risk_pct`%
+    della cassa con uno stop teorico a `atr_mult` × ATR di Wilder (`atr_window` candele) della candela del
+    segnale, quindi
+
+        quantità = cassa × risk_pct / 100 × peso / (atr_mult × ATR)
+
+    al massimo la quota `cap_pct`% della cassa (POSITION_SIZE_PCT, limitata a 0-100 come in
+    `PercentOfCashSizer`), al netto di commissione e slippage, per difetto a 6 decimali. È la regola dello
+    stop su multipli dell'ATR (per esempio la guida di Plus500 sul posizionamento dello stop con l'ATR) unita
+    al dimensionamento per rischio (TradeTracer: quota del portafoglio a rischio diviso la distanza dello
+    stop, arrotondata per difetto); formula e codice scritti qui da zero.
+
+    Il capitale del rischio è la cassa: il BUY parte solo da posizione nulla, quando la cassa è l'equity. Lo
+    stop è solo teorico (serve a dimensionare): il bot non lo piazza e il backtest non lo applica.
+
+    L'ATR arriva in `market` (`MarketView`): il bot lo calcola sulle candele chiuse (`market_view`) e il
+    backtest a eventi sulla candela del segnale (`atr_series` sulla serie intera, letta alla barra del
+    segnale); senza ATR (meno di `atr_window` candele, NaN, negativo o infinito) il BUY salta con il motivo.
+    ATR = 0 (prezzi fermi): il rischio non limita, comanda il tetto. `fit` fa entrare la quantità nel budget
+    (di norma `fit_quantity`).
+    """
+
+    needs_cash = True
+
+    def __init__(self, risk_pct: float, atr_mult: float, atr_window: int, cap_pct: float,
+                 fit: Callable[[float, float, float, float], float] | None = None) -> None:
+        self.risk_pct = check_volatility_number("risk_pct", risk_pct, VOLATILITY_MAX_RISK_PCT)
+        self.atr_mult = check_volatility_number("atr_mult", atr_mult, VOLATILITY_MAX_ATR_MULT)
+        self.atr_window = check_volatility_window("atr_window", atr_window)
+        ok = _real_number(cap_pct)
+        if ok:
+            try:
+                ok = math.isfinite(cap_pct)
+            except (OverflowError, TypeError):
+                ok = False
+        if not ok:
+            raise ValueError(f"cap_pct deve essere un numero finito, ricevuto {cap_pct!r}")
+        self.cap_pct = min(max(float(cap_pct), 0.0), 100.0)
+        self._fit = fit or fit_quantity
+
+    def atr_series(self, frame) -> "Any":
+        """ATR di Wilder (`strategy.indicators.atr`) su tutta la serie passata; servono high, low e close."""
+        if not {"high", "low", "close"} <= set(frame.columns):
+            raise ValueError(VOLATILITY_COLUMNS_TEXT)
+        from strategy.indicators import atr            # qui: il modulo resta puro e leggero da importare
+
+        return atr(frame["high"], frame["low"], frame["close"], self.atr_window)
+
+    def market_view(self, closed) -> MarketView:
+        """Volatilità dell'ultima candela di `closed` (le candele chiuse del bot): niente look-ahead."""
+        if not len(closed):
+            return MarketView(None, None)
+        last = float(self.atr_series(closed).iloc[-1])
+        bar = closed.index[-1]
+        return MarketView(last if math.isfinite(last) else None,
+                          bar.isoformat() if hasattr(bar, "isoformat") else str(bar))
+
+    def size(self, target: Target, price: float, account: AccountView,
+             market: MarketView | None = None) -> Sizing:
+        cash = account.cash
+        if cash is None:
+            return Sizing(None, _NO_CASH_TEXT)
+        value = market.atr if market is not None else None
+        ok = _real_number(value)
+        if ok:
+            ok = math.isfinite(value) and value >= 0
+        if not ok:
+            return Sizing(None, VOLATILITY_ATR_MISSING_TEXT.format(window=self.atr_window, symbol=target.symbol))
+        fill, fee_bps, budget, cap_qty = _cash_cap(cash, self.cap_pct, target, price, account)
+        stop = self.atr_mult * float(value)
+        risk_qty = cash * self.risk_pct / 100 * target.weight / stop if stop > 0 else math.inf
+        qty = int(min(cap_qty, risk_qty) * 1e6) / 1e6
+        if qty <= 0:
+            if cap_qty <= risk_qty:                    # comanda il tetto: manca la cassa, non è il rischio
+                return Sizing(None, _no_liquidity(target, price, budget))
+            return Sizing(None, VOLATILITY_TOO_SMALL_TEXT.format(risk_pct=self.risk_pct, atr_mult=self.atr_mult,
+                                                                 atr=float(value), symbol=target.symbol))
+        return _fitted(self._fit, target, price, qty, fill, fee_bps, budget)
+
+
 def sizer_from_settings(cfg: Any, fit: Callable[[float, float, float, float], float] | None = None) -> Sizer:
-    """Dimensionatore della configurazione: quantità fissa se `trade_quantity` > 0, altrimenti percentuale."""
-    if cfg.trade_quantity > 0:
+    """
+    Dimensionatore della configurazione (`SIZER`, `getattr` per configurazioni costruite a mano):
+    `volatility` = `VolatilitySizer` (SIZER_RISK_PCT, SIZER_ATR_MULT, SIZER_ATR_WINDOW, tetto
+    POSITION_SIZE_PCT); `fixed`, oppure `auto` (predefinito) con `trade_quantity` > 0 = quantità fissa;
+    altrimenti quota della cassa (`auto` è il bot di sempre).
+    """
+    sizer = str(getattr(cfg, "sizer", "auto") or "auto")
+    if sizer == "volatility":
+        return VolatilitySizer(cfg.sizer_risk_pct, cfg.sizer_atr_mult, cfg.sizer_atr_window, cfg.position_size_pct,
+                               fit=fit)
+    if sizer == "fixed" or (sizer == "auto" and cfg.trade_quantity > 0):
         return FixedQuantitySizer(cfg.trade_quantity)
     return PercentOfCashSizer(cfg.position_size_pct, fit=fit)
 

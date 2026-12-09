@@ -493,12 +493,43 @@ def _save_dataset(data, meta: dict) -> None:
                            "(altri errori dello stesso tipo non si ripetono nel log)", kind, str(exc)[:200])
 
 
-def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None) -> float:
-    """`trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot."""
+def _bot_market(req: BacktestRequest) -> bool:
+    """Simbolo e candele della richiesta sono quelli del bot (2 BTC non sono 2 azioni SPY)."""
+    return req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
+
+
+def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None,
+                       sizer: str | None = None) -> float:
+    """
+    `trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot,
+    e solo se la richiesta non chiede un dimensionamento che la esclude (sizer=percent o volatility).
+    """
     if trade_quantity is not None:
         return trade_quantity
-    bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
-    return max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
+    if sizer is not None and sizer not in ("auto", "fixed"):
+        return 0.0
+    return max(settings.trade_quantity, 0.0) if engine == "events" and _bot_market(req) else 0.0
+
+
+def _backtest_sizing(req: BacktestRequest, engine: str, sizer: str | None, risk_pct: float | None,
+                     atr_mult: float | None, atr_window: int | None, trade_quantity: float | None = None) -> dict:
+    """
+    Dimensionamento chiesto (contratto I19), da controllare con `web.report.check_sizing`. Senza `sizer`:
+    `volatility` solo con engine=events su simbolo e candele del bot che usa SIZER=volatility (la regola di
+    `_backtest_quantity`) e senza una `trade_quantity` > 0 nella richiesta, altrimenti `auto`. È la regola
+    simmetrica di `_backtest_quantity`: ciò che la richiesta dice (quantità o sizer) vince su ciò che il bot
+    usa, così engine=events&trade_quantity=2 resta una quantità fissa anche con un bot a volatilità. I numeri
+    mancanti sono i SIZER_* del bot.
+    """
+    if sizer is None:
+        asked_quantity = trade_quantity is not None and trade_quantity > 0
+        own = (engine == "events" and _bot_market(req) and settings.sizer == "volatility"
+               and not asked_quantity)
+        sizer = "volatility" if own else "auto"
+    return {"sizer": sizer,
+            "risk_pct": settings.sizer_risk_pct if risk_pct is None else risk_pct,
+            "atr_mult": settings.sizer_atr_mult if atr_mult is None else atr_mult,
+            "atr_window": settings.sizer_atr_window if atr_window is None else atr_window}
 
 
 @app.get("/api/backtest", tags=["strategy"])
@@ -514,6 +545,19 @@ async def run_backtest(
                                                            "candele sono quelli del bot; altrimenti 0"),
     costs_breakdown: bool = Query(False, description="true: dettaglio dei costi (lordo, commissioni, slippage), "
                                                      "che costa fino a due backtest in più; senza, null"),
+    # Dimensionamento (contratto I19): nessun limite qui, così il 422 ha lo stesso testo del sito senza server.
+    sizer: str | None = Query(None, max_length=20,
+                              description="auto (predefinito: quantità fissa con trade_quantity > 0, altrimenti quota "
+                                          "della cassa), percent, fixed o volatility (rischio fisso per trade con "
+                                          "l'ATR della candela del segnale; solo col motore a eventi). Predefinito "
+                                          "con engine=events: SIZER del bot, se simbolo e candele sono quelli del "
+                                          "bot"),
+    risk_pct: float | None = Query(None, description="Rischio per trade in % della cassa (0 < x <= 100). "
+                                                     "Predefinito: SIZER_RISK_PCT del bot"),
+    atr_mult: float | None = Query(None, description="Stop teorico in multipli dell'ATR (0 < x <= 100). "
+                                                     "Predefinito: SIZER_ATR_MULT del bot"),
+    atr_window: int | None = Query(None, description="Candele dell'ATR di Wilder (1-500). "
+                                                     "Predefinito: SIZER_ATR_WINDOW del bot"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
@@ -524,14 +568,19 @@ async def run_backtest(
     `trade_quantity`) sono una richiesta valida. Con `engine=events` senza quantità vale quella del
     bot (`TRADE_QUANTITY`, <= 0 = quota) solo se simbolo e candele sono quelli del bot: 2 BTC non
     sono 2 azioni. Con `engine=vectorized` una quantità > 0 è un 422.
+
+    `sizer`, `risk_pct`, `atr_mult`, `atr_window` (contratto I19, `web.report.check_sizing`): con
+    sizer=volatility il backtest a eventi compra rischiando `risk_pct`% della cassa con uno stop teorico a
+    `atr_mult` × ATR(`atr_window`) della candela del segnale, al massimo `position_size_pct`% della cassa.
     """
-    trade_quantity = _backtest_quantity(req, engine, trade_quantity)
+    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity)
+    trade_quantity = _backtest_quantity(req, engine, trade_quantity, sizer)
 
     def _job() -> dict:
         data, bpy, tail = req.load()
         # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
         return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity,
-                                 costs_breakdown)
+                                 costs_breakdown, sizing)
 
     return await run_job(_job, "Backtest")
 
@@ -716,18 +765,20 @@ def _with_tail(state: dict):
 
 
 def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
-    from web.report import check_engine
+    from web.report import check_sizing
 
-    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"])
+    sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"],
+                              bt["trade_quantity"])
+    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"], bt["sizer"])
     try:
-        check_engine(bt["engine"], quantity)        # stesso 422 della GET, ma prima di caricare i dati
+        check_sizing(bt["engine"], quantity, **sizing)     # stesso 422 della GET, ma prima di caricare i dati
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def load(ctx):
         data, bpy, tail = req.load()
         return (MovingAverageCrossover(req.params), data, bpy, tail, bt["engine"], quantity,
-                bt["costs_breakdown"]), {}
+                bt["costs_breakdown"]), {"sizing": sizing}
 
     return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
 
@@ -811,18 +862,26 @@ def _jobs_on() -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOBS_OFF_DETAIL)
 
 
-# Come i Query di GET /api/backtest (engine max 20 caratteri, trade_quantity float, costs_breakdown bool):
-# stessa validazione di FastAPI (pydantic in modalità python) e stesso corpo del 422.
+# Come i Query di GET /api/backtest (engine e sizer max 20 caratteri, trade_quantity, risk_pct e atr_mult float,
+# costs_breakdown bool, atr_window int), nello stesso ordine: stessa validazione di FastAPI (pydantic in modalità
+# python) e stesso corpo del 422.
 _BACKTEST_EXTRAS = {
     "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
     "trade_quantity": (TypeAdapter(float | None), None),
     "costs_breakdown": (TypeAdapter(bool), False),
+    "sizer": (TypeAdapter(Annotated[str, Field(max_length=20)]), None),
+    "risk_pct": (TypeAdapter(float | None), None),
+    "atr_mult": (TypeAdapter(float | None), None),
+    "atr_window": (TypeAdapter(int | None), None),
 }
 
 
-def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None) -> dict:
+def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None,
+                     sizer: str | None = None, risk_pct: str | None = None, atr_mult: str | None = None,
+                     atr_window: str | None = None) -> dict:
     """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
-    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown}
+    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown,
+           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window}
     out, errors = {}, []
     for name, (adapter, default) in _BACKTEST_EXTRAS.items():
         if raw[name] is None:
@@ -850,17 +909,23 @@ async def submit_job(
     engine: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (predefinito auto)"),
     trade_quantity: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     costs_breakdown: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    sizer: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (contratto I19)"),
+    risk_pct: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    atr_mult: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    atr_window: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
 ) -> JSONResponse:
     """
     Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
     cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
-    `engine`, `trade_quantity` e `costs_breakdown` arrivano come testo e si controllano solo con
-    kind=backtest, con le regole e gli errori della GET; gli altri kind li ignorano, come le loro GET.
+    `engine`, `trade_quantity`, `costs_breakdown` e il dimensionamento (`sizer`, `risk_pct`, `atr_mult`,
+    `atr_window`) arrivano come testo e si controllano solo con kind=backtest, con le regole e gli errori della
+    GET; gli altri kind li ignorano, come le loro GET.
     """
     prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
     if prepare is None:
         raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
-    bt = _backtest_extras(engine, trade_quantity, costs_breakdown) if kind == "backtest" else {}
+    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window)
+          if kind == "backtest" else {})
     spec = prepare(req, request, bt)
     try:
         view = jobs.submit(kind, spec)

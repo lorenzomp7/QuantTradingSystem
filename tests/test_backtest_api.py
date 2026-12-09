@@ -476,6 +476,7 @@ def test_status_params_describe_the_bot_config():
     params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
     assert params == {"short_window": 8, "long_window": 21, "fee_bps": 9.0, "slippage_bps": 6.0,
                       "initial_capital": 2_500.0, "position_size_pct": 40.0, "trade_quantity": 0.0,
+                      "sizer": "percent", "risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14,
                       "interval": "1h", "period": "60d"}
     # Il periodo è quello che il bot usa davvero (ridotto se troppo lungo per l'intervallo).
     clamped = TradingEngine(replace(cfg, data_interval="5m", data_period="2y"),
@@ -661,7 +662,7 @@ def test_backtest_answer_lists_its_assumptions():
     assert a["dataset_rows"] == m["bars"] + m["warmup_bars"]
     assert a["execution"]["mode"] == "next_open" and "apertura della barra successiva" in a["execution"]["rule"]
     assert (a["fee_bps"], a["slippage_bps"], a["initial_capital"]) == (7.0, 3.0, 10_000.0)
-    assert a["sizing"] == {"position_size_pct": 40.0, "trade_quantity_modeled": False}
+    assert a["sizing"] == {"sizer": "percent", "position_size_pct": 40.0, "trade_quantity_modeled": False}
     assert a["stops"] == {"stop_loss_pct": 5.0, "take_profit_pct": None, "trailing_pct": None}
     assert a["annualization"] == {"bars_per_year": 252, "method": "market"}
     assert a["engine"] == "vectorized"
@@ -812,8 +813,10 @@ def test_backtest_with_the_event_engine_uses_the_paper_broker_orders():
     assert set(ev["round_trips"][0]) == set(vec["round_trips"][0])
     # Quota della cassa (trade_quantity 0): stessi ordini del vettorizzato, alle stesse date.
     assert [(t["date"], t["side"]) for t in ev["trades"]] == [(t["date"], t["side"]) for t in vec["trades"]]
-    assert ev["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity": 0.0, "trade_quantity_modeled": True}
-    assert vec["assumptions"]["sizing"] == {"position_size_pct": 100.0, "trade_quantity_modeled": False}
+    assert ev["assumptions"]["sizing"] == {"sizer": "percent", "position_size_pct": 100.0, "trade_quantity": 0.0,
+                                           "trade_quantity_modeled": True}
+    assert vec["assumptions"]["sizing"] == {"sizer": "percent", "position_size_pct": 100.0,
+                                            "trade_quantity_modeled": False}
     assert len(ev["equity_curve"]) == len(vec["equity_curve"]) and ev["benchmark_metrics"].keys() == vec["benchmark_metrics"].keys()
     # Contratto I8 (riscaldamento degli indicatori): stesso rapporto nei due motori, sugli stessi dati.
     assert ev["warmup"] == vec["warmup"] and vec["warmup"]["ready_bar"] == 29
@@ -825,7 +828,8 @@ def test_event_engine_with_a_fixed_quantity():
         ev = client.get("/api/backtest", params={**EVENT_Q, "engine": "events", "trade_quantity": "3"}).json()
     assert {t["quantity"] for t in ev["trades"]} == {3.0}
     assert ev["metrics"]["sizing"] == "fixed" and ev["metrics"]["trade_quantity"] == 3.0
-    assert ev["assumptions"]["sizing"] == {"position_size_pct": None, "trade_quantity": 3.0, "trade_quantity_modeled": True}
+    assert ev["assumptions"]["sizing"] == {"sizer": "fixed", "position_size_pct": None, "trade_quantity": 3.0,
+                                           "trade_quantity_modeled": True}
 
 
 @pytest.mark.parametrize("q", [
@@ -887,7 +891,8 @@ def test_status_params_with_a_fixed_quantity_are_a_valid_backtest_query():
     # valida (motore auto → eventi); prima del motore auto davano 422.
     with TestClient(main.app) as client:
         status = client.get("/api/status").json()
-        q = {"symbol": status["symbol"], **status["params"], "trade_quantity": 0.5}
+        # Come lo direbbe un bot con TRADE_QUANTITY=0.5: quantità e dimensionamento (sizer, giro 9) insieme.
+        q = {"symbol": status["symbol"], **status["params"], "trade_quantity": 0.5, "sizer": "fixed"}
         r = client.get("/api/backtest", params=q)
     assert r.status_code == 200, r.text
     assert r.json()["assumptions"]["engine"] == "events" and r.json()["metrics"]["trade_quantity"] == 0.5
@@ -943,8 +948,15 @@ def test_big_answers_are_compressed():
 
 
 def test_static_default_quantity_matches_settings(monkeypatch):
-    monkeypatch.delenv("TRADE_QUANTITY", raising=False)
-    assert static_api.DEFAULT_TRADE_QUANTITY == Settings().trade_quantity == 0.0
+    for name in ("TRADE_QUANTITY", "SIZER", "SIZER_RISK_PCT", "SIZER_ATR_MULT", "SIZER_ATR_WINDOW"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = Settings()
+    assert static_api.DEFAULT_TRADE_QUANTITY == cfg.trade_quantity == 0.0
+    # Dimensionamento (giro 9, contratto I19): stessi predefiniti di Settings senza variabili.
+    assert static_api.DEFAULT_SIZER == cfg.sizer == "auto"
+    assert static_api.DEFAULT_RISK_PCT == cfg.sizer_risk_pct == 1.0
+    assert static_api.DEFAULT_ATR_MULT == cfg.sizer_atr_mult == 2.0
+    assert static_api.DEFAULT_ATR_WINDOW == cfg.sizer_atr_window == 14
 
 
 # ------------------------------------------------------ Barre per il grafico dei prezzi

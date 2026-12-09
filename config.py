@@ -67,6 +67,17 @@ _TRUE_WORDS = {"1", "true", "yes", "on"}
 _FALSE_WORDS = {"0", "false", "no", "off"}
 
 
+def _env_strict_float(name: str, default: float) -> float:
+    """Numero di configurazione: vuoto o assente = predefinito; un testo non numerico è un errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
+
+
 def _env_strict_bool(name: str, default: bool) -> bool:
     """Interruttore rigido: 1/true/yes/on, 0/false/no/off (maiuscole e spazi ai bordi non contano) o vuoto =
     predefinito; ogni altro testo è un errore all'avvio, non un «false» silenzioso."""
@@ -120,6 +131,9 @@ def _env_limit(name: str, default: int, lo: int, hi: int) -> int:
     return value
 
 
+_SIZERS = ("auto", "percent", "fixed", "volatility")
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -159,6 +173,15 @@ class Settings:
     position_size_pct: float = field(default_factory=lambda: _env_float("POSITION_SIZE_PCT", 100.0))
     # Quantità fissa (es. 10 azioni). Se > 0 ha la precedenza su POSITION_SIZE_PCT.
     trade_quantity: float = field(default_factory=lambda: _env_float("TRADE_QUANTITY", 0.0))
+    # Dimensionamento (voce 39, contratto I19). SIZER vuota = auto: quantità fissa con TRADE_QUANTITY > 0,
+    # altrimenti POSITION_SIZE_PCT (il bot di sempre); percent e fixed li scelgono in modo esplicito;
+    # volatility = rischio fisso per trade: a ogni BUY si rischia SIZER_RISK_PCT % della cassa con uno stop
+    # teorico a SIZER_ATR_MULT × ATR(SIZER_ATR_WINDOW) della candela del segnale, al massimo
+    # POSITION_SIZE_PCT % della cassa (core.pipeline.VolatilitySizer). Spento per predefinito.
+    sizer: str = field(default_factory=lambda: (os.getenv("SIZER") or "").strip().lower() or "auto")
+    sizer_risk_pct: float = field(default_factory=lambda: _env_strict_float("SIZER_RISK_PCT", 1.0))
+    sizer_atr_mult: float = field(default_factory=lambda: _env_strict_float("SIZER_ATR_MULT", 2.0))
+    sizer_atr_window: int = field(default_factory=lambda: _env_strict_int("SIZER_ATR_WINDOW", 14))
 
     # --- Bot ----------------------------------------------------------------
     # Intervallo (secondi) tra un ciclo e l'altro del bot.
@@ -276,6 +299,23 @@ class Settings:
         ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
         if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
             raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
+        # Dimensionamento (contratto I19): validato sempre, anche con un altro SIZER, così un refuso si vede
+        # all'avvio e non il giorno in cui si accende il rischio fisso.
+        if self.sizer not in _SIZERS:
+            raise ValueError(f"SIZER deve essere auto, percent, fixed o volatility (vuota = auto), "
+                             f"ricevuto {self.sizer!r}")
+        for name, value in (("SIZER_RISK_PCT", self.sizer_risk_pct), ("SIZER_ATR_MULT", self.sizer_atr_mult)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 < value <= 100):
+                raise ValueError(f"{name} deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                 f"ricevuto {value!r}")
+        window = self.sizer_atr_window
+        if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= 500:
+            raise ValueError(f"SIZER_ATR_WINDOW deve essere un intero tra 1 e 500, ricevuto {window!r}")
+        if self.sizer == "fixed" and not self.trade_quantity > 0:
+            raise ValueError("SIZER=fixed richiede TRADE_QUANTITY > 0")
+        if self.sizer in ("percent", "volatility") and self.trade_quantity > 0:
+            raise ValueError(f"TRADE_QUANTITY > 0 vale solo con SIZER=auto o fixed, ricevuto SIZER={self.sizer}")
         # Protezioni: soglie in [0, 100), candele intere ≥ 0; il drawdown senza pausa non farebbe nulla.
         for name, value in (("RISK_MAX_DRAWDOWN_PCT", self.risk_max_drawdown_pct),
                             ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct)):
