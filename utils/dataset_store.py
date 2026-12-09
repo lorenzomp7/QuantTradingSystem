@@ -13,14 +13,26 @@ pickle, quindi un file manomesso non può eseguire codice. Contenuto:
 * `meta`: stringa JSON {"v": 1, "sha256", "symbol", "interval", "period", "data_source", "rows",
   "first", "last", "saved_at", "columns", "index_name", "index_unit"}.
 
+La chiave è l'impronta (`dataset_sha256`): un file si usa solo se i suoi metadati hanno lo stesso
+simbolo (senza distinzione di maiuscole), intervallo e periodo già risolti della richiesta. Con metadati
+diversi il file non si usa, anche se i dati sarebbero gli stessi (per esempio `period=max` contro `10y`
+quando Yahoo dà la stessa storia): si passa ai dati di oggi e, se l'impronta non coincide, al 404.
+
 Sicurezza e limiti:
 
+* l'archivio considera solo i suoi file, `<64 esadecimali>.npz` e `<64 esadecimali>.<16 esadecimali>.tmp`
+  (stessa regex per lettura, pulizia e scorrimento): gli altri file della cartella non si toccano mai;
+* la cartella: se non c'è la crea l'archivio con permessi 0700; una cartella che esiste già si usa solo se
+  è una cartella vera (non un link), dell'utente del processo e senza permessi per gruppo e altri
+  (`mode & 0o077 == 0`), altrimenti l'archivio si spegne con il motivo nel log e i permessi non si cambiano.
+  Se la cartella sparisce mentre il server gira, il salvataggio dopo la ricrea con la stessa regola;
 * il nome del file nasce solo da un'impronta che passa `DATASET_RE` (64 caratteri 0-9 a-f): nessun
   percorso scelto da chi chiama; il file deve stare proprio nella cartella e non essere un link simbolico;
 * scrittura atomica (`<sha>.<token>.tmp` poi `os.replace`) sotto un lock: i backtest girano in thread
-  concorrenti; se il file c'è già si aggiorna solo l'ora (LRU);
-* lettura: metadati diversi (simbolo, intervallo, periodo) → None; impronta ricalcolata diversa o file
-  illeggibile → file tolto, WARNING, None;
+  concorrenti; se il file c'è già e si legge bene si aggiorna solo l'ora (LRU), altrimenti si riscrive;
+* lettura: metadati diversi (simbolo, intervallo, periodo) → None; impronta ricalcolata diversa, file
+  illeggibile o metadati non validi (per esempio `data_source` non è un testo non vuoto) → file tolto,
+  WARNING, None;
 * dopo ogni salvataggio si tolgono i file usati meno di recente finché si è oltre `max_files` o
   `max_bytes`; il file appena scritto non si tocca. All'avvio si tolgono i `*.tmp` più vecchi di un'ora.
 
@@ -33,6 +45,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
 import secrets
 import tempfile
 import threading
@@ -51,6 +65,9 @@ FORMAT_VERSION = 1
 TMP_MAX_AGE_SECONDS = 3600.0
 DEFAULT_DIR_NAME = "qts-datasets"
 OFF_VALUES = ("", "off")
+# I soli file dell'archivio: tutto il resto della cartella non si legge, non si pulisce e non si conta.
+NPZ_NAME = re.compile(r"[0-9a-f]{64}\.npz")
+TMP_NAME = re.compile(r"[0-9a-f]{64}\.[0-9a-f]{16}\.tmp")
 
 
 class DatasetStore:
@@ -66,22 +83,50 @@ class DatasetStore:
         if root is None:
             return
         root = Path(root)
-        try:
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if root.is_symlink() or not root.is_dir():
-                raise NotADirectoryError(f"{root} non è una cartella")
-            if os.name == "posix":
-                os.chmod(root, 0o700)
-            probe = root / f".probe.{secrets.token_hex(4)}.tmp"
-            probe.write_bytes(b"")                      # cartella scrivibile? meglio saperlo subito
-            probe.unlink()
-        except OSError as exc:
-            self.disabled_reason = f"cartella {root} non utilizzabile ({type(exc).__name__}: {exc})"
-            logger.warning("Archivio dei dati dei backtest spento: %s", self.disabled_reason)
+        reason = self._prepare(root)
+        if reason is None:
+            try:
+                probe = root / f".probe.{secrets.token_hex(4)}.tmp"
+                probe.write_bytes(b"")                  # cartella scrivibile? meglio saperlo subito
+                probe.unlink()
+            except OSError as exc:
+                reason = f"cartella {root} non utilizzabile ({type(exc).__name__}: {exc})"
+        if reason is not None:
+            self.disabled_reason = reason
+            logger.warning("Archivio dei dati dei backtest spento: %s", reason)
             return
         self.root = root
         self.disabled_reason = None
         self._remove_old_tmp()
+
+    @staticmethod
+    def _prepare(root: Path) -> str | None:
+        """
+        Cartella pronta: None, altrimenti il motivo. Se manca la crea (0700); se c'è già deve essere una
+        cartella vera, dell'utente del processo e senza permessi per gruppo e altri. Non cambia mai i
+        permessi di una cartella che non ha creato.
+        """
+        try:
+            root.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                root.mkdir(mode=0o700)
+                if os.name == "posix":
+                    os.chmod(root, 0o700)               # l'ha creata l'archivio: 0700 qualunque sia la umask
+                return None
+            except FileExistsError:
+                pass
+            st = os.lstat(root)
+        except OSError as exc:
+            return f"cartella {root} non utilizzabile ({type(exc).__name__}: {exc})"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return f"{root} non è una cartella (o è un link simbolico)"
+        if os.name == "posix":
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                return f"la cartella {root} è di un altro utente (uid {st.st_uid})"
+            if st.st_mode & 0o077:
+                return (f"la cartella {root} esiste già con permessi {stat.S_IMODE(st.st_mode):04o}: servono "
+                        "0700 (solo l'utente del server); correggili o indica un'altra DATASET_DIR")
+        return None
 
     @classmethod
     def from_settings(cls, cfg) -> DatasetStore:
@@ -116,9 +161,17 @@ class DatasetStore:
             return None
         return path
 
+    def _own(self, pattern: re.Pattern) -> list[Path]:
+        """File della cartella con un nome dell'archivio (regex, non glob): gli altri non si toccano."""
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return []
+        return [self.root / name for name in names if pattern.fullmatch(name)]
+
     def _remove_old_tmp(self) -> None:
         limit = self._clock() - TMP_MAX_AGE_SECONDS
-        for tmp in self.root.glob("*.tmp"):
+        for tmp in self._own(TMP_NAME):
             try:
                 if not tmp.is_symlink() and tmp.is_file() and tmp.stat().st_mtime < limit:
                     tmp.unlink()
@@ -154,6 +207,9 @@ class DatasetStore:
             meta = json.loads(str(z["meta"][()]))
             if not isinstance(meta, dict) or meta.get("v") != FORMAT_VERSION:
                 raise ValueError("versione del file sconosciuta")
+            source = meta.get("data_source")
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError("data_source mancante o non valida")
             columns = meta["columns"]
             if not isinstance(columns, list) or not set(columns) <= set(OHLCV):
                 raise ValueError("colonne non valide")
@@ -200,10 +256,18 @@ class DatasetStore:
         if path is None:
             return False
         if not self._storable(data):
+            logger.debug("Archivio dei dati: %s… non salvato (indice non temporale o con fuso, o colonne "
+                         "diverse da OHLCV in float64: non tornerebbe identico)", sha[:12])
             return False
         with self._lock:
-            if not path.is_symlink() and path.is_file():
-                self._touch(path)                       # già salvato: solo più recente
+            # Stessa regola dell'avvio a ogni salvataggio: se la cartella è sparita si ricrea (0700); se è
+            # stata rifatta da altri, aperta o sostituita da un link, non si scrive.
+            reason = self._prepare(self.root)
+            if reason is not None:
+                logger.warning("Archivio dei dati: %s… non salvato: %s", sha[:12], reason)
+                return False
+            if not path.is_symlink() and path.is_file() and self._valid(path, sha):
+                self._touch(path)                       # già salvato e leggibile: solo più recente
                 return True
             tmp = self.root / f"{sha}.{secrets.token_hex(8)}.tmp"
             try:
@@ -218,6 +282,14 @@ class DatasetStore:
                 raise
             self._evict(keep=path)
         return True
+
+    def _valid(self, path: Path, sha: str) -> bool:
+        """Il file esistente si legge e ha l'impronta del nome? Altrimenti `save` lo riscrive."""
+        try:
+            data, meta = self._read(path)
+        except Exception:
+            return False
+        return meta.get("sha256") == sha and dataset_sha256(data) == sha
 
     @staticmethod
     def _storable(data: pd.DataFrame) -> bool:
@@ -247,7 +319,7 @@ class DatasetStore:
     def _evict(self, keep: Path) -> None:
         """Via i file usati meno di recente finché si è oltre i limiti; `keep` resta."""
         files = []
-        for p in self.root.glob("*.npz"):
+        for p in self._own(NPZ_NAME):
             try:
                 if p.is_symlink() or not p.is_file():
                     continue

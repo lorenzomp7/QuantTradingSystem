@@ -311,8 +311,9 @@ def test_saving_an_existing_fingerprint_only_refreshes_it(tmp_path):
 
 def test_old_temporary_files_are_removed_at_start(tmp_path):
     root = tmp_path / "ds"
-    root.mkdir()
-    old, new, other = root / f"{SHA_A}.x1.tmp", root / f"{SHA_A}.x2.tmp", root / "nota.txt"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    old, new, other = (root / f"{SHA_A}.{'1' * 16}.tmp", root / f"{SHA_A}.{'2' * 16}.tmp", root / "nota.txt")
     for p in (old, new, other):
         p.write_bytes(b"x")
     os.utime(old, (1_000_000.0 - 3 * 3600, 1_000_000.0 - 3 * 3600))
@@ -375,7 +376,7 @@ def test_read_only_folder_turns_the_store_off(tmp_path):
         parent.chmod(0o700)
 
 
-def test_from_settings_paths(tmp_path):
+def test_from_settings_paths(tmp_path, monkeypatch):
     class Cfg:
         dataset_max_files = 7
         dataset_max_mb = 3
@@ -385,9 +386,10 @@ def test_from_settings_paths(tmp_path):
         assert DatasetStore.from_settings(Cfg).root is None
     Cfg.dataset_dir = "auto"
     import tempfile
-    from pathlib import Path
+    # Niente /tmp/qts-datasets vero: la cartella temporanea del sistema è quella del test.
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     auto = DatasetStore.from_settings(Cfg)
-    assert auto.root == Path(tempfile.gettempdir()) / "qts-datasets"
+    assert auto.root == tmp_path / "qts-datasets" and auto.enabled
     Cfg.dataset_dir = str(tmp_path / "mine")
     mine = DatasetStore.from_settings(Cfg)
     assert mine.root == tmp_path / "mine" and mine.max_files == 7 and mine.max_bytes == 3 * 1024 * 1024
@@ -592,3 +594,154 @@ def test_dataset_store_is_server_only():
     sys.path.insert(0, str(main.Path(__file__).resolve().parent.parent))
     from tools import build_static_site as b
     assert "utils/dataset_store.py" not in b.PY_FILES
+
+
+# ------------------------------------------------------------------ Correzioni dopo QA e revisione
+FOREIGN = ("note.npz", "A" * 64 + ".npz", "a" * 63 + ".npz", "a" * 64 + ".tmp", "x.tmp",
+           "a" * 64 + ".0123456789ABCDEF.tmp", "a" * 64 + ".npz.bak", "leggimi.txt")
+
+
+def _put_foreign(root, old_time):
+    for name in FOREIGN:
+        (root / name).write_bytes(b"estraneo" * 4096)          # pesanti: contano se la pulizia li guardasse
+        os.utime(root / name, (old_time, old_time))
+
+
+def test_cleanup_only_touches_files_of_the_store(tmp_path):
+    root = tmp_path / "ds"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    _put_foreign(root, 1_000_000.0 - 3 * 3600)
+    mine = root / f"{SHA_A}.0123456789abcdef.tmp"
+    mine.write_bytes(b"x")
+    os.utime(mine, (1_000_000.0 - 3 * 3600, 1_000_000.0 - 3 * 3600))
+    clock = iter(1_000_000.0 + 10 * i for i in range(1000))
+    s = DatasetStore(root, max_files=1, max_bytes=1, clock=lambda: next(clock))
+    assert s.enabled
+    assert not mine.exists()                                       # il .tmp dell'archivio vecchio va via
+    frames = _frames(3)
+    for f in frames:
+        assert s.save(f, dataset_sha256(f), _meta())
+    left = {p.name for p in root.iterdir()}
+    assert left == set(FOREIGN) | {f"{dataset_sha256(frames[-1])}.npz"}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="permessi POSIX")
+def test_existing_folder_with_wide_permissions_is_refused(tmp_path, caplog):
+    root = tmp_path / "ds"
+    root.mkdir()
+    root.chmod(0o755)
+    with caplog.at_level(logging.WARNING):
+        s = DatasetStore(root, max_files=10, max_bytes=10 * 1024 * 1024)
+    assert not s.enabled and "0755" in s.disabled_reason
+    assert root.stat().st_mode & 0o777 == 0o755                    # non la cambia: non è sua
+    assert any(r.levelname == "WARNING" and "0755" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="permessi POSIX")
+def test_existing_private_folder_is_used_as_it_is(tmp_path):
+    root = tmp_path / "ds"
+    root.mkdir()
+    root.chmod(0o700)
+    assert DatasetStore(root, max_files=10, max_bytes=10 * 1024 * 1024).enabled
+
+
+def test_a_folder_created_by_the_store_is_private(tmp_path):
+    s = DatasetStore(tmp_path / "a" / "b" / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    assert s.enabled
+    if os.name == "posix":
+        assert (tmp_path / "a" / "b" / "ds").stat().st_mode & 0o777 == 0o700
+
+
+def test_save_recreates_a_missing_folder(tmp_path):
+    import shutil
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    shutil.rmtree(tmp_path / "ds")
+    data = _mock()
+    sha = dataset_sha256(data)
+    assert s.save(data, sha, _meta())
+    assert s.load(sha, "SPY", "1d", "2y") is not None
+    if os.name == "posix":
+        assert (tmp_path / "ds").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="permessi POSIX")
+def test_save_does_not_use_a_recreated_folder_with_wide_permissions(tmp_path):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    (tmp_path / "ds").rmdir()
+    (tmp_path / "ds").mkdir()
+    (tmp_path / "ds").chmod(0o777)                                 # rifatta da altri, aperta a tutti
+    data = _mock()
+    assert s.save(data, dataset_sha256(data), _meta()) is False
+    assert list((tmp_path / "ds").iterdir()) == []
+
+
+def test_save_replaces_an_unreadable_file(tmp_path):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    data = _mock()
+    sha = dataset_sha256(data)
+    path = tmp_path / "ds" / f"{sha}.npz"
+    path.write_bytes(b"rovinato")
+    assert s.save(data, sha, _meta())
+    got = s.load(sha, "SPY", "1d", "2y")
+    assert got is not None and dataset_sha256(got[0]) == sha
+
+
+def test_save_logs_a_debug_line_for_data_it_cannot_keep(tmp_path, caplog):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    data = _mock()
+    aware = data.tz_localize("UTC")
+    with caplog.at_level(logging.DEBUG, logger="quant.datasets"):
+        assert s.save(aware, dataset_sha256(aware), _meta()) is False
+    assert any(r.levelname == "DEBUG" and r.name == "quant.datasets" for r in caplog.records)
+    assert list((tmp_path / "ds").glob("*.npz")) == []
+
+
+@pytest.mark.parametrize("source", [None, "", 3, ["yahoo"]])
+def test_a_file_without_a_valid_data_source_is_dropped(tmp_path, source):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    data = _mock()
+    sha = dataset_sha256(data)
+    s.save(data, sha, _meta())
+    path = tmp_path / "ds" / f"{sha}.npz"
+    with np.load(path, allow_pickle=False) as z:
+        arrays = {k: z[k] for k in z.files}
+    meta = json.loads(str(arrays["meta"][()]))
+    meta["data_source"] = source
+    arrays["meta"] = np.array(json.dumps(meta))
+    with open(path, "wb") as fh:
+        np.savez_compressed(fh, **arrays)
+    assert s.load(sha, "SPY", "1d", "2y") is None
+    assert not path.exists()
+
+
+def test_source_and_annualization_come_from_the_saved_metadata(store, monkeypatch):
+    # Salvato come «yahoo»; oggi il fetcher darebbe il mock di ripiego (con dati diversi): non si chiama.
+    q = {**BASE, "period": "60d", "interval": "5m"}
+    data = _mock("SPY", "60d", "5m")
+    sha = dataset_sha256(data)
+    assert store.save(data, sha, _meta("SPY", "5m", "60d", "yahoo"))
+
+    def fallback(symbol, period="2y", interval="1d", use_cache=True):
+        out, info = Spy()(symbol, period, interval, use_cache)
+        info.requested_source = "yahoo"                             # mock di ripiego: fallback
+        return out, info
+
+    spy = Spy()
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", lambda *a, **k: (spy(*a, **k), fallback(*a, **k))[1])
+    with _client() as client:
+        r = client.get("/api/backtest", params={**q, "dataset": sha})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert spy.calls == 0
+    assert body["data_source"] == "yahoo"
+    bpy = df_mod.backtest_bars_per_year("SPY", "5m", "yahoo")
+    assert bpy is not None and df_mod.backtest_bars_per_year("SPY", "5m", "mock") is None
+    assert body["assumptions"]["annualization"] == {"bars_per_year": bpy, "method": "market"}
+    expected = report.backtest_response(
+        MovingAverageCrossover(StrategyParams(short_window=10, long_window=30, initial_capital=10_000.0,
+                                              fee_bps=main.settings.fee_bps, slippage_bps=main.settings.slippage_bps,
+                                              position_size_pct=100.0)),
+        data, bpy, {"symbol": "SPY", "interval": "5m", "period": "60d", "data_source": "yahoo"})
+    assert body["assumptions"]["dataset_sha256"] == sha
+    assert body["metrics"] == json.loads(_dump(expected["metrics"]))
