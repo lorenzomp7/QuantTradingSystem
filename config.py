@@ -52,6 +52,34 @@ def _env_bps(name: str, default: float) -> float:
         raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
 
 
+def _env_strict_int(name: str, default: int) -> int:
+    """Intero di configurazione: vuoto o assente = predefinito; un testo non intero è un errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero intero, ricevuto {raw!r}") from exc
+
+
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+_FALSE_WORDS = {"0", "false", "no", "off"}
+
+
+def _env_strict_bool(name: str, default: bool) -> bool:
+    """Interruttore rigido: 1/true/yes/on, 0/false/no/off (maiuscole e spazi ai bordi non contano) o vuoto =
+    predefinito; ogni altro testo è un errore all'avvio, non un «false» silenzioso."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_WORDS:
+        return True
+    if raw in _FALSE_WORDS:
+        return False
+    raise ValueError(f"{name} deve essere 1/true/yes/on o 0/false/no/off (o vuota), ricevuto {os.getenv(name)!r}")
+
+
 def _env_risk_float(name: str) -> float:
     """
     Soglia di una protezione (in %): vuota o assente = 0 (spenta). Un testo non numerico è un
@@ -182,6 +210,21 @@ class Settings:
     # il bot non partirebbe mai (avviso all'avvio in main.make_relay).
     render: bool = field(default_factory=lambda: _env_bool("RENDER", False))
 
+    # --- Calcoli in background (voce 22, contratto I16) -----------------------
+    # POST /api/jobs: backtest e studi in un processo figlio, uno alla volta, con stato e annullamento.
+    # I predefiniti sono i valori di produzione (deploy/compose.yml non passa queste variabili): lavori
+    # accesi e pubblici come gli studi GET, runner `process` (`thread` solo per sviluppo: l'annullamento
+    # non ferma il calcolo), scadenza di 120 s (5-600), al massimo 3 lavori in attesa oltre a quello in
+    # corso (0-10). JOBS_REQUIRE_API_KEY=true chiede X-API-Key (CONTROL_API_KEY) per creare e annullare.
+    # Gli interruttori JOBS_* sono rigidi (`_env_strict_bool`). Con JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY
+    # vuota il server parte lo stesso (il bot non si ferma per un'impostazione dei lavori), ma POST e cancel
+    # dei lavori rispondono 503 e l'avvio scrive un ERROR: chiusi, mai aperti per sbaglio.
+    jobs_enabled: bool = field(default_factory=lambda: _env_strict_bool("JOBS_ENABLED", True))
+    jobs_runner: str = field(default_factory=lambda: (os.getenv("JOBS_RUNNER") or "").strip().lower() or "process")
+    job_timeout_seconds: int = field(default_factory=lambda: _env_strict_int("JOB_TIMEOUT_SECONDS", 120))
+    jobs_max_queued: int = field(default_factory=lambda: _env_strict_int("JOBS_MAX_QUEUED", 3))
+    jobs_require_api_key: bool = field(default_factory=lambda: _env_strict_bool("JOBS_REQUIRE_API_KEY", False))
+
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
     # separate da virgola. Vuoto = solo la dashboard servita dallo stesso server.
@@ -246,5 +289,12 @@ class Settings:
         if self.risk_max_drawdown_pct > 0 and bars < 1:
             raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
                              "(candele di pausa dopo il drawdown)")
+        # Calcoli in background: un valore sbagliato è un errore all'avvio, non un ripiego silenzioso.
+        if self.jobs_runner not in ("process", "thread"):
+            raise ValueError(f"JOBS_RUNNER deve essere process o thread, ricevuto {self.jobs_runner!r}")
+        for name, value, lo, hi in (("JOB_TIMEOUT_SECONDS", self.job_timeout_seconds, 5, 600),
+                                    ("JOBS_MAX_QUEUED", self.jobs_max_queued, 0, 10)):
+            if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+                raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {value!r}")
 
 settings = Settings()

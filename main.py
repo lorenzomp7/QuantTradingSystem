@@ -25,7 +25,7 @@ Avvia un server FastAPI che espone:
                                  prova precedente, senza scaricarli; 404 se non più disponibili (contratto I17)
     POST /api/jobs?kind=…     -> calcolo in background (stessi parametri della GET), 202 con l'id (contratto I16)
     GET  /api/jobs/{id}       -> stato, avanzamento, errore o risultato (JSON identico alla GET)
-    POST /api/jobs/{id}/cancel -> annulla il calcolo (processo figlio fermato davvero)
+    POST /api/jobs/{id}/cancel -> annulla il calcolo (ferma il processo figlio; il download dei dati finisce prima)
     GET  /api/jobs/stats      -> lavori accesi, runner, in corso e in coda (nessun id)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
@@ -74,6 +74,7 @@ from utils.data_fetcher import (
 )
 from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
+from web.jobs import error_for
 from web.report import DatasetUnavailableError, backtest_response, check_dataset, dataset_sha256, parse_dataset
 
 __version__ = "1.0.0"
@@ -121,6 +122,9 @@ async def lifespan(app: FastAPI):
     )
     if not settings.control_api_key:
         logger.warning("CONTROL_API_KEY non impostata: gli endpoint di controllo sono pubblici!")
+        if settings.jobs_require_api_key:
+            logger.error("JOBS_REQUIRE_API_KEY=true senza CONTROL_API_KEY: i calcoli in background restano "
+                         "chiusi (503) finché la chiave non è impostata")
     if settings.auto_start_bot:
         await engine.start()
     gated = relay
@@ -134,6 +138,8 @@ async def lifespan(app: FastAPI):
 
     if gated is not None:
         await gated.stop()
+    # Calcoli in background: annulla la coda e ferma il processo figlio prima di fermare il bot.
+    await asyncio.to_thread(jobs.shutdown)
     await engine.stop()
     if gated is not None and engine.order_gate == gated.gate:
         engine.order_gate = None
@@ -174,11 +180,12 @@ async def run_job(job, what: str):
         return await asyncio.to_thread(job)
     except HTTPException:
         raise
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # rete, Yahoo, bug: va comunque raccontato al client
-        logger.exception("%s non riuscito", what)
-        raise HTTPException(status_code=502, detail=f"{what} non riuscito: {type(exc).__name__}: {str(exc)[:200]}") from exc
+        # Stesse regole dei calcoli in background (web/jobs.py): ValueError → 422, il resto → 502.
+        code, detail = error_for(exc, what)
+        if code == 502:
+            logger.exception("%s non riuscito", what)
+        raise HTTPException(status_code=code, detail=detail) from exc
 
 
 # ------------------------------------------------------------ Sicurezza
@@ -486,6 +493,14 @@ def _save_dataset(data, meta: dict) -> None:
                            "(altri errori dello stesso tipo non si ripetono nel log)", kind, str(exc)[:200])
 
 
+def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None) -> float:
+    """`trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot."""
+    if trade_quantity is not None:
+        return trade_quantity
+    bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
+    return max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
+
+
 @app.get("/api/backtest", tags=["strategy"])
 async def run_backtest(
     req: BacktestRequest = Depends(),
@@ -510,9 +525,7 @@ async def run_backtest(
     bot (`TRADE_QUANTITY`, <= 0 = quota) solo se simbolo e candele sono quelli del bot: 2 BTC non
     sono 2 azioni. Con `engine=vectorized` una quantità > 0 è un 422.
     """
-    if trade_quantity is None:
-        bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
-        trade_quantity = max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
+    trade_quantity = _backtest_quantity(req, engine, trade_quantity)
 
     def _job() -> dict:
         data, bpy, tail = req.load()
@@ -559,11 +572,16 @@ _STUDY_GATE = threading.Lock()
 STUDY_BUSY_DETAIL = "Studio occupato: ne è già in corso un altro, riprova tra qualche secondo."
 
 
-async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+def _study_options(request: Request, parse) -> dict:
+    """Opzioni dello studio dalla query (`studies.check_query` più `parse`); 422 con lo stesso testo del sito."""
     try:
-        options = parse(studies.check_query(studies.query_items(request.query_params.multi_items())))
+        return parse(studies.check_query(studies.query_items(request.query_params.multi_items())))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+    options = _study_options(request, parse)
 
     def _work() -> dict:
         data, bpy, tail = req.load()
@@ -575,8 +593,11 @@ async def _run_study(req: BacktestRequest, request: Request, parse, study, what:
 
 
 def _gated(work):
-    """Esegue `work` (nel thread del calcolo) solo se nessun altro studio è in corso; altrimenti 503."""
-    if not _STUDY_GATE.acquire(blocking=False):
+    """
+    Esegue `work` (nel thread del calcolo) solo se nessun altro studio è in corso e nessun calcolo in
+    background aspetta il posto (equità: GET ripetute non affamano la coda di /api/jobs); altrimenti 503.
+    """
+    if jobs.waiting() > 0 or not _STUDY_GATE.acquire(blocking=False):
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STUDY_BUSY_DETAIL,
                             headers={"Retry-After": "5"})
     try:
@@ -629,6 +650,18 @@ async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> d
     return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
 
 
+def _multi_load(req: BacktestRequest, symbol: str):
+    """Come BacktestRequest.load, per un simbolo di multi: stessi dati, controllo delle barre e annualizzazione."""
+    data, info = engine.fetcher.get_ohlcv_with_info(symbol, req.period, req.interval)
+    check_bar_count(len(data), req.period, req.interval)
+    return data, backtest_bars_per_year(symbol, req.interval, info.source), info.source
+
+
+def _log_symbol_error(symbol: str, exc: Exception) -> None:
+    """Nella risposta solo il tipo dell'errore; il dettaglio con il traceback resta nel log del server."""
+    logger.exception("Backtest su più simboli: %s non riuscito", symbol)
+
+
 @app.get("/api/backtest/multi", tags=["strategy"])
 async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> dict:
     """
@@ -636,28 +669,239 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
     parametri del backtest (`symbol` non conta). Una riga per simbolo con le metriche di /api/backtest, il
     suo Buy & Hold e lo scarto, più la media semplice; un simbolo che fallisce ha `error` e non ferma gli altri.
     """
-    try:
-        raw = studies.check_query(studies.query_items(request.query_params.multi_items()))
-        options = studies.parse_multi_options(raw)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    def load(symbol: str):
-        # Come BacktestRequest.load, per ogni simbolo: stessi dati, controllo delle barre e annualizzazione.
-        data, info = engine.fetcher.get_ohlcv_with_info(symbol, req.period, req.interval)
-        check_bar_count(len(data), req.period, req.interval)
-        return data, backtest_bars_per_year(symbol, req.interval, info.source), info.source
-
-    def _log_symbol_error(symbol: str, exc: Exception) -> None:
-        # Nella risposta solo il tipo dell'errore; il dettaglio con il traceback resta nel log del server.
-        logger.exception("Backtest su più simboli: %s non riuscito", symbol)
+    options = _study_options(request, studies.parse_multi_options)
 
     def _work() -> dict:
-        out = studies.run_multi(req.params, options, load, on_error=_log_symbol_error)
+        out = studies.run_multi(req.params, options, lambda symbol: _multi_load(req, symbol),
+                                on_error=_log_symbol_error)
         out.update({"interval": req.interval, "period": req.period})
         return out
 
     return await run_job(lambda: _gated(_work), "Backtest su più simboli")
+
+
+# ------------------------------------------------ Calcoli in background (voce 22, contratto I16)
+# POST /api/jobs con `kind` e gli stessi parametri della GET corrispondente: stessa validazione e stessi
+# testi (BacktestRequest, `studies.check_query` e i `parse_*`), poi il calcolo gira in un processo figlio
+# (web/jobs.py, web/job_worker.py), uno alla volta, sullo stesso posto degli studi GET. Il nome della
+# funzione da eseguire non arriva mai dalla richiesta: JOB_KINDS mappa kind → (testo, preparazione).
+# Parametri in query e nessun corpo: dalla dashboard su GitHub Pages è una «simple request» CORS.
+import json  # noqa: E402
+from typing import Annotated  # noqa: E402
+
+from fastapi.encoders import jsonable_encoder  # noqa: E402
+from fastapi.exceptions import RequestValidationError  # noqa: E402
+from pydantic import Field, TypeAdapter, ValidationError  # noqa: E402
+
+from web import jobs as jobs_api  # noqa: E402
+from web.jobs import JobManager, JobsFull, JobsOff, JobSpec  # noqa: E402
+
+def _encode_result(result) -> str:
+    """Il risultato come lo codifica FastAPI per la GET (jsonable_encoder più JSONResponse), una volta sola."""
+    return json.dumps(jsonable_encoder(result), ensure_ascii=False, allow_nan=False, indent=None,
+                      separators=(",", ":"))
+
+
+jobs = JobManager(gate=_STUDY_GATE, runner=settings.jobs_runner, timeout_seconds=settings.job_timeout_seconds,
+                  max_queued=settings.jobs_max_queued, enabled=settings.jobs_enabled,
+                  encode_result=_encode_result)
+
+
+def _with_tail(state: dict):
+    """`finish` dei lavori che aggiungono i campi comuni (simbolo, intervallo, periodo, fonte) come le GET."""
+    def finish(out: dict) -> dict:
+        out.update(state["tail"])
+        return out
+    return finish
+
+
+def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    from web.report import check_engine
+
+    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"])
+    try:
+        check_engine(bt["engine"], quantity)        # stesso 422 della GET, ma prima di caricare i dati
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def load(ctx):
+        data, bpy, tail = req.load()
+        return (MovingAverageCrossover(req.params), data, bpy, tail, bt["engine"], quantity,
+                bt["costs_breakdown"]), {}
+
+    return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
+
+
+def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    state: dict = {}
+
+    def load(ctx):
+        data, bpy, state["tail"] = req.load()
+        return (MovingAverageCrossover(req.params), data), {"bars_per_year": bpy}
+
+    return JobSpec(what="Backtest dei costi", func="strategy.research:cost_sensitivity", load=load,
+                   finish=_with_tail(state))
+
+
+def _study_kind(parse, func: str, what: str):
+    def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+        options = _study_options(request, parse)
+        state: dict = {}
+
+        def load(ctx):
+            data, bpy, state["tail"] = req.load()
+            return (req.params, data, bpy, options), {}
+
+        return JobSpec(what=what, func=func, load=load, finish=_with_tail(state))
+    return prepare
+
+
+def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    from web.job_worker import preloaded_error
+
+    options = _study_options(request, studies.parse_multi_options)
+
+    def load(ctx):
+        # I dati si caricano qui, un simbolo alla volta (avanzamento in `progress`); il figlio fa solo i conti.
+        symbols, frames = options["symbols"], {}
+        for i, symbol in enumerate(symbols):
+            ctx.check()
+            ctx.progress(i, len(symbols))
+            try:
+                frames[symbol] = _multi_load(req, symbol)
+            except Exception as exc:  # noqa: BLE001 — come run_multi: un simbolo che fallisce non ferma gli altri
+                if not isinstance(exc, ValueError):
+                    _log_symbol_error(symbol, exc)
+                frames[symbol] = preloaded_error(exc)
+        ctx.progress(len(symbols), len(symbols))
+        return (req.params, options, frames), {}
+
+    def finish(out: dict) -> dict:
+        out.update({"interval": req.interval, "period": req.period})
+        return out
+
+    return JobSpec(what="Backtest su più simboli", func="web.job_worker:run_multi_preloaded", load=load,
+                   finish=finish)
+
+
+JOB_KINDS = {
+    "backtest": _prepare_backtest,
+    "costs": _prepare_costs,
+    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout"),
+    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo"),
+    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale"),
+    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia"),
+    "multi": _prepare_multi,
+}
+
+
+def _jobs_key(x_api_key: str | None = Header(default=None)) -> None:
+    """
+    X-API-Key per creare e annullare i lavori solo con JOBS_REQUIRE_API_KEY=true (predefinito: pubblici).
+    Con la chiave richiesta ma CONTROL_API_KEY vuota i lavori restano chiusi (503), non aperti a tutti.
+    """
+    if settings.jobs_require_api_key:
+        if not settings.control_api_key:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=jobs_api.KEY_MISSING_DETAIL)
+        require_api_key(x_api_key)
+
+
+def _jobs_on() -> None:
+    if not jobs.enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOBS_OFF_DETAIL)
+
+
+# Come i Query di GET /api/backtest (engine max 20 caratteri, trade_quantity float, costs_breakdown bool):
+# stessa validazione di FastAPI (pydantic in modalità python) e stesso corpo del 422.
+_BACKTEST_EXTRAS = {
+    "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
+    "trade_quantity": (TypeAdapter(float | None), None),
+    "costs_breakdown": (TypeAdapter(bool), False),
+}
+
+
+def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None) -> dict:
+    """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
+    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown}
+    out, errors = {}, []
+    for name, (adapter, default) in _BACKTEST_EXTRAS.items():
+        if raw[name] is None:
+            out[name] = default
+            continue
+        try:
+            out[name] = adapter.validate_python(raw[name], from_attributes=True)
+        except ValidationError as exc:
+            errors += [{**err, "loc": ("query", name, *err.get("loc", ()))} for err in exc.errors(include_url=False)]
+    if errors:
+        raise RequestValidationError(errors)
+    return out
+
+
+def _kind_text(kind: str | None) -> str:
+    return repr(kind if kind is None or len(kind) <= 40 else kind[:40] + "…")
+
+
+@app.post("/api/jobs", tags=["jobs"], status_code=status.HTTP_202_ACCEPTED,
+          dependencies=[Depends(_jobs_on), Depends(_jobs_key)])
+async def submit_job(
+    request: Request,
+    req: BacktestRequest = Depends(),
+    kind: str | None = Query(None, description="backtest, costs, holdout, monte-carlo, signal-study, grid o multi"),
+    engine: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (predefinito auto)"),
+    trade_quantity: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    costs_breakdown: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+) -> JSONResponse:
+    """
+    Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
+    cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
+    `engine`, `trade_quantity` e `costs_breakdown` arrivano come testo e si controllano solo con
+    kind=backtest, con le regole e gli errori della GET; gli altri kind li ignorano, come le loro GET.
+    """
+    prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
+    if prepare is None:
+        raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
+    bt = _backtest_extras(engine, trade_quantity, costs_breakdown) if kind == "backtest" else {}
+    spec = prepare(req, request, bt)
+    try:
+        view = jobs.submit(kind, spec)
+    except JobsOff as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except JobsFull as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc),
+                            headers={"Retry-After": "5"}) from exc
+    return JSONResponse(view, status_code=status.HTTP_202_ACCEPTED)
+
+
+@app.get("/api/jobs/stats", tags=["jobs"])
+async def jobs_stats() -> dict:
+    """Lavori accesi, runner, in corso e in coda, limiti; nessun id (non esiste un elenco dei lavori)."""
+    return jobs.stats()
+
+
+@app.get("/api/jobs/{job_id}", tags=["jobs"])
+def job_status(job_id: str) -> Response:
+    """
+    Stato del calcolo; ogni richiesta conta come interesse (senza per 120 s il calcolo si annulla).
+    Sincrono (nel threadpool) e con il risultato già codificato alla fine del lavoro: un risultato di
+    qualche MB non blocca il ciclo dell'evento del bot a ogni interrogazione.
+    """
+    body = jobs.status_json(job_id)
+    if body is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
+    return Response(body, media_type="application/json")
+
+
+@app.post("/api/jobs/{job_id}/cancel", tags=["jobs"], dependencies=[Depends(_jobs_key)])
+async def job_cancel(job_id: str) -> dict:
+    """
+    Annulla il calcolo (idempotente). Durante il calcolo ferma il processo figlio; durante il download dei
+    dati risponde subito con status "running" e il lavoro diventa "cancelled" appena il download finisce:
+    il client continua a interrogare GET /api/jobs/{id}. Su un lavoro finito cancelled=false.
+    """
+    out = await asyncio.to_thread(jobs.cancel, job_id)
+    if out is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
+    return out
 
 
 @app.get("/api/data-health", tags=["system"])
