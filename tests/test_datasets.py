@@ -745,3 +745,48 @@ def test_source_and_annualization_come_from_the_saved_metadata(store, monkeypatc
         data, bpy, {"symbol": "SPY", "interval": "5m", "period": "60d", "data_source": "yahoo"})
     assert body["assumptions"]["dataset_sha256"] == sha
     assert body["metrics"] == json.loads(_dump(expected["metrics"]))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="permessi POSIX")
+def test_refused_folder_warning_is_written_once_per_reason(tmp_path, caplog):
+    root = tmp_path / "ds"
+    s = DatasetStore(root, max_files=10, max_bytes=10 * 1024 * 1024)
+    frames = _frames(4)
+    root.chmod(0o777)                                              # aperta da altri: ogni save rifiuta
+
+    def warnings():
+        return [r for r in caplog.records if r.levelname == "WARNING" and r.name == "quant.datasets"]
+
+    with caplog.at_level(logging.WARNING, logger="quant.datasets"):
+        for f in frames[:3]:
+            assert s.save(f, dataset_sha256(f), _meta()) is False
+        assert len(warnings()) == 1 and "0777" in warnings()[0].getMessage()
+        root.chmod(0o750)                                          # motivo diverso: si scrive
+        assert s.save(frames[0], dataset_sha256(frames[0]), _meta()) is False
+        assert len(warnings()) == 2 and "0750" in warnings()[1].getMessage()
+        root.chmod(0o700)                                          # riuscito: il motivo si azzera
+        assert s.save(frames[3], dataset_sha256(frames[3]), _meta())
+        root.chmod(0o750)                                          # stesso guasto di prima, dopo un successo
+        assert s.save(frames[1], dataset_sha256(frames[1]), _meta()) is False
+        assert len(warnings()) == 3
+    root.chmod(0o700)
+
+
+@pytest.mark.parametrize("source", ["x" * 41, "yahoo\nERRORE finto", "<script>", "mock;rm", "yahoo/../x"])
+def test_data_source_must_be_short_plain_text(tmp_path, source):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    data = _mock()
+    sha = dataset_sha256(data)
+    s.save(data, sha, _meta(source=source))
+    assert s.load(sha, "SPY", "1d", "2y") is None
+    assert not (tmp_path / "ds" / f"{sha}.npz").exists()
+
+
+@pytest.mark.parametrize("source", ["yahoo", "mock", "mock (fallback)", "snapshot", "yahoo_v2.1-x", "x" * 40])
+def test_data_source_plain_values_are_kept(tmp_path, source):
+    s = DatasetStore(tmp_path / "ds", max_files=10, max_bytes=10 * 1024 * 1024)
+    data = _mock()
+    sha = dataset_sha256(data)
+    s.save(data, sha, _meta(source=source))
+    got = s.load(sha, "SPY", "1d", "2y")
+    assert got is not None and got[1]["data_source"] == source

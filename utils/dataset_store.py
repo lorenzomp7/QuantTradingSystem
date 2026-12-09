@@ -31,8 +31,10 @@ Sicurezza e limiti:
 * scrittura atomica (`<sha>.<token>.tmp` poi `os.replace`) sotto un lock: i backtest girano in thread
   concorrenti; se il file c'è già e si legge bene si aggiorna solo l'ora (LRU), altrimenti si riscrive;
 * lettura: metadati diversi (simbolo, intervallo, periodo) → None; impronta ricalcolata diversa, file
-  illeggibile o metadati non validi (per esempio `data_source` non è un testo non vuoto) → file tolto,
-  WARNING, None;
+  illeggibile o metadati non validi (per esempio `data_source` non è un testo da 1 a 40 caratteri tra
+  lettere, cifre, spazi e `()._-`) → file tolto, WARNING, None;
+* una cartella rifiutata durante un salvataggio scrive un WARNING solo quando il motivo cambia; un
+  salvataggio riuscito azzera il motivo, così un guasto nuovo torna nel log;
 * dopo ogni salvataggio si tolgono i file usati meno di recente finché si è oltre `max_files` o
   `max_bytes`; il file appena scritto non si tocca. All'avvio si tolgono i `*.tmp` più vecchi di un'ora.
 
@@ -68,6 +70,8 @@ OFF_VALUES = ("", "off")
 # I soli file dell'archivio: tutto il resto della cartella non si legge, non si pulisce e non si conta.
 NPZ_NAME = re.compile(r"[0-9a-f]{64}\.npz")
 TMP_NAME = re.compile(r"[0-9a-f]{64}\.[0-9a-f]{16}\.tmp")
+# `data_source` di un file: finisce nella risposta e nei log, quindi solo un testo breve e semplice.
+DATA_SOURCE_RE = re.compile(r"[A-Za-z0-9 ()._-]{1,40}")
 
 
 class DatasetStore:
@@ -78,6 +82,7 @@ class DatasetStore:
         self.max_bytes = int(max_bytes)
         self._clock = clock
         self._lock = threading.Lock()
+        self._save_refused: str | None = None           # ultimo motivo scritto nel log (uno per motivo)
         self.root: Path | None = None
         self.disabled_reason: str | None = "archivio spento (DATASET_DIR vuoto o off)"
         if root is None:
@@ -208,7 +213,7 @@ class DatasetStore:
             if not isinstance(meta, dict) or meta.get("v") != FORMAT_VERSION:
                 raise ValueError("versione del file sconosciuta")
             source = meta.get("data_source")
-            if not isinstance(source, str) or not source.strip():
+            if not isinstance(source, str) or not source.strip() or not DATA_SOURCE_RE.fullmatch(source):
                 raise ValueError("data_source mancante o non valida")
             columns = meta["columns"]
             if not isinstance(columns, list) or not set(columns) <= set(OHLCV):
@@ -262,12 +267,17 @@ class DatasetStore:
         with self._lock:
             # Stessa regola dell'avvio a ogni salvataggio: se la cartella è sparita si ricrea (0700); se è
             # stata rifatta da altri, aperta o sostituita da un link, non si scrive.
+            # WARNING solo quando il motivo cambia: /api/logs è pubblico e non va riempito a ogni backtest.
             reason = self._prepare(self.root)
             if reason is not None:
-                logger.warning("Archivio dei dati: %s… non salvato: %s", sha[:12], reason)
+                if reason != self._save_refused:
+                    self._save_refused = reason
+                    logger.warning("Archivio dei dati: salvataggi sospesi: %s (avviso scritto una volta per "
+                                   "motivo)", reason)
                 return False
             if not path.is_symlink() and path.is_file() and self._valid(path, sha):
                 self._touch(path)                       # già salvato e leggibile: solo più recente
+                self._save_refused = None
                 return True
             tmp = self.root / f"{sha}.{secrets.token_hex(8)}.tmp"
             try:
@@ -281,6 +291,7 @@ class DatasetStore:
                     pass
                 raise
             self._evict(keep=path)
+            self._save_refused = None                   # di nuovo a posto: un guasto nuovo torna nel log
         return True
 
     def _valid(self, path: Path, sha: str) -> bool:
