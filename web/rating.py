@@ -73,7 +73,8 @@ def parse_rating_query(symbol_raw, timeframes_raw, default_symbol: str) -> tuple
     (simbolo, timeframe) dai parametri di /api/rating. Simbolo: quello del bot se manca; la
     lunghezza (1-20) si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi, come il
     backtest. `timeframes`: vuoto o assente = tutti; valori fra 15m, 1h e 1d separati da virgola
-    (spazi ai bordi tollerati), duplicati tolti, nell'ordine di `TIMEFRAMES`.
+    (spazi ai bordi tollerati), duplicati tolti, nell'ordine di `TIMEFRAMES`. Nel testo d'errore il valore
+    ricevuto è troncato a `ECHO_MAX` caratteri.
     """
     from strategy.rating import TIMEFRAMES
 
@@ -86,7 +87,9 @@ def parse_rating_query(symbol_raw, timeframes_raw, default_symbol: str) -> tuple
         return symbol, list(TIMEFRAMES)
     wanted = [part.strip() for part in raw.split(",")]
     if any(part not in TIMEFRAMES for part in wanted):
-        raise ValueError(TIMEFRAMES_ERROR.format(raw=raw))
+        # Al massimo ECHO_MAX caratteri del valore ricevuto nel testo (422 dell'API e del sito).
+        shown = raw if len(raw) <= ECHO_MAX else raw[:ECHO_MAX] + "…"
+        raise ValueError(TIMEFRAMES_ERROR.format(raw=shown))
     return symbol, [tf for tf in TIMEFRAMES if tf in wanted]
 
 

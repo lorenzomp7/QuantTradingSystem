@@ -559,3 +559,24 @@ def test_download_errors_are_logged_once_per_type_without_fake_lines(monkeypatch
     assert any("OSError" in w for w in warnings) and any("TimeoutError" in w for w in warnings)
     assert all("\n" not in w for w in warnings), warnings
     assert "'S\\nPY'" in next(w for w in warnings if "TimeoutError" in w)
+
+
+# ------------------------------------- Correzione: valore ricevuto troncato a 40 caratteri nel 422
+def test_timeframes_error_echoes_at_most_40_characters():
+    import main
+    from web.rating import ECHO_MAX
+
+    assert ECHO_MAX == 40
+    exact = "x" * 40
+    with pytest.raises(ValueError) as e:
+        parse_rating_query("SPY", exact, "X")
+    assert str(e.value) == TIMEFRAMES_ERROR.format(raw=exact)
+    long = "1d," + "y" * 500
+    with pytest.raises(ValueError) as e:
+        parse_rating_query("SPY", long, "X")
+    assert str(e.value) == TIMEFRAMES_ERROR.format(raw=long[:40] + "…") and len(str(e.value)) < 140
+    with TestClient(main.app) as client:
+        r = _api(client, {"symbol": "SPY", "timeframes": long})
+    with pytest.raises(ValueError) as e:
+        static_api.rating({"symbol": "SPY", "timeframes": long}, None)
+    assert r.status_code == 422 and r.json()["detail"] == str(e.value)
