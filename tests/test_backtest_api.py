@@ -1115,11 +1115,22 @@ def test_assumptions_carry_the_candle_quality_of_the_data_used():
     body = client_get_backtest({**EVENT_Q})
     q, a = body["assumptions"]["candle_quality"], body["assumptions"]
     data = generate_mock_ohlcv("SPY", "2y", "1d")
-    assert q == validate_ohlcv(data, "1d", "stocks") and q["bars"] == a["dataset_rows"]
+    assert q == validate_ohlcv(data, "1d", "stocks", symbol="SPY") and q["bars"] == a["dataset_rows"]
+    assert q["calendar"] == {"name": "XNYS", "label": "NYSE/Nasdaq", "holidays_through": 2027}
     assert q["ok"] is True and q["errors"] == [] and q["market"] == "stocks" and q["interval"] == "1d"
     btc = client_get_backtest({**EVENT_Q, "symbol": "BTC-USD", "engine": "events"})["assumptions"]["candle_quality"]
     assert btc["market"] == "crypto"
     assert static_api.backtest({**EVENT_Q, "symbol": "BTC-USD", "engine": "events"}, None)["assumptions"]["candle_quality"] == btc
+
+
+@pytest.mark.parametrize("symbol,name", [("SPY", "XNYS"), ("7203.T", "XTKS"), ("0700.HK", "XHKG"),
+                                         ("EURUSD=X", "FX"), ("ENI.MI", None)])
+def test_candle_quality_calendar_is_the_same_in_the_api_and_the_static_site(symbol, name):
+    """Giro 7 (I18): il calendario della borsa del simbolo, uguale fra API e sito senza server (dati mock)."""
+    q = {**EVENT_Q, "symbol": symbol}
+    api = client_get_backtest(q)["assumptions"]["candle_quality"]
+    assert api["calendar"]["name"] == name and api["ok"] is True
+    assert static_api.backtest(q, None)["assumptions"]["candle_quality"] == api
 
 
 def test_candle_quality_reports_bad_candles_and_survives_without_the_module(monkeypatch):

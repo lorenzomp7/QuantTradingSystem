@@ -38,7 +38,8 @@ PY_FILES = [
 # nel manifesto, solo se ci sono; senza, la pagina dice che quella funzione non è disponibile.
 # Ogni altro file mancante è un errore della costruzione.
 # utils/candle_checks.py (qualità delle candele nelle ipotesi del backtest, contratto I14): senza, l'ipotesi è vuota.
-OPTIONAL_PY_FILES = ["web/studies.py", "utils/candle_checks.py"]
+# utils/market_calendar.py (calendari delle borse, giro 7, contratto I18): senza, i buchi seguono la regola generica.
+OPTIONAL_PY_FILES = ["web/studies.py", "utils/candle_checks.py", "utils/market_calendar.py"]
 PY_FILES += [rel for rel in OPTIONAL_PY_FILES if (ROOT / rel).is_file()]
 PYODIDE_PACKAGES = ["numpy", "pandas"]
 PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"
