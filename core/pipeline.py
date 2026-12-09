@@ -9,7 +9,8 @@ Framework di QuantConnect LEAN): segnale -> `Target` -> `RiskManager` ->
 * `RiskManager.review`: può fermare gli ordini (`DataGuard`: dati di ripiego o vecchi) o, con
   le protezioni accese, `ProtectionRisk` (in una `ChainedRisk` dopo `DataGuard`) toglie un BUY o
   chiede l'uscita, con una nota che non sospende gli ordini.
-* `Sizer.size`: quanto comprare, da cassa e costi del conto (`AccountView`).
+* `Sizer.size`: quanto comprare, da cassa e costi del conto (`AccountView`) e, per chi la chiede
+  (`VolatilitySizer`, contratto I19), dalla volatilità della candela del segnale (`MarketView`).
 * `Executor.execute`: invia l'`OrderIntent` al broker con `place_order` e ricorda l'ultimo rifiuto.
 
 Il modulo è puro: niente `config`, rete, orologio o FastAPI, e nessun import del
@@ -33,6 +34,23 @@ _REJECTED = "rejected"
 
 # Passi al massimo per far entrare un BUY nella cassa: ne bastano uno o due (arrotondamenti).
 _MAX_FIT_STEPS = 100
+
+# ------------------------------------- Contratto I19 (giro 9, voce 39): dimensionamento per volatilità
+# Quantità = cassa × risk_pct / 100 × peso / (atr_mult × ATR di Wilder della candela del segnale), al massimo
+# la quota `cap_pct` della cassa (POSITION_SIZE_PCT), per difetto a 6 decimali. Limiti dei parametri e testi
+# degli errori e dei BUY saltati: gli stessi per bot (SIZER_*), backtest a eventi, API e sito senza server.
+VOLATILITY_MAX_RISK_PCT = 100.0        # risk_pct: numero finito, 0 < x <= 100
+VOLATILITY_MAX_ATR_MULT = 100.0        # atr_mult: numero finito, 0 < x <= 100
+VOLATILITY_MAX_ATR_WINDOW = 500        # atr_window: intero, 1 <= x <= 500
+VOLATILITY_DEFAULTS = {"risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14}     # = Settings() senza variabili
+VOLATILITY_MIN_QTY = 1e-6              # sotto questa quantità (6 decimali) il BUY salta
+VOLATILITY_NUMBER_TEXT = "{name} deve essere un numero finito maggiore di 0 e al massimo {hi:g}, ricevuto {value!r}"
+VOLATILITY_WINDOW_TEXT = "{name} deve essere un intero tra 1 e {hi}, ricevuto {value!r}"
+VOLATILITY_COLUMNS_TEXT = "Il dimensionamento per volatilità richiede le colonne 'high', 'low' e 'close'."
+VOLATILITY_ATR_MISSING_TEXT = ("BUY saltato: ATR({window}) di {symbol} non disponibile sulla candela del segnale "
+                               "(servono almeno {window} candele con high, low e close)")
+VOLATILITY_TOO_SMALL_TEXT = ("BUY saltato: con rischio {risk_pct:g}% e stop a {atr_mult:g} × ATR {atr!r} la "
+                             "quantità di {symbol} è sotto 0,000001")
 
 
 # ----------------------------------------------------------------- Valori
