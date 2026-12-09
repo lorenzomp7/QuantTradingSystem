@@ -3,6 +3,9 @@ core/engine.py
 ==============
 Motore del bot: collega dati -> strategia -> broker in un ciclo periodico.
 
+Un ciclo (`run_cycle`) mette in fila i passi di `core/pipeline.py`: dati ->
+segnale -> `Target` -> `RiskManager` -> `Sizer` -> `Executor` -> registrazione.
+
 Il loop gira come task asyncio nello stesso processo del web server, così un
 singolo container (VM Oracle) ospita sia l'API sia il bot. Le
 operazioni bloccanti (download dati, calcoli Pandas) sono delegate a un
@@ -12,21 +15,292 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
+import hashlib
+import inspect
+import json
+import math
+import os
+import re
+import sys
 import threading
 from collections import deque
 from datetime import datetime, timezone
+from typing import Callable
+
+import numpy as np
+import pandas as pd
 
 from config import Settings
-from execution.broker import STATUS_FILLED, BaseBroker, OrderRejected, PaperBroker, create_broker
-from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import MarketDataFetcher, bar_age, order_block_reason
+from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
+    _MAX_FIT_STEPS,
+    AccountView,
+    ChainedRisk,
+    DataGuard,
+    Executor,
+    ProtectionRisk,
+    RiskContext,
+    RiskManager,
+    Sizer,
+    Target,
+    account_view,
+    exit_intent,
+    find_protection,
+    fit_quantity,
+    sizer_from_settings,
+    target_from_signal,
+)
+from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
+from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
+from strategy.metrics import infer_market
+from utils import data_fetcher as _data_fetcher
+from utils.candle_checks import recent_gaps, report_skeleton, validate_ohlcv
+from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 
+def _fit(qty: float, fill: float, fee_bps: float, budget: float) -> float:
+    # Passa da questo modulo a ogni chiamata: chi sostituisce `core.engine.fit_quantity`
+    # (i test lo fanno) cambia anche il dimensionatore del motore.
+    return fit_quantity(qty, fill, fee_bps, budget)
+
+
+def _block_reason(info, now: pd.Timestamp | None = None) -> str | None:
+    return order_block_reason(info, now)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_now() -> pd.Timestamp:
+    # Letto dal modulo a ogni chiamata: chi sostituisce `utils.data_fetcher.utc_now` (i test lo
+    # fanno, e la serie mock finisce a quell'ora) sposta anche l'orologio del motore.
+    return _data_fetcher.utc_now()
+
+
+def _utc_iso(ts: pd.Timestamp) -> str:
+    """ISO con «+00:00» di un istante in UTC senza fuso (come `evaluated_at`)."""
+    return pd.Timestamp(ts).tz_localize("UTC").isoformat()
+
+
+def _naive_or_none(value) -> pd.Timestamp | None:
+    """Istante ISO in UTC senza fuso, o None se non è una data leggibile."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _naive_utc(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _naive_utc(value) -> pd.Timestamp:
+    """Istante in UTC senza fuso, come l'indice dei dati (un orologio con fuso si converte)."""
+    ts = pd.Timestamp(value)
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+
+
+# Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
+# invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
+SIGNAL_KEY_VERSION = 2
+
+# Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
+# `/api/data-health` → `quality`) ha in più:
+#   "block_reasons": [ "candle_errors" | "recent_gaps" ]   # solo con DATA_QUALITY_BLOCK=true, altrimenti []
+#   "blocked_since": ISO | None      # prima volta, di fila, con block_reasons non vuoto (ora del motore)
+#   "window": {..., "recent_gaps": {window_minutes, since, gaps, last} | None}
+# Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
+# Orari: `blocked_since` (e `quality_alerted_at` in status.json del bot senza VM) sono ISO in UTC con «+00:00»,
+# come `evaluated_at`; gli istanti delle candele (`recent_gaps.since`, `last.from`/`to`, `last_bad_bar`) restano
+# ISO senza fuso, in UTC, come l'indice dei dati.
+# `quality_alerted_at`: ultimo avviso «da più di …», oppure l'ultimo ciclo in cui l'avviso era fermo perché un'altra
+# sospensione (dati vecchi, mercato chiuso, dati insufficienti, archivio) aveva la precedenza: da lì riparte l'attesa.
+QUALITY_BLOCK_REASONS = ("candle_errors", "recent_gaps")
+# Testo del blocco per i buchi recenti (in `orders_blocked`, unito agli altri con «; »).
+RECENT_GAPS_BLOCK_TEXT = ("buchi nelle candele dell'ultima ora ({n}, ultimo da {start} a {end}): nessun nuovo "
+                          "BUY (DATA_QUALITY_BLOCK; le uscite passano)")
+# ERROR nei log (e avviso giallo nel bot senza VM) se i nuovi BUY restano sospesi a lungo: dopo
+# max(QUALITY_ALERT_AFTER, 2 candele), poi con la stessa cadenza. `{after}`: «2 ore», «2 giorni»…
+QUALITY_ALERT_AFTER = pd.Timedelta(hours=2)
+QUALITY_ALERT_TEXT = "nuovi BUY sospesi da più di {after} per la qualità delle candele: {reason}"
+
+
+def _duration_text(delta: pd.Timedelta) -> str:
+    """«2 ore», «1 ora», «2 giorni», «90 minuti» per i testi degli avvisi."""
+    minutes = int(delta.total_seconds() // 60)
+    if minutes % (24 * 60) == 0:
+        n, one, many = minutes // (24 * 60), "giorno", "giorni"
+    elif minutes % 60 == 0:
+        n, one, many = minutes // 60, "ora", "ore"
+    else:
+        n, one, many = minutes, "minuto", "minuti"
+    return f"{n} {one if n == 1 else many}"
+
+# Una candela 5d di Yahoo copre 5 giorni di borsa, cioè fino a 7 di calendario: per non
+# considerarla chiusa prima del tempo (look-ahead) il bot le dà 7 giorni.
+_BOT_CANDLE_DURATION = {"5d": pd.Timedelta(days=7)}
+
+# Margine dopo la fine della candela: il close appena chiuso può ancora essere ritoccato dalla fonte.
+_CLOSE_GRACE = pd.Timedelta(minutes=1)
+
+
+@functools.lru_cache(maxsize=64)
+def candle_duration(interval: str) -> pd.Timedelta:
+    """Durata di una candela per decidere se è chiusa (prudente per 5d: 7 giorni)."""
+    return _BOT_CANDLE_DURATION.get(interval) or interval_timedelta(interval)
+
+
+@functools.lru_cache(maxsize=64)
+def _close_margin(interval: str) -> pd.Timedelta:
+    """Margine dopo la fine della candela: un minuto, al massimo un quinto della durata."""
+    return min(_CLOSE_GRACE, candle_duration(interval) / 5)
+
+
+def _fetched_time(info) -> pd.Timestamp | None:
+    """Ora del download dei dati (UTC senza fuso), o None se la fonte non la dice (0 o mancante)."""
+    value = getattr(info, "fetched_at", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return pd.Timestamp(float(value), unit="s")
+
+
+@functools.lru_cache(maxsize=None)
+def _code_fingerprint(cls: type) -> str:
+    """
+    Nome qualificato della strategia più un'impronta del sorgente del suo modulo: un deploy che
+    cambia il codice (anche funzioni del modulo usate da `generate_signals`) invalida le chiavi
+    salvate senza che qualcuno debba ricordarsi di cambiare una costante. Una modifica d'altro
+    nello stesso modulo costa solo un ricalcolo in più.
+    """
+    try:
+        source = inspect.getsource(sys.modules[cls.__module__]).encode()
+    except (KeyError, OSError, TypeError):      # sorgente non disponibile: il bytecode del metodo
+        code = getattr(cls.generate_signals, "__code__", None)
+        source = repr((code.co_code, code.co_consts)).encode() if code else repr(cls).encode()
+    return f"{cls.__module__}.{cls.__qualname__}:{hashlib.sha256(source).hexdigest()[:12]}"
+
+
+# Campi che `run_cycle` aggiunge o riscrive sopra l'uscita di `strategy.latest_signal`: tolti
+# questi (e rimessi `close` e `action` della strategia) da `last_signal` torna il segnale valutato.
+_ENGINE_SIGNAL_FIELDS = frozenset({
+    "signal_bar_close", "close", "crossover", "action", "order", "skipped", "data_source",
+    "orders_blocked", "evaluated_at", "signal_key", "signal_reused", "order_saved",
+})
+
+
+def _naive_info(info):
+    """`DataInfo` con l'ultima candela in UTC senza fuso, come l'indice (fetcher su misura con fuso)."""
+    last = getattr(info, "last_bar", None)
+    if last is None or not dataclasses.is_dataclass(info):
+        return info
+    try:
+        ts = pd.Timestamp(last)
+    except (ValueError, TypeError):
+        return info                               # illeggibile: lo dirà DataGuard
+    return dataclasses.replace(info, last_bar=_naive_utc(ts).isoformat()) if ts.tzinfo is not None else info
+
+
+def _check_index(data):
+    """
+    Indice dei dati in UTC senza fuso (con fuso si converte), crescente e senza duplicati:
+    altrimenti «ultima candela» e candele chiuse non avrebbero senso (`ValueError`).
+    """
+    index = data.index
+    if not isinstance(index, pd.DatetimeIndex):
+        raise ValueError(f"Indice dei dati non valido: atteso un indice di date, trovato {type(index).__name__}")
+    if index.tz is not None:
+        data = data.copy()
+        data.index = index = index.tz_convert("UTC").tz_localize(None)
+    if index.has_duplicates:
+        raise ValueError(f"Indice dei dati non valido: date duplicate ({index[index.duplicated()][0]})")
+    if not index.is_monotonic_increasing:
+        raise ValueError("Indice dei dati non valido: date non crescente")
+    return data
+
+
+def _strategy_output_from(last_signal) -> dict | None:
+    """Uscita della strategia ricostruita da un `last_signal` salvato, o None se non si può."""
+    if not isinstance(last_signal, dict) or not {"signal_bar_close", "crossover", "signal"} <= set(last_signal):
+        return None
+    raw = {k: v for k, v in last_signal.items() if k not in _ENGINE_SIGNAL_FIELDS}
+    # Solo 0 o 1 interi: un last_signal alterato non deve trasformarsi in un ordine.
+    if isinstance(raw["signal"], bool) or raw["signal"] not in (0, 1) or not isinstance(raw["signal"], int):
+        return None
+    raw["close"], raw["action"] = last_signal["signal_bar_close"], last_signal["crossover"]
+    return raw
+
+
+_INSUFFICIENT = re.compile(r"servono almeno (\d+) barre, ricevute (\d+)")
+
+
+def _real(value) -> float | None:
+    """`value` come float se è un numero reale finito (non booleano), altrimenti None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _entry_price(broker, symbol: str, position: float | None) -> float | None:
+    """
+    Prezzo eseguito del BUY che ha aperto la posizione aperta su `symbol` (None se piatto o se il
+    broker non tiene un registro degli ordini). Il bot è long-only e compra solo da piatto: è
+    l'ultimo BUY eseguito del simbolo.
+    """
+    if not position or position <= 0:
+        return None
+    orders = getattr(broker, "orders", None)
+    if not isinstance(orders, list):
+        return None
+    for order in reversed(orders):
+        if getattr(order, "symbol", None) == symbol and getattr(order, "side", None) == "BUY" \
+                and getattr(order, "status", None) == STATUS_FILLED:
+            return _real(getattr(order, "price", None))
+    return None
+
+
+def _share_pct(value) -> float:
+    """Quota della cassa per BUY come la applica il bot, limitata a [0, 100].
+
+    Settings rifiuta all'avvio i valori non finiti: lo 0 per NaN resta solo come protezione
+    per configurazioni costruite a mano.
+    """
+    pct = float(value)
+    return 0.0 if math.isnan(pct) else min(max(pct, 0.0), 100.0)
+
+
+def _fixed_quantity(value) -> float:
+    """TRADE_QUANTITY se il bot la usa (numero > 0, come `sizer_from_settings`), altrimenti 0."""
+    qty = float(value)
+    return qty if math.isfinite(qty) and qty > 0 else 0.0
+
+
+# Storia dell'equity del bot (voce 65, contratto I13): stesse colonne di equity.csv del bot senza VM
+# (tools/bot_once.py, EQUITY_FIELDS più order_reason). In memoria al massimo EQUITY_HISTORY_MAX righe;
+# con l'archivio acceso si legge da equity_snapshots.
+EQUITY_ROW_FIELDS = ("timestamp", "price", "cash", "equity", "position", "action", "data_source",
+                     "orders_blocked", "order_reason")
+EQUITY_HISTORY_MAX = 2_000
+
+
+def equity_row(signal: dict, account: dict, symbol: str) -> dict:
+    """Riga di equity di un ciclo: conto dopo il ciclo, azione e motivo dell'ordine eseguito (se c'è)."""
+    order = signal.get("order") or {}
+    return {
+        "timestamp": signal.get("evaluated_at"), "price": signal.get("close"), "cash": account.get("cash"),
+        "equity": account.get("equity"), "position": (account.get("positions") or {}).get(symbol, 0),
+        "action": signal.get("action"), "data_source": signal.get("data_source"),
+        "orders_blocked": signal.get("orders_blocked"),
+        # Solo il motivo di un ordine eseguito (quello di un rifiuto è un messaggio d'errore), come bot_once.
+        "order_reason": order.get("reason") if order.get("status") == STATUS_FILLED else None,
+    }
+
+
+class CycleBusy(RuntimeError):
+    """Un ciclo è già in esecuzione: nessun effetto, si può riprovare (l'API risponde 409)."""
 
 
 class TradingEngine:
@@ -36,21 +310,64 @@ class TradingEngine:
         strategy: BaseStrategy | None = None,
         fetcher: MarketDataFetcher | None = None,
         broker: BaseBroker | None = None,
+        sizer: Sizer | None = None,
+        risk: RiskManager | None = None,
+        clock: Callable[[], pd.Timestamp] | None = None,
     ) -> None:
         self.cfg = cfg
         self.symbol = cfg.symbol
+        # Periodo che il fetcher userà davvero: ridotto se troppo lungo per l'intervallo.
+        self.data_period = clamp_period(cfg.data_period, cfg.data_interval)
         self.strategy = strategy or MovingAverageCrossover(
             StrategyParams(
                 short_window=cfg.short_window,
                 long_window=cfg.long_window,
                 initial_capital=cfg.initial_capital,
                 fee_bps=cfg.fee_bps,
+                slippage_bps=cfg.slippage_bps,
             )
         )
         self.fetcher = fetcher or MarketDataFetcher(
             source=cfg.data_source, cache_ttl_seconds=min(cfg.loop_interval_seconds, 300)
         )
         self.broker = broker or create_broker(cfg)
+        # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
+        self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
+        # Stesso orologio del motore anche per l'età dei dati. Con le protezioni della configurazione
+        # (voce 23) DataGuard viene prima e, se sospende gli ordini, le protezioni non guardano.
+        if risk is None:
+            protection = ProtectionRisk.from_settings(cfg)
+            guard = DataGuard(self._block_reason)
+            risk = ChainedRisk(guard, protection) if protection is not None else guard
+        self.risk: RiskManager = risk
+        # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
+        self.protection: ProtectionRisk | None = find_protection(risk)
+        # Archivio facoltativo (voce 14, core/state_store.py): acceso da STATE_DB_PATH alla fine
+        # del costruttore, solo se il motore crea da sé il broker paper.
+        self.state_store = None
+        self._state_db_off: dict | None = None     # configurato ma non acceso: perché
+        self.executor = Executor(self.broker)
+        # Ora attuale in UTC senza fuso (come l'indice dei dati): decide se l'ultima candela è chiusa.
+        self.clock: Callable[[], pd.Timestamp] = clock or _utc_now
+        # Ultima valutazione: {"key", "raw", "evaluator"}. Stessa chiave -> stesso segnale (punto 12).
+        self._signal_cache: dict | None = None
+        self._short_data: str | None = None      # «dati insufficienti» dell'ultimo ciclo, per /api/status
+        self._quality: dict | None = None        # qualità delle candele dell'ultimo ciclo (voce 25)
+        self._quality_note: str | None = None
+        # Blocco dei nuovi BUY per la qualità delle candele (giro 7): da quando dura, ultimi motivi (per il livello
+        # del log), ultimo ERROR «da più di 2 ore» e il suo testo per il ciclo appena fatto (tools/bot_once.py).
+        self._quality_blocked_since: str | None = None
+        self._quality_reasons: tuple = ()
+        self._quality_alerted_at: str | None = None
+        self._quality_info_at: pd.Timestamp | None = None    # ultimo INFO «sospesi» (al massimo uno all'ora)
+        self._calendar_stale_warned = False                  # WARNING delle tabelle scadute: una volta sola
+        self.quality_alert: str | None = None
+        # Sospensione vera dell'ultimo ciclo (dati, archivio, controllo del rischio), senza il blocco della
+        # qualità delle candele, che ferma solo i nuovi BUY: la usa blocked_cycles di tools/bot_once.py.
+        self.last_hard_block: str | None = None
+        # Barre minime che generate_signals accetta (signal_min_bars del backtest a eventi), misurate
+        # una volta sui primi dati che bastano: (strategia e parametri, numero).
+        self._min_bars: tuple[str, int] | None = None
 
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -62,10 +379,119 @@ class TradingEngine:
         self.cycles = 0
         self.last_signal: dict | None = None
         self.last_data_info = None   # DataInfo dell'ultimo ciclo (non dei backtest)
-        self._last_rejection: tuple | None = None   # (lato, quantità, cassa) dell'ultimo rifiuto
+        self._buy_skip_reason: str | None = None    # perché l'ultimo `_buy_quantity` ha dato 0
+        # Cancello degli ordini (D1 del giro 5): chiamato subito prima di ogni ordine (BUY, SELL, stop delle
+        # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
+        # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
+        self.order_gate: Callable[[], str | None] | None = None
+        # ENTRY_AFTER_NEW_CROSS: True finché, dopo l'avvio, non si è visto un segnale a 0 (niente BUY fino ad allora).
+        self._await_cross = bool(getattr(cfg, "entry_after_new_cross", False))
+        self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
+        # La serie del bot non va espulsa dalla cache dai backtest della dashboard.
+        if hasattr(self.fetcher, "pin"):
+            self.fetcher.pin(self.symbol, cfg.data_period, cfg.data_interval)
         self.signal_history: deque[dict] = deque(maxlen=200)
+        # Una riga per ciclo su dati veri (non con la serie mock di ripiego): /api/bot/equity.
+        self.equity_history: deque[dict] = deque(maxlen=EQUITY_HISTORY_MAX)
+        path = str(getattr(cfg, "state_db_path", "") or "").strip()
+        if path and broker is None:
+            # Un broker passato da fuori (tools/bot_once.py, prove) ha il suo stato altrove.
+            self._open_state_store(path)
+
+    # ------------------------------------------------------- Archivio (voce 14)
+    def _open_state_store(self, path: str) -> None:
+        """
+        Apre l'archivio e, se contiene un'istantanea, riprende conto (riconciliato con
+        `PaperBroker.from_state`), segnali, cicli, memoria del rifiuto e protezioni. Un archivio
+        illeggibile non si sostituisce mai con un conto nuovo: il motore parte, ma con gli ordini
+        sospesi (`_store_block`) e senza scrivere sul file. Solo con il broker paper.
+        """
+        if not isinstance(self.broker, PaperBroker):
+            reason = f"STATE_DB_PATH vale solo con il broker paper (BROKER={self.cfg.broker!r}): archivio spento"
+            self._state_db_off = {"enabled": False, "path": os.path.basename(path), "reason": reason}
+            logger.warning("%s", reason)
+            return
+        from core.state_store import StateStore, StateStoreError   # sqlite3 solo con l'archivio acceso
+
+        store = StateStore(path)
+        self.state_store = store
+        try:
+            store.open()
+            snap = store.load()
+            if snap is None:
+                logger.info("Archivio %s nuovo: si parte dal conto iniziale e lo si scrive a ogni ciclo.", store.name)
+                return
+            broker = PaperBroker.from_state(snap["broker_state"])
+            broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
+            rejection = snap["last_rejection"]
+        except (StateStoreError, ValueError, TypeError, KeyError) as exc:
+            # Illeggibile, vuoto senza essere nuovo, in uso da un altro processo, cartella mancante.
+            store.suspended = (f"archivio {store.name} non utilizzabile, ordini sospesi (il file resta com'è e "
+                               f"non si riparte da un conto nuovo): {type(exc).__name__}: {store.public(exc)}")
+            store.close()
+            logger.error("%s", store.suspended)
+            return
+        self.broker = self.executor.broker = broker
+        self.executor.last_rejection = tuple(rejection) if rejection else None
+        self.signal_history.extend(snap["signal_history"])
+        self.last_signal = snap["last_signal"]
+        self.cycles = snap["cycles"]
+        if self.protection is not None and snap["risk_state"] is not None:
+            try:
+                self.protection.load_state(snap["risk_state"])
+            except ValueError as exc:      # come in bot_once: le protezioni ripartono da zero
+                note = f"risk_state dell'archivio illeggibile ({exc}): le protezioni ripartono da zero"
+                self.protection.last_note = note        # visibile in /api/status["risk"]
+                logger.warning("Archivio %s: %s.", store.name, note)
+        store.loaded, store.loaded_cycles = True, snap["cycles"]
+        logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    @property
+    def store_block(self) -> str | None:
+        """
+        Motivo per sospendere gli ordini dato dall'archivio (illeggibile, cancellato, in uso da un
+        altro processo), o None. Lo usano il ciclo, /api/status e /api/data-health.
+        """
+        return self.state_store.suspended if self.state_store is not None else None
+
+    @property
+    def _store_block(self) -> str | None:
+        return self.store_block
+
+    def _archive(self, signal: dict, info) -> None:
+        """
+        Scrive il ciclo nell'archivio, se acceso: una transazione. Un errore non ferma il ciclo:
+        va nei log (ERROR) e in /api/status["state_db"]. Lo stato del conto si salva solo se si
+        ricarica (come in bot_once): altrimenti resta l'ultimo buono.
+        """
+        store = self.state_store
+        if store is None or store.suspended:
+            return
+        try:
+            state = self.broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(state)))
+            store.record_cycle(
+                broker_state=state, signal=signal, signal_history=list(self.signal_history),
+                risk_state=self.protection.to_state() if self.protection is not None else None,
+                last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+        except Exception as exc:
+            store.failed(exc)
+            logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
+                         store.name, store.last_error)
+            if store.suspended:
+                logger.error("%s", store.suspended)
 
     # ------------------------------------------------------------ Stato
+    @property
+    def _last_rejection(self) -> tuple | None:
+        """(lato, quantità, cassa) dell'ultimo BUY rifiutato: la memoria è dell'`Executor`."""
+        return self.executor.last_rejection
+
+    @_last_rejection.setter
+    def _last_rejection(self, value: tuple | None) -> None:
+        self.executor.last_rejection = value
+
     @property
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -75,14 +501,38 @@ class TradingEngine:
             account = self.broker.get_account()
         except NotImplementedError:
             account = {"broker": self.broker.name, "detail": "account non disponibile (placeholder)"}
+        if self.store_block and self.state_store is not None and not self.state_store.loaded \
+                and self.state_store.writes == 0:
+            # Archivio illeggibile all'avvio: il conto in memoria è nuovo e non quello vero; meglio
+            # dirlo che mostrare 10 000 come se fosse il saldo.
+            account = {"broker": self.broker.name,
+                       "detail": f"conto non disponibile: {self.store_block}", "archive_suspended": True}
+        params = self.strategy.params
+        strategy_params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
         return {
             "running": self.is_running,
             "symbol": self.symbol,
             "strategy": self.strategy.name,
             "params": {
-                "short_window": self.strategy.params.short_window,
-                "long_window": self.strategy.params.long_window,
-                "fee_bps": self.strategy.params.fee_bps,
+                # Finestre dell'incrocio di medie; None per una strategia che non le ha (RSI/MACD).
+                "short_window": getattr(params, "short_window", None),
+                "long_window": getattr(params, "long_window", None),
+                # Costi che il broker applica davvero (di norma quelli della configurazione).
+                "fee_bps": getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
+                "slippage_bps": getattr(self.broker, "slippage_bps", self.cfg.slippage_bps),
+                # Il resto della configurazione, con i nomi dei parametri di /api/backtest:
+                # la dashboard può rifare il backtest «con la configurazione del bot».
+                "initial_capital": self.cfg.initial_capital,
+                # Quota che il bot investe davvero: POSITION_SIZE_PCT limitata a [0, 100] come in
+                # PercentOfCashSizer (NaN = 0: il bot non compra). Con il valore grezzo (150)
+                # i params passati a /api/backtest darebbero 422.
+                "position_size_pct": _share_pct(self.cfg.position_size_pct),
+                # Quantità fissa per ogni BUY (TRADE_QUANTITY) se il bot la usa, altrimenti 0:
+                # stessa regola di sizer_from_settings (> 0; valori ≤ 0 non la attivano, i non
+                # finiti li rifiuta Settings all'avvio).
+                "trade_quantity": _fixed_quantity(self.cfg.trade_quantity),
+                "interval": self.cfg.data_interval,
+                "period": self.data_period,
             },
             "data_source": self.cfg.data_source,
             "data_interval": self.cfg.data_interval,
@@ -96,6 +546,11 @@ class TradingEngine:
             "last_signal": self.last_signal,
             "last_error": self.last_error,
             "account": account,
+            # Tutti i parametri della strategia, qualunque sia (RSI/MACD compresa).
+            "strategy_params": json.loads(json.dumps(strategy_params, default=str)),
+            # Protezioni (voce 23) e archivio (voce 14): None se spenti.
+            "risk": self.protection.status() if self.protection is not None else None,
+            "state_db": (self.state_store.status() if self.state_store is not None else self._state_db_off),
         }
 
     # ------------------------------------------------------- Un ciclo
@@ -103,31 +558,55 @@ class TradingEngine:
         """
         Esegue un singolo ciclo (sincrono):
             1. scarica i dati più recenti
-            2. calcola il segnale
-            3. allinea la posizione al segnale (signal=1 -> long, 0 -> flat)
+            2. calcola il segnale e ne fa un `Target` (1 -> long, 0 -> flat)
+            3. il `RiskManager` può fermare gli ordini (dati di ripiego o vecchi; anche l'archivio
+               illeggibile li sospende) e, con le protezioni accese, togliere un BUY o chiedere
+               l'uscita con una nota (pausa, stop del bot), senza sospendere gli ordini
+            4. il `Sizer` dimensiona l'acquisto, l'`Executor` invia l'ordine
+            5. registra l'esito nel dizionario del segnale
 
         Si confronta lo *stato* del segnale con la posizione reale (invece di
         reagire solo all'evento di crossover): è più robusto a riavvii del
         servizio (deploy e riavvii del container).
         """
         if not self._cycle_lock.acquire(blocking=False):
-            raise RuntimeError("Un ciclo è già in esecuzione.")
+            raise CycleBusy("Un ciclo è già in esecuzione.")
         try:
             data, info = self.fetcher.get_ohlcv_with_info(
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
             )
+            data = _check_index(data)
+            info = _naive_info(info)
             price = float(data["close"].iloc[-1])  # ultimo prezzo disponibile
-            # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
-            # segnale ma non si inviano ordini (punto 1 del Piano).
-            blocked = order_block_reason(info)
-            self.last_data_info = info
+            if not (math.isfinite(price) and price > 0):
+                # Errore del ciclo, prima di valorizzare il conto o inviare ordini: un prezzo 0 o
+                # NaN in `last_prices` renderebbe lo stato salvato non più caricabile.
+                raise ValueError(f"Prezzo dell'ultima barra non valido per {self.symbol}: {price!r} "
+                                 "(atteso un numero finito maggiore di 0)")
 
-            # Con candele intraday l'ultima barra è ancora "in formazione": il
-            # segnale si calcola solo sulle candele chiuse, per non far
-            # oscillare BUY/SELL nel giro di pochi secondi.
-            intraday = self.cfg.data_interval not in {"1d", "5d", "1wk", "1mo", "3mo"}
-            closed = data.iloc[:-1] if intraday and len(data) > self.strategy.params.long_window + 1 else data
-            signal = self.strategy.latest_signal(closed)
+            # Il segnale si calcola solo sulle candele chiuse (punto 12): la candela in
+            # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
+            # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
+            closed, short = self.data_readiness(data, info)
+            quality = self.candle_quality(data, closed)
+            quality_block = self.quality_block(quality)
+            if not short:
+                signal_key = self._signal_key(closed, info)
+                try:
+                    signal, reused = self._evaluate(closed, signal_key)
+                except ValueError:
+                    # La strategia vuole più barre del suo riscaldamento (RSI/MACD): si misura il
+                    # minimo, e se sono troppo poche è «dati insufficienti», come nel backtest.
+                    short = self._short_after_rejection(data, closed)
+                    if short is None:
+                        raise
+            if short:
+                # Senza abbastanza candele chiuse niente segnale né ordini: il motivo va in
+                # `orders_blocked` (e quindi in blocked_cycles e in /api/status).
+                signal_key, reused = None, False
+                signal = {"timestamp": closed.index[-1].isoformat() if len(closed) else None,
+                          "close": round(float(closed["close"].iloc[-1]), 4) if len(closed) else None,
+                          "signal": None, "action": "HOLD"}
             signal["signal_bar_close"] = signal["close"]
             signal["close"] = round(price, 4)
 
@@ -137,42 +616,91 @@ class TradingEngine:
                 self.broker.mark_price(self.symbol, price)
 
             position = self.broker.get_position(self.symbol)
+            target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
+            # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
+            # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
+            # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
+            decision = self.risk.review(target, self._risk_context(info, price, position, closed))
+            # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
+            hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
+            self.last_hard_block = hard_block
+            blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
+            if signal["signal"] == 0 and not info.fallback and not hard_block:
+                # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi (il blocco della
+                # qualità delle candele sospende solo i nuovi BUY: non conta qui).
+                self._await_cross = False
+            # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
+            # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
+            risk_skip = decision.note if (decision.target is None and decision.note and target is not None
+                                          and target.weight > 0 and position <= 0) else None
+            target = None if short else decision.target
+            if decision.note:
+                # WARNING quando la nota cambia (pausa iniziata, stop), INFO quando si ripete a ogni ciclo.
+                level = logger.warning if decision.note != self._last_risk_note else logger.info
+                level("Protezioni su %s: %s", self.symbol, decision.note)
+            self._last_risk_note = decision.note
+            # Solo dopo il controllo: se la provenienza non si legge, /api/status resta sull'ultima buona.
+            self.last_data_info = info
+            self._short_data = short
+            self._quality = quality
+            self._track_quality_block(quality, hard_block)
             order = None
-            if blocked:
+            skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
+            if hard_block:
+                # Il blocco dei soli nuovi BUY per la qualità delle candele ha il suo log (_track_quality_block).
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
-            elif signal["signal"] == 1 and position <= 0:
-                qty = self._buy_quantity(price)
-                key = ("BUY", qty, self._cash())
-                if qty > 0 and key == self._last_rejection:
-                    # Stesso ordine già rifiutato con la stessa cassa: non ripeterlo a ogni ciclo.
-                    pass
-                elif qty > 0:
-                    try:
-                        order = self.broker.submit_order(self.symbol, "BUY", qty, price)
-                        self._last_rejection = None
-                    except OrderRejected as exc:
-                        order = exc.order  # tenuto dal broker tra i rifiutati
-                        self._last_rejection = key
+            if hard_block:
+                pass
+            elif target is not None and target.weight > 0 and position <= 0 and quality_block:
+                pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
+            elif target is not None and target.weight > 0 and position <= 0 and self._await_cross:
+                skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
+                           "(ENTRY_AFTER_NEW_CROSS)")
+                logger.info("%s", skipped)
+            elif target is not None and target.weight > 0 and position <= 0:
+                sizing = self._size_buy(price, target, position)
+                if sizing.intent is not None:
+                    # Stesso BUY già rifiutato con la stessa cassa e un prezzo non più basso: non
+                    # ripeterlo a ogni ciclo.
+                    key = self.executor.rejection_key(sizing.intent)
+                    skipped = self.executor.repeated(sizing.intent, key) or self._gate_reason()
+                    if skipped is None:
+                        # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
+                        order = self.executor.execute(sizing.intent, key=key)
                 else:
-                    logger.warning("Liquidità insufficiente per comprare %s @ %.2f", self.symbol, price)
-            elif signal["signal"] == 0 and position > 0:
-                order = self.broker.submit_order(self.symbol, "SELL", position, price)
+                    skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
+                    logger.warning("%s", skipped)
+            elif target is not None and target.weight == 0 and position > 0:
+                skipped = self._gate_reason()
+                if skipped is None:
+                    order = self.executor.execute(exit_intent(target, position, price))
 
+            if skipped is None and not blocked and risk_skip:
+                skipped = risk_skip
             # `crossover` = evento sull'ultima barra; `action` = ciò che il bot ha fatto davvero.
             signal["crossover"] = signal["action"]
             signal["action"] = order.side if order and order.status == STATUS_FILLED else "HOLD"
             signal["order"] = order.to_dict() if order else None
+            signal["skipped"] = skipped
             signal["data_source"] = info.source
             signal["orders_blocked"] = blocked
             signal["evaluated_at"] = _now()
+            signal["signal_key"] = signal_key
+            signal["signal_reused"] = reused
+            if self.protection is not None or decision.note is not None:
+                # Solo con le protezioni accese (o un controllo che scrive note): senza, il segnale
+                # resta quello di sempre.
+                signal["risk_note"] = decision.note
 
             self.last_signal = signal
             self.signal_history.append(signal)
             self.last_run_at = signal["evaluated_at"]
             self.last_error = None
             self.cycles += 1
+            self._archive(signal, info)
+            self._record_equity(signal, info)
             logger.info(
-                "Ciclo #%d %s: close=%.2f signal=%d action=%s order=%s",
+                "Ciclo #%d %s: close=%.2f signal=%s action=%s order=%s",
                 self.cycles, self.symbol, price, signal["signal"], signal["action"],
                 order.side if order else "-",
             )
@@ -183,6 +711,382 @@ class TradingEngine:
             raise
         finally:
             self._cycle_lock.release()
+
+    # ------------------------------------------------ Qualità delle candele (voce 25)
+    def candle_quality(self, data, closed=None) -> dict:
+        """
+        Qualità delle candele (contratti I14 e I18): `validate_ohlcv` sull'intera serie scaricata (solo
+        informazione) più `block` (DATA_QUALITY_BLOCK), `window`, il controllo delle candele che decidono gli
+        ordini (le ultime `bars_needed` chiuse, quelle del segnale, più la barra del prezzo del ciclo) con
+        `window.recent_gaps` (buchi dell'ultima ora sulla serie intera, `utils.candle_checks.recent_gaps`),
+        `block_reasons` e `blocked_since`. Con il calendario della borsa del simbolo.
+
+        Solo con DATA_QUALITY_BLOCK i nuovi BUY si sospendono, per errori dentro `window` ("candle_errors") o
+        per buchi recenti ("recent_gaps"); una candela rotta o un buco vecchi restano avvisi. Non tocca lo
+        stato del blocco (lo chiama anche /api/data-health): `blocked_since` è quello in corso o adesso, e lo
+        aggiorna solo il ciclo (`_track_quality_block`). Cambia solo la memoria dei log: `_quality_note` (WARNING
+        o INFO degli errori) e `_calendar_stale_warned` (il WARNING delle tabelle scadute, una volta sola). Un
+        controllo che fallisce non ferma il ciclo né sospende gli ordini: scheletro I14 con `ok` None ed `error`.
+        """
+        block = bool(getattr(self.cfg, "data_quality_block", False))
+        market = infer_market(self.symbol)
+        interval = self.cfg.data_interval
+        try:
+            out = validate_ohlcv(data, interval, market, symbol=self.symbol)
+            tail = closed.iloc[-self.bars_needed:] if closed is not None and len(closed) else data.iloc[:0]
+            last = data.iloc[-1:]
+            span = pd.concat([tail, last]) if not len(last) or last.index[0] not in tail.index else tail
+            win = validate_ohlcv(span, interval, market, symbol=self.symbol)
+            recent = recent_gaps(data, interval, market, symbol=self.symbol)
+        except Exception as exc:
+            logger.error("Controllo della qualità delle candele non riuscito: %s: %s", type(exc).__name__, exc)
+            return {**report_skeleton(interval, market), "block": block,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    "window": {"bars": None, "ok": None, "errors": [], "recent_gaps": None},
+                    "block_reasons": [], "blocked_since": None}
+        self._warn_stale_calendar(out.get("calendar"), data)
+        out["block"] = block
+        out["window"] = {"bars": win["bars"], "ok": win["ok"], "errors": win["errors"], "recent_gaps": recent}
+        reasons = []
+        if block and win["ok"] is False:
+            reasons.append("candle_errors")
+        if block and recent.get("gaps"):
+            reasons.append("recent_gaps")
+        out["block_reasons"] = reasons
+        out["blocked_since"] = (self._quality_blocked_since or _utc_iso(self._now())) if reasons else None
+        note = "; ".join(out["errors"]) or None
+        if note:
+            # WARNING quando il problema cambia, INFO quando si ripete a ogni ciclo (come le protezioni).
+            level = logger.warning if note != self._quality_note else logger.info
+            level("Candele di %s non valide: %s%s", self.symbol, note,
+                  " (nuovi BUY sospesi: DATA_QUALITY_BLOCK)" if block and not win["ok"] else "")
+        self._quality_note = note
+        return out
+
+    @staticmethod
+    def quality_block(quality: dict | None) -> str | None:
+        """
+        Motivo per sospendere i nuovi BUY: solo con DATA_QUALITY_BLOCK, per gli errori nelle candele che
+        decidono gli ordini (`window`) e per i buchi dell'ultima ora (`window.recent_gaps`), uniti con «; ».
+        Le uscite passano lo stesso. Un dizionario senza `block_reasons` (prima del giro 7) vale solo per gli errori.
+        """
+        if not quality or not quality.get("block"):
+            return None
+        window = quality.get("window") or {}
+        reasons = quality.get("block_reasons")
+        if reasons is None:
+            reasons = ["candle_errors"] if window.get("ok") is False else []
+        texts = []
+        if "candle_errors" in reasons:
+            texts.append(f"candele non valide fra le {window.get('bars')} che decidono gli ordini: "
+                         f"{'; '.join(window.get('errors') or [])}: nessun nuovo BUY (DATA_QUALITY_BLOCK; le uscite passano)")
+        if "recent_gaps" in reasons:
+            recent = window.get("recent_gaps") or {}
+            last = recent.get("last") or {}
+            texts.append(RECENT_GAPS_BLOCK_TEXT.format(n=recent.get("gaps"), start=last.get("from"), end=last.get("to")))
+        return "; ".join(texts) or None
+
+    def _warn_stale_calendar(self, calendar: dict | None, data) -> None:
+        """WARNING, una volta sola, quando i dati superano l'ultimo anno delle tabelle delle festività."""
+        through = (calendar or {}).get("holidays_through")
+        if self._calendar_stale_warned or not through or not len(data):
+            return
+        year = pd.Timestamp(data.index[-1]).year
+        if year > int(through):
+            self._calendar_stale_warned = True
+            logger.warning("Calendario %s di %s: festività note fino al %s, dati del %s. Fuori dalle tabelle i buchi "
+                           "contano solo dentro lo stesso giorno di borsa: aggiorna utils/market_calendar.py.",
+                           calendar.get("name"), self.symbol, through, year)
+
+    @property
+    def quality_alert_after(self) -> pd.Timedelta:
+        """Dopo quanto il blocco per la qualità delle candele diventa un ERROR: max(2 ore, 2 candele)."""
+        return max(QUALITY_ALERT_AFTER, 2 * candle_duration(self.cfg.data_interval))
+
+    def _track_quality_block(self, quality: dict | None, hard_block: str | None = None) -> None:
+        """
+        Stato del blocco per la qualità delle candele dopo un ciclo: `blocked_since` (azzerato allo sblocco),
+        WARNING quando i motivi cambiano e INFO al massimo una volta all'ora quando si ripetono; ERROR se i nuovi
+        BUY restano sospesi da più di `quality_alert_after` (max(2 ore, 2 candele)), poi con la stessa cadenza, con
+        il testo anche in `quality_alert`. Con un'altra sospensione in corso (`hard_block`: dati vecchi o mercato
+        chiuso, dati insufficienti, archivio) niente avviso e l'attesa riparte da questo ciclo.
+        """
+        self.quality_alert = None
+        now = self._now()
+        reasons = tuple((quality or {}).get("block_reasons") or ())
+        if not reasons:
+            if self._quality_blocked_since is not None:
+                if (quality or {}).get("error"):
+                    logger.warning("Controllo della qualità delle candele di %s non riuscito: il blocco dei nuovi BUY "
+                                   "non si applica in questo ciclo (%s).", self.symbol, quality.get("error"))
+                else:
+                    logger.info("Nuovi BUY di nuovo consentiti su %s: qualità delle candele a posto.", self.symbol)
+            self._quality_blocked_since = self._quality_alerted_at = self._quality_info_at = None
+            self._quality_reasons = ()
+            return
+        text = self.quality_block(quality) or ", ".join(reasons)
+        if reasons != self._quality_reasons:
+            logger.warning("Nuovi BUY sospesi su %s per la qualità delle candele: %s", self.symbol, text)
+            self._quality_info_at = now
+        elif self._quality_info_at is None or now - self._quality_info_at >= pd.Timedelta(hours=1):
+            logger.info("Nuovi BUY sospesi su %s per la qualità delle candele: %s", self.symbol, text)
+            self._quality_info_at = now
+        self._quality_reasons = reasons
+        self._quality_blocked_since = quality.get("blocked_since") or _utc_iso(now)
+        if hard_block:
+            # Un'altra sospensione ha la precedenza (e il suo log): l'avviso non avanza, l'attesa riparte da qui.
+            self._quality_alerted_at = _utc_iso(now)
+            return
+        after = self.quality_alert_after
+        since = _naive_or_none(self._quality_blocked_since)
+        alerted = _naive_or_none(self._quality_alerted_at)
+        if since is not None and now - since > after and (alerted is None or now - alerted >= after):
+            self.quality_alert = QUALITY_ALERT_TEXT.format(after=_duration_text(after), reason=text)
+            self._quality_alerted_at = _utc_iso(now)
+            logger.error("Qualità delle candele di %s: %s", self.symbol, self.quality_alert)
+
+    def restore_quality_block(self, blocked_since, alerted_at=None, reasons=None) -> str | None:
+        """
+        Riprende `blocked_since`, l'ultimo avviso e gli ultimi motivi (per il livello del log) salvati dal bot
+        senza VM in status.json. Valori non leggibili si ignorano: si riparte da zero e il motivo torna (None se
+        tutto a posto).
+        """
+        if isinstance(reasons, list) and all(r in QUALITY_BLOCK_REASONS for r in reasons):
+            self._quality_reasons = tuple(reasons)
+        problems = []
+        for name, value in (("quality_blocked_since", blocked_since), ("quality_alerted_at", alerted_at)):
+            if value is not None and _naive_or_none(value) is None:
+                problems.append(f"{name} non valido ({value!r})")
+        if problems:
+            self._quality_blocked_since = self._quality_alerted_at = None
+            return "; ".join(problems)
+        self._quality_blocked_since = _utc_iso(_naive_or_none(blocked_since)) if blocked_since else None
+        self._quality_alerted_at = _utc_iso(_naive_or_none(alerted_at)) if alerted_at else None
+        return None
+
+    def _gate_reason(self) -> str | None:
+        """
+        Motivo per non inviare l'ordine dato dal cancello (`order_gate`), o None. Non sospende gli ordini
+        (`orders_blocked`): l'ordine è solo saltato. Un cancello che solleva vale come «via libera», come
+        una sonda della VM che fallisce (VM giù): l'errore va nei log.
+        """
+        gate = self.order_gate
+        if gate is None:
+            return None
+        try:
+            reason = gate()
+        except Exception as exc:
+            logger.error("Cancello degli ordini non riuscito (%s): ordine inviato", type(exc).__name__)
+            return None
+        return str(reason) if reason else None
+
+    def _record_equity(self, signal: dict, info) -> None:
+        """
+        Riga di equity del ciclo, solo su dati veri (con la serie mock di ripiego il prezzo è finto) e solo
+        con il broker paper: con un broker vero ogni lettura del conto sarebbe una richiesta di rete in più.
+        """
+        broker = self.broker
+        if getattr(info, "fallback", False) or not isinstance(broker, PaperBroker):
+            return
+        # Stessi conti di PaperBroker.get_account (cassa + posizioni × ultimo prezzo, arrotondati a 2
+        # decimali) senza ricalcolare il registro degli ordini a ogni ciclo.
+        market_value = sum(q * broker.last_prices.get(s, 0.0) for s, q in broker.positions.items())
+        account = {"cash": round(broker.cash, 2), "equity": round(broker.cash + market_value, 2),
+                   "positions": dict(broker.positions)}
+        self.equity_history.append(equity_row(signal, account, self.symbol))
+
+    def equity(self, limit: int = 500) -> dict:
+        """
+        Storia dell'equity per /api/bot/equity (contratto I13): ultime `limit` righe, dalla più vecchia.
+        {"symbol", "initial_capital", "source": "memory" | "state_db" | "state_db+memory", "rows": [{EQUITY_ROW_FIELDS}]}
+        "state_db+memory": archivio con scritture fallite, completato con i cicli in memoria di questo processo.
+        """
+        limit = max(int(limit), 1)
+        source, rows = "memory", None
+        store = self.state_store
+        if store is not None and not store.suspended:
+            # Archivio acceso: la storia sopravvive ai riavvii. Se non si legge, quella in memoria.
+            try:
+                rows, source = store.equity_rows(limit), "state_db"
+            except Exception as exc:
+                logger.warning("Archivio %s: storia dell'equity non leggibile (%s), uso quella in memoria",
+                               store.name, type(exc).__name__)
+                rows = None
+        if rows is None:
+            source, rows = "memory", list(self.equity_history)[-limit:]
+        else:
+            # Scritture fallite: l'archivio non ha quei cicli. Si aggiungono dalla memoria del processo, così
+            # l'ultima riga è sempre il conto attuale (source "state_db+memory").
+            # Solo le righe in memoria dentro la finestra letta dall'archivio (o più nuove): quelle più vecchie
+            # non mancano, sono solo fuori da `limit`. "state_db+memory" solo se dopo il taglio resta almeno
+            # una riga presa dalla memoria.
+            stored = {r.get("timestamp") for r in rows}
+            start = str(rows[0].get("timestamp") or "") if rows else ""
+            extra = [dict(r, _memory=True) for r in self.equity_history
+                     if r.get("timestamp") not in stored and str(r.get("timestamp") or "") >= start]
+            if extra:
+                rows = sorted(rows + extra, key=lambda r: str(r.get("timestamp") or ""))[-limit:]
+                if any(r.get("_memory") for r in rows):
+                    source = "state_db+memory"
+        return {"symbol": self.symbol,
+                "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
+                "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
+
+    def _risk_context(self, info, price: float, position, closed) -> RiskContext:
+        """
+        Contesto del controllo del rischio: candela chiusa su cui si decide, equity con i valori
+        esatti del broker (cassa + posizione × close dell'ultima candela chiusa) e prezzo d'ingresso
+        della posizione aperta.
+        Nessuna richiesta in più al broker: si leggono solo attributi (None se mancano).
+        """
+        cash = _real(getattr(self.broker, "cash", None))
+        pos = _real(position)
+        # Picco e drawdown sul close dell'ultima candela chiusa, come close[t] nel backtest a eventi;
+        # il prezzo del ciclo (`price`, candela in formazione) resta per lo stop. Senza candele
+        # chiuse si usa il prezzo del ciclo.
+        mark = _real(float(closed["close"].iloc[-1])) if len(closed) else None
+        mark = mark if mark is not None and mark > 0 else price
+        equity = cash + pos * mark if cash is not None and pos is not None else None
+        account = AccountView(cash=cash, position=pos,
+                              fee_bps=getattr(self.broker, "fee_bps", self.strategy.params.fee_bps),
+                              slippage_bps=getattr(self.broker, "slippage_bps", self.cfg.slippage_bps))
+        bar = pd.Timestamp(closed.index[-1]).isoformat() if len(closed) else None
+        return RiskContext(data_info=info, price=price, account=account, bar=bar, equity=equity,
+                           entry_price=_entry_price(self.broker, self.symbol, pos))
+
+    # ------------------------------------------- Candele chiuse (punto 12)
+    def data_readiness(self, data, info) -> tuple:
+        """
+        (candele chiuse, motivo «dati insufficienti» o None) per i dati scaricati: la stessa regola
+        per il ciclo e per `/api/data-health`. Normalizza indice (UTC senza fuso; `ValueError` se
+        non è un indice di date crescente e senza duplicati) e `info`, poi conta le candele chiuse
+        contro `bars_needed`. Non chiama la strategia: se `generate_signals` rifiuta dati che
+        bastano per il suo riscaldamento, il ciclo lo scopre valutando (`_short_after_rejection`).
+        """
+        data = _check_index(data)
+        info = _naive_info(info)
+        if not len(data):
+            return data, f"dati insufficienti: 0 candele chiuse, ne servono {self.bars_needed}: nessun ordine"
+        return self._closed_bars(data, info)
+
+    def _now(self) -> pd.Timestamp:
+        """Ora del motore (`clock`) in UTC senza fuso."""
+        return _naive_utc(self.clock())
+
+    def _block_reason(self, info) -> str | None:
+        return _block_reason(info, self._now())
+
+    @property
+    def bars_needed(self) -> int:
+        """
+        Candele chiuse minime per valutare il segnale, le stesse con cui il backtest valuta la
+        prima barra: `warmup_bars() + 1` della strategia e, se `generate_signals` ne vuole di più,
+        quelle: `signal_min_bars` del backtest a eventi, misurato la prima volta che la strategia
+        rifiuta le candele chiuse, oppure il minimo che dichiara con `InsufficientDataError` (con
+        dati abbondanti non serve e non costa nulla). Per l'incrocio di medie è
+        `long_window` (prima era `long_window + 1`: con un segnale già a 1 sulla prima barra il bot
+        comprava una barra dopo il backtest).
+        """
+        base = max(int(self.strategy.warmup_bars()) + 1, 1)
+        if self._min_bars is not None and self._min_bars[0] == self._strategy_id():
+            return max(base, self._min_bars[1])
+        return base
+
+    def _strategy_id(self) -> str:
+        params = self.strategy.params
+        params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        return json.dumps([_code_fingerprint(type(self.strategy)), params], sort_keys=True, default=str)
+
+    def _short_after_rejection(self, data, closed) -> str | None:
+        """
+        `generate_signals` ha rifiutato le candele chiuse (ValueError): misura una volta le barre
+        minime che accetta (`signal_min_bars` del backtest a eventi; conta solo il numero, quindi
+        si misura su tutti i dati scaricati) e restituisce il motivo «dati insufficienti» se le
+        chiuse sono meno di quelle, altrimenti None (l'errore è un altro e resta un errore del ciclo).
+        """
+        base = self.bars_needed
+        try:
+            self.strategy.generate_signals(data.copy())
+        except InsufficientDataError as exc:
+            # Troppe poche barre anche con tutti i dati scaricati (la strategia lo dice): «dati
+            # insufficienti» con il minimo della strategia, non un errore del ciclo (contratto I1).
+            found = _INSUFFICIENT.search(str(exc))
+            need = max(base, int(found.group(1))) if found else max(base, len(data) + 1)
+            # Si ricorda come il minimo misurato: bars_needed e data_readiness (/api/data-health) lo usano.
+            self._min_bars = (self._strategy_id(), need)
+            return f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
+        except ValueError:
+            # Rifiuta anche tutti i dati scaricati per un altro motivo (colonne, valori): resta
+            # l'errore della strategia.
+            return None
+        from backtest.event_driven import signal_min_bars   # locale: il backtest importa core.pipeline
+        need = max(base, int(signal_min_bars(self.strategy, data, guess=base)))
+        self._min_bars = (self._strategy_id(), need)
+        if len(closed) < need:
+            return f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
+        return None
+
+    def _closed_bars(self, data, info) -> tuple:
+        """
+        (candele chiuse di `data`, motivo per non valutare o None). L'ultima candela è chiusa
+        solo se inizio + durata + un margine (un minuto, al massimo un quinto della durata) è
+        passato sia per `clock()` sia per l'ora del download (`info.fetched_at`): dati presi
+        dalla cache o da un feed in ritardo non chiudono una candela che, quando sono stati
+        scaricati, era ancora in formazione. Senza l'ora del download (`fetched_at` mancante o
+        ≤ 0) l'ultima candela resta aperta (regola prudente: al massimo una candela di ritardo);
+        quella prima è chiusa perché ne esiste già una più nuova. Vale per ogni intervallo: con SPY giornaliero la
+        candela di oggi si usa dalla mezzanotte UTC dopo. La candela in formazione non si usa
+        mai: se le chiuse sono meno di `bars_needed` (`warmup_bars() + 1` della strategia), niente
+        segnale e niente ordini.
+        """
+        duration = candle_duration(self.cfg.data_interval)
+        fetched = _fetched_time(info)
+        end = pd.Timestamp(data.index[-1]) + duration + _close_margin(self.cfg.data_interval)
+        closed = data if fetched is not None and end <= min(self._now(), fetched) else data.iloc[:-1]
+        need = self.bars_needed
+        if len(closed) < need:
+            return closed, f"dati insufficienti: {len(closed)} candele chiuse, ne servono {need}: nessun ordine"
+        return closed, None
+
+    def _signal_key(self, closed, info) -> dict:
+        """
+        Cosa identifica una valutazione: ultima candela chiusa (inizio e close), fonte,
+        simbolo, intervallo, strategia e parametri. Passa da JSON, così quella salvata in
+        status.json (bot senza VM) si confronta con quella nuova.
+        """
+        params = self.strategy.params
+        # Finestra dell'impronta: long_window per l'incrocio di medie (chiave di sempre), altrimenti le
+        # barre che la strategia usa.
+        window = getattr(params, "long_window", None) or self.bars_needed - 1
+        params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        # Impronta delle ultime long_window + 1 close: coglie le correzioni della fonte anche
+        # sulle candele prima dell'ultima, che la strategia usa.
+        tail = closed["close"].iloc[-(window + 1):].to_numpy(dtype="<f8")
+        closes = hashlib.sha256(np.ascontiguousarray(tail).tobytes()).hexdigest()[:16]
+        key = {"version": SIGNAL_KEY_VERSION, "symbol": self.symbol, "interval": self.cfg.data_interval,
+               "source": info.source, "bar": pd.Timestamp(closed.index[-1]).isoformat(),
+               "bar_close": float(closed["close"].iloc[-1]), "closes": closes, "strategy": self.strategy.name,
+               "code": _code_fingerprint(type(self.strategy)), "params": params}
+        return json.loads(json.dumps(key, default=str))
+
+    def _evaluate(self, closed, key: dict) -> tuple[dict, bool]:
+        """
+        (segnale della strategia, riusato?). Con la stessa chiave dell'ultima valutazione e la
+        stessa funzione di valutazione si riusa il segnale senza ricalcolarlo; la prima volta
+        la chiave può venire da `last_signal` (ricaricato da status.json dal bot senza VM).
+        """
+        method = self.strategy.latest_signal
+        evaluator = getattr(method, "__func__", method)
+        cache = self._signal_cache
+        if cache is None and isinstance(self.last_signal, dict) and self.last_signal.get("signal_key") == key:
+            raw = _strategy_output_from(self.last_signal)
+            cache = {"key": key, "raw": raw, "evaluator": None} if raw is not None else None
+        if cache is not None and cache["key"] == key and cache["evaluator"] in (None, evaluator):
+            logger.debug("Segnale di %s riusato: candela %s già valutata.", self.symbol, key["bar"])
+            return dict(cache["raw"]), True
+        raw = self.strategy.latest_signal(closed)
+        self._signal_cache = {"key": key, "raw": dict(raw), "evaluator": evaluator}
+        return raw, False
 
     def _data_status(self) -> dict | None:
         """
@@ -195,33 +1099,44 @@ class TradingEngine:
         if info is None:
             return None
         out = info.to_dict()
-        age = bar_age(info.last_bar)
+        age = bar_age(info.last_bar, self._now())
         out["age_seconds"] = round(age.total_seconds()) if age is not None else None
-        out["orders_blocked"] = order_block_reason(info)
+        # Stesso controllo del ciclo (di norma DataGuard, che ricalcola l'età dei dati adesso),
+        # senza target né prezzo. Un RiskManager che non ci riesce non deve far fallire /api/status.
+        try:
+            out["orders_blocked"] = self.risk.review(None, RiskContext(data_info=info)).blocked
+        except Exception as exc:
+            out["orders_blocked"] = f"controllo non disponibile: {type(exc).__name__}: {exc}"
+        out["quality"] = self._quality
+        quality_block = self.quality_block(self._quality)
+        if self._short_data or self._store_block or quality_block:  # candele insufficienti o non valide, archivio
+            out["orders_blocked"] = "; ".join(
+                r for r in (self._short_data, self._store_block, quality_block, out["orders_blocked"]) if r)
         return out
 
     def _cash(self) -> float | None:
-        try:
-            return float(self.broker.get_account()["cash"])
-        except (NotImplementedError, KeyError):
-            return None
+        return self.executor.cash()
+
+    def _size_buy(self, price: float, target: Target, position: float | None = None):
+        """Dimensiona l'acquisto per `target` con il `Sizer` del motore; annota il motivo se salta."""
+        # Si legge solo ciò che serve: con un broker vero ogni lettura è una richiesta di rete.
+        account = account_view(self.broker, self.symbol, position=position, read_position=False,
+                               read_cash=getattr(self.sizer, "needs_cash", True),
+                               fee_bps=self.strategy.params.fee_bps, slippage_bps=self.cfg.slippage_bps)
+        sizing = self.sizer.size(target, price, account)
+        self._buy_skip_reason = None if sizing.intent is not None else sizing.skipped
+        return sizing
 
     def _buy_quantity(self, price: float) -> float:
         """
-        Quantità da comprare: fissa (TRADE_QUANTITY > 0) oppure una
-        percentuale della liquidità disponibile (POSITION_SIZE_PCT), al netto
-        delle commissioni e arrotondata per difetto a 6 decimali.
+        Quantità da comprare per entrare del tutto (peso 1) al prezzo `price`:
+        fissa (TRADE_QUANTITY > 0) oppure una percentuale della liquidità
+        disponibile (POSITION_SIZE_PCT), al netto dei costi e arrotondata per
+        difetto a 6 decimali. 0.0 se l'acquisto salta: il motivo è in
+        `_buy_skip_reason`. Delega al `Sizer` (core/pipeline.py).
         """
-        if self.cfg.trade_quantity > 0:
-            return self.cfg.trade_quantity
-        try:
-            cash = float(self.broker.get_account()["cash"])
-        except (NotImplementedError, KeyError):
-            return 0.0
-        pct = min(max(self.cfg.position_size_pct, 0.0), 100.0) / 100
-        fee = self.strategy.params.fee_bps / 10_000
-        qty = cash * pct / (price * (1 + fee))
-        return int(qty * 1e6) / 1e6
+        sizing = self._size_buy(price, Target(self.symbol, 1.0))
+        return sizing.intent.quantity if sizing.intent is not None else 0.0
 
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:
@@ -243,6 +1158,8 @@ class TradingEngine:
             return False
         self._stop_event = asyncio.Event()
         self.started_at = _now()
+        # ENTRY_AFTER_NEW_CROSS: a ogni avvio (anche la presa della staffetta) si aspetta un incrocio nuovo.
+        self._await_cross = bool(getattr(self.cfg, "entry_after_new_cross", False))
         self._task = asyncio.create_task(self._loop(), name="trading-loop")
         return True
 

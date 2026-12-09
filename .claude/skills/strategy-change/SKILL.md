@@ -19,11 +19,34 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
   medie centrate, niente indicatori calcolati sull'intera serie e poi riusati indietro.
 - Errori chiari (`ValueError`) per colonne mancanti o dati insufficienti, come la strategia esistente.
 - Nuovi parametri in `StrategyParams` con validazione in `__post_init__`.
+- `warmup_bars()`: indice della prima barra con tutti gli indicatori definiti (0 se non servono).
+  Il backtest valuta strategia e Buy & Hold solo da lì.
 - Non toccare `BaseStrategy.backtest`: applica già il ritardo di una barra e i costi.
 
 ## 3. Regole che non si cambiano
 - La posizione detenuta in t è il segnale di t-1 (`shift(1)` in `backtest`).
-- I costi sono `fee_bps` sul turnover a ogni cambio di posizione.
+- L'ordine si esegue all'open della barra t (`execution="next_open"`, predefinito): la barra
+  d'ingresso rende open→close, quella d'uscita close precedente→open. `execution="close"`
+  (close della barra del segnale) serve solo per confronto: non usarlo per presentare risultati.
+- Rendimenti, costi, prezzi dei trade e posizione effettiva escono da una sola funzione,
+  `position_path` (`position_returns` ne è l'involucro senza stop)
+  (`strategy/quant_model.py`), usata anche da `research.window_returns` e, in matrice, da
+  `optimization.sma_grid_vectorized`: una modifica alla formula va fatta lì.
+- I costi sono `fee_bps` a ogni cambio di posizione, sulla barra d'esecuzione, in forma
+  moltiplicativa: `(1 − fee_bps/10000)`.
+- Stop loss, take profit e trailing stop (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`, spenti
+  di norma) stanno solo in `position_path`: livelli dal prezzo d'ingresso eseguito; gap all'apertura
+  -> uscita all'open; candela che tocca stop e target -> stop (regola prudente); trailing dal massimo
+  delle barre **precedenti**; barra d'ingresso con `next_open` solo minimo/massimo, uscita a
+  min(livello, open) per stop e trailing (il livello supera l'open se s > sl/(1 − sl)); nessun controllo
+  sulla barra dell'uscita da segnale; nessun rientro finché il segnale non torna a 0. Il bot non li
+  applica: dichiaralo quando presenti un backtest con stop. Ogni modifica va con il test di prefisso
+  (`test_stops_are_prefix_invariant`: `backtest(dati[:t+1])` = inizio di `backtest(dati)`).
+- `position_size_pct` < 100: a ogni BUY si investe quella quota della cassa e **non si ribilancia**
+  fino alla vendita (`scale_exposure`, chiamata dopo i rendimenti al 100%; mai «quota × rendimento
+  per barra»). Al 100% la funzione non si chiama e i risultati restano identici al bit. Il Buy &
+  Hold resta al 100%; la griglia in matrice delega a `grid_search`.
+- Un segnale che cambia sull'ultima barra non è un trade: va in `metrics["pending_order"]`.
 - Il bot live (`core/engine.py`) in intraday usa solo barre chiuse: l'ultima barra in
   formazione si scarta prima di `latest_signal`.
 - Il broker predefinito resta `paper`.
@@ -31,14 +54,25 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
 ## 4. Test obbligatori (tests/test_quant_model.py)
 - Segnali uguali alla definizione su dati costruiti a mano (come `test_signals_match_sma_definition`).
 - Look-ahead: su una serie sempre crescente la prima barra con `signal == 1` non guadagna.
+- Look-ahead per troncamento (`tests/test_lookahead.py`): `assert_no_lookahead(strategia, dati_mock)` di `strategy/lookahead.py` deve passare. Il test `test_every_strategy_has_no_lookahead` lo applica da solo a ogni sottoclasse concreta di `BaseStrategy`; per indicatori ricorsivi (EMA, RSI) o segnali a stato misura con `check_recursive` la dipendenza dallo storico e riportala.
+- Esecuzione (`tests/test_execution.py`): su dati costruiti a mano il salto tra il close del
+  segnale e l'open successivo non è guadagnato e i trade hanno data e open della barra d'esecuzione.
 - Costi: con `fee_bps > 0` il rendimento è più basso che con `fee_bps = 0`.
+- Parità con il backtest a eventi (`tests/test_event_driven.py`, `backtest/event_driven.py`): stessi
+  trade e prezzi, equity uguale tolto il fattore noto delle commissioni (`expected_event_equity`).
+  Se una modifica al vettorizzato la rompe, trova la regola diversa: non allargare le tolleranze.
 - Parametri non validi e dati insufficienti sollevano `ValueError`.
 - Solo dati mock o costruiti: nessuna chiamata di rete.
 
 ## 5. Verifica e resoconto
 - `python -m pytest -q` (parte anche dall'hook a fine turno).
 - Riporta in tabella, sugli stessi dati mock e stesso capitale: rendimento totale, CAGR,
-  Sharpe, max drawdown e numero di trade della strategia, accanto al Buy & Hold.
+  Sharpe, max drawdown e numero di trade della strategia, accanto al Buy & Hold
+  (`buy_and_hold_return_pct`: stesso inizio dopo il riscaldamento, stessa esecuzione, commissione
+  d'ingresso). Per confrontare strategie con riscaldamenti diversi passa lo stesso `start`.
 - Se confronti con backtesting.py o Backtrader, usa stessi dati, commissioni e
-  regola di esecuzione (ordine alla chiusura di t, eseguito su t+1) e spiega le differenze.
+  regola di esecuzione (ordine deciso alla chiusura di t, eseguito all'open di t+1: `next_open`
+  di QTS, il predefinito di Backtrader e backtesting.py) e spiega le differenze.
+- Dichiara sempre la regola d'esecuzione usata (`metrics["params"]["execution"]`) e, se ci sono,
+  `pending_order` e `open_missing_bars`.
 - Non presentare un backtest come previsione di rendimenti futuri.

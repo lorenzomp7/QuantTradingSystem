@@ -6,7 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
-from strategy.research import cost_sensitivity, walk_forward, window_returns
+from strategy.research import (
+    _degradation,
+    cost_sensitivity,
+    holdout_validation,
+    jesse_score,
+    walk_forward,
+    window_returns,
+)
 from utils.data_fetcher import generate_mock_ohlcv
 
 
@@ -107,7 +114,54 @@ def test_walk_forward_expanding_training(data):
     out = walk_forward(MovingAverageCrossover, data, CANDIDATES[:2], train_bars=300, test_bars=200,
                        holdout_bars=0, max_folds=2, training="expanding",
                        base_params=StrategyParams(), bars_per_year=252)
-    assert out["folds"][1]["training_start"] == str(data.index[0])
+    assert out["folds"][1]["training_start"] == data.index[0].strftime("%Y-%m-%d")
+
+
+@pytest.mark.parametrize("training", ["rolling", "expanding"])
+def test_walk_forward_training_starts_after_longest_warmup(data, training):
+    from strategy.research import _window_metrics
+
+    # Riscaldamento più lungo: SMA 100 → barra 99. Ogni fold valuta i candidati da max(inizio, 99).
+    out = walk_forward(MovingAverageCrossover, data, CANDIDATES, train_bars=300, test_bars=150, holdout_bars=150,
+                       max_folds=3, objective="sharpe", training=training,
+                       base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    for fold, boundary in zip(out["folds"] + [out["holdout"]], (300, 450, 600, len(data) - 150)):
+        start = 0 if training == "expanding" else boundary - 300
+        first = max(start, 99)
+        assert fold["training_start"] == data.index[start].strftime("%Y-%m-%d")
+        assert fold["training_evaluated_from"] == data.index[first].strftime("%Y-%m-%d")
+        for row in fold["training"]:
+            strat = MovingAverageCrossover(StrategyParams(fee_bps=5, **row["parameters"]))
+            m, _ = _window_metrics(strat, data, first, boundary, 252)
+            assert row["score"] == m["sharpe_ratio"]       # tutti sullo stesso tratto, dopo il riscaldamento
+    # Il primo fold «rolling» parte dalla barra 0 ma è valutato dalla 99; il terzo parte dalla 300.
+    assert out["folds"][0]["training_evaluated_from"] == data.index[99].strftime("%Y-%m-%d")
+    if training == "rolling":
+        assert out["folds"][2]["training_evaluated_from"] == out["folds"][2]["training_start"]
+
+
+def test_walk_forward_short_training_after_warmup_is_a_clear_error(data):
+    # SMA 150: riscaldamento di 149 barre, il primo training ne ha 150 → resta 1 barra valutabile.
+    with pytest.raises(ValueError, match=r"long_window.: 150.*riscaldamento di 149 barre, ne resta 1 da valutare"):
+        walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 150}], train_bars=150,
+                     test_bars=100, max_folds=2, base_params=StrategyParams())
+    # Con 2 barre valutabili si può (il riscaldamento lo decide il candidato più lento).
+    out = walk_forward(MovingAverageCrossover, data, [{"short_window": 10, "long_window": 149}], train_bars=150,
+                       test_bars=100, max_folds=1, base_params=StrategyParams())
+    assert out["folds"][0]["training_evaluated_from"] == data.index[148].strftime("%Y-%m-%d")
+
+
+def test_walk_forward_altered_test_bars_do_not_change_earlier_choices(data):
+    kwargs = dict(train_bars=300, test_bars=150, holdout_bars=150, max_folds=4, objective="sharpe",
+                  base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    a = walk_forward(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    changed = data.copy()
+    changed.iloc[600:, :] = changed.iloc[600:, :].to_numpy()[::-1] * 0.6    # dal test del terzo fold in poi
+    b = walk_forward(MovingAverageCrossover, changed, CANDIDATES, **kwargs)
+    for i in (0, 1, 2):                      # i fold con training prima della barra 600: stesse scelte e punteggi
+        assert a["folds"][i]["chosen"] == b["folds"][i]["chosen"]
+        assert a["folds"][i]["training"] == b["folds"][i]["training"]
+    assert a["folds"][2]["test"] != b["folds"][2]["test"]
 
 
 # ----------------------------------------------------------------- API
@@ -115,14 +169,15 @@ def test_costs_endpoint():
     import main
 
     with TestClient(main.app) as client:
-        r = client.get("/api/backtest/costs", params={"symbol": "SPY", "short_window": 10, "long_window": 30})
+        r = client.get("/api/backtest/costs", params={"symbol": "SPY", "short_window": 10, "long_window": 30,
+                                                      "period": "2y"})
         assert r.status_code == 200, r.text
         body = r.json()
         assert len(body["rows"]) == 6
         assert body["rows"][0]["bars_per_year"] == 252
 
 
-def test_window_trade_prices_use_signal_bar_close(data):
+def test_window_trade_prices_use_execution_bar_open(data):
     from strategy.research import _window_trades
 
     strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20))
@@ -130,18 +185,489 @@ def test_window_trade_prices_use_signal_bar_close(data):
     trades = _window_trades(w)
     change = w.positions.diff().fillna(w.positions)
     first = change[change != 0].index[0]
-    i = w.close.index.get_loc(first)
-    # La posizione cambia sulla barra dopo il segnale: il prezzo è il close della barra del segnale.
-    assert trades.loc[first, "price"] == w.close.iloc[i - 1]
+    # La posizione cambia sulla barra dopo il segnale: l'ordine si esegue al suo open.
+    assert trades.loc[first, "price"] == data.loc[first, "open"]
     if w.positions.iloc[-1] > 0:
         assert trades.iloc[-1]["side"] == "SELL" and trades.iloc[-1]["price"] == w.close.iloc[-1]
+    # Con execution="close" il prezzo torna il close della barra del segnale (quella prima).
+    w_close = window_returns(MovingAverageCrossover(StrategyParams(short_window=5, long_window=20, execution="close")),
+                             data, 300, 400)
+    i = w_close.close.index.get_loc(first)
+    assert _window_trades(w_close).loc[first, "price"] == w_close.close.iloc[i - 1]
 
 
 def test_walk_forward_oos_has_buy_and_hold(data):
     out = walk_forward(MovingAverageCrossover, data, CANDIDATES[:2], train_bars=400, test_bars=150,
                        max_folds=2, base_params=StrategyParams(), bars_per_year=252)
-    closes = [data["close"].iloc[400:550], data["close"].iloc[550:700]]
+    # Buy & Hold di ogni finestra come nel backtest: compra all'open della seconda barra della
+    # finestra, paga la commissione d'ingresso (5 bps) e non vende.
     expected = 1.0
-    for c in closes:
-        expected *= c.iloc[-1] / c.iloc[0]
+    for a, b in ((400, 550), (550, 700)):
+        expected *= data["close"].iloc[b - 1] / data["open"].iloc[a + 1] * (1 - 5 / 10_000)
     assert out["oos"]["buy_and_hold_return_pct"] == pytest.approx((expected - 1) * 100, abs=0.01)
+
+
+@pytest.mark.parametrize(("execution", "entry"), [("next_open", 13.0), ("close", 12.0)])
+def test_window_buy_and_hold_by_hand(execution, entry):
+    from strategy.research import _window_metrics
+    from tests.conftest import CLOSE, OPEN, SIGNAL, FixedSignal
+
+    # open  [10, 10, 10, 11, 13, 12, 9, 9.5], close [10, 10, 11, 12, 12.5, 10, 9, 10]; finestra = barre 3..7.
+    idx = pd.date_range("2024-01-01", periods=8, freq="D")
+    df = pd.DataFrame({"open": np.asarray(OPEN, dtype=float), "close": np.asarray(CLOSE, dtype=float), "sig": SIGNAL},
+                      index=idx)
+    c, s = 10 / 10_000, 20 / 10_000
+    strat = FixedSignal(StrategyParams(short_window=1, long_window=2, fee_bps=10, slippage_bps=20, execution=execution))
+    w = window_returns(strat, df, 3, 8)
+    # Il Buy & Hold compra sulla seconda barra della finestra (barra 4): all'open (13) con next_open,
+    # al close della barra 3 (12) con close; prezzo più slippage, commissione d'ingresso, nessuna vendita.
+    expected = 10.0 / (entry * (1 + s)) * (1 - c)
+    assert w.asset_returns.iloc[0] == 0.0
+    assert (1 + w.asset_returns).prod() == pytest.approx(expected)
+    assert w.asset_returns.iloc[1] == pytest.approx(12.5 / (entry * (1 + s)) * (1 - c) - 1)
+    assert w.asset_returns.iloc[2] == pytest.approx(10 / 12.5 - 1)
+    m, _ = _window_metrics(strat, df, 3, 8, 252)
+    assert m["buy_and_hold_return_pct"] == pytest.approx((expected - 1) * 100, abs=0.006)
+
+
+# ------------------------------------------------- Validazione fuori campione (punto 16)
+def test_jesse_score_formula():
+    m = {"round_trips": 6, "sharpe_ratio": 1.0, "sortino_ratio": 3.0, "calmar_ratio": 2.0}
+    trades_factor = np.log10(6) / np.log10(30)
+    assert jesse_score(m, optimal_trades=30) == pytest.approx(trades_factor * (1.0 + 0.5) / 5.5)
+    assert jesse_score(m, 30, "sortino") == pytest.approx(trades_factor * 3.5 / 15.5)
+    assert jesse_score(m, 30, "calmar") == pytest.approx(trades_factor * 2.5 / 30.5)
+    # Oltre i trade ottimali il fattore resta 1; il rapporto normalizzato non è tagliato.
+    assert jesse_score({**m, "round_trips": 100, "sharpe_ratio": 6.0}, 30) == pytest.approx(6.5 / 5.5)
+
+
+@pytest.mark.parametrize("metrics", [
+    {"round_trips": 5, "sharpe_ratio": 2.0},           # 5 trade o meno: non utilizzabile
+    {"round_trips": 40, "sharpe_ratio": -0.1},         # rapporto negativo
+    {"round_trips": 40, "sharpe_ratio": None},
+    {"round_trips": 40, "sharpe_ratio": float("nan")},
+    {"round_trips": 40, "sharpe_ratio": 0.0},          # lo Sharpe è arrotondato: 0 e −0.0 non sono positivi
+    {"round_trips": 40, "sharpe_ratio": -0.0},
+    {"round_trips": 40, "sharpe_ratio": float("inf")},
+])
+def test_jesse_score_unusable_is_floor(metrics):
+    assert jesse_score(metrics, optimal_trades=30) == 0.0001
+
+
+def test_jesse_score_rejects_bad_arguments():
+    with pytest.raises(ValueError):
+        jesse_score({"round_trips": 10, "sharpe_ratio": 1.0}, optimal_trades=1)
+    with pytest.raises(ValueError):
+        jesse_score({"round_trips": 10, "sharpe_ratio": 1.0}, optimal_trades=30, ratio="omega")
+
+
+@pytest.mark.parametrize(("train", "test", "degraded", "reason"), [
+    (2.0, 1.1, False, None),
+    (2.0, 0.9, True, "below_threshold"),
+    (1.0, -0.1, True, "sign_change"),
+    (1.0, 0.0, True, "sign_change"),
+    # Training non positivo: la scelta è già debole, qualunque sia il test (niente regole instabili).
+    (-1.0, -2.0, True, "training_not_positive"),
+    (-1.0, -0.9, True, "training_not_positive"),
+    (-0.001, -0.002, True, "training_not_positive"),
+    (-0.002, -0.001, True, "training_not_positive"),
+    (0.0, 0.5, True, "training_not_positive"),
+    (None, 0.5, True, "training_not_positive"),
+    (1.0, float("nan"), True, "test_not_available"),
+    (1.0, None, True, "test_not_available"),
+])
+def test_degradation_rule(train, test, degraded, reason):
+    assert _degradation(train, test, 0.5) == (degraded, reason)
+
+
+@pytest.mark.parametrize("objective", ["jesse", "sharpe", "total_return"])
+def test_holdout_validation_structure(data, objective):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, train_frac=0.7, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    split = round(len(data) * 0.7)
+    assert out["split"]["train_bars"] == split and out["split"]["test_bars"] == len(data) - split
+    assert out["split"]["train_end"] == data.index[split - 1].strftime("%Y-%m-%d")
+    assert out["split"]["test_start"] == data.index[split].strftime("%Y-%m-%d")
+    scores = [c["score"] for c in out["candidates"]]
+    assert out["chosen_index"] == scores.index(max(scores))
+    assert out["chosen"] == CANDIDATES[out["chosen_index"]]
+    assert out["training"] == out["candidates"][out["chosen_index"]]["training"]
+    for key in ("sharpe_ratio", "total_return_pct", "round_trips", "buy_and_hold_return_pct"):
+        assert key in out["test"] and key in out["training"]
+    assert out["degraded"] == _degradation(out["training"]["sharpe_ratio"], out["test"]["sharpe_ratio"], 0.5)[0]
+
+
+def test_holdout_test_bars_do_not_change_choice_or_training(data):
+    kwargs = {"train_frac": 0.7, "objective": "jesse", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    a = holdout_validation(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    changed = data.copy()
+    split = a["split"]["train_bars"]
+    changed.iloc[split:, :] = changed.iloc[split:, :].to_numpy()[::-1] * 0.7    # solo il test cambia
+    b = holdout_validation(MovingAverageCrossover, changed, CANDIDATES, **kwargs)
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"]
+    assert a["test"] != b["test"]
+
+
+def test_holdout_tie_goes_to_first_candidate(data):
+    same = [{"short_window": 5, "long_window": 20}, {"short_window": 5, "long_window": 20}]   # Sharpe > 0
+    out = holdout_validation(MovingAverageCrossover, data, same, objective="sharpe", base_params=StrategyParams(),
+                             bars_per_year=252)
+    assert out["candidates"][0]["score"] == out["candidates"][1]["score"]
+    assert out["chosen_index"] == 0
+    assert out["usable"] and out["chosen_reason"] == "tie_first_by_order"
+    # Pari ma non utilizzabili (Sharpe < 0): vince il primo per ordine, e il risultato lo dice.
+    weak = [{"short_window": 10, "long_window": 50}, {"short_window": 10, "long_window": 50}]
+    out = holdout_validation(MovingAverageCrossover, data, weak, objective="sharpe", base_params=StrategyParams(),
+                             bars_per_year=252)
+    assert out["candidates"][0]["score"] < 0
+    assert out["usable"] is False and out["chosen_index"] == 0 and out["chosen_reason"] == "first_by_order"
+
+
+def test_holdout_best_score_reason(data):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(fee_bps=5),
+                             bars_per_year=252)
+    assert out["usable"] and out["usable_candidates"] >= 1
+    assert out["chosen_reason"] == "best_score"
+
+
+def test_holdout_without_usable_candidate_says_so():
+    # 2 anni e medie lente: nel training (353 barre) 2 trade o meno, punteggio di Jesse al minimo.
+    data = generate_mock_ohlcv("SPY", period="2y")
+    slow = [{"short_window": 20, "long_window": 100}, {"short_window": 50, "long_window": 200}]
+    out = holdout_validation(MovingAverageCrossover, data, slow, base_params=StrategyParams(), bars_per_year=252)
+    assert {c["score"] for c in out["candidates"]} == {0.0001}
+    assert out["usable"] is False and out["usable_candidates"] == 0
+    assert out["chosen_index"] == 0 and out["chosen_reason"] == "first_by_order"
+
+
+def test_holdout_short_training_error_names_training_and_candidate(data):
+    with pytest.raises(ValueError, match=r"candidato.*long_window.: 300.*training \(200 barre"):
+        holdout_validation(MovingAverageCrossover, data.head(400), [{"short_window": 10, "long_window": 300}],
+                           train_frac=0.5, base_params=StrategyParams())
+
+
+def test_holdout_rejects_bad_arguments(data):
+    for kwargs in ({"train_frac": 0.0}, {"train_frac": 1.0}, {"objective": "calmar"},
+                   {"degrade_threshold": -0.1}, {"degrade_threshold": 1.5}):
+        with pytest.raises(ValueError):
+            holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(), **kwargs)
+    with pytest.raises(ValueError):
+        holdout_validation(MovingAverageCrossover, data, [], base_params=StrategyParams())
+    with pytest.raises(ValueError):
+        holdout_validation(MovingAverageCrossover, data, [{"short_window": 60, "long_window": 50}])
+
+
+# ------------------------- Candidati utilizzabili per obiettivo e training dopo il riscaldamento
+SLOW = [{"short_window": 10, "long_window": 50}, {"short_window": 20, "long_window": 100}]
+
+
+@pytest.mark.parametrize("objective", ["sharpe", "total_return"])
+def test_holdout_usable_follows_objective_when_all_negative(data, objective):
+    # Sui dati RESEARCH di 5 anni entrambi i candidati perdono sul training: nessuno è utilizzabile,
+    # anche se uno dei due ha comunque il punteggio migliore.
+    out = holdout_validation(MovingAverageCrossover, data, SLOW, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    assert all(c["training"]["sharpe_ratio"] < 0 and c["training"]["total_return_pct"] < 0
+               for c in out["candidates"])
+    assert [c["usable"] for c in out["candidates"]] == [False, False]
+    assert out["usable"] is False and out["usable_candidates"] == 0
+    assert out["chosen_reason"] == "best_score"           # scelta unica, ma da non usare
+
+
+@pytest.mark.parametrize("objective", ["jesse", "sharpe", "total_return"])
+def test_holdout_usable_rule_per_candidate(data, objective):
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, objective=objective,
+                             base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+    for c in out["candidates"]:
+        t = c["training"]
+        expected = {"jesse": c["score"] > 0.0001,
+                    "sharpe": t["sharpe_ratio"] > 0,
+                    "total_return": t["total_return_pct"] > 0 and t["round_trips"] >= 1}[objective]
+        assert c["usable"] is expected
+    assert out["usable_candidates"] == sum(c["usable"] for c in out["candidates"])
+    assert out["usable"] is out["candidates"][out["chosen_index"]]["usable"]
+
+
+def test_holdout_training_starts_after_longest_warmup(data):
+    from strategy.research import _window_metrics
+
+    kwargs = {"objective": "sharpe", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, **kwargs)
+    split, start = out["split"]["train_bars"], 99            # riscaldamento più lungo: SMA 100
+    assert out["split"]["training_evaluated_from"] == data.index[start].strftime("%Y-%m-%d")
+    assert out["split"]["training_evaluated_bars"] == split - start
+    for c in out["candidates"]:
+        # Tutti sullo stesso tratto, anche la SMA 20 che sarebbe pronta dalla barra 19.
+        assert c["training"]["bars"] == split - start
+        strat = MovingAverageCrossover(StrategyParams(fee_bps=5, **c["parameters"]))
+        m, _ = _window_metrics(strat, data, start, split, 252)
+        assert c["score"] == m["sharpe_ratio"]
+    # Il test fuori campione non cambia: stessa finestra e stessi parametri congelati.
+    chosen = MovingAverageCrossover(StrategyParams(fee_bps=5, **out["chosen"]))
+    test_m, _ = _window_metrics(chosen, data, split, len(data), 252)
+    assert out["test"]["sharpe_ratio"] == test_m["sharpe_ratio"]
+    assert out["test"]["bars"] == len(data) - split
+
+
+def test_holdout_warmup_changes_only_training_not_test(data):
+    # Con un solo candidato il test fuori campione è lo stesso aggiungendo un candidato più lento.
+    base = {"objective": "sharpe", "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+    alone = holdout_validation(MovingAverageCrossover, data, [CANDIDATES[0]], **base)
+    both = holdout_validation(MovingAverageCrossover, data, [CANDIDATES[0], {"short_window": 50, "long_window": 200}],
+                              **base)
+    assert alone["split"]["training_evaluated_from"] != both["split"]["training_evaluated_from"]
+    if both["chosen_index"] == 0:
+        assert both["test"] == alone["test"]
+
+
+# ------------------------------- Ricerca genetica dentro holdout_validation (giro 6, voce 16)
+SPACE = {"short_window": (5, 50), "long_window": (60, 200)}
+GA = {"method": "genetic", "space": SPACE, "seed": 11, "population": 8, "generations": 4,
+      "base_params": StrategyParams(fee_bps=5), "bars_per_year": 252}
+
+
+def _ga(data, candidates=None, **kwargs):
+    return holdout_validation(MovingAverageCrossover, data, candidates, **{**GA, **kwargs})
+
+
+def test_holdout_grid_says_its_method():
+    data = generate_mock_ohlcv("RESEARCH", period="5y")
+    out = holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(), bars_per_year=252)
+    assert out["method"] == "grid" and out["genetic"] is None
+    assert out == {**holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(),
+                                        bars_per_year=252, method="grid", seed=99, population=4, shown=1)}
+
+
+def test_holdout_genetic_test_bars_do_not_change_the_search(data):
+    a = _ga(data)
+    changed = data.copy()
+    split = a["split"]["train_bars"]
+    changed.iloc[split:, :] = changed.iloc[split:, :].to_numpy()[::-1] * 0.7    # solo il test cambia
+    b = _ga(changed)
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"]
+    for key in ("history", "evaluations", "valid"):
+        assert a["genetic"][key] == b["genetic"][key]
+    assert a["test"] != b["test"]
+
+
+def test_holdout_genetic_never_reads_past_the_split_before_the_test(data, monkeypatch):
+    lengths = []
+    original = MovingAverageCrossover.generate_signals
+
+    def spy(self, frame):
+        lengths.append(len(frame))
+        return original(self, frame)
+
+    monkeypatch.setattr(MovingAverageCrossover, "generate_signals", spy)
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    assert len(lengths) == out["genetic"]["valid"] + 1                  # una per combinazione valida, poi il test
+    assert all(n <= split for n in lengths[:-1]) and lengths[-1] == len(data)
+
+
+def test_holdout_genetic_scores_are_jesse_on_the_training_only(data):
+    from strategy.research import _HOLDOUT_KEYS, _window_metrics
+
+    out = _ga(data, shown=1000)
+    split, warmup = out["split"]["train_bars"], 199                    # riscaldamento dalla lunga 200
+    assert out["objective"] == "jesse"
+    assert out["split"]["training_evaluated_from"] == data.index[warmup].strftime("%Y-%m-%d")
+    assert len(out["candidates"]) == out["genetic"]["valid"] == out["genetic"]["shown"]
+    for row in out["candidates"]:
+        assert row["training"]["bars"] == split - warmup
+        m, _ = _window_metrics(MovingAverageCrossover(StrategyParams(fee_bps=5, **row["parameters"])),
+                               data, warmup, split, 252)
+        assert row["score"] == jesse_score(m) and row["training"] == {k: m.get(k) for k in _HOLDOUT_KEYS}
+        assert row["usable"] is (row["score"] > 0.0001)
+        lo_hi = [SPACE["short_window"], SPACE["long_window"]]
+        assert all(lo <= v <= hi and type(v) is int for v, (lo, hi) in zip(row["parameters"].values(), lo_hi))
+        assert list(row["parameters"]) == ["short_window", "long_window"]
+
+
+def test_holdout_genetic_test_uses_frozen_parameters_and_buy_and_hold(data):
+    from strategy.research import _HOLDOUT_KEYS, _window_metrics
+
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    chosen = MovingAverageCrossover(StrategyParams(fee_bps=5, **out["chosen"]))
+    m, _ = _window_metrics(chosen, data, split, len(data), 252)
+    assert out["test"] == {k: m.get(k) for k in _HOLDOUT_KEYS}
+    assert out["test"]["buy_and_hold_return_pct"] == m["buy_and_hold_return_pct"] is not None
+    assert out["test"]["bars"] == len(data) - split
+    assert out["degraded"] == _degradation(out["training"]["sharpe_ratio"], out["test"]["sharpe_ratio"], 0.5)[0]
+
+
+def test_holdout_genetic_rows_choice_first_then_by_score(data):
+    full = _ga(data, shown=1000)
+    rows = full["candidates"]
+    assert full["chosen_index"] == 0 and rows[0]["parameters"] == full["chosen"]
+    assert full["training"] == rows[0]["training"]
+    assert rows[0]["score"] == max(r["score"] for r in rows)
+    assert [r["score"] for r in rows[1:]] == sorted((r["score"] for r in rows[1:]), reverse=True)
+    assert len({tuple(r["parameters"].values()) for r in rows}) == len(rows)
+    g = full["genetic"]
+    assert g["history"] == sorted(g["history"]) and g["history"][-1] == rows[0]["score"]
+    assert g["valid"] <= g["evaluations"] <= 8 * (4 + 1)
+    assert full["usable_candidates"] == sum(r["usable"] for r in rows)
+    assert full["usable"] is rows[0]["usable"]
+    ties = sum(r["score"] == rows[0]["score"] for r in rows)
+    assert full["chosen_reason"] == ("best_score" if ties == 1 else
+                                     "tie_first_by_order" if rows[0]["usable"] else "first_by_order")
+    # Con `shown` più piccolo le righe sono le prime, i conteggi restano su tutte le valide.
+    few = _ga(data, shown=3)
+    assert few["candidates"] == rows[:3] and few["genetic"]["shown"] == 3
+    for key in ("usable_candidates", "chosen_reason", "chosen", "test"):
+        assert few[key] == full[key]
+    assert {k: v for k, v in few["genetic"].items() if k != "shown"} == \
+        {k: v for k, v in g.items() if k != "shown"}
+
+
+def test_holdout_genetic_block_and_reproducibility(data):
+    import json
+
+    a, b, c = _ga(data), _ga(data), _ga(data, seed=12)
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    assert a["candidates"] != c["candidates"]
+    g = a["genetic"]
+    assert {k: g[k] for k in ("seed", "population", "generations", "elite", "tournament", "mutation_rate")} == \
+        {"seed": 11, "population": 8, "generations": 4, "elite": 2, "tournament": 3, "mutation_rate": 0.2}
+    assert g["space"] == {"short_window": [5, 50], "long_window": [60, 200]}
+    assert len(g["history"]) == 4 and g["evaluations"] <= 8 * 5
+    assert a["method"] == "genetic" and a["base_params"]["fee_bps"] == 5
+
+
+def test_holdout_genetic_fees_are_applied(data):
+    free = _ga(data, base_params=StrategyParams(fee_bps=0), shown=1000)
+    dear = _ga(data, base_params=StrategyParams(fee_bps=50), shown=1000)
+    by_free = {tuple(r["parameters"].values()): r["training"] for r in free["candidates"]}
+    common = [(by_free[k], r["training"]) for r in dear["candidates"]
+              if (k := tuple(r["parameters"].values())) in by_free]
+    assert common                                       # stesso seme: la prima popolazione coincide
+    for t0, t50 in common:
+        if t0["num_trades"]:
+            assert t50["total_return_pct"] < t0["total_return_pct"]
+    assert free["base_params"]["fee_bps"] == 0 and dear["base_params"]["fee_bps"] == 50
+
+
+def test_holdout_genetic_rejects_bad_arguments(data):
+    with pytest.raises(ValueError, match="method"):
+        holdout_validation(MovingAverageCrossover, data, CANDIDATES, method="random")
+    with pytest.raises(ValueError, match="space"):
+        _ga(data, space=None)
+    with pytest.raises(ValueError, match="candidat"):
+        _ga(data, CANDIDATES)
+    with pytest.raises(ValueError) as exc:
+        _ga(data, space={"short_window": (100, 120), "long_window": (60, 100)})
+    assert str(exc.value) == ("Nessuna combinazione: con method=genetic serve corta minima < lunga massima "
+                              "(short_windows e long_windows).")
+    with pytest.raises(ValueError, match=r"^L'angolo dello spazio .*'long_window': 300.*training \(200 barre"):
+        _ga(data.head(400), space={"short_window": (5, 10), "long_window": (50, 300)}, train_frac=0.5)
+    with pytest.raises(ValueError, match="sconosciuti"):
+        _ga(data, space={"short_windw": (5, 10), "long_window": (50, 100)})
+    with pytest.raises(ValueError, match="shown"):
+        _ga(data, shown=0)
+    assert _ga(data, [])["method"] == "genetic"                         # elenco vuoto ammesso
+    one = _ga(data, space={"short_window": (60, 70), "long_window": (60, 70)})   # un solo angolo valido (60, 70)
+    assert one["split"]["training_evaluated_from"] == data.index[69].strftime("%Y-%m-%d")
+
+
+# ------------------------- Spazio valido solo in parte (revisione della voce 16)
+SKEWED = {"short_window": (5, 400), "long_window": (6, 7)}               # quasi tutto corta >= lunga
+
+
+def test_holdout_genetic_history_is_null_until_the_first_valid_generation(data):
+    # Seme 0: nelle prime 3 generazioni nessuna combinazione valida. `history` non ha −∞ (non è JSON):
+    # null fino alla prima generazione con una valida, poi il miglior punteggio, che non scende.
+    out = _ga(data, space=SKEWED, seed=0)
+    h = out["genetic"]["history"]
+    assert len(h) == GA["generations"]
+    assert h[:3] == [None, None, None] and h[3] == out["candidates"][0]["score"] == 0.0001
+    first = next(i for i, v in enumerate(h) if v is not None)
+    assert all(v is not None and np.isfinite(v) for v in h[first:]) and h[first:] == sorted(h[first:])
+
+
+def test_holdout_genetic_without_any_valid_combination_says_which_lists(data):
+    from strategy.research import NO_GENETIC_VALID
+
+    with pytest.raises(ValueError) as exc:
+        _ga(data, space=SKEWED, seed=1)                                 # nessuna corta < lunga in 40 prove
+    assert str(exc.value) == NO_GENETIC_VALID
+    assert "short_windows" in NO_GENETIC_VALID and "long_windows" in NO_GENETIC_VALID
+
+
+def test_holdout_genetic_passes_the_reported_constants_to_the_search(data, monkeypatch):
+    # elite, tournament e mutation_rate del blocco `genetic` sono quelli passati davvero alla ricerca,
+    # non i predefiniti di genetic_search (che potrebbero cambiare).
+    from strategy import optimization
+
+    real, seen = optimization.genetic_search, {}
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    g = _ga(data)["genetic"]
+    for key in ("elite", "tournament", "mutation_rate", "population", "generations", "seed"):
+        assert seen[key] == g[key], key
+
+
+@pytest.mark.parametrize(("value", "reason"), [(0.5, "tie_first_by_order"), (0.0001, "first_by_order")])
+def test_holdout_genetic_tie_goes_to_the_first_evaluated_combination(data, monkeypatch, value, reason):
+    # Punteggio uguale per tutte: vince la prima combinazione valutata, le altre seguono nell'ordine di
+    # valutazione; chosen_reason dice la parità (utilizzabili con 0.5, al minimo di Jesse con 0.0001).
+    import strategy.research as research
+    from strategy import optimization
+
+    real, order = optimization.genetic_search, []
+
+    def spy(*args, evaluate, **kwargs):
+        def recording(params):
+            row = evaluate(params)
+            if row is not None:
+                order.append(row["parameters"])
+            return row
+        return real(*args, evaluate=recording, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    monkeypatch.setattr(research, "jesse_score", lambda *args, **kwargs: value)
+    out = _ga(data, shown=1000)
+    assert out["chosen"] == order[0] and out["chosen_index"] == 0
+    assert [r["parameters"] for r in out["candidates"]] == order
+    assert out["chosen_reason"] == reason
+
+
+def test_holdout_genetic_search_receives_only_the_training(data, monkeypatch):
+    # La ricerca riceve solo le barre del training: con `evaluate` i dati servono solo ai controlli delle
+    # colonne, quindi senza questo test passare tutti i dati non si vedrebbe.
+    from strategy import optimization
+
+    real, frames = optimization.genetic_search, []
+
+    def spy(strategy_cls, frame, *args, **kwargs):
+        frames.append(frame)
+        return real(strategy_cls, frame, *args, **kwargs)
+
+    monkeypatch.setattr(optimization, "genetic_search", spy)
+    out = _ga(data)
+    split = out["split"]["train_bars"]
+    assert len(frames) == 1 and len(frames[0]) == split
+    assert frames[0].index.equals(data.index[:split])
+
+
+def test_holdout_genetic_type_error_in_parameters_means_invalid(data, monkeypatch):
+    # Una combinazione che i parametri rifiutano con TypeError (non solo ValueError) è non valida, come
+    # negli angoli dello spazio: niente errore dello studio, nessuna riga per lei.
+    import strategy.research as research
+
+    real = research.replace
+
+    def picky(obj, **changes):
+        if changes.get("short_window", 0) % 2 == 1:                     # corte dispari
+            raise TypeError("short_window rifiutata")
+        return real(obj, **changes)
+
+    monkeypatch.setattr(research, "replace", picky)
+    out = _ga(data, shown=1000)
+    assert out["candidates"] and all(r["parameters"]["short_window"] % 2 == 0 for r in out["candidates"])
+    assert out["genetic"]["evaluations"] > out["genetic"]["valid"]

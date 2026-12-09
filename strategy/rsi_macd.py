@@ -20,6 +20,14 @@ Regole (forza = minimo delle appartenenze):
            MACD Low ∧ RSI High ∧ STO High
 Si entra quando Buy − Sell > soglia, si esce quando Sell − Buy > soglia,
 altrimenti si mantiene lo stato. Il segnale della barra t usa solo dati fino a t.
+
+Senza tutti e tre gli indicatori validi (riscaldamento, oppure un NaN a metà serie:
+un `high` mancante toglie lo stocastico per `sto_k + sto_smooth − 1` barre, una
+finestra di prezzi fermi rende NaN lo z-score MACD) lo stato si mantiene: niente
+entrate né uscite da segnale finché l'indicatore manca, quindi una posizione long
+resta aperta. Gli stop del backtest (`stop_loss_pct`, `take_profit_pct`,
+`trailing_pct`) restano attivi. Nel riscaldamento lo stato è 0, quindi nessun
+segnale long prima di `warmup_bars()` (`tests/test_warmup.py`).
 """
 
 from __future__ import annotations
@@ -30,7 +38,15 @@ import numpy as np
 import pandas as pd
 
 from strategy.indicators import macd_histogram, rsi, stochastic_k
-from strategy.quant_model import BaseStrategy
+from strategy.quant_model import (
+    EXIT_LIMITS,
+    BaseStrategy,
+    InsufficientDataError,
+    check_bps,
+    check_execution,
+    check_exit_level,
+    check_position_size,
+)
 
 # Ampiezza di base delle gaussiane, moltiplicata per `sigma`.
 _RSI_WIDTH = 10.0
@@ -64,6 +80,12 @@ class RsiMacdParams:
     initial_capital: float = 10_000.0
     fee_bps: float = 5.0
     risk_free_rate: float = 0.0
+    execution: str = "next_open"   # "next_open" (open della barra dopo il segnale) o "close"
+    slippage_bps: float = 0.0      # slippage sul prezzo d'esecuzione, a sfavore
+    position_size_pct: float = 100.0   # quota della cassa investita a ogni BUY
+    stop_loss_pct: float | None = None     # uscite protettive del backtest (None = spente)
+    take_profit_pct: float | None = None
+    trailing_pct: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("rsi_window", "macd_fast", "macd_slow", "macd_signal", "sto_k", "norm_window"):
@@ -83,14 +105,25 @@ class RsiMacdParams:
             raise ValueError("threshold deve essere in [0, 1).")
         if self.initial_capital <= 0:
             raise ValueError("initial_capital deve essere > 0.")
-        if self.fee_bps < 0:
-            raise ValueError("fee_bps non può essere negativo.")
+        check_bps("fee_bps", self.fee_bps)
+        check_bps("slippage_bps", self.slippage_bps)
+        check_execution(self.execution)
+        check_position_size(self.position_size_pct)
+        for name in EXIT_LIMITS:
+            check_exit_level(name, getattr(self, name))
 
 
 class RsiMacdFuzzy(BaseStrategy):
-    """RSI + MACD + stocastico con regole fuzzy, long-only."""
+    """
+    RSI + MACD + stocastico con regole fuzzy, long-only.
+
+    Senza indicatori validi lo stato si mantiene (niente entrate né uscite da segnale;
+    gli stop del backtest restano attivi): vedi il docstring del modulo.
+    """
 
     name = "rsi_macd_fuzzy"
+    # Per `warmup_report`: le forze Buy/Sell valgono 0 dove un indicatore manca, non sono indicatori.
+    indicator_columns = ("rsi", "macd_z", "sto")
 
     def __init__(self, params: RsiMacdParams | None = None) -> None:
         super().__init__(params or RsiMacdParams())
@@ -109,8 +142,8 @@ class RsiMacdFuzzy(BaseStrategy):
         if missing:
             raise ValueError(f"Il DataFrame deve contenere le colonne {missing}.")
         warm = self.warmup_bars()
-        if len(data) < warm + 2:
-            raise ValueError(f"Dati insufficienti: servono almeno {warm + 2} barre, ricevute {len(data)}.")
+        if len(data) < warm + 1:      # la barra `warm` è la prima con tutti gli indicatori definiti
+            raise InsufficientDataError(f"Dati insufficienti: servono almeno {warm + 1} barre, ricevute {len(data)}.")
         p = self.params
         df = data.copy()
 

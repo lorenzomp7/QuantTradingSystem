@@ -140,11 +140,15 @@ def test_grid_search_skips_invalid_combinations(data):
 
 def test_genetic_search_close_to_grid_optimum(data):
     space = {"short_window": (3, 30), "long_window": (31, 120)}
+    # Stesso inizio per griglia e genetico: il riscaldamento più lungo dello spazio (long_window 120),
+    # altrimenti la griglia (long_window fino a 111) partirebbe 9 barre prima.
+    start = data.index[119]
     grid = grid_search(MovingAverageCrossover, data,
                        {"short_window": list(range(3, 31, 3)), "long_window": list(range(31, 121, 10))},
-                       base_params=StrategyParams(fee_bps=5), bars_per_year=252)
+                       base_params=StrategyParams(fee_bps=5), bars_per_year=252, start=start)
     ga = genetic_search(MovingAverageCrossover, data, space, base_params=StrategyParams(fee_bps=5),
                         population=24, generations=15, seed=7, bars_per_year=252)
+    assert ga["start"] == start.strftime("%Y-%m-%d")
     best_grid = grid[0]["score"]
     assert ga["best"]["score"] >= best_grid - 0.15 * abs(best_grid)
     s, l = ga["best"]["parameters"]["short_window"], ga["best"]["parameters"]["long_window"]
@@ -168,6 +172,119 @@ def test_genetic_search_on_fuzzy_strategy(data):
     p = out["best"]["parameters"]
     assert 0.0 <= p["threshold"] <= 0.5 and 20 <= p["rsi_low"] <= 40
     assert np.isfinite(out["best"]["score"])
+
+
+# --------------------------------- genetic_search con e senza `evaluate` (giro 6, voce 16)
+# Risultati dei tre semi qui sopra (7, 1, 3) registrati prima di aggiungere `evaluate`, uguali con
+# pandas 2.3/NumPy 2.5, pandas 3.0.2 e NumPy 2.4: senza `evaluate` niente deve cambiare, nemmeno
+# l'ordine delle chiamate al generatore casuale. `start` è la data della barra indicata (il mock
+# finisce oggi).
+_MA = MovingAverageCrossover
+GA_RECORDED = [
+    (dict(strategy_cls=_MA, space={"short_window": (3, 30), "long_window": (31, 120)},
+          base_params=StrategyParams(fee_bps=5), population=24, generations=15, seed=7), 119,
+     {"best": {"metrics": {"cagr_pct": 4.07, "max_drawdown_pct": -8.56, "num_trades": 9, "sharpe_ratio": 0.377,
+                           "total_return_pct": 6.29},
+               "parameters": {"short_window": 6, "long_window": 51}, "score": 0.377},
+      "evaluations": 111, "history": [0.174] * 4 + [0.377] * 11, "objective": "sharpe"}),
+    (dict(strategy_cls=_MA, space={"short_window": (3, 20), "long_window": (25, 80)},
+          base_params=StrategyParams(), population=10, generations=4, seed=1), 79,
+     {"best": {"metrics": {"cagr_pct": -0.04, "max_drawdown_pct": -8.56, "num_trades": 11, "sharpe_ratio": 0.06,
+                           "total_return_pct": -0.07},
+               "parameters": {"short_window": 6, "long_window": 51}, "score": 0.06},
+      "evaluations": 20, "history": [0.06] * 4, "objective": "sharpe"}),
+    (dict(strategy_cls=RsiMacdFuzzy, space={"threshold": (0.0, 0.5), "rsi_low": (20.0, 40.0), "sto_low": (10.0, 30.0)},
+          base_params=RsiMacdParams(), population=8, generations=3, seed=3, objective="thesis"), 74,
+     {"best": {"metrics": {"cagr_pct": -2.35, "max_drawdown_pct": -25.35, "num_trades": 16, "sharpe_ratio": -0.034,
+                           "total_return_pct": -3.97},
+               "parameters": {"threshold": 0.028824, "rsi_low": 27.46265, "sto_low": 20.334804}, "score": -0.03799},
+      "evaluations": 23, "history": [-0.04179, -0.04179, -0.03799], "objective": "thesis"}),
+]
+
+
+@pytest.mark.parametrize(("kwargs", "start", "expected"), GA_RECORDED)
+def test_genetic_search_without_evaluate_is_unchanged(data, kwargs, start, expected):
+    out = genetic_search(data=data, bars_per_year=252, **kwargs)
+    assert out.pop("start") == data.index[start].strftime("%Y-%m-%d")
+    assert out == expected
+    assert list(out["best"]["parameters"]) == list(kwargs["space"])      # ordine delle chiavi dello spazio
+
+
+def test_space_extremes_are_the_decoded_corners():
+    from strategy.optimization import space_extremes
+
+    corners = space_extremes({"short_window": (5.4, 30), "long_window": (40, 150)}, StrategyParams())
+    assert corners == [{"short_window": 5, "long_window": 40}, {"short_window": 5, "long_window": 150},
+                       {"short_window": 30, "long_window": 40}, {"short_window": 30, "long_window": 150}]
+    assert all(type(v) is int for c in corners for v in c.values())
+    # Parametri decimali: arrotondati a 6 cifre come nel genetico.
+    assert space_extremes({"threshold": (0.1234567, 0.5)}, RsiMacdParams()) == [{"threshold": 0.123457},
+                                                                                 {"threshold": 0.5}]
+
+
+def test_genetic_search_with_evaluate_replaces_only_the_fitness(data):
+    # Con un `evaluate` che fa ciò che fa la funzione interna dallo stesso inizio, il risultato è
+    # quello registrato: `evaluate` sostituisce solo la valutazione, non la ricerca.
+    from strategy.optimization import _evaluate
+
+    kwargs, start, expected = GA_RECORDED[0]
+    seen = []
+
+    def evaluate(params):
+        seen.append(dict(params))
+        return _evaluate(_MA, kwargs["base_params"], data, params, "sharpe", 252, data.index[start])
+
+    out = genetic_search(data=data, bars_per_year=252, evaluate=evaluate, **kwargs)
+    assert out["start"] is None
+    assert {k: out[k] for k in ("best", "history", "evaluations")} == \
+        {k: expected[k] for k in ("best", "history", "evaluations")}
+    keys = [tuple(p.values()) for p in seen]
+    assert len(keys) == len(set(keys)) == out["evaluations"]             # una chiamata per combinazione
+    assert out["evaluations"] <= kwargs["population"] * (kwargs["generations"] + 1)
+
+
+def test_genetic_search_evaluate_none_means_invalid_and_best_is_its_dict(data):
+    calls = []
+
+    def evaluate(params):
+        calls.append(dict(params))
+        if params["short_window"] >= params["long_window"]:
+            return None                                                  # non valida: −∞
+        return {"parameters": dict(params), "score": -abs(params["short_window"] - 9) - abs(params["long_window"] - 33),
+                "extra": "dato dell'evaluate"}
+
+    out = genetic_search(_MA, data, {"short_window": (3, 60), "long_window": (20, 80)}, StrategyParams(),
+                         population=12, generations=6, seed=5, evaluate=evaluate)
+    valid = [c for c in calls if c["short_window"] < c["long_window"]]
+    assert out["best"]["extra"] == "dato dell'evaluate" and out["start"] is None
+    assert out["best"]["score"] == max(-abs(c["short_window"] - 9) - abs(c["long_window"] - 33) for c in valid)
+    assert out["history"] == sorted(out["history"]) and out["history"][-1] == out["best"]["score"]
+    assert len(calls) == out["evaluations"] == len({tuple(c.values()) for c in calls})
+    with pytest.raises(ValueError, match="Nessuna combinazione valida"):
+        genetic_search(_MA, data, {"short_window": (3, 60), "long_window": (20, 80)}, StrategyParams(),
+                       population=4, generations=1, evaluate=lambda p: None)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("rule", ["constant", "ties"])
+def test_genetic_search_tie_goes_to_the_first_evaluated_combination(data, seed, rule):
+    # A parità di punteggio vince la prima combinazione valutata: con punteggio costante la prima in
+    # assoluto, con molte parità la prima valutata tra quelle con il punteggio massimo.
+    calls = []
+
+    def score(params):
+        return 1.0 if rule == "constant" else float(params["short_window"] % 3 == 0) + params["long_window"] // 25
+
+    def evaluate(params):
+        calls.append(dict(params))
+        return {"parameters": dict(params), "score": score(params)}
+
+    out = genetic_search(_MA, data, {"short_window": (3, 30), "long_window": (31, 120)}, StrategyParams(),
+                         population=10, generations=5, seed=seed, evaluate=evaluate)
+    first = next(c for c in calls if score(c) == out["best"]["score"])
+    assert out["best"]["parameters"] == first
+    if rule == "constant":
+        assert first == calls[0]
 
 
 # ----------------------------------------------- Griglia SMA vettorizzata

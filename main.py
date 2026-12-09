@@ -10,10 +10,23 @@ Avvia un server FastAPI che espone:
     GET  /api/status          -> stato del bot, ultimo segnale, account
     POST /api/bot/start       -> avvia il loop di trading        (protetto)
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
-    POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto)
+    POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
-    GET  /api/backtest        -> backtest della strategia con parametri custom
+    GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
+    GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot;
+                                 engine=events: backtest a eventi con il PaperBroker)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
+    GET  /api/backtest/holdout       -> parametri scelti sul training, verifica sul test   (503 se occupato)
+    GET  /api/backtest/monte-carlo   -> trade chiusi rimescolati o ricampionati, bande     (503 se occupato)
+    GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
+    GET  /api/backtest/grid          -> griglia SMA in campione (≤ 400 celle) e Buy & Hold  (503 se occupato)
+    GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
+                                 dataset=<impronta> (backtest, costi e studi tranne multi): stessi dati di una
+                                 prova precedente, senza scaricarli; 404 se non più disponibili (contratto I17)
+    POST /api/jobs?kind=…     -> calcolo in background (stessi parametri della GET), 202 con l'id (contratto I16)
+    GET  /api/jobs/{id}       -> stato, avanzamento, errore o risultato (JSON identico alla GET)
+    POST /api/jobs/{id}/cancel -> annulla il calcolo (ferma il processo figlio; il download dei dati finisce prima)
+    GET  /api/jobs/stats      -> lavori accesi, runner, in corso e in coda (nessun id)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)
@@ -32,20 +45,37 @@ Avvio locale:
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from config import settings
-from core.engine import TradingEngine
+from core.engine import CycleBusy, TradingEngine
 from core.standby import StandbyOptions, StandbyRelay
-from strategy.quant_model import MovingAverageCrossover, StrategyParams
-from strategy.metrics import bars_per_year, infer_market
+from strategy.quant_model import (
+    MovingAverageCrossover,
+    StrategyParams,
+    resolve_position_size,
+)
+from utils.data_fetcher import (
+    BACKTEST_INTERVALS,
+    BACKTEST_PERIODS,
+    backtest_bars_per_year,
+    check_bar_count,
+    resolve_backtest_range,
+)
+from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
+from web.jobs import error_for
+from web.report import DatasetUnavailableError, backtest_response, check_dataset, dataset_sha256, parse_dataset
 
 __version__ = "1.0.0"
 
@@ -56,8 +86,16 @@ engine = TradingEngine(settings)
 
 
 def make_relay(cfg, eng) -> StandbyRelay | None:
-    """Staffetta solo sul server di riserva: STANDBY_PRIMARY_URL impostata e bot non avviato all'avvio."""
+    """
+    Staffetta solo sul server di riserva: STANDBY_PRIMARY_URL impostata e bot non avviato all'avvio.
+    Il cancello degli ordini (`eng.order_gate = relay.gate`) lo collega il lifespan, non questa funzione:
+    così un relay creato e mai avviato (i test lo fanno con main.engine) non tocca il motore.
+    """
     if not cfg.standby_primary_url:
+        if cfg.render and not cfg.auto_start_bot:
+            logger.warning("Server di riserva (Render) senza STANDBY_PRIMARY_URL e con AUTO_START_BOT=false: "
+                           "se la VM si ferma il bot non parte qui. Rilancia il workflow «Staffetta del bot "
+                           "su Render».")
         return None
     if cfg.auto_start_bot:
         logger.error("STANDBY_PRIMARY_URL ignorata: con AUTO_START_BOT=true il bot gira già sempre qui")
@@ -67,6 +105,9 @@ def make_relay(cfg, eng) -> StandbyRelay | None:
 
 
 relay = make_relay(settings, engine)
+# Dati delle ultime prove per `dataset=` (voce 24, contratto I17): archivio in /tmp, non persistente.
+dataset_store = DatasetStore.from_settings(settings)
+logger.info(dataset_store.describe())
 DASHBOARD_HTML = (Path(__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
 
 
@@ -81,17 +122,27 @@ async def lifespan(app: FastAPI):
     )
     if not settings.control_api_key:
         logger.warning("CONTROL_API_KEY non impostata: gli endpoint di controllo sono pubblici!")
+        if settings.jobs_require_api_key:
+            logger.error("JOBS_REQUIRE_API_KEY=true senza CONTROL_API_KEY: i calcoli in background restano "
+                         "chiusi (503) finché la chiave non è impostata")
     if settings.auto_start_bot:
         await engine.start()
-    if relay is not None:
+    gated = relay
+    if gated is not None:
         logger.info("Server di riserva: il bot parte qui solo se la VM non risponde (staffetta)")
-        relay.start()
+        # prima di ogni ordine una sonda fresca della VM: con la VM su l'ordine non parte (D1, giro 5)
+        engine.order_gate = gated.gate
+        gated.start()
 
     yield
 
-    if relay is not None:
-        await relay.stop()
+    if gated is not None:
+        await gated.stop()
+    # Calcoli in background: annulla la coda e ferma il processo figlio prima di fermare il bot.
+    await asyncio.to_thread(jobs.shutdown)
     await engine.stop()
+    if gated is not None and engine.order_gate == gated.gate:
+        engine.order_gate = None
     logger.info("Shutdown completato.")
 
 
@@ -102,13 +153,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Risposte compresse quando il browser le accetta: un backtest intraday (curva, trade e barre del
+# grafico) arriva a qualche MB di JSON, che compresso diventa una frazione.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 # La dashboard pubblicata su GitHub Pages chiama l'API da un'altra origine.
 if settings.cors_origins:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["X-API-Key"],
+        # Idempotency-Key: «Esegui un ciclo» della dashboard (Piano 54); le origini restano quelle di CORS_ORIGINS.
+        allow_headers=["X-API-Key", "Idempotency-Key"],
     )
 
 
@@ -124,11 +180,12 @@ async def run_job(job, what: str):
         return await asyncio.to_thread(job)
     except HTTPException:
         raise
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # rete, Yahoo, bug: va comunque raccontato al client
-        logger.exception("%s non riuscito", what)
-        raise HTTPException(status_code=502, detail=f"{what} non riuscito: {type(exc).__name__}: {str(exc)[:200]}") from exc
+        # Stesse regole dei calcoli in background (web/jobs.py): ValueError → 422, il resto → 502.
+        code, detail = error_for(exc, what)
+        if code == 502:
+            logger.exception("%s non riuscito", what)
+        raise HTTPException(status_code=code, detail=detail) from exc
 
 
 # ------------------------------------------------------------ Sicurezza
@@ -170,12 +227,20 @@ async def get_status() -> dict:
     return out
 
 
+RESERVE_BUSY_DETAIL = "Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde"
+
+
+def _reserve_conflict() -> None:
+    """409 sul server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo."""
+    if relay is not None and not relay.standby.active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=RESERVE_BUSY_DETAIL)
+
+
 @app.post("/api/bot/start", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def start_bot() -> dict:
-    if relay is not None and not relay.standby.active:
-        # server di riserva con la VM su: il bot gira là, un secondo bot avrebbe un conto suo
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="Server di riserva: il bot gira sulla VM, qui parte da solo solo se la VM non risponde")
+    _reserve_conflict()
+    if relay is not None:
+        relay.resume()                 # durante il guasto: toglie lo stop a mano
     started = await engine.start()
     return {"started": started, "running": engine.is_running,
             "detail": "Bot avviato" if started else "Bot già in esecuzione"}
@@ -183,19 +248,118 @@ async def start_bot() -> dict:
 
 @app.post("/api/bot/stop", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def stop_bot() -> dict:
+    """
+    Ferma il bot. Sul server di riserva durante il guasto della VM lo stop vale come stop a mano: la staffetta
+    non lo riavvia (lo si vede in /api/status["standby"]["manual_stop"]) finché non arriva start o la VM torna.
+    Lo stop a mano vive nella memoria del processo: un riavvio di Render (deploy a ogni push su main) lo perde.
+    """
+    held = relay is not None and relay.standby.active
+    if held:
+        relay.hold()
     stopped = await engine.stop()
-    return {"stopped": stopped, "running": engine.is_running,
-            "detail": "Bot fermato" if stopped else "Bot non in esecuzione"}
+    detail = "Bot fermato" if stopped else "Bot non in esecuzione"
+    if held:
+        detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia, "
+                   "la VM torna o Render si riavvia (per esempio a ogni push su main)")
+    return {"stopped": stopped, "running": engine.is_running, "detail": detail}
+
+
+# «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header
+# Idempotency-Key nuovo a ogni comando: una seconda richiesta con la stessa chiave entro 30 s
+# dalla fine del ciclo riceve la risposta della prima (anche un 502) senza eseguire un altro
+# ciclo, e se il primo è ancora in corso ne aspetta l'esito invece di ricevere 409. Il ciclo gira
+# in un task staccato dalla richiesta: se la richiesta viene annullata (client che chiude) il
+# ciclo, che nel suo thread potrebbe inviare un ordine, resta legato alla chiave e chi riprova
+# riceve il suo esito vero. Il 409 «ciclo già in esecuzione» non ha effetti e libera la chiave.
+# Memoria nel processo, al massimo 100 chiavi (le più vecchie già concluse escono per prime).
+# Senza header tutto come prima. La chiave si guarda solo dopo il controllo di X-API-Key.
+IDEMPOTENCY_TTL_SECONDS = 30.0
+IDEMPOTENCY_MAX_KEYS = 100
+_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
+_clock = time.monotonic   # sostituibile nei test
+
+
+class _OnceEntry:
+    """Un comando con la sua chiave: il task del ciclo e, quando è finito, l'esito (status, corpo)."""
+
+    __slots__ = ("done_at", "task", "result")
+
+    def __init__(self, task: asyncio.Future) -> None:
+        self.done_at: float | None = None
+        self.task = task
+        self.result: tuple[int, dict] | None = None
+
+
+_idempotency: OrderedDict[str, _OnceEntry] = OrderedDict()
+
+
+async def _cycle() -> tuple[int, dict]:
+    """Un ciclo del bot come (status HTTP, corpo): 409 se un ciclo è già in corso (`CycleBusy`), 502 se fallisce."""
+    try:
+        return 200, await asyncio.to_thread(engine.run_cycle)
+    except CycleBusy as exc:   # solo «ciclo già in esecuzione»: NotImplementedError e altri RuntimeError sono 502
+        return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+    except Exception as exc:
+        return status.HTTP_502_BAD_GATEWAY, {"detail": f"Ciclo fallito: {exc}"}
+
+
+def _forget_old_keys(now: float) -> None:
+    """Toglie le chiavi concluse da più di 30 s e, oltre il tetto, le più vecchie concluse."""
+    expired = [k for k, e in _idempotency.items()
+               if e.done_at is not None and now - e.done_at > IDEMPOTENCY_TTL_SECONDS]
+    for key in expired:
+        del _idempotency[key]
+    done = [k for k, e in _idempotency.items() if e.done_at is not None]
+    while len(_idempotency) >= IDEMPOTENCY_MAX_KEYS and done:
+        del _idempotency[done.pop(0)]
+
+
+def _cycle_done(key: str, entry: _OnceEntry, task: asyncio.Future) -> None:
+    """Fine del ciclo di una chiave: esito e ora di fine (da qui contano i 30 s); col 409 la chiave si libera."""
+    result = (status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Ciclo interrotto: riprova."}) if task.cancelled() \
+        else task.result()
+    if task.cancelled() or result[0] == status.HTTP_409_CONFLICT:
+        if _idempotency.get(key) is entry:
+            del _idempotency[key]
+        return
+    entry.result, entry.done_at = result, _clock()
+
+
+async def _cycle_once(key: str) -> tuple[int, dict]:
+    _forget_old_keys(_clock())
+    entry = _idempotency.get(key)
+    if entry is not None:
+        logger.info("run-once ripetuto con la stessa Idempotency-Key: nessun nuovo ciclo")
+        if entry.result is not None:
+            return entry.result
+    elif len(_idempotency) >= IDEMPOTENCY_MAX_KEYS:   # 100 cicli ancora in corso: non succede con un bot solo
+        return status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Troppi comandi in corso: riprova tra poco."}
+    else:
+        task = asyncio.ensure_future(_cycle())        # staccato dalla richiesta: un annullamento non lo ferma
+        entry = _idempotency[key] = _OnceEntry(task)
+        task.add_done_callback(lambda t, k=key, e=entry: _cycle_done(k, e, t))
+    try:
+        return await asyncio.shield(entry.task)
+    except asyncio.CancelledError:
+        logger.warning("run-once annullato mentre il ciclo era in corso: il ciclo continua e chi riprova "
+                       "con la stessa Idempotency-Key riceve il suo esito")
+        raise
 
 
 @app.post("/api/bot/run-once", tags=["bot"], dependencies=[Depends(require_api_key)])
-async def run_once() -> dict:
-    try:
-        return await asyncio.to_thread(engine.run_cycle)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Ciclo fallito: {exc}") from exc
+async def run_once(idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> dict:
+    # Prima della Idempotency-Key: sul server di riserva con la VM su nessun ciclo (e nessun ordine) qui.
+    _reserve_conflict()
+    if idempotency_key is None:
+        code, body = await _cycle()
+    elif not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+        raise HTTPException(status_code=422,
+                            detail="Idempotency-Key: da 1 a 64 caratteri tra lettere, cifre e trattini.")
+    else:
+        code, body = await _cycle_once(idempotency_key)
+    if code != 200:
+        raise HTTPException(status_code=code, detail=body["detail"])
+    return body
 
 
 @app.get("/api/signals", tags=["bot"])
@@ -203,62 +367,541 @@ async def get_signals(limit: int = Query(50, ge=1, le=200)) -> list[dict]:
     return list(engine.signal_history)[-limit:]
 
 
+@app.get("/api/bot/equity", tags=["bot"])
+async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
+    """
+    Andamento del conto del bot (voce 65, contratto I13): una riga per ciclo su dati veri, dalla più vecchia.
+    `source` = "state_db" se letta dall'archivio (STATE_DB_PATH), "state_db+memory" se l'archivio ha scritture
+    fallite completate dalla memoria, altrimenti "memory" (si azzera al riavvio).
+    """
+    return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
+
+
+class BacktestRequest:
+    """
+    Parametri comuni a /api/backtest e /api/backtest/costs.
+
+    Ciò che manca nella richiesta si prende dalla configurazione del bot
+    (`settings`: simbolo, finestre, capitale, commissioni e slippage), così il
+    backtest senza parametri è quello della strategia che gira. `position_size_pct`
+    è la quota della cassa investita a ogni BUY: senza, vale `POSITION_SIZE_PCT`
+    del bot limitata a [0, 100]; se il bot non investe (0) va indicata (422).
+    `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti)
+    valgono solo per il backtest: il bot non li applica. Periodo e
+    intervallo seguono `resolve_backtest_range`: senza nessuno dei due valgono
+    quelli del bot; con il solo periodo le candele sono giornaliere (come prima
+    che esistesse `interval`); con il solo intervallo il periodo è quello del
+    bot, ridotto a ciò che la fonte dà per quell'intervallo. Una combinazione
+    chiesta in modo esplicito e non valida è un errore 422.
+    """
+
+    def __init__(
+        self,
+        symbol: str | None = Query(None, min_length=1, max_length=20, description="Predefinito: simbolo del bot"),
+        short_window: int | None = Query(None, ge=1, le=400, description="Predefinito: SHORT_WINDOW del bot"),
+        long_window: int | None = Query(None, ge=2, le=500, description="Predefinito: LONG_WINDOW del bot"),
+        period: str | None = Query(None, max_length=10,
+                                   description=f"Uno di {', '.join(BACKTEST_PERIODS)}. Predefinito: periodo del bot"
+                                               " (ridotto se troppo lungo per l'intervallo)"),
+        interval: str | None = Query(None, max_length=10,
+                                     description=f"Uno di {', '.join(BACKTEST_INTERVALS)}. Predefinito: 1d se c'è"
+                                                 " period, altrimenti intervallo del bot"),
+        initial_capital: float | None = Query(None, ge=1, le=1e12, description="Predefinito: capitale del bot"),
+        fee_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: FEE_BPS del bot"),
+        execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
+        slippage_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: SLIPPAGE_BPS del bot"),
+        stop_loss_pct: float | None = Query(None, gt=0, lt=100, description="Stop loss in % dal prezzo"
+                                            " d'ingresso eseguito (solo backtest: il bot non lo applica)"),
+        take_profit_pct: float | None = Query(None, gt=0, le=1000, description="Take profit in % dal prezzo"
+                                              " d'ingresso eseguito (solo backtest)"),
+        trailing_pct: float | None = Query(None, gt=0, lt=100, description="Trailing stop in % dal massimo"
+                                           " delle barre precedenti del trade (solo backtest)"),
+        position_size_pct: float | None = Query(None, gt=0, le=100,
+                                                description="Quota della cassa investita a ogni BUY, in %."
+                                                            " Predefinito: POSITION_SIZE_PCT del bot"),
+        # Niente pattern/max_length: il 422 deve avere lo stesso testo del sito senza server (parse_dataset).
+        dataset: str | None = Query(None, description="Impronta assumptions.dataset_sha256 di una prova: rifà il"
+                                                      " calcolo sugli stessi dati (404 se non più disponibili)"),
+    ) -> None:
+        cfg = settings
+        # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
+        self.symbol = (cfg.symbol if symbol is None else symbol).strip()
+        try:
+            if not self.symbol:
+                raise ValueError("Il simbolo deve avere da 1 a 20 caratteri.")
+            self.period, self.interval = resolve_backtest_range(period, interval, cfg.data_period, cfg.data_interval)
+            self.params = StrategyParams(
+                short_window=cfg.short_window if short_window is None else short_window,
+                long_window=cfg.long_window if long_window is None else long_window,
+                initial_capital=cfg.initial_capital if initial_capital is None else initial_capital,
+                fee_bps=cfg.fee_bps if fee_bps is None else fee_bps,
+                execution=execution,
+                slippage_bps=cfg.slippage_bps if slippage_bps is None else slippage_bps,
+                position_size_pct=resolve_position_size(position_size_pct, cfg.position_size_pct),
+                stop_loss_pct=stop_loss_pct,
+                take_profit_pct=take_profit_pct,
+                trailing_pct=trailing_pct,
+            )
+            # Dopo i parametri del backtest, come static_api._run (stesso ordine degli errori).
+            self.dataset = parse_dataset(dataset)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def load(self):
+        """
+        Dati, barre per anno e campi comuni della risposta (da chiamare nel thread del calcolo).
+
+        Con `dataset` (contratto I17): 1) i dati dell'archivio con quell'impronta, stesso simbolo,
+        intervallo e periodo, senza scaricare nulla; 2) altrimenti i dati di oggi, se hanno quell'impronta;
+        3) altrimenti 404. I dati caricati si salvano nell'archivio (un tentativo: mai un errore).
+        """
+        symbol = self.symbol.upper()
+        stored = dataset_store.load(self.dataset, symbol, self.interval, self.period) if self.dataset else None
+        if stored is not None:
+            data, meta = stored
+            source = meta["data_source"]
+            check_bar_count(len(data), self.period, self.interval)
+        else:
+            data, info = engine.fetcher.get_ohlcv_with_info(self.symbol, self.period, self.interval)
+            source = info.source
+            check_bar_count(len(data), self.period, self.interval)
+            try:
+                check_dataset(self.dataset, data, symbol, self.interval, self.period)
+            except DatasetUnavailableError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            _save_dataset(data, {"symbol": symbol, "interval": self.interval, "period": self.period,
+                                 "data_source": source})
+        bpy = backtest_bars_per_year(self.symbol, self.interval, source)
+        tail = {"symbol": symbol, "interval": self.interval, "period": self.period, "data_source": source}
+        return data, bpy, tail
+
+
+_dataset_save_errors: set[str] = set()      # tipi d'errore del salvataggio già scritti nel log (uno per tipo)
+
+
+def _save_dataset(data, meta: dict) -> None:
+    """Salva i dati della prova per `dataset=`; un errore finisce nel log (una volta per tipo), mai nella risposta."""
+    if not dataset_store.enabled:
+        return
+    try:
+        dataset_store.save(data, dataset_sha256(data), meta)
+    except Exception as exc:
+        kind = type(exc).__name__
+        if kind not in _dataset_save_errors:
+            _dataset_save_errors.add(kind)
+            logger.warning("Dati del backtest non salvati per dataset= (%s: %s); il backtest prosegue "
+                           "(altri errori dello stesso tipo non si ripetono nel log)", kind, str(exc)[:200])
+
+
+def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None) -> float:
+    """`trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot."""
+    if trade_quantity is not None:
+        return trade_quantity
+    bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
+    return max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
+
+
 @app.get("/api/backtest", tags=["strategy"])
 async def run_backtest(
-    symbol: str = Query(default=settings.symbol, min_length=1, max_length=20),
-    short_window: int = Query(default=settings.short_window, ge=1, le=400),
-    long_window: int = Query(default=settings.long_window, ge=2, le=500),
-    period: str = Query(default="2y", pattern=r"^(1mo|3mo|6mo|1y|2y|5y|10y|ytd|max)$"),
-    fee_bps: float = Query(default=settings.fee_bps, ge=0, le=500),
+    req: BacktestRequest = Depends(),
+    engine: str = Query("auto", max_length=20,
+                        description="Motore: auto (predefinito: events se c'è una trade_quantity > 0, altrimenti "
+                                    "vectorized), vectorized o events (ordini veri del PaperBroker, come il bot; "
+                                    "stop, target e trailing compresi)"),
+    trade_quantity: float | None = Query(None, description="Quantità fissa per ogni BUY (0 = quota della cassa; "
+                                                           "> 0 non con engine=vectorized). Predefinito con "
+                                                           "engine=events: TRADE_QUANTITY del bot, se simbolo e "
+                                                           "candele sono quelli del bot; altrimenti 0"),
+    costs_breakdown: bool = Query(False, description="true: dettaglio dei costi (lordo, commissioni, slippage), "
+                                                     "che costa fino a due backtest in più; senza, null"),
 ) -> dict:
-    try:
-        params = StrategyParams(
-            short_window=short_window, long_window=long_window,
-            initial_capital=settings.initial_capital, fee_bps=fee_bps,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    """
+    Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
+
+    `engine` e `trade_quantity` valgono solo qui: `/api/backtest/costs` e gli studi restano
+    vettorizzati. `engine=auto` (predefinito) usa il motore a eventi solo se la richiesta porta una
+    quantità > 0: senza parametri tutto come prima, e i `params` di /api/status (che hanno
+    `trade_quantity`) sono una richiesta valida. Con `engine=events` senza quantità vale quella del
+    bot (`TRADE_QUANTITY`, <= 0 = quota) solo se simbolo e candele sono quelli del bot: 2 BTC non
+    sono 2 azioni. Con `engine=vectorized` una quantità > 0 è un 422.
+    """
+    trade_quantity = _backtest_quantity(req, engine, trade_quantity)
 
     def _job() -> dict:
-        data = engine.fetcher.get_ohlcv(symbol, period, "1d")
-        bpy = bars_per_year("1d", infer_market(symbol))
-        result = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
-        out = result.to_dict()
-        out["symbol"] = symbol.upper()
-        out["data_source"] = engine.fetcher.last_source_used
-        return out
+        data, bpy, tail = req.load()
+        # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
+        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity,
+                                 costs_breakdown)
 
     return await run_job(_job, "Backtest")
 
 
 @app.get("/api/backtest/costs", tags=["strategy"])
-async def backtest_costs(
-    symbol: str = Query(default=settings.symbol, min_length=1, max_length=20),
-    short_window: int = Query(default=settings.short_window, ge=1, le=400),
-    long_window: int = Query(default=settings.long_window, ge=2, le=500),
-    period: str = Query(default="2y", pattern=r"^(1mo|3mo|6mo|1y|2y|5y|10y|ytd|max)$"),
-    fee_bps: float = Query(default=settings.fee_bps, ge=0, le=500),
-) -> dict:
-    """Sensibilità ai costi: rendimento con commissioni ×1/×2/×3 e slippage 0 o 5 bps."""
+async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
+    """Sensibilità ai costi: commissioni ×1/×2/×3 e slippage di 0 o 5 bps in più sul prezzo d'esecuzione."""
     from strategy.research import cost_sensitivity
 
-    try:
-        params = StrategyParams(
-            short_window=short_window, long_window=long_window,
-            initial_capital=settings.initial_capital, fee_bps=fee_bps,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     def _job() -> dict:
-        data = engine.fetcher.get_ohlcv(symbol, period, "1d")
-        out = cost_sensitivity(MovingAverageCrossover(params), data,
-                               bars_per_year=bars_per_year("1d", infer_market(symbol)))
-        out["symbol"] = symbol.upper()
-        out["data_source"] = engine.fetcher.last_source_used
+        data, bpy, tail = req.load()
+        out = cost_sensitivity(MovingAverageCrossover(req.params), data, bars_per_year=bpy)
+        out.update(tail)
         return out
 
     return await run_job(_job, "Backtest dei costi")
+
+
+# ------------------------------------------- Studi fuori campione (punti 16, 17 e 34 del Piano)
+# Stessi parametri del backtest (BacktestRequest) più le opzioni dello studio, lette dalla query
+# con le funzioni di web/studies.py, le stesse del sito senza server: un'opzione non valida, un
+# parametro ripetuto con valori diversi o uno sconosciuto che somiglia a un parametro noto danno
+# 422 con lo stesso testo (`studies.check_query`). Endpoint pubblici e pesanti su una VM da 1 GB: oltre ai limiti di
+# web/studies.py (holdout 40 candidati, oppure con method=genetic e seed al massimo 176 valutazioni sul
+# training; Monte Carlo n ≤ 2000, bande solo se n·(trade+1) ≤ 2 000 000; segnale 5 orizzonti ≤ 250;
+# griglia ≤ 400 celle a blocchi di 1 000 000 di elementi, ≤ 40 celle e 800 000 celle × barre con quota
+# < 100% o uscite, almeno 30 barre valutate; multi ≤ 6 simboli, scaricati dentro la coda)
+# gira uno studio alla volta nel processo; mentre uno è in corso gli altri ricevono 503 «occupato»
+# con Retry-After. Il blocco si prende e si rilascia nel thread del calcolo: una richiesta annullata
+# non lo libera prima che il calcolo finisca. Import qui per tenere il blocco separato dal resto.
+import threading  # noqa: E402
+
+from fastapi import Request  # noqa: E402
+
+from web import studies  # noqa: E402
+
+_STUDY_GATE = threading.Lock()
+STUDY_BUSY_DETAIL = "Studio occupato: ne è già in corso un altro, riprova tra qualche secondo."
+
+
+def _study_options(request: Request, parse) -> dict:
+    """Opzioni dello studio dalla query (`studies.check_query` più `parse`); 422 con lo stesso testo del sito."""
+    try:
+        return parse(studies.check_query(studies.query_items(request.query_params.multi_items())))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+    options = _study_options(request, parse)
+
+    def _work() -> dict:
+        data, bpy, tail = req.load()
+        out = study(req.params, data, bpy, options)
+        out.update(tail)
+        return out
+
+    return await run_job(lambda: _gated(_work), what)
+
+
+def _gated(work):
+    """
+    Esegue `work` (nel thread del calcolo) solo se nessun altro studio è in corso e nessun calcolo in
+    background aspetta il posto (equità: GET ripetute non affamano la coda di /api/jobs); altrimenti 503.
+    """
+    if jobs.waiting() > 0 or not _STUDY_GATE.acquire(blocking=False):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STUDY_BUSY_DETAIL,
+                            headers={"Retry-After": "5"})
+    try:
+        return work()
+    finally:
+        _STUDY_GATE.release()
+
+
+@app.get("/api/backtest/holdout", tags=["strategy"])
+async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Un taglio training/test (punto 16): candidati `short_windows` × `long_windows` (corta < lunga, max 40)
+    scelti solo sul training, verifica sul test. Opzioni: train_frac (0,5–0,9; 0,7), objective
+    (jesse|sharpe|total_return), degrade_threshold (0,5), method (grid|genetic; grid). Con method=genetic
+    (contratto I15) le liste danno gli intervalli min–max e la ricerca genetica sceglie solo sul training
+    (16 individui × 10 generazioni, al massimo 176 valutazioni; seed 0–4294967295, predefinito 12345);
+    la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
+    visto il test equivale a scegliere sul test.
+    """
+    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout")
+
+
+@app.get("/api/backtest/monte-carlo", tags=["strategy"])
+async def backtest_monte_carlo(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Monte Carlo sui trade chiusi del backtest (punto 17): n (1–2000; 1000), seed (12345), method
+    (shuffle|bootstrap), bands (true): percentili dell'equity dopo ogni trade, al massimo 200 punti.
+    """
+    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo")
+
+
+@app.get("/api/backtest/signal-study", tags=["strategy"])
+async def backtest_signal_study(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Rendimento a orizzonte fisso dopo ogni ingresso del segnale (punto 34): horizons (max 5, ≤ 250;
+    1,5,20), entry (close|next_open; predefinito: execution). Qualità del segnale, non un rendimento.
+    """
+    return await _run_study(req, request, studies.parse_signal_options, studies.run_signal_study,
+                            "Studio del segnale")
+
+
+@app.get("/api/backtest/grid", tags=["strategy"])
+async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Griglia SMA in campione (voce 15, contratto I10): `short_windows` × `long_windows` (coppie corta < lunga,
+    al massimo 400 celle, altrimenti 422) con `metric` (sharpe|total_return|cagr|max_drawdown). Tutte le
+    celle sullo stesso periodo, con il Buy & Hold di quel periodo; la migliore è una scelta in campione,
+    da verificare in «Training e test» (/api/backtest/holdout).
+    """
+    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
+
+
+def _multi_load(req: BacktestRequest, symbol: str):
+    """Come BacktestRequest.load, per un simbolo di multi: stessi dati, controllo delle barre e annualizzazione."""
+    data, info = engine.fetcher.get_ohlcv_with_info(symbol, req.period, req.interval)
+    check_bar_count(len(data), req.period, req.interval)
+    return data, backtest_bars_per_year(symbol, req.interval, info.source), info.source
+
+
+def _log_symbol_error(symbol: str, exc: Exception) -> None:
+    """Nella risposta solo il tipo dell'errore; il dettaglio con il traceback resta nel log del server."""
+    logger.exception("Backtest su più simboli: %s non riuscito", symbol)
+
+
+@app.get("/api/backtest/multi", tags=["strategy"])
+async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Stesso backtest su più simboli (voce 18, contratto I11): `symbols` (1–6, separati da virgole) con i
+    parametri del backtest (`symbol` non conta). Una riga per simbolo con le metriche di /api/backtest, il
+    suo Buy & Hold e lo scarto, più la media semplice; un simbolo che fallisce ha `error` e non ferma gli altri.
+    """
+    options = _study_options(request, studies.parse_multi_options)
+
+    def _work() -> dict:
+        out = studies.run_multi(req.params, options, lambda symbol: _multi_load(req, symbol),
+                                on_error=_log_symbol_error)
+        out.update({"interval": req.interval, "period": req.period})
+        return out
+
+    return await run_job(lambda: _gated(_work), "Backtest su più simboli")
+
+
+# ------------------------------------------------ Calcoli in background (voce 22, contratto I16)
+# POST /api/jobs con `kind` e gli stessi parametri della GET corrispondente: stessa validazione e stessi
+# testi (BacktestRequest, `studies.check_query` e i `parse_*`), poi il calcolo gira in un processo figlio
+# (web/jobs.py, web/job_worker.py), uno alla volta, sullo stesso posto degli studi GET. Il nome della
+# funzione da eseguire non arriva mai dalla richiesta: JOB_KINDS mappa kind → (testo, preparazione).
+# Parametri in query e nessun corpo: dalla dashboard su GitHub Pages è una «simple request» CORS.
+import json  # noqa: E402
+from typing import Annotated  # noqa: E402
+
+from fastapi.encoders import jsonable_encoder  # noqa: E402
+from fastapi.exceptions import RequestValidationError  # noqa: E402
+from pydantic import Field, TypeAdapter, ValidationError  # noqa: E402
+
+from web import jobs as jobs_api  # noqa: E402
+from web.jobs import JobManager, JobsFull, JobsOff, JobSpec  # noqa: E402
+
+def _encode_result(result) -> str:
+    """Il risultato come lo codifica FastAPI per la GET (jsonable_encoder più JSONResponse), una volta sola."""
+    return json.dumps(jsonable_encoder(result), ensure_ascii=False, allow_nan=False, indent=None,
+                      separators=(",", ":"))
+
+
+jobs = JobManager(gate=_STUDY_GATE, runner=settings.jobs_runner, timeout_seconds=settings.job_timeout_seconds,
+                  max_queued=settings.jobs_max_queued, enabled=settings.jobs_enabled,
+                  encode_result=_encode_result)
+
+
+def _with_tail(state: dict):
+    """`finish` dei lavori che aggiungono i campi comuni (simbolo, intervallo, periodo, fonte) come le GET."""
+    def finish(out: dict) -> dict:
+        out.update(state["tail"])
+        return out
+    return finish
+
+
+def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    from web.report import check_engine
+
+    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"])
+    try:
+        check_engine(bt["engine"], quantity)        # stesso 422 della GET, ma prima di caricare i dati
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def load(ctx):
+        data, bpy, tail = req.load()
+        return (MovingAverageCrossover(req.params), data, bpy, tail, bt["engine"], quantity,
+                bt["costs_breakdown"]), {}
+
+    return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
+
+
+def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    state: dict = {}
+
+    def load(ctx):
+        data, bpy, state["tail"] = req.load()
+        return (MovingAverageCrossover(req.params), data), {"bars_per_year": bpy}
+
+    return JobSpec(what="Backtest dei costi", func="strategy.research:cost_sensitivity", load=load,
+                   finish=_with_tail(state))
+
+
+def _study_kind(parse, func: str, what: str):
+    def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+        options = _study_options(request, parse)
+        state: dict = {}
+
+        def load(ctx):
+            data, bpy, state["tail"] = req.load()
+            return (req.params, data, bpy, options), {}
+
+        return JobSpec(what=what, func=func, load=load, finish=_with_tail(state))
+    return prepare
+
+
+def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+    from web.job_worker import preloaded_error
+
+    options = _study_options(request, studies.parse_multi_options)
+
+    def load(ctx):
+        # I dati si caricano qui, un simbolo alla volta (avanzamento in `progress`); il figlio fa solo i conti.
+        symbols, frames = options["symbols"], {}
+        for i, symbol in enumerate(symbols):
+            ctx.check()
+            ctx.progress(i, len(symbols))
+            try:
+                frames[symbol] = _multi_load(req, symbol)
+            except Exception as exc:  # noqa: BLE001 — come run_multi: un simbolo che fallisce non ferma gli altri
+                if not isinstance(exc, ValueError):
+                    _log_symbol_error(symbol, exc)
+                frames[symbol] = preloaded_error(exc)
+        ctx.progress(len(symbols), len(symbols))
+        return (req.params, options, frames), {}
+
+    def finish(out: dict) -> dict:
+        out.update({"interval": req.interval, "period": req.period})
+        return out
+
+    return JobSpec(what="Backtest su più simboli", func="web.job_worker:run_multi_preloaded", load=load,
+                   finish=finish)
+
+
+JOB_KINDS = {
+    "backtest": _prepare_backtest,
+    "costs": _prepare_costs,
+    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout"),
+    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo"),
+    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale"),
+    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia"),
+    "multi": _prepare_multi,
+}
+
+
+def _jobs_key(x_api_key: str | None = Header(default=None)) -> None:
+    """
+    X-API-Key per creare e annullare i lavori solo con JOBS_REQUIRE_API_KEY=true (predefinito: pubblici).
+    Con la chiave richiesta ma CONTROL_API_KEY vuota i lavori restano chiusi (503), non aperti a tutti.
+    """
+    if settings.jobs_require_api_key:
+        if not settings.control_api_key:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=jobs_api.KEY_MISSING_DETAIL)
+        require_api_key(x_api_key)
+
+
+def _jobs_on() -> None:
+    if not jobs.enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOBS_OFF_DETAIL)
+
+
+# Come i Query di GET /api/backtest (engine max 20 caratteri, trade_quantity float, costs_breakdown bool):
+# stessa validazione di FastAPI (pydantic in modalità python) e stesso corpo del 422.
+_BACKTEST_EXTRAS = {
+    "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
+    "trade_quantity": (TypeAdapter(float | None), None),
+    "costs_breakdown": (TypeAdapter(bool), False),
+}
+
+
+def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None) -> dict:
+    """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
+    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown}
+    out, errors = {}, []
+    for name, (adapter, default) in _BACKTEST_EXTRAS.items():
+        if raw[name] is None:
+            out[name] = default
+            continue
+        try:
+            out[name] = adapter.validate_python(raw[name], from_attributes=True)
+        except ValidationError as exc:
+            errors += [{**err, "loc": ("query", name, *err.get("loc", ()))} for err in exc.errors(include_url=False)]
+    if errors:
+        raise RequestValidationError(errors)
+    return out
+
+
+def _kind_text(kind: str | None) -> str:
+    return repr(kind if kind is None or len(kind) <= 40 else kind[:40] + "…")
+
+
+@app.post("/api/jobs", tags=["jobs"], status_code=status.HTTP_202_ACCEPTED,
+          dependencies=[Depends(_jobs_on), Depends(_jobs_key)])
+async def submit_job(
+    request: Request,
+    req: BacktestRequest = Depends(),
+    kind: str | None = Query(None, description="backtest, costs, holdout, monte-carlo, signal-study, grid o multi"),
+    engine: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (predefinito auto)"),
+    trade_quantity: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    costs_breakdown: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+) -> JSONResponse:
+    """
+    Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
+    cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
+    `engine`, `trade_quantity` e `costs_breakdown` arrivano come testo e si controllano solo con
+    kind=backtest, con le regole e gli errori della GET; gli altri kind li ignorano, come le loro GET.
+    """
+    prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
+    if prepare is None:
+        raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
+    bt = _backtest_extras(engine, trade_quantity, costs_breakdown) if kind == "backtest" else {}
+    spec = prepare(req, request, bt)
+    try:
+        view = jobs.submit(kind, spec)
+    except JobsOff as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except JobsFull as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc),
+                            headers={"Retry-After": "5"}) from exc
+    return JSONResponse(view, status_code=status.HTTP_202_ACCEPTED)
+
+
+@app.get("/api/jobs/stats", tags=["jobs"])
+async def jobs_stats() -> dict:
+    """Lavori accesi, runner, in corso e in coda, limiti; nessun id (non esiste un elenco dei lavori)."""
+    return jobs.stats()
+
+
+@app.get("/api/jobs/{job_id}", tags=["jobs"])
+def job_status(job_id: str) -> Response:
+    """
+    Stato del calcolo; ogni richiesta conta come interesse (senza per 120 s il calcolo si annulla).
+    Sincrono (nel threadpool) e con il risultato già codificato alla fine del lavoro: un risultato di
+    qualche MB non blocca il ciclo dell'evento del bot a ogni interrogazione.
+    """
+    body = jobs.status_json(job_id)
+    if body is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
+    return Response(body, media_type="application/json")
+
+
+@app.post("/api/jobs/{job_id}/cancel", tags=["jobs"], dependencies=[Depends(_jobs_key)])
+async def job_cancel(job_id: str) -> dict:
+    """
+    Annulla il calcolo (idempotente). Durante il calcolo ferma il processo figlio; durante il download dei
+    dati risponde subito con status "running" e il lavoro diventa "cancelled" appena il download finisce:
+    il client continua a interrogare GET /api/jobs/{id}. Su un lavoro finito cancelled=false.
+    """
+    out = await asyncio.to_thread(jobs.cancel, job_id)
+    if out is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
+    return out
 
 
 @app.get("/api/data-health", tags=["system"])
@@ -267,23 +910,40 @@ async def data_health() -> JSONResponse:
     Da dove arrivano i dati del bot e quanto sono recenti.
 
     Risponde 503 quando il bot non invierebbe ordini: serie mock al posto di
-    Yahoo, nessun dato o ultima candela troppo vecchia. Il controllo dopo il
-    deploy può quindi usare `curl -f`.
+    Yahoo, nessun dato, ultima candela troppo vecchia, dati insufficienti
+    (meno di `engine.bars_needed` candele chiuse, contate sugli stessi dati con
+    la regola del motore, `TradingEngine.data_readiness`) o archivio del bot
+    illeggibile (`engine.store_block`). Il controllo dopo il deploy può quindi
+    usare `curl -f`, che in quei casi fallisce.
     """
     from utils.data_fetcher import bar_age, max_bar_age, order_block_reason
 
     def _job() -> dict:
-        _, info = engine.fetcher.get_ohlcv_with_info(
+        data, info = engine.fetcher.get_ohlcv_with_info(
             settings.symbol, settings.data_period, settings.data_interval
         )
         age = bar_age(info.last_bar)
-        blocked = order_block_reason(info)
+        closed, short = data.iloc[0:0], None
+        if len(data):                     # senza dati il motivo lo dà già order_block_reason
+            try:
+                # Stessa regola del ciclo (TradingEngine.data_readiness): indice, candele chiuse, minimo.
+                closed, short = engine.data_readiness(data, info)
+            except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
+                short = str(exc)
+        # Qualità delle candele (voce 25): sospende gli ordini solo con DATA_QUALITY_BLOCK, come nel ciclo.
+        quality = engine.candle_quality(data, closed)
+        # Anche l'archivio illeggibile (STATE_DB_PATH) sospende gli ordini: stesso motivo del ciclo.
+        blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block,
+                                        engine.quality_block(quality)) if r) or None
         return {
             **info.to_dict(),
             "age_seconds": round(age.total_seconds()) if age is not None else None,
             "max_age_seconds": round(max_bar_age(info.interval).total_seconds()),
+            "closed_bars": int(len(closed)),
+            "bars_needed": engine.bars_needed,
             "orders_blocked": blocked,
             "ok": blocked is None,
+            "quality": quality,
         }
 
     body = await run_job(_job, "Controllo dei dati")

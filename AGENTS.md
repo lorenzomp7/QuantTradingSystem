@@ -21,13 +21,14 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), c
 | Scopo | Comando |
 |---|---|
 | Dipendenze | `python -m pip install -r requirements-dev.txt` |
-| **Verifica standard** | `python -m pytest -q` (circa 3 s, gira anche in CI) |
+| **Verifica standard** | `python -m pytest -q` (circa 50 s, gira anche in CI) |
 | Avvio locale | `cp .env.example .env` poi `uvicorn main:app --reload --port 10000` |
 | Dati senza rete | `DATA_SOURCE=mock` |
 | Salute della fonte dati | `python -m utils.data_health` (usa la rete; esce con 1 se Yahoo non risponde) |
 | Prova della dashboard nel browser | `bash tools/smoke_dashboard.sh`; `PAGES=1` per pagina e API su origini diverse come su GitHub Pages (agent-browser; senza CDN: `ALLOW_NO_CHARTJS=1` o `CHARTJS_FILE=…/chart.umd.js`) |
 | Prova della dashboard statica (Pages senza VM) | `bash tools/smoke_static.sh` (Pyodide dal CDN; senza rete `PYODIDE_DIR=` cartella estratta dalla release di Pyodide 314.0.8) |
 | Confronto con Vibe-Trading | `python tools/compare_external.py --vibe-python <python con vibe-trading-ai>` (ambiente separato, Python ≥ 3.11) |
+| Confronto con Backtesting.py e Backtrader | `QTS_COMPARE_PYTHON=<python con requirements-compare.txt> python tools/compare_external.py --engine backtesting backtrader` (ambiente separato; esce con 0 uguale, 1 «DIVERSO», 2 uso o libreria mancante, 3 errore; test: `python -m pytest -q -m external`, saltati se le librerie mancano) |
 | Benchmark della griglia | `python tools/bench_grid.py` (ciclo contro vettorizzata; profilo: `flameox capture --provider py-spy --operation rank_cpu_hotspots -- python tools/bench_grid.py --mode loop --repeat 1`) |
 | Schede delle app di riferimento | `bash tools/analyze_apps.sh` (sul computer con il telefono via adb; REA, JADX, Apktool; vedi `docs/app-analizzate/README.md`) |
 
@@ -38,6 +39,8 @@ comandi davvero eseguiti e i loro esiti.
 
 - **Niente look-ahead**: la posizione al tempo t usa solo il segnale di t-1.
   Ogni modifica a segnali o backtest deve mantenerlo, con un test che lo provi.
+  Il controllo per troncamento dei dati è in `strategy/lookahead.py` (`assert_no_lookahead`) e
+  `tests/test_lookahead.py` lo applica a ogni strategia.
 - I costi di transazione restano in punti base (`fee_bps`) e vanno applicati
   a ogni cambio di posizione.
 - Le metriche (CAGR, Sharpe, Sortino, drawdown, win rate) vanno confrontate con
@@ -45,11 +48,20 @@ comandi davvero eseguiti e i loro esiti.
 - Il broker predefinito è e resta `paper`: non abilitare ordini reali, non
   aggiungere chiavi API ai file e non cambiare `deploy/compose.yml` né i workflow di deploy senza richiesta.
 - I test non devono usare la rete: usa i dati mock.
-- Per confrontare il backtest con librerie esterne (Vibe-Trading, backtesting.py, Backtrader)
-  usa stessi dati, commissioni e regole di esecuzione, e riporta le differenze:
-  `tools/compare_external.py` lo fa già per Vibe-Trading.
-- Il sito senza server esegue `strategy/` e `utils/` nel browser (Pyodide 314.0.8, che ha
-  pandas 3 mentre il server usa pandas 2): niente import di rete o di FastAPI a livello di
+- Per confrontare il backtest con librerie esterne (Vibe-Trading, Backtesting.py, Backtrader)
+  usa stessi dati, commissioni, capitale, inizio e regole di esecuzione, e riporta le differenze:
+  `tools/compare_external.py` lo fa per tutti e tre (`--engine vibe|backtesting|backtrader|all`;
+  regole e tolleranze nel suo docstring). Backtesting.py (AGPL-3.0) e Backtrader (GPLv3+) sono
+  solo strumenti di prova: stanno in `requirements-compare.txt`, in un ambiente separato, e
+  girano in sottoprocesso dai runner di `tools/external_runners/` (dipendenze fissate in
+  `constraints-compare.txt`). Mai in `requirements.txt`,
+  `requirements-dev.txt`, nel `Dockerfile` o nei file del sito statico, e nessun codice copiato
+  da loro (i runner e `requirements-compare.txt` finiscono nell'immagine perché `COPY . .` copia
+  tutta la repo, ma lì nessuno installa né esegue le librerie). Equity e drawdown si confrontano dopo
+  aver tolto lo scarto noto (1 − c²)^ingressi (equity entro 1e-6). Se un confronto dà «DIVERSO», non
+  allargare le tolleranze: trova la regola che non coincide.
+- Il sito senza server esegue `strategy/`, `utils/`, `backtest/`, `core/pipeline.py`, `execution/` e `web/` nel browser (Pyodide 314.0.8, che ha
+  pandas 3 mentre il server usa pandas 2): niente import di rete, di FastAPI o di `config` a livello di
   modulo nei file di `PY_FILES` (`tools/build_static_site.py`), e `web/static_api.py` deve
   restituire esattamente ciò che danno `/api/backtest` e `/api/backtest/costs` (test e
   `tools/smoke_static.sh` lo controllano).
