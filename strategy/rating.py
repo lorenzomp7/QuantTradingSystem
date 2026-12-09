@@ -297,7 +297,7 @@ def summarize(row) -> dict:
     out = {"label": label, "label_text": LABELS[label] if label else INSUFFICIENT_TEXT,
            "score": round((c["buy"] - c["sell"]) / c["total"], 6) if label else None, **c}
     if label is None:
-        out["reason"] = INSUFFICIENT_REASON.format(n=c["total"])
+        out["reason"] = INSUFFICIENT_REASON_ONE if c["total"] == 1 else INSUFFICIENT_REASON.format(n=c["total"])
     out["groups"] = {g: _group_summary([v for (name, grp), v in zip(VOTERS, votes) if grp == g]) for g in GROUPS}
     out["votes"] = [{"name": name, "group": grp, "vote": v} for (name, grp), v in zip(VOTERS, votes)]
     return out

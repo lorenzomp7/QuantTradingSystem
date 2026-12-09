@@ -125,6 +125,9 @@ def test_too_few_votes_is_insufficient():
     assert out["total"] == 7 < MIN_VOTES and out["label"] is None and out["score"] is None
     assert out["label_text"] == "dati insufficienti"
     assert out["reason"] == "dati insufficienti: 7 indicatori calcolabili su 21, ne servono almeno 8"
+    one = summarize(_row(buy=1, nan=20))
+    assert one["reason"] == "dati insufficienti: 1 indicatore calcolabile su 21, ne servono almeno 8"
+    assert summarize(_row(nan=21))["reason"] == "dati insufficienti: 0 indicatori calcolabili su 21, ne servono almeno 8"
     ok = summarize(_row(buy=8, nan=13))
     assert ok["label"] == "strong_buy" and "reason" not in ok
 

@@ -27,7 +27,7 @@ from utils.data_fetcher import DataInfo
 
 SELL_RATING = {"label": "sell", "label_text": "vendita", "score": -0.238095, "bar": "2026-12-08T00:00:00",
                "close": 100.0, "buy": 4, "sell": 9, "neutral": 8, "total": 21, "missing": 0}
-SELL_NOTE = "BUY non inviato: consenso tecnico 1d «vendita» (saldo −0,24) con RATING_FILTER=not_sell"
+SELL_NOTE = "BUY non inviato: consenso tecnico 1d «vendita» (saldo −0,238) con RATING_FILTER=not_sell"
 
 
 def _hourly(sig, n=60, price=100.0):
@@ -115,7 +115,7 @@ def test_settings_default_is_off(monkeypatch):
     assert Settings().rating_filter == "off"
 
 
-@pytest.mark.parametrize("raw", ["sell", "on", "1"])
+@pytest.mark.parametrize("raw", ["sell", "on", "1", " Sell ", "BUY!"])
 def test_bad_rating_filter_stops_the_start(monkeypatch, raw):
     monkeypatch.setenv("RATING_FILTER", raw)
     with pytest.raises(ValueError) as e:
@@ -229,8 +229,9 @@ def test_real_daily_rating_neutral_lets_the_buy_through_and_buy_mode_does_not():
     eng2, _, _ = _engine(mode="buy")
     s2 = eng2.run_cycle()
     assert s2["order"] is None
-    # Piatto con massimi e minimi a ±0,5: PSAR e ATR stop restano lunghi sotto il close (2 voti su 21).
-    assert s2["skipped"] == "BUY non inviato: consenso tecnico 1d «neutro» (saldo +0,10) con RATING_FILTER=buy"
+    # Piatto con massimi e minimi a ±0,5: PSAR e ATR stop restano lunghi sotto il close (2 voti su 21 = 0,095:
+    # neutro). Con 3 decimali il saldo non sembra sulla soglia di 0,1.
+    assert s2["skipped"] == "BUY non inviato: consenso tecnico 1d «neutro» (saldo +0,095) con RATING_FILTER=buy"
 
 
 def test_real_daily_strong_sell_is_denied():
@@ -346,3 +347,18 @@ def test_rating_fetcher_is_lazy_and_separate():
     assert eng._rating_fetcher is None
     f = eng.rating_fetcher
     assert f is eng.rating_fetcher and f is not eng.fetcher and f.source == "mock" and f.cache_ttl_seconds == 300
+
+
+def test_settings_normalize_rating_filter_also_when_built_by_hand():
+    assert replace(Settings(), rating_filter=" Not_Sell ").rating_filter == "not_sell"
+    with pytest.raises(ValueError) as e:
+        replace(Settings(), rating_filter=" Sell ")
+    assert str(e.value).endswith("ricevuto ' Sell '")
+
+
+@pytest.mark.parametrize("score,text", [(-0.238095, "−0,238"), (0.095238, "+0,095"), (0.0, "0,000"),
+                                        (0.5, "+0,500"), (-1.0, "−1,000"), (None, "n.d.")])
+def test_score_text_has_three_decimals(score, text):
+    flt = RatingFilter("buy", lambda: {**SELL_RATING, "label": "sell", "score": score})
+    assert flt.review(Target("SPY", 1.0), _ctx(0.0)).note == \
+        f"BUY non inviato: consenso tecnico 1d «vendita» (saldo {text}) con RATING_FILTER=buy"

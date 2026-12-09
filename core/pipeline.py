@@ -603,11 +603,14 @@ _RATING_ALLOWED = {"not_sell": ("strong_buy", "buy", "neutral"), "buy": ("strong
 
 
 def _score_text(score) -> str:
-    """Saldo con due decimali alla italiana e segno: +0,33, −0,24, 0,00."""
+    """
+    Saldo con tre decimali alla italiana e segno: +0,095, −0,238, 0,000. Con al massimo 21 votanti tre
+    decimali non portano mai un saldo sulle soglie ±0,1 e ±0,5 (2/21 = 0,095 non appare come +0,10).
+    """
     if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
         return "n.d."
-    text = f"{abs(score):.2f}".replace(".", ",")
-    if text == "0,00":
+    text = f"{abs(score):.3f}".replace(".", ",")
+    if text == "0,000":
         return text
     return ("−" if score < 0 else "+") + text
 
