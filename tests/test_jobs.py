@@ -8,6 +8,8 @@ controlla che nessun `web.job_worker` resti in vita.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import os
 import pickle
@@ -20,9 +22,10 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from tests import job_helpers
-from web import job_worker
+from web import job_worker, studies
 from web import jobs as jobs_mod
 from web.jobs import JobManager, JobsFull, JobSpec, error_for
 
@@ -443,6 +446,330 @@ def test_process_child_has_one_blas_thread_low_priority_and_no_secrets(mgr_facto
         assert seen["nice"] >= 10
 
 
+# --------------------------------------------------------------------------- API
+def _get(client, kind: str, params: dict):
+    return client.get(GET_PATHS[kind], params=params)
+
+
+PARITY = [
+    ("backtest", {}),
+    ("backtest", {"engine": "events", "trade_quantity": "2", "costs_breakdown": "true"}),
+    ("costs", {}),
+    ("holdout", {"short_windows": "5,10", "long_windows": "30,50"}),
+    ("monte-carlo", {"n": "200"}),
+    ("signal-study", {}),
+    ("grid", {"short_windows": "5,10", "long_windows": "30,50"}),
+    ("multi", {"symbols": "SPY,QQQ,BTC-USD"}),
+]
+
+
+@pytest.mark.parametrize(("kind", "extra"), PARITY)
+def test_job_result_is_identical_to_the_get(kind, extra, api_jobs, monkeypatch):
+    import main
+
+    api_jobs()
+    q = {**BASE, **extra}
+    if kind == "multi":
+        real = main.engine.fetcher.get_ohlcv_with_info
+
+        def flaky(symbol, *args, **kwargs):
+            if symbol.upper() == "QQQ":
+                raise RuntimeError("Yahoo non risponde")
+            return real(symbol, *args, **kwargs)
+
+        monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", flaky)
+        seen = []
+        monkeypatch.setattr(main.logger, "exception", lambda msg, *a, **k: seen.append(msg % a))
+    with TestClient(main.app) as client:
+        r = post_job(client, kind, q)
+        assert r.status_code == 202, r.text
+        assert tuple(r.json()) == jobs_mod.SUBMIT_KEYS and r.json()["kind"] == kind
+        st = poll_done(client, r.json()["id"])
+        get = _get(client, kind, q)
+    assert get.status_code == 200, get.text
+    assert st["status"] == "done", st
+    assert st["result"] == get.json()
+    if kind == "multi":
+        assert st["result"]["rows"][1]["error"] == "RuntimeError: " + studies.MULTI_UNEXPECTED_ERROR
+        assert "Yahoo" not in str(st["result"])
+        assert len(seen) == 2 and all("QQQ" in s for s in seen)      # una volta per il lavoro, una per la GET
+        assert st["progress"] == {"done": 3, "total": 3, "unit": "simboli"}
+
+
+def test_process_runner_holdout_is_identical_to_the_get(api_jobs):
+    import main
+
+    api_jobs(runner="process")
+    q = {**BASE, "short_windows": "5,10,20", "long_windows": "30,50"}
+    with TestClient(main.app) as client:
+        st = poll_done(client, post_job(client, "holdout", q).json()["id"], timeout=120)
+        get = _get(client, "holdout", q)
+    assert st["status"] == "done", st
+    assert st["result"] == get.json()
+
+
+BAD = [
+    ("backtest", {"short_window": "60", "long_window": "30"}),
+    ("backtest", {"engine": "rocket"}),
+    ("backtest", {"engine": "vectorized", "trade_quantity": "3"}),
+    ("costs", {"period": "9y"}),
+    ("holdout", {"train_frac": "0.95"}),
+    ("monte-carlo", {"n": "5000"}),
+    ("signal-study", {"horizons": "0"}),
+    ("grid", {"metric": "calmar"}),
+    ("multi", {}),
+    ("multi", {"symbols": "SPY,,QQQ"}),
+    ("holdout", {"simbol": "SPY"}),
+]
+
+
+@pytest.mark.parametrize(("kind", "extra"), BAD)
+def test_bad_parameters_get_the_same_422_as_the_get(kind, extra, api_jobs):
+    import main
+
+    api_jobs()
+    q = {**BASE, **extra}
+    with TestClient(main.app) as client:
+        r = post_job(client, kind, q)
+        get = _get(client, kind, q)
+    assert get.status_code == 422, get.text
+    assert r.status_code == 422 and r.json()["detail"] == get.json()["detail"]
+    assert main.jobs.stats()["queued"] == 0
+
+
+def test_bad_kind_is_422_with_the_list():
+    import main
+
+    with TestClient(main.app) as client:
+        r = post_job(client, "rocket", BASE)
+        assert r.status_code == 422
+        assert r.json()["detail"] == ("kind deve essere uno di backtest, costs, holdout, monte-carlo, signal-study, "
+                                      "grid, multi, ricevuto 'rocket'")
+        missing = client.post("/api/jobs", params=BASE)
+        assert missing.status_code == 422 and missing.json()["detail"].endswith("ricevuto None")
+        long = post_job(client, "k" * 500, BASE)
+        assert long.status_code == 422 and len(long.json()["detail"]) < 200
+
+
+def test_kind_is_not_flagged_by_check_query():
+    assert studies.check_query({"kind": "holdout", **BASE})["kind"] == "holdout"
+
+
+def test_queue_full_is_503_with_retry_after(api_jobs):
+    import main
+
+    api_jobs(max_queued=0)
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            first = post_job(client, "holdout", BASE)
+            assert first.status_code == 202
+            r = post_job(client, "holdout", BASE)
+            assert r.status_code == 503 and r.headers["retry-after"] == "5"
+            assert r.json()["detail"] == jobs_mod.full_detail(0)
+            assert client.post(f"/api/jobs/{first.json()['id']}/cancel").json()["status"] == "cancelled"
+    finally:
+        main._STUDY_GATE.release()
+
+
+def test_jobs_disabled_is_404(api_jobs):
+    import main
+
+    api_jobs(enabled=False)
+    with TestClient(main.app) as client:
+        r = post_job(client, "holdout", BASE)
+        assert r.status_code == 404 and r.json()["detail"] == jobs_mod.JOBS_OFF_DETAIL
+        assert client.get("/api/jobs/stats").json()["enabled"] is False
+
+
+def test_api_key_is_required_only_when_configured(api_jobs, monkeypatch):
+    import main
+
+    api_jobs()
+    with TestClient(main.app) as client:
+        assert post_job(client, "backtest", BASE).status_code == 202        # predefinito: pubblico come le GET
+    monkeypatch.setattr(main, "settings", dataclasses.replace(main.settings, jobs_require_api_key=True))
+    with TestClient(main.app) as client:
+        r = post_job(client, "backtest", BASE)
+        assert r.status_code == 401
+        ok = post_job(client, "backtest", BASE, headers=AUTH)
+        assert ok.status_code == 202
+        job_id = ok.json()["id"]
+        assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 401
+        assert client.get(f"/api/jobs/{job_id}").status_code == 200          # lo stato si legge con l'id
+        assert client.post(f"/api/jobs/{job_id}/cancel", headers=AUTH).status_code == 200
+
+
+def test_study_get_is_503_while_a_job_holds_the_gate(api_jobs, monkeypatch):
+    import main
+
+    api_jobs()
+    release, started = threading.Event(), threading.Event()
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def slow(*args, **kwargs):
+        started.set()
+        assert release.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", slow)
+    with TestClient(main.app) as client:
+        job_id = post_job(client, "holdout", BASE).json()["id"]
+        assert started.wait(10)
+        r = client.get("/api/backtest/holdout", params=BASE)
+        assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+        assert r.headers["retry-after"] == "5"
+        release.set()
+        assert poll_done(client, job_id)["status"] == "done"
+
+
+def test_study_get_is_503_while_a_job_waits_in_queue(api_jobs, monkeypatch):
+    import main
+
+    mgr = api_jobs()
+    monkeypatch.setattr(mgr, "waiting", lambda: 1)
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest/grid", params=BASE)
+        assert r.status_code == 503 and r.json()["detail"] == main.STUDY_BUSY_DETAIL
+        assert client.get("/api/backtest", params=BASE).status_code == 200    # il backtest GET resta fuori
+    assert not main._STUDY_GATE.locked()
+
+
+def test_job_waits_while_a_get_holds_the_gate_then_runs(api_jobs):
+    import main
+
+    api_jobs()
+    assert main._STUDY_GATE.acquire(blocking=False)
+    held = True
+    try:
+        with TestClient(main.app) as client:
+            job_id = post_job(client, "monte-carlo", BASE).json()["id"]
+            wait_for(lambda: client.get(f"/api/jobs/{job_id}").json()["phase"] == "waiting", what="waiting")
+            assert client.get("/api/jobs/stats").json()["queued"] == 1
+            main._STUDY_GATE.release()
+            held = False
+            assert poll_done(client, job_id)["status"] == "done"
+    finally:
+        if held:
+            main._STUDY_GATE.release()
+
+
+def test_bot_keeps_running_during_a_job(api_jobs):
+    import main
+
+    mgr = api_jobs(runner="process")
+    with TestClient(main.app) as client:
+        view = mgr.submit("holdout", spec("tests.job_helpers:sleep", 30))
+        proc = _proc_of(mgr, view["id"])
+        wait_for(lambda: client.get(f"/api/jobs/{view['id']}").json()["phase"] == "computing", what="computing")
+        before = main.engine.cycles
+        r = client.post("/api/bot/run-once", headers=AUTH)
+        assert r.status_code == 200, r.text
+        assert main.engine.cycles == before + 1
+        t0 = time.monotonic()
+        assert client.get("/api/status").status_code == 200
+        assert time.monotonic() - t0 < 1
+        out = client.post(f"/api/jobs/{view['id']}/cancel")
+        assert out.status_code == 200 and out.json() == {"id": view["id"], "status": "cancelled", "cancelled": True}
+        wait_for(lambda: proc.returncode is not None, timeout=3, what="figlio terminato")
+
+
+def test_cancel_api_is_idempotent_and_unknown_is_404(api_jobs):
+    import main
+
+    api_jobs()
+    with TestClient(main.app) as client:
+        job_id = post_job(client, "backtest", BASE).json()["id"]
+        assert poll_done(client, job_id)["status"] == "done"
+        r = client.post(f"/api/jobs/{job_id}/cancel")
+        assert r.status_code == 200 and r.json() == {"id": job_id, "status": "done", "cancelled": False}
+        for bad in ("x" * 22, "abc", "%2e%2e"):
+            assert client.post(f"/api/jobs/{bad}/cancel").status_code == 404
+            g = client.get(f"/api/jobs/{bad}")
+            assert g.status_code == 404 and g.json()["detail"] == jobs_mod.JOB_UNKNOWN_DETAIL
+
+
+def test_abandoned_job_via_api(api_jobs):
+    import main
+
+    clock = FakeClock()
+    api_jobs(clock=clock)
+    assert main._STUDY_GATE.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            job_id = post_job(client, "holdout", BASE).json()["id"]
+            clock.advance(121)
+            st = client.get(f"/api/jobs/{job_id}").json()
+            assert st["status"] == "cancelled" and st["error"] == {"status_code": 410,
+                                                                   "detail": jobs_mod.abandoned_detail()}
+    finally:
+        main._STUDY_GATE.release()
+
+
+def test_there_is_no_list_of_jobs_and_stats_have_no_ids(api_jobs):
+    import main
+
+    api_jobs()
+    with TestClient(main.app) as client:
+        job_id = post_job(client, "backtest", BASE).json()["id"]
+        assert client.get("/api/jobs").status_code == 405
+        stats = client.get("/api/jobs/stats")
+        assert stats.status_code == 200 and tuple(stats.json()) == jobs_mod.STATS_KEYS
+        assert job_id not in stats.text and job_id[:6] not in stats.text
+        poll_done(client, job_id)
+
+
+def test_logs_have_only_the_id_prefix(api_jobs):
+    import main
+
+    api_jobs()
+    with TestClient(main.app) as client:
+        job_id = post_job(client, "holdout", BASE).json()["id"]
+        assert poll_done(client, job_id)["status"] == "done"
+        entries = client.get("/api/logs", params={"limit": 500}).json()
+    # Le righe «HTTP Request» sono del client dei test (httpx); in produzione le richieste vanno nel log di
+    # accesso di uvicorn, che non arriva al registro in memoria di /api/logs (propagate False).
+    logs = json.dumps([e for e in entries if not e["logger"].startswith("httpx")])
+    assert job_id not in logs
+    assert job_id[:jobs_mod.LOG_ID_CHARS] in logs
+    import uvicorn.config
+
+    assert uvicorn.config.LOGGING_CONFIG["loggers"]["uvicorn.access"]["propagate"] is False
+
+
+def test_leaving_the_test_client_kills_a_running_child(api_jobs):
+    import main
+
+    mgr = api_jobs(runner="process")
+    with TestClient(main.app) as client:
+        view = mgr.submit("grid", spec("tests.job_helpers:sleep", 30))
+        proc = _proc_of(mgr, view["id"])
+        assert client.get("/health").status_code == 200
+    assert proc.returncode is not None
+    assert not worker_children()
+    assert not main._STUDY_GATE.locked()
+
+
+def test_default_manager_follows_the_settings():
+    import main
+
+    assert main.jobs.runner == main.settings.jobs_runner
+    assert main.jobs.timeout_seconds == main.settings.job_timeout_seconds
+    assert main.jobs.gate is main._STUDY_GATE
+
+
+def test_run_job_502_text_is_unchanged(monkeypatch):
+    import main
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("guasto")
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", broken)
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=BASE)
+    assert r.status_code == 502 and r.json()["detail"] == "Backtest non riuscito: RuntimeError: guasto"
+
+
 # ------------------------------------------------------------------------ config
 JOB_ENV = ("JOBS_ENABLED", "JOBS_RUNNER", "JOB_TIMEOUT_SECONDS", "JOBS_MAX_QUEUED", "JOBS_REQUIRE_API_KEY")
 
@@ -484,3 +811,14 @@ def test_settings_accept_the_other_values(monkeypatch):
     s = config.Settings()
     assert (s.jobs_enabled, s.jobs_runner, s.job_timeout_seconds, s.jobs_max_queued, s.jobs_require_api_key) == \
         (False, "thread", 600, 0, True)
+
+
+def test_jobs_modules_are_server_only():
+    """web/jobs.py e web/job_worker.py non vanno nel sito statico e jobs.py importa solo la libreria standard."""
+    from tools.build_static_site import PY_FILES
+
+    assert "web/jobs.py" not in PY_FILES and "web/job_worker.py" not in PY_FILES
+    src = (ROOT / "web" / "jobs.py").read_text(encoding="utf-8")
+    imported = set(re.findall(r"^\s*(?:from|import)\s+([A-Za-z_][\w.]*)", src, re.M))
+    assert imported <= {"__future__", "logging", "os", "pickle", "re", "secrets", "subprocess", "sys", "threading",
+                        "time", "dataclasses", "datetime", "collections", "pathlib", "web.job_worker"}, imported
