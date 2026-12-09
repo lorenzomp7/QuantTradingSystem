@@ -67,6 +67,7 @@ dell'id (`/api/logs` è pubblico): l'id intero darebbe a chi legge i log il cont
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import pickle
@@ -219,7 +220,7 @@ class JobContext:
 
 class Job:
     __slots__ = ("id", "kind", "spec", "status", "phase", "created_at", "started_at", "finished_at",
-                 "last_seen", "progress", "error", "result", "cancel_event", "cancel_reason", "done_event", "proc")
+                 "last_seen", "progress", "error", "result", "result_json", "cancel_event", "cancel_reason", "done_event", "proc")
 
     def __init__(self, job_id: str, kind: str, spec: JobSpec, now: float) -> None:
         self.id, self.kind, self.spec = job_id, kind, spec
@@ -227,6 +228,7 @@ class Job:
         self.created_at, self.started_at, self.finished_at = now, None, None
         self.last_seen = now
         self.progress = self.error = self.result = None
+        self.result_json: str | None = None
         self.cancel_event, self.done_event = threading.Event(), threading.Event()
         self.cancel_reason: str | None = None
         self.proc: subprocess.Popen | None = None
@@ -254,7 +256,8 @@ class JobManager:
     def __init__(self, *, gate=None, runner: str = "process", timeout_seconds: int = TIMEOUT_SECONDS_DEFAULT,
                  max_queued: int = MAX_QUEUED_DEFAULT, enabled: bool = True, clock=time.time,
                  result_ttl_seconds: int = RESULT_TTL_SECONDS, keep_finished: int = KEEP_FINISHED,
-                 abandon_seconds: int = ABANDON_SECONDS, poll_seconds: float = 0.2, extra_funcs=()) -> None:
+                 abandon_seconds: int = ABANDON_SECONDS, poll_seconds: float = 0.2, extra_funcs=(),
+                 encode_result=None) -> None:
         if runner not in RUNNERS:
             raise ValueError(f"runner deve essere uno di {list(RUNNERS)}, ricevuto {runner!r}")
         self.runner = runner
@@ -267,6 +270,9 @@ class JobManager:
         self.abandon_seconds = abandon_seconds
         self.poll_seconds = poll_seconds
         self.extra_funcs = tuple(extra_funcs)
+        # Codifica JSON del risultato, fatta una volta nel thread del manager quando il lavoro finisce:
+        # GET /api/jobs/{id} (`status_json`) non ricodifica qualche MB a ogni interrogazione.
+        self.encode_result = encode_result
         from web.job_worker import ALLOWED_FUNCS
 
         self.allowed_funcs = frozenset(ALLOWED_FUNCS) | frozenset(self.extra_funcs)
@@ -318,6 +324,28 @@ class JobManager:
                 return None
             job.last_seen = now
             return self._view(job, now)
+
+    def status_json(self, job_id: str) -> str | None:
+        """
+        Lo stato come testo JSON (chiavi di `STATUS_KEYS`, in ordine), con il risultato già codificato da
+        `encode_result`; None se sconosciuto. Conta come interesse, come `status`.
+        """
+        if not isinstance(job_id, str) or not _ID.fullmatch(job_id):
+            return None
+        with self._cond:
+            now = self._clock()
+            self._sweep(now)
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            job.last_seen = now
+            view = self._view(job, now, decode=False)
+            encoded = job.result_json
+        parts = []
+        for key, value in view.items():
+            text = encoded if key == "result" and encoded is not None else _dumps(value)
+            parts.append(f"{_dumps(key)}:{text}")
+        return "{" + ",".join(parts) + "}"
 
     def cancel(self, job_id: str, wait: float = 3.0) -> dict | None:
         """
@@ -410,14 +438,15 @@ class JobManager:
     def _expired(self, job: Job) -> bool:
         return job.started_at is not None and self._clock() - job.started_at > self.timeout_seconds
 
-    def _view(self, job: Job, now: float) -> dict:
+    def _view(self, job: Job, now: float, decode: bool = True) -> dict:
         expires = job.finished_at + self.result_ttl_seconds if job.finished_at is not None else None
         return {"id": job.id, "kind": job.kind, "status": job.status, "phase": job.phase,
                 "queue_position": self._position(job), "created_at": _iso(job.created_at),
                 "started_at": _iso(job.started_at), "finished_at": _iso(job.finished_at),
                 "elapsed_seconds": self._elapsed(job, now), "timeout_seconds": self.timeout_seconds,
                 "progress": dict(job.progress) if job.progress else None,
-                "error": dict(job.error) if job.error else None, "result": job.result,
+                "error": dict(job.error) if job.error else None,
+                "result": json.loads(job.result_json) if decode and job.result_json is not None else job.result,
                 "expires_at": _iso(expires), "poll_after_seconds": POLL_AFTER_SECONDS}
 
     def _ensure_thread(self) -> None:
@@ -579,14 +608,17 @@ class JobManager:
             with self._cond:
                 self._finish(job, "failed", error={"status_code": reply["status_code"], "detail": reply["detail"]})
             return
-        result = reply["result"]
+        result, encoded = reply["result"], None
         try:
             if job.spec.finish is not None:
                 result = job.spec.finish(result)
+            if self.encode_result is not None:
+                encoded, result = self.encode_result(result), None
         except Exception as exc:  # noqa: BLE001
             self._fail(job, exc)
             return
         with self._cond:
+            job.result_json = encoded
             self._finish(job, "done", result=result)
 
     def _child_env(self) -> dict:
@@ -662,6 +694,11 @@ class JobManager:
             logger.warning("Calcolo %s (%s): processo figlio uscito con codice %s; stderr: %s",
                            short_id(job.id), job.kind, code, tail[-STDERR_TAIL:] or "(vuoto)")
         return reply
+
+
+def _dumps(value) -> str:
+    """JSON come la risposta di FastAPI (starlette JSONResponse): UTF-8, niente NaN, separatori compatti."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":"))
 
 
 def _stop_process(proc: subprocess.Popen) -> None:

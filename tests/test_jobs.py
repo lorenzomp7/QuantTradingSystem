@@ -394,6 +394,26 @@ def test_multi_progress_is_reported_during_loading(mgr_factory):
     assert done(mgr, view["id"])["progress"] == {"done": 3, "total": 3, "unit": "simboli"}
 
 
+def test_result_is_encoded_once_when_the_job_ends(mgr_factory):
+    calls = []
+
+    def encode(result):
+        calls.append(1)
+        return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+    mgr = mgr_factory(encode_result=encode)
+    view = mgr.submit("backtest", spec("tests.job_helpers:add", 2, 3))
+    done(mgr, view["id"])
+    bodies = [mgr.status_json(view["id"]) for _ in range(5)]
+    assert calls == [1] and len(set(bodies)) == 1
+    body = json.loads(bodies[0])
+    assert tuple(body) == jobs_mod.STATUS_KEYS and body["result"] == {"sum": 5}
+    assert mgr.status(view["id"])["result"] == {"sum": 5}
+    assert mgr.status_json("x" * 22) is None
+    queued = json.loads(mgr.status_json(mgr.submit("grid", spec("tests.job_helpers:add", 1, 1))["id"]))
+    assert tuple(queued) == jobs_mod.STATUS_KEYS
+
+
 def test_stats_have_exact_keys_and_no_ids(mgr_factory):
     mgr = mgr_factory()
     stats = mgr.stats()
@@ -762,6 +782,51 @@ def test_bot_keeps_running_during_a_job(api_jobs):
         wait_for(lambda: proc.returncode is not None, timeout=3, what="figlio terminato")
 
 
+def test_big_result_is_not_reencoded_and_the_event_loop_stays_free(api_jobs, monkeypatch):
+    import main
+
+    calls = []
+    real = main._encode_result
+    monkeypatch.setattr(main, "_encode_result", lambda r: calls.append(1) or real(r))
+    mgr = api_jobs(encode_result=main._encode_result)
+    with TestClient(main.app) as client:
+        view = mgr.submit("backtest", spec("tests.job_helpers:big", 400_000))
+        st = poll_done(client, view["id"])
+        assert st["status"] == "done" and len(st["result"]["values"]) == 400_000
+        assert st["result"]["note"] == "è grande"
+        stop = threading.Event()
+
+        def hammer():
+            while not stop.is_set():
+                assert client.get(f"/api/jobs/{view['id']}").status_code == 200
+
+        t = threading.Thread(target=hammer, daemon=True)
+        t.start()
+        try:
+            for _ in range(5):
+                t0 = time.monotonic()
+                assert client.get("/api/status").status_code == 200
+                assert time.monotonic() - t0 < 1
+        finally:
+            stop.set()
+            t.join(30)
+    assert calls == [1]
+
+
+def test_status_json_matches_fastapi_encoding_of_the_get(api_jobs):
+    import main
+
+    api_jobs(encode_result=main._encode_result)
+    with TestClient(main.app) as client:
+        job_id = post_job(client, "monte-carlo", BASE).json()["id"]
+        poll_done(client, job_id)
+        raw = client.get(f"/api/jobs/{job_id}")
+        get = client.get("/api/backtest/monte-carlo", params=BASE)
+    assert raw.headers["content-type"] == "application/json"
+    assert json.dumps(raw.json()["result"], sort_keys=True) == json.dumps(get.json(), sort_keys=True)
+    assert get.text in raw.text                          # stessi byte della GET dentro "result"
+
+
 def test_cancel_api_is_idempotent_and_unknown_is_404(api_jobs):
     import main
 
@@ -844,6 +909,7 @@ def test_default_manager_follows_the_settings():
     assert main.jobs.runner == main.settings.jobs_runner
     assert main.jobs.timeout_seconds == main.settings.job_timeout_seconds
     assert main.jobs.gate is main._STUDY_GATE
+    assert main.jobs.encode_result is main._encode_result
 
 
 def test_run_job_502_text_is_unchanged(monkeypatch):
@@ -908,5 +974,5 @@ def test_jobs_modules_are_server_only():
     assert "web/jobs.py" not in PY_FILES and "web/job_worker.py" not in PY_FILES
     src = (ROOT / "web" / "jobs.py").read_text(encoding="utf-8")
     imported = set(re.findall(r"^\s*(?:from|import)\s+([A-Za-z_][\w.]*)", src, re.M))
-    assert imported <= {"__future__", "logging", "os", "pickle", "re", "secrets", "subprocess", "sys", "threading",
+    assert imported <= {"__future__", "json", "logging", "os", "pickle", "re", "secrets", "subprocess", "sys", "threading",
                         "time", "dataclasses", "datetime", "collections", "pathlib", "web.job_worker"}, imported

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 
-NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime")
+NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime", "big", "noisy")
 FUNCS = tuple(f"tests.job_helpers:{name}" for name in NAMES)
 
 
@@ -41,3 +41,15 @@ def fail_value(text: str):
 
 def fail_runtime(text: str):
     raise RuntimeError(text)
+
+
+def big(n: int):
+    """Un risultato grande (qualche MB di JSON), come un backtest intraday con curva e trade."""
+    return {"values": [i * 0.5 for i in range(n)], "note": "è grande"}
+
+
+def noisy():
+    """Scrive su stdout da Python e dal C (fd 1): la risposta al padre non deve sporcarsi."""
+    print("rumore da print")
+    os.write(1, b"rumore sul descrittore 1\n")
+    return {"ok": True}

@@ -636,16 +636,25 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
 # (web/jobs.py, web/job_worker.py), uno alla volta, sullo stesso posto degli studi GET. Il nome della
 # funzione da eseguire non arriva mai dalla richiesta: JOB_KINDS mappa kind → (testo, preparazione).
 # Parametri in query e nessun corpo: dalla dashboard su GitHub Pages è una «simple request» CORS.
+import json  # noqa: E402
 from typing import Annotated  # noqa: E402
 
+from fastapi.encoders import jsonable_encoder  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from pydantic import Field, TypeAdapter, ValidationError  # noqa: E402
 
 from web import jobs as jobs_api  # noqa: E402
 from web.jobs import JobManager, JobsFull, JobsOff, JobSpec  # noqa: E402
 
+def _encode_result(result) -> str:
+    """Il risultato come lo codifica FastAPI per la GET (jsonable_encoder più JSONResponse), una volta sola."""
+    return json.dumps(jsonable_encoder(result), ensure_ascii=False, allow_nan=False, indent=None,
+                      separators=(",", ":"))
+
+
 jobs = JobManager(gate=_STUDY_GATE, runner=settings.jobs_runner, timeout_seconds=settings.job_timeout_seconds,
-                  max_queued=settings.jobs_max_queued, enabled=settings.jobs_enabled)
+                  max_queued=settings.jobs_max_queued, enabled=settings.jobs_enabled,
+                  encode_result=_encode_result)
 
 
 def _with_tail(state: dict):
@@ -815,12 +824,16 @@ async def jobs_stats() -> dict:
 
 
 @app.get("/api/jobs/{job_id}", tags=["jobs"])
-async def job_status(job_id: str) -> dict:
-    """Stato del calcolo; ogni richiesta conta come interesse (senza per 120 s il calcolo si annulla)."""
-    out = jobs.status(job_id)
-    if out is None:
+def job_status(job_id: str) -> Response:
+    """
+    Stato del calcolo; ogni richiesta conta come interesse (senza per 120 s il calcolo si annulla).
+    Sincrono (nel threadpool) e con il risultato già codificato alla fine del lavoro: un risultato di
+    qualche MB non blocca il ciclo dell'evento del bot a ogni interrogazione.
+    """
+    body = jobs.status_json(job_id)
+    if body is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
-    return out
+    return Response(body, media_type="application/json")
 
 
 @app.post("/api/jobs/{job_id}/cancel", tags=["jobs"], dependencies=[Depends(_jobs_key)])
