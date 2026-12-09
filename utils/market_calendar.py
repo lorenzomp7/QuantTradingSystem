@@ -30,10 +30,14 @@ dalle tabelle `name` resta quello del simbolo e vale la regola descritta sotto.
 Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
 Gli istanti delle candele (`since`, `last.from`, `last.to`) sono ISO senza fuso, in UTC, come l'indice dei dati.
 
-Oltre `holidays_through` (dal 2028 con le tabelle di oggi) le borse note usano le sedute dei giorni feriali, con
-la pausa pranzo, senza festività né mezze giornate: un buco conta solo dentro lo stesso giorno di borsa (una
-festività o una mezza giornata non diventano mai buchi, la pausa pranzo nemmeno); le giornaliere tornano alla
-regola generica. Il bot lo scrive una volta nei log (WARNING): vanno aggiornate le tabelle.
+Fuori dalle tabelle, in tutti e due i sensi, le borse note usano le sedute dei giorni feriali, con la pausa
+pranzo, senza festività né mezze giornate: dopo `holidays_through` (dal 2028 con le tabelle di oggi) e prima
+delle tabelle (Tokyo e Hong Kong prima del 2024, New York dal 2007 al 2023; prima del 2007 New York torna alla
+regola generica, perché la regola dell'ora legale è quella del 2007). In quegli anni un buco conta solo dentro
+lo stesso giorno di borsa: una festività o una mezza giornata non diventano mai buchi, la pausa pranzo nemmeno,
+ma con candele intraday non si vede nemmeno una seduta intera mancante. Le giornaliere tornano alla regola
+generica. Solo per i dati oltre `holidays_through` il bot scrive un WARNING, una volta sola: vanno aggiornate
+le tabelle.
 
 Calendari
 ---------

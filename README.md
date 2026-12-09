@@ -1453,10 +1453,11 @@ candele (più severo di prima, che tollerava fino a 4 giorni). Settimanali e men
 e le mezze giornate sono tabelle proprie per il **2024-2027**, trascritte dalle pagine ufficiali di NYSE, JPX
 (più il calendario dei giorni festivi del Cabinet Office per il 2024-2025) e dalle circolari HKEX, con l'elenco
 delle fonti e la data di consultazione nel docstring del modulo: **vanno aggiornate ogni anno** (un test
-promemoria fallisce dal 1/10/2027). Oltre gli anni coperti le borse usano le sedute dei giorni feriali con la
-pausa pranzo, senza festività, e un buco conta solo dentro lo stesso giorno di borsa (le giornaliere tornano
-alla regola generica); il bot lo scrive una volta nei log e la pagina mostra fino a quale anno arrivano le
-tabelle (`holidays_through`). Le tolleranze del forex e l'asta di Tokyo sono regole prudenti non verificate
+promemoria fallisce dal 1/10/2027). Fuori dagli anni coperti, in tutti e due i sensi (dopo il 2027, e prima:
+Tokyo e Hong Kong prima del 2024, New York dal 2007 al 2023), le borse usano le sedute dei giorni feriali con la
+pausa pranzo, senza festività, e un buco conta solo dentro lo stesso giorno di borsa: con candele intraday una
+seduta intera mancante non si vede; le giornaliere tornano alla regola generica. Per i dati oltre l'ultimo anno
+il bot lo scrive una volta nei log, e la pagina mostra fino a quale anno arrivano le tabelle (`holidays_through`). Le tolleranze del forex e l'asta di Tokyo sono regole prudenti non verificate
 su dati reali di Yahoo.
 Niente librerie né database dei fusi (gira anche nel sito senza server, Pyodide con pandas 3).
 

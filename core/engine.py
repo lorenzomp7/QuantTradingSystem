@@ -722,8 +722,10 @@ class TradingEngine:
         `block_reasons` e `blocked_since`. Con il calendario della borsa del simbolo.
 
         Solo con DATA_QUALITY_BLOCK i nuovi BUY si sospendono, per errori dentro `window` ("candle_errors") o
-        per buchi recenti ("recent_gaps"); una candela rotta o un buco vecchi restano avvisi. Non cambia lo
-        stato del motore (lo chiama anche /api/data-health): `blocked_since` è quello in corso o adesso. Un
+        per buchi recenti ("recent_gaps"); una candela rotta o un buco vecchi restano avvisi. Non tocca lo
+        stato del blocco (lo chiama anche /api/data-health): `blocked_since` è quello in corso o adesso, e lo
+        aggiorna solo il ciclo (`_track_quality_block`). Cambia solo la memoria dei log: `_quality_note` (WARNING
+        o INFO degli errori) e `_calendar_stale_warned` (il WARNING delle tabelle scadute, una volta sola). Un
         controllo che fallisce non ferma il ciclo né sospende gli ordini: scheletro I14 con `ok` None ed `error`.
         """
         block = bool(getattr(self.cfg, "data_quality_block", False))

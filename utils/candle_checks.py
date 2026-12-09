@@ -42,8 +42,10 @@ Buchi con il calendario della borsa (`symbol` dato, `utils.market_calendar`; dat
   intera mancante o un buco dentro la seduta sì.
 * giornaliere: buco se manca almeno una seduta prevista fra due candele (più severo della regola generica).
 * settimanali e mensili: regola generica.
-* oltre gli anni delle tabelle: intraday sedute feriali con la pausa pranzo e buchi solo dentro lo stesso giorno
-  di borsa (festività e mezze giornate sconosciute non sono buchi); giornaliere con la regola generica.
+* fuori dagli anni delle tabelle, dopo e prima (Tokyo e Hong Kong prima del 2024, New York dal 2007 al 2023):
+  intraday sedute feriali con la pausa pranzo e buchi solo dentro lo stesso giorno di borsa (festività e mezze
+  giornate sconosciute non sono buchi, ma nemmeno una seduta intera mancante si vede); giornaliere con la
+  regola generica.
 
 Regola generica (nessun simbolo, simbolo senza calendario, futures, giornaliere fuori dalle tabelle), per
 mercato (`market` come `strategy.metrics.infer_market`):
