@@ -7,27 +7,55 @@ strategia, backtest e metriche del server FastAPI.
 
 I prezzi arrivano dallo snapshot giornaliero pubblicato con il sito
 (`data/<SIMBOLO>.csv`, aggiornato da GitHub Actions); per un simbolo senza
-snapshot si usa la serie mock, come fa il server quando Yahoo non risponde.
-Stessi controlli sui parametri degli endpoint (ValueError -> messaggio di errore).
+snapshot, o per un intervallo diverso da `1d`, si usa la serie mock, come fa
+il server quando Yahoo non risponde. Stessi parametri, predefiniti, limiti ed
+errori degli endpoint (ValueError -> messaggio di errore; `DatasetUnavailableError`
+-> il 404 di `dataset=` quando i dati di oggi non hanno l'impronta chiesta, contratto I17).
 """
 
 from __future__ import annotations
 
 import io
+import math
 import re
 
 import pandas as pd
 
-from strategy.metrics import bars_per_year, infer_market
-from strategy.quant_model import MovingAverageCrossover, StrategyParams
-from utils.data_fetcher import clamp_period, generate_mock_ohlcv, normalize_ohlcv
+from strategy.quant_model import (
+    EXECUTIONS,
+    MovingAverageCrossover,
+    StrategyParams,
+    resolve_position_size,
+)
+from utils.data_fetcher import (
+    BACKTEST_PERIODS,
+    backtest_bars_per_year,
+    check_bar_count,
+    generate_mock_ohlcv,
+    normalize_ohlcv,
+    resolve_backtest_range,
+)
+from web.report import backtest_response, check_dataset, parse_dataset, parse_flag
 
+# Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
+# configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
+DEFAULT_SYMBOL = "BTC-USD"
+DEFAULT_INTERVAL = "5m"
+DEFAULT_PERIOD = "5d"
+DEFAULT_SHORT_WINDOW = 20
+DEFAULT_LONG_WINDOW = 50
 INITIAL_CAPITAL = 10_000.0
 DEFAULT_FEE_BPS = 5.0
-PERIODS = {"1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"}
-_OFFSETS = {"1mo": pd.DateOffset(months=1), "3mo": pd.DateOffset(months=3), "6mo": pd.DateOffset(months=6),
-            "1y": pd.DateOffset(years=1), "2y": pd.DateOffset(years=2), "5y": pd.DateOffset(years=5),
-            "10y": pd.DateOffset(years=10)}
+DEFAULT_SLIPPAGE_BPS = 0.0
+DEFAULT_POSITION_SIZE_PCT = 100.0
+DEFAULT_TRADE_QUANTITY = 0.0          # TRADE_QUANTITY di Settings: 0 = quota della cassa
+MIN_INITIAL_CAPITAL = 1.0
+MAX_INITIAL_CAPITAL = 1e12
+PERIODS = set(BACKTEST_PERIODS)
+_OFFSETS = {"1d": pd.DateOffset(days=1), "5d": pd.DateOffset(days=5), "7d": pd.DateOffset(days=7),
+            "1mo": pd.DateOffset(months=1), "60d": pd.DateOffset(days=60), "3mo": pd.DateOffset(months=3),
+            "6mo": pd.DateOffset(months=6), "1y": pd.DateOffset(years=1), "2y": pd.DateOffset(years=2),
+            "5y": pd.DateOffset(years=5), "10y": pd.DateOffset(years=10)}
 
 
 def _int(params: dict, name: str, default: int, lo: int, hi: int) -> int:
@@ -41,27 +69,71 @@ def _int(params: dict, name: str, default: int, lo: int, hi: int) -> int:
     return value
 
 
-def parse_params(params: dict) -> tuple[str, str, StrategyParams]:
-    """Stessi limiti dei Query di main.py."""
-    symbol = str(params.get("symbol", "SPY")).strip()
-    if not 1 <= len(symbol) <= 20:
+def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
+    """Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri)."""
+    raw_symbol = str(params.get("symbol", DEFAULT_SYMBOL))
+    symbol = raw_symbol.strip()
+    # Come l'API: la lunghezza si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi.
+    if not (1 <= len(raw_symbol) <= 20 and symbol):
         raise ValueError("Il simbolo deve avere da 1 a 20 caratteri.")
-    period = str(params.get("period", "2y")).strip()
-    if period not in PERIODS:
-        raise ValueError(f"Periodo non valido: {period!r} (validi: {', '.join(sorted(PERIODS))})")
+    # Nessuna pulizia, come l'API; ciò che manca segue la stessa regola (resolve_backtest_range).
+    period, interval = params.get("period"), params.get("interval")
+    period, interval = resolve_backtest_range(
+        None if period is None else str(period), None if interval is None else str(interval),
+        DEFAULT_PERIOD, DEFAULT_INTERVAL)
     try:
         fee = float(params.get("fee_bps", DEFAULT_FEE_BPS))
     except ValueError as exc:
         raise ValueError("fee_bps deve essere un numero") from exc
     if not 0 <= fee <= 500:
         raise ValueError("fee_bps deve essere tra 0 e 500")
+    try:
+        slippage = float(params.get("slippage_bps", DEFAULT_SLIPPAGE_BPS))
+    except ValueError as exc:
+        raise ValueError("slippage_bps deve essere un numero") from exc
+    if not 0 <= slippage <= 500:
+        raise ValueError("slippage_bps deve essere tra 0 e 500")
+    try:
+        capital = float(params.get("initial_capital", INITIAL_CAPITAL))
+    except ValueError as exc:
+        raise ValueError("initial_capital deve essere un numero") from exc
+    if not (math.isfinite(capital) and MIN_INITIAL_CAPITAL <= capital <= MAX_INITIAL_CAPITAL):
+        raise ValueError(f"initial_capital deve essere tra {MIN_INITIAL_CAPITAL:g} e {MAX_INITIAL_CAPITAL:g}")
+    size = None                                                # None: quota del bot, come l'API
+    if "position_size_pct" in params and params["position_size_pct"] is not None:
+        try:
+            size = float(params["position_size_pct"])
+        except ValueError as exc:
+            raise ValueError("position_size_pct deve essere un numero") from exc
+        if not 0 < size <= 100:                                # come Query(gt=0, le=100); NaN compreso
+            raise ValueError("position_size_pct deve essere maggiore di 0 e al massimo 100")
+    exits = {}                                                 # come i Query dell'API: gt=0, lt=100 (le=1000)
+    for name, hi, inclusive in (("stop_loss_pct", 100.0, False), ("take_profit_pct", 1000.0, True),
+                                ("trailing_pct", 100.0, False)):
+        if params.get(name) is None:
+            continue
+        try:
+            value = float(params[name])
+        except ValueError as exc:
+            raise ValueError(f"{name} deve essere un numero") from exc
+        if not (0 < value and (value <= hi if inclusive else value < hi)):     # NaN compreso
+            raise ValueError(f"{name} deve essere maggiore di 0 e " + (f"al massimo {hi:g}" if inclusive
+                                                                       else f"minore di {hi:g}"))
+        exits[name] = value
+    execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
+    if execution not in EXECUTIONS:
+        raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
     strat = StrategyParams(
-        short_window=_int(params, "short_window", 20, 1, 400),
-        long_window=_int(params, "long_window", 50, 2, 500),
-        initial_capital=INITIAL_CAPITAL,
+        short_window=_int(params, "short_window", DEFAULT_SHORT_WINDOW, 1, 400),
+        long_window=_int(params, "long_window", DEFAULT_LONG_WINDOW, 2, 500),
+        initial_capital=capital,
         fee_bps=fee,
+        execution=execution,
+        slippage_bps=slippage,
+        position_size_pct=resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT),
+        **exits,
     )
-    return symbol, period, strat
+    return symbol, period, interval, strat
 
 
 def slice_period(data: pd.DataFrame, period: str) -> pd.DataFrame:
@@ -73,35 +145,68 @@ def slice_period(data: pd.DataFrame, period: str) -> pd.DataFrame:
     return data[data.index >= start]
 
 
-def load_data(symbol: str, period: str, csv_text: str | None) -> tuple[pd.DataFrame, str]:
-    """Snapshot pubblicato se c'è, altrimenti serie mock (come il server senza Yahoo)."""
-    if csv_text:
+def load_data(symbol: str, period: str, csv_text: str | None, interval: str = "1d") -> tuple[pd.DataFrame, str]:
+    """
+    Snapshot pubblicato se c'è, altrimenti serie mock (come il server senza Yahoo).
+
+    Lo snapshot è giornaliero: vale solo per `interval="1d"`. Per gli altri
+    intervalli il sito senza server non ha dati veri e usa la serie mock,
+    dichiarata in `data_source` (come l'API con `DATA_SOURCE=mock`).
+    """
+    if csv_text and interval == "1d":
         frame = pd.read_csv(io.StringIO(csv_text), index_col=0, parse_dates=True)
         return slice_period(normalize_ohlcv(frame), period), "snapshot"
-    return generate_mock_ohlcv(symbol, clamp_period(period, "1d"), "1d"), "mock"
+    return generate_mock_ohlcv(symbol, period, interval), "mock"
+
+
+def _run(params: dict, csv_text: str | None):
+    symbol, period, interval, strat = parse_params(params)
+    # `dataset` (contratto I17): stesso ordine degli errori dell'API (dopo i parametri del backtest);
+    # il sito ha solo i dati di oggi, quindi un'impronta diversa è DatasetUnavailableError (404).
+    dataset = parse_dataset(params.get("dataset"))
+    data, source = load_data(symbol, period, csv_text, interval)
+    check_bar_count(len(data), period, interval)
+    check_dataset(dataset, data, symbol.upper(), interval, period)
+    bpy = backtest_bars_per_year(symbol, interval, source)
+    tail = {"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source}
+    return MovingAverageCrossover(strat), data, bpy, tail
+
+
+def parse_engine(params: dict) -> tuple[str, float]:
+    """
+    `engine` e `trade_quantity` di GET /api/backtest (solo lì: costi e studi restano
+    vettorizzati). Motore predefinito `auto` (events con una quantità > 0), nessuna pulizia
+    del testo, come il Query dell'API; la quantità predefinita è `DEFAULT_TRADE_QUANTITY`,
+    come `Settings` senza variabili d'ambiente.
+    I limiti li controlla `web.report.check_engine`, lo stesso codice dell'API.
+    """
+    engine = str(params.get("engine", "auto"))
+    raw = params.get("trade_quantity")
+    if raw is None:
+        return engine, DEFAULT_TRADE_QUANTITY
+    try:
+        quantity = float(raw)
+    except ValueError as exc:
+        raise ValueError("trade_quantity deve essere un numero") from exc
+    return engine, quantity
 
 
 def backtest(params: dict, csv_text: str | None) -> dict:
-    """Come GET /api/backtest."""
-    symbol, period, strat = parse_params(params)
-    data, source = load_data(symbol, period, csv_text)
-    bpy = bars_per_year("1d", infer_market(symbol))
-    out = MovingAverageCrossover(strat).backtest(data, bars_per_year=bpy).to_dict()
-    out["symbol"] = symbol.upper()
-    out["data_source"] = source
-    return out
+    """Come GET /api/backtest (anche con `engine=events`)."""
+    engine, quantity = parse_engine(params)
+    costs = parse_flag(params.get("costs_breakdown"), "costs_breakdown")   # dettaglio dei costi solo a richiesta
+    strategy, data, bpy, tail = _run(params, csv_text)
+    # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
+    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest/costs."""
     from strategy.research import cost_sensitivity
 
-    symbol, period, strat = parse_params(params)
-    data, source = load_data(symbol, period, csv_text)
-    out = cost_sensitivity(MovingAverageCrossover(strat), data,
-                           bars_per_year=bars_per_year("1d", infer_market(symbol)))
-    out["symbol"] = symbol.upper()
-    out["data_source"] = source
+    strategy, data, bpy, tail = _run(params, csv_text)
+    out = cost_sensitivity(strategy, data, bars_per_year=bpy)
+    out.update(tail)
     return out
 
 

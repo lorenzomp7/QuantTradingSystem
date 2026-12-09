@@ -1,0 +1,19 @@
+# Vincoli per requirements-compare.txt (pip install -r requirements-compare.txt li applica con -c):
+# le dipendenze dei motori esterni alle versioni con cui il confronto è stato verificato
+# (Python 3.13.18, dicembre 2026). Solo per l'ambiente separato del confronto: non è un
+# file dell'app e non va in requirements.txt né nell'immagine.
+# Il confronto è stato provato anche con pandas 2.3.3: per tornarci cambiare qui la riga di pandas
+# e anche quella di numpy (numpy<2.5, con cui pandas 2.3.3 è compatibile).
+bokeh==3.10.2
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+narwhals==2.29.0
+numpy==2.5.5
+packaging==26.4
+pandas==3.1.1
+pillow==13.0.0
+python-dateutil==4.0.0
+PyYAML==6.0.4
+tornado==6.6.1
+tzdata==2026.6
+xyzservices==2026.9.1

@@ -159,3 +159,124 @@ def test_status_keeps_bot_block_after_a_backtest(monkeypatch):
     eng.fetcher.get_ohlcv("SPY", "2y", "1d")          # come /api/backtest
     status = eng.status()["data"]
     assert status["symbol"] == "BTC-USD" and status["orders_blocked"]
+
+
+def test_api_data_health_says_when_the_data_are_not_enough(monkeypatch):
+    # Meno di bars_needed candele chiuse (warmup_bars() + 1 della strategia): il bot non valuta né invia ordini, e /api/data-health
+    # lo dice con la stessa regola del motore (503, così il controllo con curl -f dopo il deploy fallisce).
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+    need = main.engine.bars_needed
+
+    def few(symbol, period, interval):
+        data, info = real(symbol, period, interval)
+        return data.iloc[-(need - 1):], info
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", few)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert r.status_code == 503 and body["ok"] is False
+    assert body["orders_blocked"].startswith("dati insufficienti: ") and f"ne servono {need}" in body["orders_blocked"]
+    assert body["closed_bars"] < need and body["bars_needed"] == need == main.engine.strategy.warmup_bars() + 1
+
+
+def test_api_data_health_with_enough_data_is_unchanged():
+    import main
+
+    with TestClient(main.app) as client:
+        body = client.get("/api/data-health").json()
+    need = main.engine.bars_needed
+    assert body["ok"] is True and body["orders_blocked"] is None
+    assert body["closed_bars"] >= need and body["bars_needed"] == need
+
+
+@pytest.mark.parametrize("bad", ["empty", "duplicates"])
+def test_api_data_health_without_usable_data_is_503_not_an_error(monkeypatch, bad):
+    import main
+
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def broken(symbol, period, interval):
+        data, info = real(symbol, period, interval)
+        if bad == "empty":
+            return data.iloc[0:0], replace(info, rows=0, last_bar=None)
+        return pd.concat([data, data.iloc[-1:]]), info
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", broken)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    assert r.status_code == 503 and r.json()["ok"] is False and r.json()["orders_blocked"], r.json()
+
+
+# ------------------------------------------- Giro 4: una regola sola per ciclo e /api/data-health
+def test_api_data_health_uses_the_engine_data_readiness(monkeypatch):
+    import main
+
+    seen = []
+
+    def readiness(data, info):
+        seen.append(len(data))
+        return data.iloc[:3], "dati insufficienti: 3 candele chiuse, ne servono 99: nessun ordine"
+
+    monkeypatch.setattr(main.engine, "data_readiness", readiness)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert seen and r.status_code == 503 and body["closed_bars"] == 3
+    assert body["orders_blocked"] == "dati insufficienti: 3 candele chiuse, ne servono 99: nessun ordine"
+
+
+class _Fixed:
+    last_source_used = "mock"
+
+    def __init__(self, data, now):
+        self.data, self.now = data, now
+
+    def pin(self, *a):
+        pass
+
+    def get_ohlcv_with_info(self, symbol, period, interval):
+        fetched = (self.now - pd.Timestamp(0)).total_seconds()
+        return self.data.copy(), df_mod.DataInfo(symbol=symbol, interval=interval, requested_source="mock",
+                                                 source="mock", rows=len(self.data),
+                                                 last_bar=self.data.index[-1].isoformat(), fetched_at=fetched)
+
+
+@pytest.mark.parametrize("extra, code", [(1, 200), (0, 503)])
+def test_api_data_health_with_rsi_macd_before_the_first_cycle(monkeypatch, extra, code):
+    # Prima di ogni ciclo il minimo è warmup_bars() + 1 candele chiuse (regola del backtest). Con la
+    # guardia di RSI/MACD allineata a quel minimo (Coder A, giro 4) il ciclo valuta con gli stessi
+    # dati; qui si controlla solo /api/data-health, che non chiama la strategia.
+    import main
+    from strategy.rsi_macd import RsiMacdFuzzy
+
+    strat = RsiMacdFuzzy()
+    closed = strat.warmup_bars() + extra
+    data = generate_mock_ohlcv("BTC-USD", "60d", "1h").iloc[-(closed + 1):]     # l'ultima in formazione
+    now = data.index[-1] + pd.Timedelta(minutes=30)
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d")
+    eng = TradingEngine(cfg, strategy=strat, fetcher=_Fixed(data, now), broker=PaperBroker(), clock=lambda: now)
+    monkeypatch.setattr(main, "engine", eng)
+    monkeypatch.setattr(main, "settings", cfg)
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert r.status_code == code and body["closed_bars"] == closed
+    assert body["bars_needed"] == strat.warmup_bars() + 1
+    if code == 503:
+        assert body["orders_blocked"] == (f"dati insufficienti: {closed} candele chiuse, ne servono "
+                                          f"{closed + 1}: nessun ordine")
+    else:
+        assert body["orders_blocked"] is None and body["ok"] is True
+
+
+def test_api_data_health_is_503_while_the_archive_suspends_the_orders(monkeypatch, tmp_path):
+    import main
+
+    monkeypatch.setattr(type(main.engine), "store_block", property(lambda self: "archivio bot.db illeggibile"))
+    with TestClient(main.app) as client:
+        r = client.get("/api/data-health")
+    body = r.json()
+    assert r.status_code == 503 and body["ok"] is False and "archivio bot.db" in body["orders_blocked"]

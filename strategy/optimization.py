@@ -19,14 +19,28 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import fields, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
-from strategy.quant_model import BaseStrategy
+from strategy.metrics import time_formatter
+from strategy.quant_model import (
+    EXIT_LIMITS,
+    BaseStrategy,
+    _reference_price,
+    _returns_core,
+    check_close,
+    check_execution,
+    exit_levels,
+    start_position,
+)
 
 _KEPT = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
+
+
+class NoValidCombination(ValueError):
+    """`genetic_search` non ha trovato nessuna combinazione valida (tutte −∞) in tutta la ricerca."""
 
 
 def _score(metrics: dict, objective: str) -> float:
@@ -39,13 +53,58 @@ def _score(metrics: dict, objective: str) -> float:
     raise ValueError("objective deve essere 'sharpe', 'total_return' o 'thesis'.")
 
 
-def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year) -> dict | None:
+def _require_open(data: pd.DataFrame, executions) -> None:
+    """
+    Senza colonna `open` l'esecuzione `next_open` non è possibile: errore
+    subito, invece di scartare in silenzio ogni combinazione (il backtest
+    solleva `ValueError`, che `_evaluate` legge come «combinazione non valida»).
+    """
+    if "open" not in data.columns and any(e == "next_open" for e in executions):
+        raise ValueError("Con execution='next_open' serve la colonna 'open'; senza open usa execution='close'.")
+
+
+def _require_high_low(data: pd.DataFrame, stops_active: bool) -> None:
+    """
+    Stop loss, take profit o trailing stop attivi in qualche candidato su dati senza `high` o `low`:
+    errore subito. Il backtest solleverebbe `ValueError` per quei candidati e `_evaluate` li
+    scarterebbe in silenzio (con tutti attivi, un elenco vuoto).
+    """
+    if stops_active:
+        missing = [c for c in ("high", "low") if c not in data.columns]
+        if missing:
+            raise ValueError(f"Stop loss, take profit e trailing stop richiedono le colonne 'high' e 'low' "
+                             f"(mancano {missing}).")
+
+
+def _common_start(strategy_cls, base, data: pd.DataFrame, candidates, start) -> pd.Timestamp:
+    """
+    Prima barra valutata, uguale per tutti i candidati: la più tarda tra
+    `start` e il riscaldamento più lungo dei candidati validi (quelli il cui
+    riscaldamento sta nei dati). Così i punteggi si confrontano sullo stesso
+    periodo; senza, una SMA lunga 200 sarebbe valutata 150 barre dopo una lunga 50.
+    """
+    n = len(data)
+    longest = 0
+    for overrides in candidates:
+        try:
+            warmup = int(strategy_cls(replace(base, **overrides)).warmup_bars())
+        except (ValueError, TypeError):
+            continue                                 # combinazione non valida
+        if warmup < n:
+            longest = max(longest, warmup)
+    first = start_position(data.index, start)
+    if first >= n:
+        raise ValueError(f"Nessuna barra da valutare: {n} barre, inizio richiesto {start!r}.")
+    return data.index[max(longest, first)]
+
+
+def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, start=None) -> dict | None:
     try:
         params = replace(base, **overrides)
     except ValueError:
         return None                                  # combinazione non valida
     try:
-        m = strategy_cls(params).backtest(data, bars_per_year=bars_per_year).metrics
+        m = strategy_cls(params).backtest(data, bars_per_year=bars_per_year, start=start).metrics
     except ValueError:
         return None                                  # es. dati insufficienti per le finestre
     score = _score(m, objective)
@@ -61,16 +120,72 @@ def grid_search(
     base_params,
     objective: str = "sharpe",
     bars_per_year: int | None = None,
+    start: str | pd.Timestamp | None = None,
 ) -> list[dict]:
-    """Prova tutte le combinazioni valide di `grid`; restituisce i risultati dal migliore."""
+    """
+    Prova tutte le combinazioni valide di `grid`; restituisce i risultati dal migliore.
+
+    Tutte le combinazioni sono valutate sullo stesso periodo: l'inizio comune è
+    la più tarda tra `start` (una data, facoltativa) e la fine del
+    riscaldamento più lungo della griglia (`_common_start`). Per questo il
+    risultato di una combinazione in griglia può differire dal suo backtest
+    da sola, che parte dal proprio riscaldamento: per riprodurlo passa a
+    `backtest` lo stesso `start`. Una finestra molto lunga in griglia accorcia
+    il periodo valutato di tutte.
+    """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
+    _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
+    # Valori effettivi per chiave: quelli della griglia se c'è, altrimenti quello della base
+    # (una griglia `[None]` spegne lo stop della base).
+    _require_high_low(data, any(v is not None for k in EXIT_LIMITS
+                                for v in (grid[k] if k in grid else [getattr(base_params, k, None)])))
     names = list(grid)
+    combos = [dict(zip(names, values)) for values in itertools.product(*(grid[n] for n in names))]
+    common = _common_start(strategy_cls, base_params, data, combos, start)
     out = []
-    for values in itertools.product(*(grid[n] for n in names)):
-        r = _evaluate(strategy_cls, base_params, data, dict(zip(names, values)), objective, bars_per_year)
+    for overrides in combos:
+        r = _evaluate(strategy_cls, base_params, data, overrides, objective, bars_per_year, common)
         if r is not None:
             out.append(r)
     return sorted(out, key=lambda r: r["score"], reverse=True)
+
+
+def _space_decoder(space: Mapping[str, tuple[float, float]], base_params):
+    """
+    Nomi, minimi, massimi e decodifica dei geni di `space`: un parametro è intero se il campo di
+    `base_params` è intero (arrotondato), altrimenti decimale a 6 cifre; i geni si tagliano ai limiti.
+    """
+    names = list(space)
+    types = {f.name: f.type for f in fields(base_params)}
+    is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
+    lo = np.array([float(space[n][0]) for n in names])
+    hi = np.array([float(space[n][1]) for n in names])
+    if np.any(lo > hi):
+        raise ValueError("Ogni intervallo deve avere minimo <= massimo.")
+
+    def decode(genes: np.ndarray) -> dict:
+        vals = np.clip(genes, lo, hi)
+        return {n: int(round(v)) if i else float(round(v, 6)) for n, v, i in zip(names, vals, is_int)}
+
+    return names, lo, hi, decode
+
+
+def _extremes(names, lo, hi, decode) -> list[dict]:
+    """Estremi dello spazio: tutti gli angoli se i parametri sono pochi, altrimenti un parametro alla volta."""
+    if len(names) <= 10:
+        return [decode(np.array(corner)) for corner in itertools.product(*zip(lo, hi))]
+    return [{n: decode(np.where(np.arange(len(names)) == i, bound, lo))[n]}
+            for i, n in enumerate(names) for bound in (lo, hi)]
+
+
+def space_extremes(space: Mapping[str, tuple[float, float]], base_params) -> list[dict]:
+    """
+    Estremi di `space` decodificati come nel genetico: con al massimo 10 parametri tutti gli angoli
+    (nell'ordine di `itertools.product`, dal minimo al massimo di ogni parametro), oltre un
+    parametro alla volta al minimo e al massimo. `genetic_search` li usa per il riscaldamento più
+    lungo dello spazio; un angolo può essere una combinazione non valida (es. corta >= lunga).
+    """
+    return _extremes(*_space_decoder(space, base_params))
 
 
 def genetic_search(
@@ -86,6 +201,8 @@ def genetic_search(
     seed: int = 0,
     objective: str = "sharpe",
     bars_per_year: int | None = None,
+    start: str | pd.Timestamp | None = None,
+    evaluate: Callable[[dict], dict | None] | None = None,
 ) -> dict:
     """
     Algoritmo genetico sui parametri di `space` ({nome: (minimo, massimo)}).
@@ -93,29 +210,44 @@ def genetic_search(
     Un parametro è intero se il campo di `base_params` è intero. Le combinazioni
     non valide hanno punteggio −∞ e vengono scartate dalla selezione. `history`
     è il miglior punteggio dopo ogni generazione (non scende, grazie all'elitismo).
+    A parità di punteggio `best` è la prima combinazione valutata: l'ordinamento
+    dell'elite è stabile e la scelta finale prende il primo massimo della popolazione.
+
+    Come nella griglia, tutti i candidati sono valutati dallo stesso inizio
+    (riportato in `start`): la più tarda tra `start` e il riscaldamento più
+    lungo dello spazio, cercato agli estremi di ogni intervallo (si assume che
+    il riscaldamento cresca o cali in modo monotòno con ogni parametro, come
+    per le finestre di medie e indicatori).
+
+    `evaluate` (facoltativa) sostituisce la valutazione interna: riceve i parametri
+    decodificati (un dizionario nell'ordine di `space`) e restituisce None per una
+    combinazione non valida (punteggio −∞) oppure un dizionario con `score` finito,
+    che diventa `best` se vince. Con `evaluate` l'inizio comune non si calcola
+    (`start` è None): periodo e dati li sceglie chi la passa (es.
+    `research.holdout_validation`, solo sul training). Si chiama una volta per
+    combinazione, come la valutazione interna. Senza `evaluate` niente cambia.
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
-    names = list(space)
-    types = {f.name: f.type for f in fields(base_params)}
-    is_int = np.array([isinstance(getattr(base_params, n), int) or types.get(n) in (int, "int") for n in names])
-    lo = np.array([float(space[n][0]) for n in names])
-    hi = np.array([float(space[n][1]) for n in names])
-    if np.any(lo > hi):
-        raise ValueError("Ogni intervallo deve avere minimo <= massimo.")
+    _require_open(data, [getattr(base_params, "execution", "next_open")])
+    # Chiavi dello spazio (sempre un numero) più quelle della base che lo spazio non sovrascrive.
+    _require_high_low(data, any(k in space or getattr(base_params, k, None) is not None for k in EXIT_LIMITS))
+    names, lo, hi, decode = _space_decoder(space, base_params)
     rng = np.random.default_rng(seed)
     cache: dict[tuple, dict | None] = {}
-
-    def decode(genes: np.ndarray) -> dict:
-        vals = np.clip(genes, lo, hi)
-        return {n: int(round(v)) if i else float(round(v, 6)) for n, v, i in zip(names, vals, is_int)}
+    common = None
+    if evaluate is None:
+        common = _common_start(strategy_cls, base_params, data, [{}] + _extremes(names, lo, hi, decode), start)
 
     def fitness(genes: np.ndarray) -> tuple[float, dict | None]:
         params = decode(genes)
         key = tuple(params.values())
         if key not in cache:
-            cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year)
+            if evaluate is None:
+                cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common)
+            else:
+                cache[key] = evaluate(dict(params))
         r = cache[key]
         return (r["score"] if r else -np.inf), r
 
@@ -141,8 +273,9 @@ def genetic_search(
 
     best_score, best = fitness(pop[int(np.argmax(scores))])
     if best is None:
-        raise ValueError("Nessuna combinazione valida trovata nello spazio indicato.")
-    return {"best": best, "history": history, "evaluations": len(cache), "objective": objective}
+        raise NoValidCombination("Nessuna combinazione valida trovata nello spazio indicato.")
+    return {"best": best, "history": history, "evaluations": len(cache), "objective": objective,
+            "start": None if common is None else time_formatter(data.index)(common)}
 
 
 def sma_grid_vectorized(
@@ -152,6 +285,7 @@ def sma_grid_vectorized(
     base_params,
     objective: str = "sharpe",
     bars_per_year: int | None = None,
+    start: str | pd.Timestamp | None = None,
 ) -> list[dict]:
     """
     Stessa griglia di `grid_search(MovingAverageCrossover, …)`, calcolata in blocco.
@@ -159,8 +293,20 @@ def sma_grid_vectorized(
     Le medie mobili si calcolano una volta per finestra (con pandas, come la
     strategia, per avere gli stessi confronti), poi segnali, posizioni, costi,
     equity e metriche di tutte le coppie short < long stanno in matrici numpy
-    (coppie × barre). Stesse regole del backtest: posizione in t = segnale di
-    t-1, `fee_bps` su ogni cambio di posizione.
+    (coppie × barre). Stesse regole e stessa formula del backtest
+    (`quant_model._returns_core`): posizione in t = segnale di t-1, eseguita
+    all'open di t o al close di t-1 secondo `base_params.execution`, `fee_bps`
+    sulla barra d'esecuzione e `slippage_bps` sul prezzo eseguito; i trade si contano sui cambi della posizione detenuta.
+
+    Come in `grid_search` tutte le coppie sono valutate dallo stesso inizio:
+    la più tarda tra `start` (una data, facoltativa) e la fine del
+    riscaldamento più lungo della griglia (`long − 1` della finestra lunga più
+    grande che sta nei dati).
+
+    Con `position_size_pct` diverso da 100 la matrice non basta (la quota
+    investita dipende dalla storia di ogni coppia): la funzione passa il lavoro
+    a `grid_search`, con le stesse coppie e lo stesso `start`. Lo stesso con
+    stop loss, take profit o trailing stop attivi (uscite che dipendono dal percorso).
     """
     from strategy.metrics import effective_bars_per_year
 
@@ -168,6 +314,13 @@ def sma_grid_vectorized(
     pairs = [(s, l) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= len(data)]
     if not pairs:
         return []
+    if float(getattr(base_params, "position_size_pct", 100.0)) != 100.0 or exit_levels(base_params):
+        from strategy.quant_model import MovingAverageCrossover
+
+        grid = {"short_window": [int(s) for s in shorts], "long_window": [int(l) for l in longs]}
+        return grid_search(MovingAverageCrossover, data, grid, base_params, objective, bars_per_year, start)
+    execution = check_execution(getattr(base_params, "execution", "next_open"))
+    _require_open(data, [execution])
     close = data["close"].astype(float)
     n = len(close)
     windows = sorted({w for p in pairs for w in p})
@@ -180,27 +333,45 @@ def sma_grid_vectorized(
     with np.errstate(invalid="ignore"):
         signal = ((short_m > long_m) & ~np.isnan(long_m)).astype(float)
 
+    # Inizio comune della valutazione: riscaldamento più lungo della griglia o `start`, il più tardo.
+    first = start_position(close.index, start)
+    if first >= n:
+        raise ValueError(f"Nessuna barra da valutare: {n} barre, inizio richiesto {start!r}.")
+    t0 = np.full(len(pairs), max(int(l_idx.max()) - 1, first))
+    bar = np.arange(n)
+    evaluated = bar[None, :] >= t0[:, None]
+    bars = n - t0
+
     held = np.zeros_like(signal)
     held[:, 1:] = signal[:, :-1]
-    turnover = np.abs(np.diff(held, axis=1, prepend=0.0))
-    asset_ret = close.pct_change().fillna(0.0).to_numpy()
-    fee = base_params.fee_bps / 10_000
-    ret = held * asset_ret - turnover * fee
+    held[bar[None, :] <= t0[:, None]] = 0.0                # senza posizione fino all'inizio compreso
+    close_np = close.to_numpy()
+    check_close(close_np[int(t0.min()):], close.index[int(t0.min()):])
+    open_np = data["open"].to_numpy(dtype=float) if "open" in data.columns else None
+    ref, _ = _reference_price(close_np, open_np, execution)
+    ret, turnover, _ = _returns_core(close_np, ref, held, base_params.fee_bps / 10_000,
+                                     float(getattr(base_params, "slippage_bps", 0.0)) / 10_000)
     capital = float(base_params.initial_capital)
-    equity = capital * np.cumprod(1 + ret, axis=1)
+    equity = capital * np.cumprod(1 + ret, axis=1)         # piatta a `capital` prima di t0
 
-    bpy = int(bars_per_year) if bars_per_year else effective_bars_per_year(close.index)
-    years = max(n / bpy, 1e-9)
+    if bars_per_year:
+        bpy = np.full(len(pairs), int(bars_per_year), dtype=float)
+    else:                                                  # misurato sulle barre valutate di ogni coppia
+        measured = {int(t): effective_bars_per_year(close.index[int(t):]) for t in np.unique(t0)}
+        bpy = np.array([measured[int(t)] for t in t0], dtype=float)
+    years = np.maximum(bars / bpy, 1e-9)
     final = equity[:, -1]
     total = final / capital - 1
     with np.errstate(divide="ignore", invalid="ignore"):
         cagr = np.where(final > 0, (final / capital) ** (1 / years) - 1, -1.0)
-    excess = ret - base_params.risk_free_rate / bpy
-    std = excess.std(axis=1)
+    # Media e deviazione standard solo sulle barre valutate.
+    excess = ret - (base_params.risk_free_rate / bpy)[:, None]
+    mean = (excess * evaluated).sum(axis=1) / bars
+    std = np.sqrt((((excess - mean[:, None]) ** 2) * evaluated).sum(axis=1) / bars)
     with np.errstate(divide="ignore", invalid="ignore"):
-        sharpe = np.where(std > 0, excess.mean(axis=1) / std * np.sqrt(bpy), 0.0)
+        sharpe = np.where(std > 0, mean / std * np.sqrt(bpy), 0.0)
     max_dd = (equity / np.maximum.accumulate(equity, axis=1) - 1).min(axis=1)
-    trades = (np.diff(signal, axis=1) != 0).sum(axis=1)
+    trades = (turnover != 0).sum(axis=1)
 
     out = []
     for i, (s, l) in enumerate(pairs):
@@ -215,4 +386,68 @@ def sma_grid_vectorized(
         if np.isfinite(score):
             out.append({"parameters": {"short_window": int(s), "long_window": int(l)},
                         "score": round(score, 6), "metrics": m})
+    return sorted(out, key=lambda r: r["score"], reverse=True)
+
+
+def _grid_pairs(n: int, shorts: Sequence[int], longs: Sequence[int]) -> list[tuple[int, int]]:
+    """Coppie che `sma_grid_vectorized` valuta: 1 <= corta < lunga e lunga entro le `n` barre."""
+    return [(int(s), int(l)) for s in shorts for l in longs if 1 <= s < l and l >= 2 and l <= n]
+
+
+def sma_grid_start(
+    data: pd.DataFrame,
+    shorts: Sequence[int],
+    longs: Sequence[int],
+    start: str | pd.Timestamp | None = None,
+) -> pd.Timestamp:
+    """
+    Prima barra valutata da `sma_grid_vectorized` con queste finestre: la più tarda tra `start`
+    e la fine del riscaldamento più lungo (`lunga − 1` della finestra lunga più grande che sta
+    nei dati). Serve a chi deve riprodurre una cella con `backtest(…, start=…)` o calcolare il
+    Buy & Hold sullo stesso periodo. `ValueError` se nessuna coppia corta < lunga sta nei dati.
+    """
+    pairs = _grid_pairs(len(data), shorts, longs)
+    if not pairs:
+        raise ValueError(f"Nessuna coppia valutabile: serve almeno una coppia con corta < lunga e lunga "
+                         f"entro le {len(data)} barre dei dati.")
+    first = start_position(data.index, start)
+    if first >= len(data):
+        raise ValueError(f"Nessuna barra da valutare: {len(data)} barre, inizio richiesto {start!r}.")
+    return data.index[max(max(l for _, l in pairs) - 1, first)]
+
+
+def sma_grid_in_blocks(
+    data: pd.DataFrame,
+    shorts: Sequence[int],
+    longs: Sequence[int],
+    base_params,
+    objective: str = "sharpe",
+    bars_per_year: int | None = None,
+    start: str | pd.Timestamp | None = None,
+    max_matrix: int = 1_000_000,
+) -> list[dict]:
+    """
+    `sma_grid_vectorized` con la memoria limitata: se coppie × barre supera `max_matrix`, la
+    griglia si calcola a blocchi (una finestra corta alla volta, e le sue lunghe a gruppi di
+    `max_matrix // barre`), tutti dallo stesso inizio (`sma_grid_start`). Stesse celle, stessi
+    numeri e stesso ordine (dal punteggio migliore) del calcolo in una matrice sola; le matrici
+    numpy restano sotto `max_matrix` elementi (≈ 8 MB l'una con il valore predefinito), anche
+    con molte candele intraday sulla VM da 1 GB.
+    """
+    if max_matrix < 1:
+        raise ValueError("max_matrix deve essere almeno 1.")
+    n = len(data)
+    pairs = _grid_pairs(n, shorts, longs)
+    if len(pairs) * max(n, 1) <= max_matrix:
+        return sma_grid_vectorized(data, shorts, longs, base_params, objective, bars_per_year, start)
+    common = sma_grid_start(data, shorts, longs, start)
+    size = max(1, max_matrix // max(n, 1))
+    out: list[dict] = []
+    for s in dict.fromkeys(s for s, _ in pairs):
+        mine = [l for t, l in pairs if t == s]
+        for i in range(0, len(mine), size):
+            out += sma_grid_vectorized(data, [s], mine[i:i + size], base_params, objective, bars_per_year, common)
+    # Stabile: a parità di punteggio resta l'ordine delle coppie, come in `sorted` della matrice unica.
+    order = {p: i for i, p in enumerate(pairs)}
+    out.sort(key=lambda r: order[(r["parameters"]["short_window"], r["parameters"]["long_window"])])
     return sorted(out, key=lambda r: r["score"], reverse=True)

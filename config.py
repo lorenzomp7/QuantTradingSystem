@@ -10,6 +10,7 @@ stesso codice gira identico in locale (file `.env`) e sulla VM Oracle
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -40,6 +41,85 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bps(name: str, default: float) -> float:
+    """Costo in punti base: un valore non numerico è un errore di configurazione, non un default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
+
+
+def _env_strict_int(name: str, default: int) -> int:
+    """Intero di configurazione: vuoto o assente = predefinito; un testo non intero è un errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero intero, ricevuto {raw!r}") from exc
+
+
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+_FALSE_WORDS = {"0", "false", "no", "off"}
+
+
+def _env_strict_bool(name: str, default: bool) -> bool:
+    """Interruttore rigido: 1/true/yes/on, 0/false/no/off (maiuscole e spazi ai bordi non contano) o vuoto =
+    predefinito; ogni altro testo è un errore all'avvio, non un «false» silenzioso."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_WORDS:
+        return True
+    if raw in _FALSE_WORDS:
+        return False
+    raise ValueError(f"{name} deve essere 1/true/yes/on o 0/false/no/off (o vuota), ricevuto {os.getenv(name)!r}")
+
+
+def _env_risk_float(name: str) -> float:
+    """
+    Soglia di una protezione (in %): vuota o assente = 0 (spenta). Un testo non numerico è un
+    errore all'avvio: una protezione che si spegne in silenzio per un refuso non protegge.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero (0 o vuoto = spento), ricevuto {raw!r}") from exc
+
+
+def _env_risk_int(name: str) -> int:
+    """Numero di candele di una protezione: vuoto o assente = 0; non intero = errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return 0
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero intero di candele (0 o vuoto = spento), "
+                         f"ricevuto {raw!r}") from exc
+
+
+def _env_limit(name: str, default: int, lo: int, hi: int) -> int:
+    """Intero in [lo, hi]; vuoto o assente = predefinito; altro = errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = None
+    if value is None or not lo <= value <= hi:
+        raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {raw!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -68,7 +148,11 @@ class Settings:
     short_window: int = field(default_factory=lambda: _env_int("SHORT_WINDOW", 20))
     long_window: int = field(default_factory=lambda: _env_int("LONG_WINDOW", 50))
     initial_capital: float = field(default_factory=lambda: _env_float("INITIAL_CAPITAL", 10_000.0))
-    fee_bps: float = field(default_factory=lambda: _env_float("FEE_BPS", 5.0))
+    fee_bps: float = field(default_factory=lambda: _env_bps("FEE_BPS", 5.0))
+    # Slippage sul prezzo eseguito, a sfavore: acquisti a prezzo × (1 + s), vendite a
+    # prezzo × (1 − s). Vale per il paper broker del bot ed è il predefinito dei backtest.
+    # 0 = prezzo esatto (come prima); consigliato 5.
+    slippage_bps: float = field(default_factory=lambda: _env_bps("SLIPPAGE_BPS", 0.0))
     # Dimensione della posizione: percentuale della liquidità investita a ogni
     # BUY (100 = tutto, come nel backtest). Funziona con qualsiasi prezzo,
     # anche BTC, perché la quantità può essere frazionaria.
@@ -82,6 +166,38 @@ class Settings:
     # Avvia automaticamente il bot all'avvio del server (e dopo ogni riavvio).
     auto_start_bot: bool = field(default_factory=lambda: _env_bool("AUTO_START_BOT", True))
 
+    # --- Protezioni del bot (voce 23): tutte spente per predefinito -------------
+    # Pausa per i nuovi BUY quando l'equity scende di RISK_MAX_DRAWDOWN_PCT % sotto il picco
+    # (serve RISK_COOLDOWN_BARS ≥ 1); la stessa pausa dopo una chiusura in perdita; stop del bot
+    # a RISK_STOP_LOSS_PCT % sotto il prezzo d'ingresso. 0 o vuoto = spento.
+    risk_max_drawdown_pct: float = field(default_factory=lambda: _env_risk_float("RISK_MAX_DRAWDOWN_PCT"))
+    risk_cooldown_bars: int = field(default_factory=lambda: _env_risk_int("RISK_COOLDOWN_BARS"))
+    risk_stop_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_STOP_LOSS_PCT"))
+
+    # Ingresso solo dopo un incrocio nuovo (voce 14, parte codice): con true, dopo un avvio del bot (o la presa
+    # della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si compra a metà di un trend già
+    # iniziato. Spento per predefinito.
+    entry_after_new_cross: bool = field(default_factory=lambda: _env_bool("ENTRY_AFTER_NEW_CROSS", False))
+
+    # --- Qualità delle candele (voce 25) --------------------------------------
+    # Il controllo (utils/candle_checks.py) gira sempre e va in /api/status["data"]["quality"]; con true gli
+    # ordini si sospendono quando le candele hanno errori (prezzi ≤ 0 o non numerici, high < low). Spento
+    # per predefinito: buchi e volume a zero restano comunque solo avvisi.
+    data_quality_block: bool = field(default_factory=lambda: _env_bool("DATA_QUALITY_BLOCK", False))
+
+    # --- Archivio facoltativo (voce 14) -------------------------------------
+    # File SQLite con conto, ordini, equity e segnali del bot. Vuoto = spento (stato solo in memoria).
+    state_db_path: str = field(default_factory=lambda: os.getenv("STATE_DB_PATH", "").strip())
+
+    # --- Dati ripetibili dei backtest (voce 24, contratto I17) ----------------
+    # Cartella dei dati delle ultime prove, per rifarle con `dataset=<impronta>` senza riscaricarli
+    # (utils/dataset_store.py). `auto` (predefinito) = cartella temporanea del sistema + qts-datasets
+    # (/tmp/qts-datasets nel container: si perde a ogni deploy); vuoto o `off` = spento.
+    dataset_dir: str = field(default_factory=lambda: os.getenv("DATASET_DIR", "auto").strip())
+    # Limiti dell'archivio: oltre si tolgono i file usati meno di recente. Fuori dai limiti = errore all'avvio.
+    dataset_max_files: int = field(default_factory=lambda: _env_limit("DATASET_MAX_FILES", 50, 1, 1000))
+    dataset_max_mb: int = field(default_factory=lambda: _env_limit("DATASET_MAX_MB", 100, 1, 10_000))
+
     # --- Staffetta (solo sul server di riserva, Render) --------------------
     # /health della VM Oracle: se impostato (e AUTO_START_BOT=false) il bot parte qui solo quando la VM non
     # risponde da STANDBY_DOWN_SECONDS e si ferma quando risponde di nuovo da STANDBY_UP_SECONDS (core/standby.py).
@@ -90,6 +206,24 @@ class Settings:
     standby_check_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_CHECK_SECONDS", ""))
     standby_down_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_DOWN_SECONDS", ""))
     standby_up_seconds: str = field(default_factory=lambda: os.getenv("STANDBY_UP_SECONDS", ""))
+    # Render imposta RENDER=true nei suoi servizi: lì, senza STANDBY_PRIMARY_URL e con AUTO_START_BOT=false,
+    # il bot non partirebbe mai (avviso all'avvio in main.make_relay).
+    render: bool = field(default_factory=lambda: _env_bool("RENDER", False))
+
+    # --- Calcoli in background (voce 22, contratto I16) -----------------------
+    # POST /api/jobs: backtest e studi in un processo figlio, uno alla volta, con stato e annullamento.
+    # I predefiniti sono i valori di produzione (deploy/compose.yml non passa queste variabili): lavori
+    # accesi e pubblici come gli studi GET, runner `process` (`thread` solo per sviluppo: l'annullamento
+    # non ferma il calcolo), scadenza di 120 s (5-600), al massimo 3 lavori in attesa oltre a quello in
+    # corso (0-10). JOBS_REQUIRE_API_KEY=true chiede X-API-Key (CONTROL_API_KEY) per creare e annullare.
+    # Gli interruttori JOBS_* sono rigidi (`_env_strict_bool`). Con JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY
+    # vuota il server parte lo stesso (il bot non si ferma per un'impostazione dei lavori), ma POST e cancel
+    # dei lavori rispondono 503 e l'avvio scrive un ERROR: chiusi, mai aperti per sbaglio.
+    jobs_enabled: bool = field(default_factory=lambda: _env_strict_bool("JOBS_ENABLED", True))
+    jobs_runner: str = field(default_factory=lambda: (os.getenv("JOBS_RUNNER") or "").strip().lower() or "process")
+    job_timeout_seconds: int = field(default_factory=lambda: _env_strict_int("JOB_TIMEOUT_SECONDS", 120))
+    jobs_max_queued: int = field(default_factory=lambda: _env_strict_int("JOBS_MAX_QUEUED", 3))
+    jobs_require_api_key: bool = field(default_factory=lambda: _env_strict_bool("JOBS_REQUIRE_API_KEY", False))
 
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
@@ -117,5 +251,50 @@ class Settings:
     ccxt_secret: str = field(default_factory=lambda: os.getenv("CCXT_SECRET", ""))
     ccxt_sandbox: bool = field(default_factory=lambda: _env_bool("CCXT_SANDBOX", True))
 
+    def __post_init__(self) -> None:
+        # Costi in punti base: un valore sbagliato è un errore all'avvio, non un default silenzioso.
+        for name, value in (("FEE_BPS", self.fee_bps), ("SLIPPAGE_BPS", self.slippage_bps)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 <= value < 10_000):
+                raise ValueError(
+                    f"{name} deve essere un numero finito tra 0 (compreso) e 10000 (escluso), ricevuto {value!r}"
+                )
+        # Gli altri numeri con la virgola: float() accetta "nan" e "inf", che non sono valori sensati.
+        # Rifiutati qui, all'avvio, invece di diventare un errore a ogni ciclo (POSITION_SIZE_PCT=nan)
+        # o un ripiego silenzioso sulla percentuale (TRADE_QUANTITY=nan o -inf). I valori finiti si
+        # comportano come prima: la percentuale si limita a 0-100, TRADE_QUANTITY <= 0 vuol dire
+        # «usa la percentuale».
+        for name, value in (("POSITION_SIZE_PCT", self.position_size_pct),
+                            ("TRADE_QUANTITY", self.trade_quantity)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value)):
+                raise ValueError(f"{name} deve essere un numero finito, ricevuto {value!r}")
+        # Capitale iniziale: stessi limiti di /api/backtest (da 1 a 1e12), così i params di
+        # /api/status si possono rimandare tali e quali al backtest; sotto 1 (o <= 0, che
+        # PaperBroker.from_state rifiuta) o non finito è un errore all'avvio.
+        capital = self.initial_capital
+        ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
+        if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
+            raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
+        # Protezioni: soglie in [0, 100), candele intere ≥ 0; il drawdown senza pausa non farebbe nulla.
+        for name, value in (("RISK_MAX_DRAWDOWN_PCT", self.risk_max_drawdown_pct),
+                            ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 <= value < 100):
+                raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e 100 (escluso), "
+                                 f"ricevuto {value!r}")
+        bars = self.risk_cooldown_bars
+        if isinstance(bars, bool) or not isinstance(bars, int) or not 0 <= bars <= 10_000:
+            raise ValueError(f"RISK_COOLDOWN_BARS deve essere un intero tra 0 e 10000, ricevuto {bars!r}")
+        if self.risk_max_drawdown_pct > 0 and bars < 1:
+            raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
+                             "(candele di pausa dopo il drawdown)")
+        # Calcoli in background: un valore sbagliato è un errore all'avvio, non un ripiego silenzioso.
+        if self.jobs_runner not in ("process", "thread"):
+            raise ValueError(f"JOBS_RUNNER deve essere process o thread, ricevuto {self.jobs_runner!r}")
+        for name, value, lo, hi in (("JOB_TIMEOUT_SECONDS", self.job_timeout_seconds, 5, 600),
+                                    ("JOBS_MAX_QUEUED", self.jobs_max_queued, 0, 10)):
+            if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+                raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {value!r}")
 
 settings = Settings()

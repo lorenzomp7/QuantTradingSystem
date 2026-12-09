@@ -24,13 +24,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Moduli eseguiti nel browser: solo numpy e pandas, niente server né rete.
+# Moduli eseguiti nel browser: solo numpy e pandas, niente server, rete né `config`.
+# backtest/, core/pipeline.py ed execution/ servono al backtest a eventi (`engine=events`).
 PY_FILES = [
     "strategy/__init__.py", "strategy/quant_model.py", "strategy/metrics.py", "strategy/research.py",
-    "strategy/indicators.py", "strategy/rsi_macd.py",
+    "strategy/indicators.py", "strategy/rsi_macd.py", "strategy/optimization.py",
     "utils/__init__.py", "utils/data_fetcher.py", "utils/logger.py",
-    "web/__init__.py", "web/static_api.py",
+    "backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
+    "execution/__init__.py", "execution/broker.py", "execution/reconcile.py",
+    "web/__init__.py", "web/report.py", "web/static_api.py",
 ]
+# Moduli che possono mancare (arrivano con un altro branch): entrano in PY_FILES, e quindi nel sito e
+# nel manifesto, solo se ci sono; senza, la pagina dice che quella funzione non è disponibile.
+# Ogni altro file mancante è un errore della costruzione.
+# utils/candle_checks.py (qualità delle candele nelle ipotesi del backtest, contratto I14): senza, l'ipotesi è vuota.
+# utils/market_calendar.py (calendari delle borse, giro 7, contratto I18): senza, i buchi seguono la regola generica.
+OPTIONAL_PY_FILES = ["web/studies.py", "utils/candle_checks.py", "utils/market_calendar.py"]
+PY_FILES += [rel for rel in OPTIONAL_PY_FILES if (ROOT / rel).is_file()]
 PYODIDE_PACKAGES = ["numpy", "pandas"]
 PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"
 STATE_FILES = ["status.json", "logs.json", "equity.csv"]
@@ -45,12 +55,16 @@ def build(out: Path, state: Path | None, data: Path | None, actions_url: str, py
     (out / "config.js").write_text(
         "// Dashboard statica (GitHub Pages senza VM): bot su GitHub Actions, backtest nel browser.\n"
         f"window.QTS_STATIC = {json.dumps(config, indent=1)};\n", encoding="utf-8")
-    for rel in PY_FILES:
+    files = list(PY_FILES)
+    missing = [rel for rel in files if not (ROOT / rel).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Moduli del sito mancanti: {missing}")
+    for rel in files:
         dst = out / "py" / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, dst)
     (out / "py" / "manifest.json").write_text(
-        json.dumps({"files": PY_FILES, "packages": PYODIDE_PACKAGES}, indent=1) + "\n", encoding="utf-8")
+        json.dumps({"files": files, "packages": PYODIDE_PACKAGES}, indent=1) + "\n", encoding="utf-8")
 
     (out / "state").mkdir()
     if state and state.is_dir():
