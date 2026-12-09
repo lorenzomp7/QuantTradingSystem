@@ -6218,6 +6218,7 @@ def test_same_data_button_sends_the_fingerprint_once(page):
       // Il modulo cambia dopo il backtest: «Rifai con gli stessi dati» rifà la prova mostrata, non il modulo.
       p.input("bt-short", "7");
       p.el("bt-same").click(); await p.settle();
+      const sameFocus = p.look().focus;
       const q = p.query("/api/backtest", -1);
       await p.respond("/api/backtest", 200, {hb()});
       const qc = p.query("/api/backtest/costs", -1);
@@ -6233,9 +6234,10 @@ def test_same_data_button_sends_the_fingerprint_once(page):
       p.el("bt-run").click(); await p.settle();
       const next = p.query("/api/backtest", -1);
       const saved = JSON.parse(p.localMap.get("{HKEY}"));
-      return {{ same, q, qc, params, short, ho, multi, next, saved: saved.length }};
+      return {{ same, sameFocus, q, qc, params, short, ho, multi, next, saved: saved.length }};
     """)
     assert u["same"] is False
+    assert u["sameFocus"] == "bt-run", "il pulsante sparisce con il nuovo calcolo: il fuoco va su «Esegui backtest»"
     assert u["q"] == {**FIRST_QUERY, "dataset": SHA_A} and u["qc"] == {**FIRST_QUERY, "dataset": SHA_A}
     assert u["short"] == "20", "i parametri della prova rimessi nel modulo"
     assert "Stessi dati della prova scelta (impronta aaaaaaaa)." in u["params"]
@@ -6262,12 +6264,24 @@ def test_gone_dataset_shows_the_server_text_and_a_button_for_todays_data(page):
       await p.backtested({hb()});
       p.el("bt-same").click(); await p.settle();
       await p.respond("/api/backtest", 404, {{ detail: {json.dumps(gone)} }});
-      const shown = {{ params: p.el("bt-params").textContent, today: p.el("bt-today").hidden }};
+      const shown = {{ params: p.el("bt-params").textContent, today: p.el("bt-today").hidden, focus: p.look().focus }};
       p.el("bt-today").click(); await p.settle();
       return {{ shown, q: p.query("/api/backtest", -1), hidden: p.el("bt-today").hidden, focus: p.look().focus }};
     """)
-    assert u["shown"] == {"params": f"Errore: {gone}", "today": False}
+    assert u["shown"] == {"params": f"Errore: {gone}", "today": False, "focus": "bt-today"}
     assert u["q"] == FIRST_QUERY and u["hidden"] is True and u["focus"] == "bt-run"
+
+
+def test_gone_dataset_of_a_backtest_not_started_by_a_click_does_not_move_the_focus(page):
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      await p.backtested({hb()});
+      p.run("nextDataset = '{SHA_A}'; backtest(false, false)"); await p.settle();
+      p.el("bt-symbol").focus();
+      await p.respond("/api/backtest", 404, {{ detail: "Dati con impronta …" }});
+      return {{ focus: p.look().focus, today: p.el("bt-today").hidden }};
+    """)
+    assert u == {"focus": "bt-symbol", "today": False}
 
 
 def test_history_redo_puts_the_parameters_back_and_uses_the_saved_fingerprint(page):
@@ -6281,11 +6295,11 @@ def test_history_redo_puts_the_parameters_back_and_uses_the_saved_fingerprint(pa
       const redo = (id) => p.el("history-table").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
         sel === "button[data-redo]" ? {{ dataset: {{ redo: id }} }} : null }} }}));
       redo("k1-x"); await p.settle();
-      const form = p.form(), q = p.query("/api/backtest", -1);
+      const form = p.form(), q = p.query("/api/backtest", -1), redoFocus = p.look().focus;
       await p.backtested({hb(short=7, long=60)});
       const older = JSON.parse(p.localMap.get("{HKEY}")).length;
       redo("k2-x"); await p.settle();
-      return {{ html, form, q, older, q2: p.query("/api/backtest", -1) }};
+      return {{ html, form, q, older, redoFocus, q2: p.query("/api/backtest", -1) }};
     """)
     buttons = re.findall(r"<button [^>]*data-redo=[^>]*>[^<]*</button>", u["html"])
     assert len(buttons) == 2 and all('type="button"' in b and ">Rifai<" in b for b in buttons)
@@ -6294,6 +6308,7 @@ def test_history_redo_puts_the_parameters_back_and_uses_the_saved_fingerprint(pa
     assert u["q"]["dataset"] == SHA_A and u["q"]["short_window"] == "7" and u["q"]["fee_bps"] == "2.5" and u["q"]["stop_loss_pct"] == "5"
     assert u["older"] == 3, "la risposta ha parametri diversi dalle due voci salvate: una voce nuova"
     assert u["q2"]["symbol"] == "QQQ" and "dataset" not in u["q2"], "voce senza impronta: rifatta con i dati di oggi"
+    assert u["redoFocus"] == "bt-run"
 
 
 def test_static_gone_dataset_becomes_a_404_without_the_class_name(page):

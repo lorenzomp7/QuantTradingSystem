@@ -2393,6 +2393,8 @@ async function backtest(byUser = false, save = byUser === true) {
     $("metrics").textContent = "";
     $("bt-params").textContent = text; $("bt-params").className = "bt-note error";
     $("bt-today").hidden = !today;
+    // Dati dell'impronta spariti dopo un clic («Rifai…»): il fuoco va su «Rifai con i dati di oggi».
+    if (today && byUser === true) $("bt-today").focus();
   };
   // Valori sbagliati nel modulo: nessuna richiesta (né al server né a Python nel browser);
   // l'errore dice in italiano quale campo correggere.
@@ -2587,6 +2589,8 @@ function redo(e) {
   const sha = e.assumptions && e.assumptions.dataset_sha256;
   nextDataset = typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) ? sha : null;
   backtest(true);
+  // Il pulsante premuto sparisce (ipotesi e storico si ridisegnano): il fuoco va su «Esegui backtest», non su body.
+  $("bt-run").focus();
 }
 $("bt-same").addEventListener("click", () => { if (lastMetricsBody) redo(historyEntry(lastMetricsBody)); });
 $("bt-today").addEventListener("click", () => { if (btBusy) return; backtest(true); $("bt-run").focus(); });
