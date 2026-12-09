@@ -52,6 +52,17 @@ def _env_bps(name: str, default: float) -> float:
         raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
 
 
+def _env_strict_int(name: str, default: int) -> int:
+    """Intero di configurazione: vuoto o assente = predefinito; un testo non intero è un errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero intero, ricevuto {raw!r}") from exc
+
+
 def _env_risk_float(name: str) -> float:
     """
     Soglia di una protezione (in %): vuota o assente = 0 (spenta). Un testo non numerico è un
@@ -159,6 +170,19 @@ class Settings:
     # il bot non partirebbe mai (avviso all'avvio in main.make_relay).
     render: bool = field(default_factory=lambda: _env_bool("RENDER", False))
 
+    # --- Calcoli in background (voce 22, contratto I16) -----------------------
+    # POST /api/jobs: backtest e studi in un processo figlio, uno alla volta, con stato e annullamento.
+    # I predefiniti sono i valori di produzione (deploy/compose.yml non passa queste variabili): lavori
+    # accesi e pubblici come gli studi GET, runner `process` (`thread` solo per sviluppo: l'annullamento
+    # non ferma il calcolo), scadenza di 120 s (5-600), al massimo 3 lavori in attesa oltre a quello in
+    # corso (0-10). JOBS_REQUIRE_API_KEY=true chiede X-API-Key (CONTROL_API_KEY) per creare e annullare.
+    jobs_enabled: bool = field(default_factory=lambda: _env_bool("JOBS_ENABLED", True)
+                               if (os.getenv("JOBS_ENABLED") or "").strip() else True)   # vuota = predefinito
+    jobs_runner: str = field(default_factory=lambda: (os.getenv("JOBS_RUNNER", "") or "process").strip().lower())
+    job_timeout_seconds: int = field(default_factory=lambda: _env_strict_int("JOB_TIMEOUT_SECONDS", 120))
+    jobs_max_queued: int = field(default_factory=lambda: _env_strict_int("JOBS_MAX_QUEUED", 3))
+    jobs_require_api_key: bool = field(default_factory=lambda: _env_bool("JOBS_REQUIRE_API_KEY", False))
+
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
     # separate da virgola. Vuoto = solo la dashboard servita dallo stesso server.
@@ -223,5 +247,12 @@ class Settings:
         if self.risk_max_drawdown_pct > 0 and bars < 1:
             raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
                              "(candele di pausa dopo il drawdown)")
+        # Calcoli in background: un valore sbagliato è un errore all'avvio, non un ripiego silenzioso.
+        if self.jobs_runner not in ("process", "thread"):
+            raise ValueError(f"JOBS_RUNNER deve essere process o thread, ricevuto {self.jobs_runner!r}")
+        for name, value, lo, hi in (("JOB_TIMEOUT_SECONDS", self.job_timeout_seconds, 5, 600),
+                                    ("JOBS_MAX_QUEUED", self.jobs_max_queued, 0, 10)):
+            if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+                raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {value!r}")
 
 settings = Settings()

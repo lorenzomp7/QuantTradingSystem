@@ -441,3 +441,46 @@ def test_process_child_has_one_blas_thread_low_priority_and_no_secrets(mgr_facto
     assert seen["pid"] != os.getpid()
     if hasattr(os, "nice"):
         assert seen["nice"] >= 10
+
+
+# ------------------------------------------------------------------------ config
+JOB_ENV = ("JOBS_ENABLED", "JOBS_RUNNER", "JOB_TIMEOUT_SECONDS", "JOBS_MAX_QUEUED", "JOBS_REQUIRE_API_KEY")
+
+
+def test_settings_defaults_are_the_production_values(monkeypatch):
+    import config
+
+    for name in JOB_ENV:
+        monkeypatch.setenv(name, "")
+    s = config.Settings()
+    assert (s.jobs_enabled, s.jobs_runner, s.job_timeout_seconds, s.jobs_max_queued, s.jobs_require_api_key) == \
+        (True, "process", 120, 3, False)
+    for name in JOB_ENV:
+        monkeypatch.delenv(name)
+    s = config.Settings()
+    assert (s.jobs_enabled, s.jobs_runner, s.job_timeout_seconds, s.jobs_max_queued, s.jobs_require_api_key) == \
+        (True, "process", 120, 3, False)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("JOBS_RUNNER", "fork"), ("JOB_TIMEOUT_SECONDS", "4"), ("JOB_TIMEOUT_SECONDS", "601"),
+    ("JOB_TIMEOUT_SECONDS", "dieci"), ("JOBS_MAX_QUEUED", "11"), ("JOBS_MAX_QUEUED", "-1"),
+    ("JOBS_MAX_QUEUED", "1.5"),
+])
+def test_bad_settings_fail_at_startup(monkeypatch, name, value):
+    import config
+
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        config.Settings()
+
+
+def test_settings_accept_the_other_values(monkeypatch):
+    import config
+
+    for name, value in (("JOBS_ENABLED", "false"), ("JOBS_RUNNER", "Thread"), ("JOB_TIMEOUT_SECONDS", "600"),
+                        ("JOBS_MAX_QUEUED", "0"), ("JOBS_REQUIRE_API_KEY", "true")):
+        monkeypatch.setenv(name, value)
+    s = config.Settings()
+    assert (s.jobs_enabled, s.jobs_runner, s.job_timeout_seconds, s.jobs_max_queued, s.jobs_require_api_key) == \
+        (False, "thread", 600, 0, True)
