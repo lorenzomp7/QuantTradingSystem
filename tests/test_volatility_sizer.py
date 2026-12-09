@@ -205,7 +205,7 @@ def test_market_view_is_the_last_closed_bar():
 
 
 def test_atr_is_prefix_invariant():
-    # Wilder è causale: l'ATR alla riga t non dipende dalle barre dopo t (stesso valore nel bot e nel backtest).
+    # Wilder è causale: l'ATR alla riga t non dipende dalle barre dopo t (stesso valore sulla stessa serie).
     data = _frame(80)
     full = _sizer(window=7).atr_series(data).to_numpy()
     for t in range(6, 80, 5):
@@ -743,3 +743,16 @@ def test_number_forms_pydantic_accepts_give_the_same_answer(good):
         r = client.get("/api/backtest", params=q)
     assert r.status_code == 200, r.text
     assert static_api.backtest(q, None) == r.json()
+
+
+def test_atr_from_a_later_start_converges_by_w_minus_one_over_w():
+    # Come scritto nel README e in run_event_backtest: con finestre che partono da barre diverse la differenza
+    # dell'ATR si riduce di (w−1)/w a ogni barra (da quando entrambe hanno il seme).
+    data, w, start = _frame(200), 14, 30
+    full = _sizer(window=w).atr_series(data).to_numpy()
+    late = _sizer(window=w).atr_series(data.iloc[start:]).to_numpy()
+    diff = np.abs(full[start:] - late)
+    first = w - 1                                       # prima barra con il seme nella serie che parte dopo
+    assert diff[first] > 0
+    for i in range(first + 1, len(diff)):
+        assert diff[i] == pytest.approx(diff[i - 1] * (w - 1) / w, rel=1e-6, abs=1e-15)

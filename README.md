@@ -845,8 +845,11 @@ dello stop, per difetto); formula e codice scritti da zero (`core/pipeline.Volat
 
 - Niente look-ahead: il bot calcola l'ATR sulle candele chiuse (mai su quella in formazione); il backtest
   a eventi lo calcola una volta sulla serie intera e lo legge alla barra del segnale (t − 1 con
-  `next_open`, mai la barra d'esecuzione; t con `close`). Wilder è causale, quindi bot e backtest hanno lo
-  stesso valore (`tests/test_volatility_sizer.py` lo prova anche ordine per ordine).
+  `next_open`, mai la barra d'esecuzione; t con `close`). Wilder è causale: stesso valore sulla stessa
+  serie; con finestre che partono da barre diverse la differenza si riduce di un fattore (w−1)/w a ogni
+  barra (w = `SIZER_ATR_WINDOW`). Il bot scarica il suo periodo (`DATA_PERIOD`), non tutta la storia del
+  backtest: fra i due può restare una piccola differenza finché non passano molte barre.
+  `tests/test_volatility_sizer.py` prova l'uguaglianza ordine per ordine sulla stessa serie.
 - Senza ATR (meno di `SIZER_ATR_WINDOW` candele con high, low e close) il BUY salta con il motivo
   («BUY saltato: ATR(14) di … non disponibile sulla candela del segnale …»), uguale nei due motori.
 - Solo motore a eventi: con `sizer=volatility` il motore `auto` di `/api/backtest` diventa `events`,

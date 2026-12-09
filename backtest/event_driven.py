@@ -305,10 +305,11 @@ def run_event_backtest(
 
     `volatility` (contratto I19, `SIZER=volatility` del bot): dizionario con `risk_pct`, `atr_mult` e
     `atr_window` per il rischio fisso per trade (`VolatilitySizer`, tetto = `position_size_pct`). L'ATR di
-    Wilder si calcola una volta sulla serie intera dalla barra 0 (stesso seme del bot, che lo calcola sulle sue
-    candele chiuse: causale, quindi lo stesso valore) e si legge alla **barra del segnale**: t − 1 con
-    `next_open` (mai la barra d'esecuzione), t con `close`. Senza ATR su quella barra il BUY salta con il
-    motivo. Con `trade_quantity` > 0 è un `ValueError`; servono `high`, `low` e `close`. Metriche:
+    Wilder si calcola una volta sulla serie intera dalla barra 0 e si legge alla **barra del segnale**: t − 1
+    con `next_open` (mai la barra d'esecuzione), t con `close`. Wilder è causale: stesso valore sulla stessa
+    serie; con finestre che partono da barre diverse (il periodo scaricato dal bot e quello del backtest) la
+    differenza si riduce di un fattore (w−1)/w a ogni barra, con w = `atr_window`. Senza ATR su quella barra
+    il BUY salta con il motivo. Con `trade_quantity` > 0 è un `ValueError`; servono `high`, `low` e `close`. Metriche:
     `sizing` = "volatility", `position_size_pct` = il tetto, `volatility_sizing` = i tre parametri.
     """
     p = strategy.params
@@ -376,7 +377,8 @@ def run_event_backtest(
     atr_all = None
     if volatility is not None:
         sizer = VolatilitySizer(**volatility, cap_pct=pct)
-        # Una volta sulla serie intera, dalla barra 0: Wilder è causale, il valore alla barra t è quello del bot.
+        # Una volta sulla serie intera, dalla barra 0. Stesso valore del bot sulla stessa serie; con finestre che
+        # partono da barre diverse la differenza si riduce di un fattore (w−1)/w a ogni barra (w = atr_window).
         atr_all = sizer.atr_series(data).to_numpy(dtype=float)
     elif fixed > 0:
         sizer = FixedQuantitySizer(fixed)
