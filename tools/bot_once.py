@@ -31,6 +31,13 @@ all'altra in `status.json` (`risk_state`, solo se accese). Uno `risk_state` ille
 ferma il bot: le protezioni ripartono da zero (picco dall'equity attuale, nessuna pausa) con un
 `::warning::` nella run e un avviso nei log. Una pausa non conta mai tra i cicli sospesi.
 
+Blocco dei nuovi BUY per la qualità delle candele (giro 7, `DATA_QUALITY_BLOCK=true`): da quando dura
+(`quality_blocked_since`) e l'ultimo avviso (`quality_alerted_at`) passano da una run all'altra in
+`status.json`, come `entry_await_cross`, e ci sono solo con il blocco acceso. Se i nuovi BUY restano sospesi
+da più di 2 ore il bot scrive un `::warning::` (avviso giallo, non una run rossa), poi ogni 2 ore. Non conta
+mai tra i cicli sospesi (`blocked_cycles`): le uscite passano. Valori illeggibili ripartono da zero con un
+`::warning::`.
+
 Tutto ciò che il ciclo scrive su stdout (log compresi) sta tra `::stop-commands::`
 e il token che riattiva i comandi di GitHub Actions: un testo nei log non può
 diventare un comando. Le annotazioni del bot si scrivono dopo.
@@ -141,6 +148,31 @@ def _count(prev: dict, name: str) -> int:
     if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
         raise ValueError(f"status.json: {name} deve essere un intero non negativo, trovato {value!r}")
     return value
+
+
+def _saved_quality_reasons(prev: dict) -> tuple[list | None, str | None]:
+    """
+    Ultimi motivi del blocco della qualità (`data.quality.block_reasons`) salvati in status.json e, se la forma
+    è sbagliata, il problema. Campi assenti (stato di prima o nessun ciclo) non sono un problema.
+    """
+    from core.engine import QUALITY_BLOCK_REASONS
+
+    data = prev.get("data")
+    if data is None:
+        return None, None
+    if not isinstance(data, dict):
+        return None, f"data deve essere un oggetto, trovato {type(data).__name__}"
+    quality = data.get("quality")
+    if quality is None:
+        return None, None
+    if not isinstance(quality, dict):
+        return None, f"data.quality deve essere un oggetto, trovato {type(quality).__name__}"
+    reasons = quality.get("block_reasons")
+    if reasons is None:
+        return None, None
+    if not (isinstance(reasons, list) and all(r in QUALITY_BLOCK_REASONS for r in reasons)):
+        return None, f"data.quality.block_reasons non valido ({reasons!r})"
+    return reasons, None
 
 
 def _annotation(text: str) -> str:
@@ -265,6 +297,21 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         elif isinstance(prev.get("last_signal"), dict):
             last = prev["last_signal"]
             engine._await_cross = not (last.get("signal") == 0 and not last.get("orders_blocked"))
+    if cfg.data_quality_block:
+        # Blocco per la qualità delle candele: da quando dura, ultimo avviso e ultimi motivi, da status.json (giro 7).
+        # Valori di forma sbagliata non fermano il bot: si riparte da zero con un avviso.
+        reasons, problem = _saved_quality_reasons(prev)
+        try:
+            note = engine.restore_quality_block(prev.get("quality_blocked_since"), prev.get("quality_alerted_at"),
+                                                reasons)
+        except Exception as exc:     # difesa: lo stato è solo un diario del blocco
+            engine.restore_quality_block(None, None)
+            note = f"{type(exc).__name__}: {exc}"
+        note = "; ".join(n for n in (problem, note) if n)
+        if note:
+            note = f"status.json: {note}: il blocco della qualità delle candele riparte da zero."
+            logger.warning("%s", note)
+            warnings.append(note)
     # Letti prima del ciclo, con il raccoglitore dei log ancora attivo: se logs.json è rovinato
     # l'avviso finisce nel nuovo registro e la run non fallisce dopo aver già operato.
     old_logs, logs_problem = _read_logs(state_dir)
@@ -294,6 +341,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             blocked_alert = (f"Ordini sospesi da {blocked_cycles} cicli di fila: il bot non opera "
                              f"({reason}). Vedi «Stato del bot» nella pagina.")
             (logger.error if red else logger.warning)("%s", blocked_alert)
+    if enabled and engine.cycles > prev_cycles and getattr(engine, "quality_alert", None):
+        # Nuovi BUY sospesi da più di 2 ore (DATA_QUALITY_BLOCK): avviso giallo, il bot opera (le uscite passano).
+        warnings.append(f"{engine.quality_alert}. Vedi «Stato del bot» nella pagina.")
     # Ultima difesa prima di sovrascrivere il conto: lo stato da salvare deve ricaricarsi. Se
     # non si ricarica, broker.json resta quello di prima e la run fallisce con l'errore sulla pagina.
     broker_state = None
@@ -365,6 +415,11 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
     status.pop("entry_await_cross", None)
+    status.pop("quality_blocked_since", None)
+    status.pop("quality_alerted_at", None)
+    if cfg.data_quality_block:
+        status["quality_blocked_since"] = engine._quality_blocked_since
+        status["quality_alerted_at"] = engine._quality_alerted_at
     if cfg.entry_after_new_cross:
         status["entry_await_cross"] = bool(engine._await_cross)
     if status.get("data") is None and prev.get("data"):

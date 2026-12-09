@@ -103,7 +103,8 @@ def candle_quality(data: pd.DataFrame, interval: str | None, symbol: str | None)
     if not interval:
         return None
     try:
-        return validate_ohlcv(data, str(interval), infer_market(str(symbol or "")))
+        # Con il simbolo: buchi secondo il calendario della borsa (giro 7, contratto I18).
+        return validate_ohlcv(data, str(interval), infer_market(str(symbol or "")), symbol=symbol)
     except ValueError:
         return None
 

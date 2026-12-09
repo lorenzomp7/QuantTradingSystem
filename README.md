@@ -1461,7 +1461,7 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
-| `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): vedi «Qualità delle candele» sotto la tabella |
+| `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py` e `utils/market_calendar.py`): con `true` sospende i nuovi BUY per candele non valide fra quelle che decidono gli ordini o per buchi nell'ultima ora; le uscite passano. Vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
@@ -1474,11 +1474,52 @@ candele scaricate: errori (prezzi ≤ 0 o non numerici, high < low) e avvisi (bu
 per i forex il volume non si guarda). Il risultato è in `/api/status` → `data.quality` e in `/api/data-health` →
 `quality`: i conteggi riguardano **tutta la serie scaricata** (solo informazione, con un avviso nei log), mentre
 `window` riguarda **le candele che decidono gli ordini**, cioè le ultime chiuse usate dal segnale (`bars_needed`)
-più la barra del prezzo del ciclo. Con `DATA_QUALITY_BLOCK=true` un errore dentro `window` sospende i **nuovi
-BUY** (`orders_blocked` lo dice); le uscite (SELL del segnale e stop delle protezioni) passano lo stesso, perché
-chiudere una posizione è più prudente che restarci dentro con dati dubbi. Una candela rotta vecchia, fuori da
-`window`, non sospende nulla. I buchi non bloccano mai: la pausa pranzo delle borse di Tokyo e Hong Kong e le
-sedute che passano la mezzanotte UTC possono comparire come buchi, ma sono solo avvisi.
+più la barra del prezzo del ciclo, e `window.recent_gaps` i **buchi dell'ultima ora** prima dell'ultima candela
+scaricata (`{window_minutes, since, gaps, last}`; con candele giornaliere o più lunghe, l'ultima coppia).
+
+*Calendari delle borse* (giro 7, contratto I18, `utils/market_calendar.py`): i buchi si contano con le sedute
+della borsa del simbolo, scritte in `quality.calendar` (`name`, `label`, `holidays_through`):
+
+| Simbolo | Calendario | Sedute |
+|---|---|---|
+| senza suffisso (anche `BRK-B`, `BF-B`), `^GSPC`, `^IXIC`, `^DJI`, `^RUT`, `^VIX` | `XNYS` (NYSE/Nasdaq) | 09:30-16:00 di New York (ora legale dal 2007), chiusure anticipate alle 13:00 |
+| `.T`, `^N225` | `XTKS` (Tokyo) | 09:00-11:30 e 12:30-15:25 JST più l'asta delle 15:30 (fino al 4/11/2024 chiusura alle 15:00) |
+| `.HK`, `^HSI` | `XHKG` (Hong Kong) | 09:30-12:00 e 13:00-16:00 HKT; mezze giornate 09:30-12:00 |
+| `…=X` | `FX` | dalla domenica alle 17:00 al venerdì alle 17:00 di New York (prima e ultima ora tollerate); pause dalle 17:00 della vigilia di Natale e di capodanno a fine giornata UTC della festa |
+| crypto (`BTC-USD`…) | `24/7` | sempre aperto |
+| altri suffissi (`.MI`, `.L`, `.DE`…) e futures (`GC=F`, `ES=F`) | nessuno | regola generica di prima |
+
+Intraday un buco è un tratto di mercato aperto senza candele più lungo di 1,5 candele: pause pranzo, notti,
+fine settimana, festività e mezze giornate non sono buchi, una seduta mancante o un buco dentro la seduta sì;
+le candele fuori seduta (aste, mock 24/7) non contano. In giornaliero manca almeno una seduta prevista fra due
+candele (più severo di prima, che tollerava fino a 4 giorni). Settimanali e mensili non cambiano. Le festività
+e le mezze giornate sono tabelle proprie per il **2024-2027**, trascritte dalle pagine ufficiali di NYSE, JPX
+(più il calendario dei giorni festivi del Cabinet Office per il 2024-2025) e dalle circolari HKEX, con l'elenco
+delle fonti e la data di consultazione nel docstring del modulo: **vanno aggiornate ogni anno** (un test
+promemoria fallisce dal 1/10/2027). Fuori dagli anni coperti, in tutti e due i sensi (dopo il 2027, e prima:
+Tokyo e Hong Kong prima del 2024, New York dal 2007 al 2023), le borse usano le sedute dei giorni feriali con la
+pausa pranzo, senza festività, e un buco conta solo dentro lo stesso giorno di borsa: con candele intraday una
+seduta intera mancante non si vede; le giornaliere tornano alla regola generica. Per i dati oltre l'ultimo anno
+il bot lo scrive una volta nei log, e la pagina mostra fino a quale anno arrivano le tabelle (`holidays_through`). Le tolleranze del forex e l'asta di Tokyo sono regole prudenti non verificate
+su dati reali di Yahoo.
+Niente librerie né database dei fusi (gira anche nel sito senza server, Pyodide con pandas 3).
+
+*Blocco.* Con `DATA_QUALITY_BLOCK=true` (spento per predefinito) si sospendono i **nuovi BUY** per un errore
+dentro `window` (`block_reasons` contiene `"candle_errors"`) o per un buco nell'ultima ora (`"recent_gaps"`:
+«buchi nelle candele dell'ultima ora (n, ultimo da … a …): nessun nuovo BUY»); `orders_blocked` unisce i motivi.
+Le uscite (SELL del segnale e stop delle protezioni) passano lo stesso, perché chiudere una posizione è più
+prudente che restarci dentro con dati dubbi, e questi cicli non contano fra i `blocked_cycles` del bot senza VM.
+Una candela rotta o un buco vecchi non sospendono nulla; con il blocco spento i buchi restano avvisi e i
+conteggi compaiono lo stesso in `window.recent_gaps`. `blocked_since` dice da quando dura; nei log un WARNING
+quando i motivi cambiano, un INFO al massimo ogni ora quando si ripetono e un ERROR se i nuovi BUY restano
+sospesi da più di max(2 ore, 2 candele) (con le giornaliere 2 giorni), poi con la stessa cadenza. Se un'altra
+sospensione ha la precedenza (dati vecchi o mercato chiuso, dati insufficienti, archivio) l'avviso tace e
+l'attesa riparte da lì. `blocked_since` e `quality_alerted_at` sono ISO in UTC con «+00:00», come `evaluated_at`.
+Nel bot senza VM `blocked_since` passa da una run all'altra in `status.json` (`quality_blocked_since`,
+`quality_alerted_at`; valori illeggibili ripartono da zero con un avviso) e, passata la soglia, la run mostra
+un avviso giallo, non una run rossa.
+Con il blocco acceso anche `/api/data-health` risponde 503 con il motivo: un buco recente (per esempio Yahoo che
+salta una candela crypto) fa fallire il `curl -f` del controllo dopo un deploy.
 
 **Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
 a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta

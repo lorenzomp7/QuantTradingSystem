@@ -43,9 +43,9 @@ class _Reveal:
 K = 200          # candele scaricate; il segnale (incrocio 20/50) usa le ultime 50 chiuse
 
 
-def _engine(monkeypatch, full, block=False, symbol="BTC-USD", signals=None):
-    cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval="1h", data_period="60d",
-                  broker="paper", state_db_path="", data_quality_block=block)
+def _engine(monkeypatch, full, block=False, symbol="BTC-USD", signals=None, interval="1h", **extra):
+    cfg = replace(Settings(), data_source="mock", symbol=symbol, data_interval=interval, data_period="60d",
+                  broker="paper", state_db_path="", data_quality_block=block, **extra)
     fetcher = _Reveal(full, K)
     eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
     seq = list(signals or [1])
@@ -62,6 +62,12 @@ def _broken(at=K - 5):
     return full
 
 
+def _recent_gap(at=K - 2, full=None):
+    """Serie senza la candela `at`: con k = K il buco arriva un'ora prima dell'ultima candela scaricata."""
+    full = generate_mock_ohlcv("BTC-USD", "60d", "1h") if full is None else full
+    return full.drop(full.index[at]).copy()
+
+
 def test_quality_in_status_and_off_by_default(monkeypatch):
     eng, _ = _engine(monkeypatch, generate_mock_ohlcv("BTC-USD", "60d", "1h"))
     assert eng.cfg.data_quality_block is False
@@ -70,6 +76,10 @@ def test_quality_in_status_and_off_by_default(monkeypatch):
     assert q["ok"] is True and q["market"] == "crypto" and q["interval"] == "1h" and q["block"] is False
     # finestra del blocco: le 50 candele chiuse del segnale più la barra del prezzo del ciclo
     assert q["window"]["bars"] == 51 and q["window"]["ok"] is True and q["window"]["errors"] == []
+    # giro 7 (I18): calendario, buchi dell'ultima ora, motivi del blocco
+    assert q["calendar"] == {"name": "24/7", "label": "Crypto 24/7", "holidays_through": None}
+    assert q["window"]["recent_gaps"]["gaps"] == 0 and q["window"]["recent_gaps"]["window_minutes"] == 60
+    assert q["block_reasons"] == [] and q["blocked_since"] is None
 
 
 def test_bad_candles_are_reported_but_do_not_block_by_default(monkeypatch):
@@ -142,7 +152,8 @@ def test_block_on_with_clean_candles_changes_nothing(monkeypatch):
     assert eng.run_cycle()["action"] == "BUY"
 
 
-def test_warnings_never_block(monkeypatch):
+def test_old_gaps_and_warnings_never_block(monkeypatch):
+    """Avvisi vecchi (buco fuori dall'ultima ora, volume a zero) o con il blocco spento: nessun blocco."""
     full = generate_mock_ohlcv("BTC-USD", "60d", "1h").copy()
     full.iloc[K - 5, full.columns.get_loc("volume")] = 0
     full = full.drop(full.index[K - 10])
@@ -150,6 +161,13 @@ def test_warnings_never_block(monkeypatch):
     assert eng.run_cycle()["action"] == "BUY"
     q = eng.status()["data"]["quality"]
     assert q["ok"] is True and q["gaps"] == 1 and q["zero_volume"] == 1
+    assert q["window"]["recent_gaps"]["gaps"] == 0 and q["block_reasons"] == [] and q["blocked_since"] is None
+    # buco recente ma blocco spento: solo l'avviso, con i conteggi in window.recent_gaps
+    eng, _ = _engine(monkeypatch, _recent_gap(), block=False)
+    sig = eng.run_cycle()
+    assert sig["action"] == "BUY" and sig["orders_blocked"] is None
+    q = eng.status()["data"]["quality"]
+    assert q["window"]["recent_gaps"]["gaps"] == 1 and q["block_reasons"] == [] and q["blocked_since"] is None
 
 
 def test_check_failure_does_not_stop_the_cycle(monkeypatch):
@@ -252,3 +270,227 @@ def test_messages_singular_and_plural(n):
     else:
         assert "2 candele con high < low" in text and "2 candele con prezzi" in text
         assert "2 candele con volume 0" in text and "2 buchi nella serie" in text
+
+
+# ------------------------------------------------------------- buchi recenti (giro 7, contratto I18)
+def test_recent_gap_blocks_new_buys_with_the_block_on(monkeypatch):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    sig = eng.run_cycle()
+    assert sig["action"] == "HOLD" and sig["order"] is None
+    assert "buchi nelle candele dell'ultima ora (1, ultimo da" in sig["orders_blocked"]
+    assert "nessun nuovo BUY (DATA_QUALITY_BLOCK; le uscite passano)" in sig["orders_blocked"]
+    assert eng.last_hard_block is None                       # non è una sospensione vera (blocked_cycles)
+    st = eng.status()["data"]
+    assert st["quality"]["block_reasons"] == ["recent_gaps"]
+    # ISO in UTC con «+00:00», come evaluated_at (contratto I18)
+    assert st["quality"]["blocked_since"] == fetcher.now().tz_localize("UTC").isoformat()
+    assert "buchi nelle candele dell'ultima ora" in st["orders_blocked"]
+
+
+def test_exits_pass_with_a_recent_gap(monkeypatch):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(at=K + 1), block=True, signals=[1, 0])
+    assert eng.run_cycle()["action"] == "BUY"
+    fetcher.k += 3
+    sig = eng.run_cycle()
+    assert "buchi nelle candele dell'ultima ora" in sig["orders_blocked"]
+    assert sig["action"] == "SELL" and eng.broker.get_position("BTC-USD") == 0
+
+
+def test_risk_stop_passes_with_a_recent_gap(monkeypatch):
+    cfg = replace(Settings(), data_source="mock", symbol="BTC-USD", data_interval="1h", data_period="60d",
+                  broker="paper", state_db_path="", data_quality_block=True, risk_stop_loss_pct=0.0001,
+                  slippage_bps=50.0)
+    fetcher = _Reveal(_recent_gap(at=K + 1), K)
+    eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
+    monkeypatch.setattr(eng.strategy, "latest_signal", lambda data: {
+        "timestamp": data.index[-1].isoformat(), "close": float(data["close"].iloc[-1]), "signal": 1,
+        "action": "HOLD"})
+    assert eng.run_cycle()["action"] == "BUY"
+    fetcher.k += 3
+    sig = eng.run_cycle()
+    assert "buchi nelle candele dell'ultima ora" in sig["orders_blocked"]
+    assert sig["action"] == "SELL" and sig["order"]["reason"] == "risk_stop_loss"
+
+
+def test_errors_and_recent_gaps_give_two_reasons(monkeypatch):
+    eng, _ = _engine(monkeypatch, _recent_gap(full=_broken()), block=True)
+    sig = eng.run_cycle()
+    q = eng.status()["data"]["quality"]
+    assert q["block_reasons"] == ["candle_errors", "recent_gaps"]
+    assert "candele non valide" in sig["orders_blocked"] and "buchi nelle candele" in sig["orders_blocked"]
+    assert sig["action"] == "HOLD"
+
+
+def test_block_log_warning_once_then_info_and_blocked_since(monkeypatch, caplog):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    eng.run_cycle()
+    eng.clock = lambda: t0 + pd.Timedelta(hours=1)
+    eng.run_cycle()
+    hits = [r for r in caplog.records if "Nuovi BUY sospesi" in r.getMessage()]
+    assert [r.levelname for r in hits] == ["WARNING", "INFO"]
+    assert not [r for r in caplog.records if r.getMessage().startswith("Ordini sospesi")]
+    assert eng.status()["data"]["quality"]["blocked_since"] == t0.tz_localize("UTC").isoformat()  # quello del primo ciclo
+    fetcher.k += 3                                        # il buco esce dall'ultima ora: sblocco
+    eng.clock = fetcher.now
+    sig = eng.run_cycle()
+    assert sig["orders_blocked"] is None and sig["action"] == "BUY"
+    q = eng.status()["data"]["quality"]
+    assert q["block_reasons"] == [] and q["blocked_since"] is None
+
+
+def test_error_after_two_hours_then_every_two_hours(monkeypatch, caplog):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    alerts = []
+    for minutes in (0, 60, 121, 180, 242, 300):
+        eng.clock = lambda m=minutes: t0 + pd.Timedelta(minutes=m)
+        caplog.clear()
+        eng.run_cycle()
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        alerts.append(bool(errors))
+        if errors:
+            assert "nuovi BUY sospesi da più di 2 ore per la qualità delle candele: buchi nelle candele" in errors[0]
+            assert eng.quality_alert == errors[0].split(": ", 1)[1]
+        else:
+            assert eng.quality_alert is None
+    assert alerts == [False, False, True, False, True, False]
+
+
+def test_data_health_503_with_a_recent_gap_and_the_block_on(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import main
+    from utils.data_fetcher import utc_now
+
+    cfg = main.engine.cfg
+    data = generate_mock_ohlcv(cfg.symbol, cfg.data_period, cfg.data_interval)
+    data = data.drop(data.index[-2])
+    info = DataInfo(symbol=cfg.symbol, interval=cfg.data_interval, requested_source="mock", source="mock",
+                    rows=len(data), last_bar=data.index[-1].isoformat(),
+                    fetched_at=(utc_now() - pd.Timestamp(0)).total_seconds())
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", lambda *a, **k: (data.copy(), info))
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(main.engine, "cfg", replace(cfg, data_quality_block=False))
+        off = client.get("/api/data-health")
+        assert off.status_code == 200, off.json()
+        assert off.json()["quality"]["block_reasons"] == []
+        assert off.json()["quality"]["window"]["recent_gaps"]["gaps"] == 1
+        monkeypatch.setattr(main.engine, "cfg", replace(cfg, data_quality_block=True))
+        on = client.get("/api/data-health")
+        body = on.json()
+        assert on.status_code == 503 and body["ok"] is False
+        assert "buchi nelle candele dell'ultima ora" in body["orders_blocked"]
+        assert body["quality"]["block_reasons"] == ["recent_gaps"] and body["quality"]["blocked_since"]
+
+
+# ------------------------------------------------------------- correzioni dopo QA e revisione (giro 7)
+def _quality_errors(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "ERROR" and "qualità delle candele" in r.getMessage()]
+
+
+def test_no_quality_alert_while_another_block_is_on_and_the_wait_restarts(monkeypatch, caplog):
+    """Mercato chiuso, dati vecchi o altro: l'altra sospensione ha la precedenza e l'attesa dell'avviso riparte."""
+    import core.engine as ce
+
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    hard = {"on": False}
+    real = ce._block_reason
+    monkeypatch.setattr(ce, "_block_reason", lambda info, now=None: "fermo per prova" if hard["on"] else real(info, now))
+    caplog.set_level("INFO")
+    for minutes, on, alert in ((0, False, False), (180, True, False), (240, False, False), (301, False, True)):
+        hard["on"] = on
+        eng.clock = lambda m=minutes: t0 + pd.Timedelta(minutes=m)
+        caplog.clear()
+        sig = eng.run_cycle()
+        assert bool(_quality_errors(caplog)) is alert, minutes
+        assert (eng.quality_alert is not None) is alert, minutes
+        if on:
+            assert "fermo per prova" in sig["orders_blocked"]
+
+
+def test_stale_data_three_hours_later_give_only_the_stale_block(monkeypatch, caplog):
+    full = generate_mock_ohlcv("BTC-USD", "60d", "5m")
+    eng, fetcher = _engine(monkeypatch, _recent_gap(full=full), block=True, interval="5m")
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    assert "buchi nelle candele" in eng.run_cycle()["orders_blocked"]
+    eng.clock = lambda: t0 + pd.Timedelta(hours=3)                 # dati fermi: vecchi per le candele da 5 minuti
+    caplog.clear()
+    sig = eng.run_cycle()
+    assert "dati vecchi" in sig["orders_blocked"]
+    assert _quality_errors(caplog) == [] and eng.quality_alert is None
+
+
+def test_daily_alert_waits_two_candles(monkeypatch, caplog):
+    full = generate_mock_ohlcv("BTC-USD", "2y", "1d")
+    # giornaliere: la finestra è l'ultima coppia, quindi manca la candela subito prima dell'ultima
+    eng, fetcher = _engine(monkeypatch, _recent_gap(at=K - 1, full=full), block=True, interval="1d")
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    alerts = []
+    for hours in (0, 3, 25, 49):
+        eng.clock = lambda h=hours: t0 + pd.Timedelta(hours=h)
+        caplog.clear()
+        sig = eng.run_cycle()
+        assert "buchi nelle candele" in sig["orders_blocked"]
+        alerts.append(_quality_errors(caplog))
+    assert [bool(a) for a in alerts] == [False, False, False, True]
+    assert "nuovi BUY sospesi da più di 2 giorni per la qualità delle candele" in alerts[-1][0]
+
+
+def test_info_at_most_once_an_hour(monkeypatch, caplog):
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True)
+    t0 = fetcher.now()
+    caplog.set_level("INFO")
+    levels = []
+    for minutes in (0, 10, 20, 70, 80):
+        eng.clock = lambda m=minutes: t0 + pd.Timedelta(minutes=m)
+        caplog.clear()
+        eng.run_cycle()
+        levels.append([r.levelname for r in caplog.records if "Nuovi BUY sospesi" in r.getMessage()])
+    assert levels == [["WARNING"], [], [], ["INFO"], []]
+
+
+def test_failed_check_is_not_reported_as_quality_back_to_normal(monkeypatch, caplog):
+    import core.engine as ce
+
+    eng, _ = _engine(monkeypatch, _recent_gap(), block=True)
+    eng.run_cycle()
+    assert eng.status()["data"]["quality"]["blocked_since"]
+
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(ce, "validate_ohlcv", boom)
+    caplog.set_level("INFO")
+    caplog.clear()
+    eng.run_cycle()
+    text = caplog.text
+    assert "non riuscito" in text and "a posto" not in text
+
+
+def test_entry_after_new_cross_is_armed_by_a_zero_with_only_the_quality_block(monkeypatch):
+    """ENTRY_AFTER_NEW_CROSS: lo 0 arma l'incrocio anche con il blocco della qualità (sospende solo i BUY)."""
+    eng, fetcher = _engine(monkeypatch, _recent_gap(), block=True, signals=[0, 1], entry_after_new_cross=True)
+    sig = eng.run_cycle()
+    assert sig["signal"] == 0 and "buchi nelle candele" in sig["orders_blocked"] and eng.last_hard_block is None
+    assert eng._await_cross is False
+    fetcher.k += 3
+    eng.clock = fetcher.now
+    sig = eng.run_cycle()
+    assert sig["signal"] == 1 and sig["action"] == "BUY", sig
+
+
+def test_warning_once_when_data_go_past_the_holiday_tables(monkeypatch, caplog):
+    idx = pd.date_range("2028-03-06 14:30", periods=80, freq="5min")
+    data = _series(idx)
+    eng, _ = _engine(monkeypatch, generate_mock_ohlcv("SPY", "60d", "5m"), symbol="SPY", interval="5m")
+    caplog.set_level("INFO")
+    eng.candle_quality(data)
+    eng.candle_quality(data)
+    hits = [r for r in caplog.records if "utils/market_calendar.py" in r.getMessage()]
+    assert len(hits) == 1 and hits[0].levelname == "WARNING" and "2027" in hits[0].getMessage()

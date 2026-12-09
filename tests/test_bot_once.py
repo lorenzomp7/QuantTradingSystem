@@ -585,3 +585,107 @@ def test_quality_block_with_a_real_block_still_counts(env, monkeypatch):
     for n in (1, 2):
         assert bot_once.main(["--state-dir", str(env)]) == 0
         assert _blocked_cycles(env) == n
+
+
+# ------------------------------------------------ Buchi recenti e blocco dei nuovi BUY (giro 7, contratto I18)
+def _recent_gap_everywhere(monkeypatch):
+    """Ogni controllo dei buchi recenti trova un buco nell'ultima ora (il mock non ne ha)."""
+    import core.engine as engine_mod
+
+    fake = {"window_minutes": 60, "since": "2026-12-09T09:00:00", "gaps": 1,
+            "last": {"from": "2026-12-09T08:00:00", "to": "2026-12-09T10:00:00"}}
+    monkeypatch.setattr(engine_mod, "recent_gaps", lambda *a, **k: dict(fake))
+
+
+def _status(env):
+    return json.loads((env / "status.json").read_text())
+
+
+def test_quality_blocked_since_survives_between_runs(env, monkeypatch, capsys):
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    _recent_gap_everywhere(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    first = _status(env)
+    since = first["quality_blocked_since"]
+    assert since and first["data"]["quality"]["blocked_since"] == since
+    assert first["data"]["quality"]["block_reasons"] == ["recent_gaps"]
+    assert "buchi nelle candele dell'ultima ora" in first["last_signal"]["orders_blocked"]
+    assert first["blocked_cycles"] == 0 and first["quality_alerted_at"] is None
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    second = _status(env)
+    assert second["quality_blocked_since"] == since and second["data"]["quality"]["blocked_since"] == since
+    assert second["blocked_cycles"] == 0
+    out = capsys.readouterr().out
+    assert "::error::" not in out and "più di 2 ore" not in out
+    # niente più buchi: il blocco finisce e blocked_since si azzera
+    monkeypatch.undo()
+    monkeypatch.setenv("DATA_SOURCE", "mock")
+    monkeypatch.setenv("SYMBOL", "BTC-USD")
+    monkeypatch.setenv("DATA_INTERVAL", "1h")
+    monkeypatch.setenv("DATA_PERIOD", "60d")
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    third = _status(env)
+    assert third["quality_blocked_since"] is None and third["data"]["quality"]["block_reasons"] == []
+
+
+def test_quality_alert_after_two_hours_is_a_yellow_warning(env, monkeypatch, capsys):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    _recent_gap_everywhere(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    capsys.readouterr()
+    status = _status(env)
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).replace(tzinfo=None).isoformat()
+    (env / "status.json").write_text(json.dumps({**status, "quality_blocked_since": old}))
+    assert bot_once.main(["--state-dir", str(env)]) == 0           # avviso giallo, non una run rossa
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "nuovi BUY sospesi da più di 2 ore per la qualità delle candele" in out
+    assert "::error::" not in out
+    status = _status(env)
+    assert status["quality_blocked_since"] == old + "+00:00" and status["blocked_cycles"] == 0
+    assert status["quality_alerted_at"].endswith("+00:00")
+    logs = json.loads((env / "logs.json").read_text())
+    assert any(l["level"] == "ERROR" and "più di 2 ore" in l["message"] for l in logs)
+    # la run dopo (un'ora più tardi) non ripete l'avviso: il prossimo fra 2 ore
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    assert "più di 2 ore" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["boh", 5, ["x"]])
+def test_invalid_quality_blocked_since_restarts_with_a_warning(env, monkeypatch, capsys, bad):
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    _recent_gap_everywhere(monkeypatch)
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = _status(env)
+    (env / "status.json").write_text(json.dumps({**status, "quality_blocked_since": bad}))
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = _status(env)
+    assert isinstance(status["quality_blocked_since"], str) and status["quality_blocked_since"] != bad
+    assert "quality_blocked_since" in capsys.readouterr().out
+
+
+def test_quality_block_keys_only_with_the_block_on(env):
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = _status(env)
+    assert "quality_blocked_since" not in status and "quality_alerted_at" not in status
+
+
+@pytest.mark.parametrize("bad_data", ["x", 5, {"quality": "x"}, {"quality": {"block_reasons": "x"}},
+                                      {"quality": {"block_reasons": ["boh"]}}])
+def test_malformed_saved_quality_restarts_from_zero_with_a_warning(env, monkeypatch, capsys, bad_data):
+    """data / data.quality / block_reasons illeggibili in status.json: si riparte da zero con un ::warning::."""
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = _status(env)
+    (env / "status.json").write_text(json.dumps({**status, "data": bad_data}))
+    capsys.readouterr()
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "riparte da zero" in out
+    rewritten = _status(env)
+    assert rewritten["cycles"] == status["cycles"] + 1 and isinstance(rewritten["data"], dict)
+    assert rewritten["written_at"] != status["written_at"]
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    assert _status(env)["cycles"] == status["cycles"] + 2

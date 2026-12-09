@@ -373,7 +373,8 @@ def test_build_ships_the_event_backtest_modules(tmp_path):
     # web/studies.py (studi del giro 4) e utils/candle_checks.py (qualità delle candele, giro 5) vanno nel
     # manifesto solo se ci sono: la pagina scarica ogni file elencato.
     root = build_static_site.ROOT
-    for rel in ("web/studies.py", "utils/candle_checks.py"):
+    # Così anche utils/market_calendar.py (calendari delle borse, giro 7).
+    for rel in ("web/studies.py", "utils/candle_checks.py", "utils/market_calendar.py"):
         assert rel in build_static_site.OPTIONAL_PY_FILES
         assert (rel in files) == (root / rel).is_file(), rel
 
@@ -393,7 +394,7 @@ def test_built_site_runs_grid_and_multi_with_only_its_own_modules(tmp_path):
     out = tmp_path / "_site"
     assert build_static_site.main(["--out", str(out)]) == 0
     files = json.loads((out / "py" / "manifest.json").read_text())["files"]
-    for rel in ("strategy/optimization.py", "utils/candle_checks.py", "web/studies.py"):
+    for rel in ("strategy/optimization.py", "utils/candle_checks.py", "utils/market_calendar.py", "web/studies.py"):
         assert rel in files, rel
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['config'] = None\n"
@@ -405,6 +406,9 @@ def test_built_site_runs_grid_and_multi_with_only_its_own_modules(tmp_path):
         "assert [r['symbol'] for r in m['rows']] == ['SPY', 'QQQ'] and m['failed_count'] == 0, m\n"
         "b = static_api.backtest(q, None)\n"
         "assert b['assumptions']['candle_quality']['ok'] is True\n"
+        "assert b['assumptions']['candle_quality']['calendar']['name'] == 'XNYS', b['assumptions']['candle_quality']\n"
+        "t = static_api.backtest({**q, 'symbol': '7203.T'}, None)['assumptions']['candle_quality']\n"
+        "assert t['calendar']['name'] == 'XTKS' and t['gaps'] == 0, t\n"
         "assert all(not f.startswith(sys.argv[2]) for f in (getattr(v, '__file__', '') or '' for v in sys.modules.values()))\n"
         "print('ok')\n"
     )
