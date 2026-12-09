@@ -324,3 +324,87 @@ def test_module_imports_only_pure_packages():
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             names.add(node.module.split(".")[0])
     assert names <= {"__future__", "numpy", "pandas", "re", "dataclasses", "datetime"}, names
+
+
+# ------------------------------------------------------------------------------ correzioni dopo QA e revisione
+TOKYO_CONT = [("00:00", "02:30"), ("03:30", "06:25")]       # dal 5/11/2024: continua fino alle 15:25 JST
+
+
+@pytest.mark.parametrize("with_1525", [True, False])
+@pytest.mark.parametrize("with_auction", [True, False])
+def test_tokyo_continuous_session_ends_at_1525_and_the_auction_counts_zero(with_1525, with_auction):
+    """Dal 5/11/2024 la seduta continua finisce alle 15:25; la candela dell'asta delle 15:30 non è buco né assenza."""
+    idx = pd.DatetimeIndex([])
+    for d in ("2024-12-02", "2024-12-03", "2024-12-04"):
+        idx = idx.append(_spans(d, TOKYO_CONT, "5m"))
+        extra = ([f"{d} 06:25"] if with_1525 else []) + ([f"{d} 06:30"] if with_auction else [])
+        idx = idx.append(pd.DatetimeIndex(extra))
+    assert _gaps(idx.sort_values(), "5m", "7203.T") == 0
+    r = recent_gaps(_series(idx.sort_values()), "5m", "stocks", symbol="7203.T")
+    assert r["gaps"] == 0
+
+
+def test_after_the_tables_lunch_and_unknown_holidays_are_never_gaps():
+    """Oltre holidays_through: sedute feriali con la pausa pranzo, buchi solo dentro lo stesso giorno di borsa."""
+    tokyo = _days(["2031-03-04", "2031-03-05"], TOKYO_CONT, "5m")
+    assert _gaps(tokyo, "5m", "7203.T") == 0
+    hk = _days(["2031-03-04", "2031-03-05"], HK, "1h")
+    assert _gaps(hk, "1h", "0700.HK") == 0
+    # un giorno feriale mancante (festività che le tabelle non conoscono): non è un buco, né recente
+    us = _days(["2031-03-04", "2031-03-06"], [("14:30", "21:00")], "5m")
+    assert _gaps(us, "5m", "SPY") == 0
+    opening = _days(["2031-03-04"], [("14:30", "21:00")], "5m").append(
+        pd.DatetimeIndex(["2031-03-06 14:30", "2031-03-06 14:35"]))
+    assert recent_gaps(_series(opening), "5m", "stocks", symbol="SPY")["gaps"] == 0
+    # mezza giornata sconosciuta: il pomeriggio mancante non è un buco
+    half = _days(["2031-11-28"], [("14:30", "18:00")], "5m").append(_days(["2031-12-01"], [("14:30", "21:00")], "5m"))
+    assert _gaps(half, "5m", "SPY") == 0
+    # un buco dentro la seduta resta un buco
+    day = _days(["2031-03-04"], [("14:30", "21:00")], "5m")
+    assert _gaps(day.delete(slice(20, 26)), "5m", "SPY") == 1
+    # a cavallo della fine delle tabelle (31/12/2027 → 3/1/2028): nessun buco fra i due giorni
+    edge = _days(["2027-12-31"], [("14:30", "21:00")], "5m").append(_days(["2028-01-04"], [("14:30", "21:00")], "5m"))
+    assert _gaps(edge, "5m", "SPY") == 0
+
+
+def test_reminder_update_the_holiday_tables():
+    today = dt.datetime.now(dt.timezone.utc).date()
+    assert today < dt.date(2027, 10, 1), (
+        "Aggiorna HOLIDAYS e HALF_DAYS in utils/market_calendar.py per il 2028 (fonti NYSE, JPX/Cabinet Office, HKEX "
+        "nel docstring del modulo), poi sposta la data di questo promemoria di un anno.")
+    assert all(through >= today.year for through in mc.HOLIDAYS_THROUGH.values())
+
+
+def test_fx_friday_close_tolerance_in_winter():
+    # d'inverno il venerdì chiude alle 22:00 UTC; serie che si ferma alle 21:00 UTC (ultima candela delle 20:00)
+    friday = pd.date_range("2024-01-05 10:00", "2024-01-05 20:00", freq="1h")
+    sunday = pd.date_range("2024-01-07 22:00", "2024-01-08 03:00", freq="1h")
+    assert _gaps(friday.append(sunday), "1h", "EURUSD=X") == 0
+    # ma un buco di due ore prima delle 21:00 resta un buco
+    assert _gaps(friday.delete([7, 8]).append(sunday), "1h", "EURUSD=X") == 1
+
+
+@pytest.mark.parametrize("step,freq", [("5m", "5min"), ("15m", "15min"), ("1h", "1h")])
+@pytest.mark.parametrize("eve,resume", [("2025-12-24", "2025-12-26"), ("2025-12-31", "2026-01-02")])
+@pytest.mark.parametrize("late", [False, True])
+def test_fx_christmas_and_new_year_eve_pause_starts_at_17_new_york(step, freq, eve, resume, late):
+    # la vigilia si chiude alle 17:00 di New York (22:00 UTC d'inverno); si riprende il 26/12 o il 2/1 a mezzanotte
+    # UTC, o una candela dopo
+    before = pd.date_range(f"{eve} 10:00", f"{eve} 22:00", freq=freq, inclusive="left")
+    start = pd.Timestamp(f"{resume} 00:00") + (pd.Timedelta(freq) if late else pd.Timedelta(0))
+    after = pd.date_range(start, periods=12, freq=freq)
+    assert _gaps(before.append(after), step, "EURUSD=X") == 0
+
+
+@pytest.mark.parametrize("symbol", ["GC=F", "ES=F", "CL=F"])
+def test_futures_use_the_generic_rule(symbol):
+    assert mc.exchange_for(symbol) is None
+    # futures quasi 24 ore: un buco di 3 ore nella notte di New York conta, come prima del giro 7
+    idx = pd.date_range("2026-03-10 00:00", "2026-03-10 23:00", freq="1h").delete([3, 4, 5])
+    q = validate_ohlcv(_series(idx), "1h", "stocks", symbol=symbol)
+    assert q["gaps"] == 1 and q["calendar"]["name"] is None
+    assert q == validate_ohlcv(_series(idx), "1h", "stocks")
+
+
+def test_share_classes_with_a_dash_are_nyse():
+    assert mc.exchange_for("BRK-B") == "XNYS" and mc.exchange_for("BF-B") == "XNYS"

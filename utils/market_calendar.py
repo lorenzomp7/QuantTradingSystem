@@ -17,8 +17,8 @@ Contratto I18 (le forme JSON che usano `utils/candle_checks.py`, il motore e la 
      "holidays_through": 2027 | None}     # ultimo anno delle tabelle delle festività (None: nessuna tabella)
 
 `name` None vuol dire «regola generica» (quella di prima del giro 7): simbolo senza calendario noto
-(`.MI`, `.L`, `.DE`…), nessun simbolo, intervallo settimanale o mensile. Fuori dagli anni coperti dalle
-tabelle si torna alla regola generica coppia per coppia, ma `name` resta quello del simbolo.
+(`.MI`, `.L`, `.DE`…), futures, nessun simbolo, intervallo settimanale o mensile. Fuori dagli anni coperti
+dalle tabelle `name` resta quello del simbolo e vale la regola descritta sotto.
 
 `recent_gaps(...)` (in `utils/candle_checks.py`)::
 
@@ -53,12 +53,16 @@ in vigore dal 2007 (ora legale dalla seconda domenica di marzo alla prima domeni
 02:00 locali, prima e dopo le sedute). HKEX dal 23/09/2024 non chiude più per tifoni o pioggia nera: nessuna
 chiusura meteo nelle tabelle (le chiusure meteo di prima, rare, possono comparire come buchi veri).
 
-Forex: la prima ora dopo l'apertura della domenica è tollerata (le candele ci sono o no a seconda del
-fornitore: d'estate alcuni aprono alle 22:00 UTC invece che alle 21:00). Il 25/12 e l'1/1 sono pause ammesse
-per tutta la giornata UTC più una candela: le candele presenti in quelle ore non contano.
+Forex: la prima ora dopo l'apertura della domenica e l'ultima ora prima della chiusura del venerdì sono
+tollerate (le candele ci sono o no a seconda del fornitore: d'estate alcuni aprono alle 22:00 UTC invece che
+alle 21:00, d'inverno altri chiudono alle 21:00 UTC invece che alle 22:00). Natale e capodanno sono pause
+ammesse dalle 17:00 di New York della vigilia (24/12 e 31/12) fino alla fine della giornata UTC del 25/12 e
+dell'1/1, più una candela: le candele presenti in quelle ore non contano. Tolleranze, vigilie e l'asta di
+Tokyo sono regole prudenti (meglio un buco non visto che un falso blocco) **non verificate su dati reali di
+Yahoo**: da controllare con un download vero.
 
-Fonti delle tabelle (consultate il 09/12/2026; aggiornarle ogni anno, fuori dagli anni coperti si torna alla
-regola generica). Sabati e domeniche non sono sedute e non sono nelle tabelle.
+Fonti delle tabelle (consultate il 09/12/2026; aggiornarle ogni anno: un test promemoria fallisce dal
+1/10/2027). Sabati e domeniche non sono sedute e non sono nelle tabelle.
 
 * XNYS, festività e chiusure alle 13:00:
   2026-2027: https://www.nyse.com/markets/hours-calendars («Holidays & Trading Hours»);
@@ -146,11 +150,12 @@ HOLIDAYS_FROM: dict = {exch: min(years) for exch, years in HOLIDAYS.items()}
 HOLIDAYS_THROUGH: dict = {exch: max(years) for exch, years in HOLIDAYS.items()}
 
 # Sedute in minuti dalla mezzanotte locale; fuso fisso (ore) dove non c'è ora legale.
-_TOKYO_NEW_CLOSE = _dt.date(2024, 11, 5)          # chiusura alle 15:30 dal 5/11/2024 (prima alle 15:00)
+_TOKYO_NEW_CLOSE = _dt.date(2024, 11, 5)          # dal 5/11/2024 continua fino alle 15:25, asta alle 15:30
 _FIXED_OFFSET_H = {"XTKS": 9, "XHKG": 8}
 _NY_DST_FROM_YEAR = 2007                          # regola dell'ora legale degli Stati Uniti in vigore dal 2007
 _FX_HOLIDAYS = ((12, 25), (1, 1))
-_FX_OPEN_TOLERANCE_MIN = 60
+_FX_OPEN_TOLERANCE_MIN = 60                       # prima ora dopo l'apertura della domenica
+_FX_CLOSE_TOLERANCE_MIN = 60                      # ultima ora prima della chiusura del venerdì
 
 _NS_MIN = 60 * 1_000_000_000
 _NS_HOUR = 60 * _NS_MIN
@@ -168,6 +173,8 @@ def exchange_for(symbol) -> str | None:
         return None
     if s.endswith("=X"):
         return "FX"
+    if "=" in s:
+        return None          # futures (GC=F, ES=F) e altri strumenti di Yahoo con «=»: regola generica
     m = re.fullmatch(r"[A-Z0-9]+-([A-Z]+)", s)
     if m and m.group(1) in _CRYPTO_QUOTES:
         return "24/7"
@@ -179,7 +186,7 @@ def exchange_for(symbol) -> str | None:
         return "XNYS"
     if "." in s or s.startswith("^"):
         return None
-    return "XNYS"
+    return "XNYS"            # anche le classi di azioni con il trattino (BRK-B, BF-B): le crypto sono già uscite
 
 
 def calendar_info(exchange: str | None) -> dict:
@@ -225,7 +232,9 @@ def _local_sessions(exchange: str, day: _dt.date) -> list:
     if exchange == "XNYS":
         return [(9 * 60 + 30, 13 * 60)] if half else [(9 * 60 + 30, 16 * 60)]
     if exchange == "XTKS":
-        close = 15 * 60 + 30 if day >= _TOKYO_NEW_CLOSE else 15 * 60
+        # Dal 5/11/2024 la seduta continua finisce alle 15:25 e alle 15:30 c'è l'asta di chiusura: la sua candela
+        # è fuori seduta (conta zero), e se manca non è un buco.
+        close = 15 * 60 + 25 if day >= _TOKYO_NEW_CLOSE else 15 * 60
         return [(9 * 60, 11 * 60 + 30), (12 * 60 + 30, close)]
     if exchange == "XHKG":
         return [(9 * 60 + 30, 12 * 60)] if half else [(9 * 60 + 30, 12 * 60), (13 * 60, 16 * 60)]
@@ -233,15 +242,26 @@ def _local_sessions(exchange: str, day: _dt.date) -> list:
 
 
 def _is_session_day(exchange: str, day: _dt.date) -> bool:
+    """Giorno di borsa; fuori dalle tabelle ogni giorno feriale (festività sconosciute)."""
+    if not _covered(exchange, day.year):
+        return day.weekday() < 5
     return day.weekday() < 5 and day.isoformat() not in _HOLIDAY_SETS[exchange]
+
+
+def _known(exchange: str, year: int) -> bool:
+    """Anni per cui le sedute si costruiscono (con o senza tabelle): per New York serve l'ora legale dal 2007."""
+    return year >= _NY_DST_FROM_YEAR if exchange in ("XNYS", "FX") else True
 
 
 _HOLIDAY_SETS = {exch: {d for days in years.values() for d in days} for exch, years in HOLIDAYS.items()}
 
 
 def _day_intervals(exchange: str, day: _dt.date) -> list:
-    """Sedute del giorno locale `day` come (inizio, fine) in ns UTC; [] se non è un giorno di borsa."""
-    if not _covered(exchange, day.year) or not _is_session_day(exchange, day):
+    """
+    Sedute del giorno locale `day` come (inizio, fine) in ns UTC; [] se non è un giorno di borsa. Fuori dalle
+    tabelle: sedute dei giorni feriali con la pausa pranzo, senza festività né mezze giornate.
+    """
+    if not _known(exchange, day.year) or not _is_session_day(exchange, day):
         return []
     midnight = (np.datetime64(day, "D") - np.datetime64(0, "D")).astype("int64") * _NS_DAY
     off = _offset_ns(exchange, day)
@@ -267,13 +287,18 @@ def _fx_intervals(lo_day: _dt.date, hi_day: _dt.date, step_ns: int) -> list:
         friday = sunday + _dt.timedelta(days=5)
         if _covered("FX", sunday.year):
             start = _midnight_ns(sunday) + (17 * 60 + _FX_OPEN_TOLERANCE_MIN) * _NS_MIN - _offset_ns("FX", sunday)
-            end = _midnight_ns(friday) + 17 * 60 * _NS_MIN - _offset_ns("FX", friday)
+            end = _midnight_ns(friday) + (17 * 60 - _FX_CLOSE_TOLERANCE_MIN) * _NS_MIN - _offset_ns("FX", friday)
             out.append((start, end))
         sunday += _dt.timedelta(days=7)
     for year in range(lo_day.year - 1, hi_day.year + 2):
         for month, dom in _FX_HOLIDAYS:
-            a = _midnight_ns(_dt.date(year, month, dom))
-            b = a + _NS_DAY + max(int(step_ns), 0)
+            holiday = _dt.date(year, month, dom)
+            eve = holiday - _dt.timedelta(days=1)
+            if not _covered("FX", eve.year):
+                continue
+            # Dalle 17:00 di New York della vigilia alla fine della giornata UTC della festa, più una candela.
+            a = _midnight_ns(eve) + 17 * 60 * _NS_MIN - _offset_ns("FX", eve)
+            b = _midnight_ns(holiday) + _NS_DAY + max(int(step_ns), 0)
             cut = []
             for s, e in out:
                 if e <= a or s >= b:
@@ -306,12 +331,16 @@ class Ordinals:
     * `kind="daily"`: `values` = 2 × (giorni di borsa prima della data) + 1 se la data è un giorno di borsa:
       le sedute mancanti fra due date si leggono con `missing_sessions`.
 
-    `covered` è False dove la data è fuori dagli anni del calendario: lì vale la regola generica.
+    `covered` è False dove la data è fuori dagli anni delle tabelle. `known` (solo intraday) è True dove le sedute
+    si sono costruite lo stesso (giorni feriali con la pausa pranzo, senza festività): lì un buco conta solo
+    dentro lo stesso giorno di borsa (`day`, data locale in giorni dal 1970). Altrove vale la regola generica.
     """
 
     kind: str
     values: np.ndarray
     covered: np.ndarray
+    known: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    day: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype="int64"))
     starts: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype="int64"))
     cum: np.ndarray = field(default_factory=lambda: np.zeros(1, dtype="int64"))
 
@@ -403,8 +432,10 @@ def _intraday_ordinals(index_ns: np.ndarray, exchange: str, step_ns: int) -> Ord
     hi_day = _ns_date(int(index_ns.max())) + _dt.timedelta(days=_SPAN_DAYS)
     if exchange == "FX":
         intervals = _fx_intervals(lo_day, hi_day, step_ns)
-        years = _years(index_ns // _NS_DAY)
+        local_day = index_ns // _NS_DAY
+        years = _years(local_day)
         covered = years >= _NY_DST_FROM_YEAR
+        known = covered.copy()
     else:
         intervals = []
         day = lo_day
@@ -413,10 +444,13 @@ def _intraday_ordinals(index_ns: np.ndarray, exchange: str, step_ns: int) -> Ord
             day += _dt.timedelta(days=1)
         # Anno della data locale (al capodanno New York è sempre a UTC-5).
         off = (-5 if exchange == "XNYS" else _FIXED_OFFSET_H[exchange]) * _NS_HOUR
-        years = _years((index_ns + off) // _NS_DAY)
+        local_day = (index_ns + off) // _NS_DAY
+        years = _years(local_day)
         covered = (years >= HOLIDAYS_FROM[exchange]) & (years <= HOLIDAYS_THROUGH[exchange])
+        known = np.array([_known(exchange, int(y)) for y in years], dtype=bool)
     if not intervals:
-        return Ordinals("intraday", np.zeros(n, dtype="int64"), np.zeros(n, dtype=bool))
+        return Ordinals("intraday", np.zeros(n, dtype="int64"), np.zeros(n, dtype=bool), np.zeros(n, dtype=bool),
+                        local_day.astype("int64"))
     intervals.sort()
     starts = np.array([a for a, _ in intervals], dtype="int64")
     lengths = np.array([b - a for a, b in intervals], dtype="int64")
@@ -425,4 +459,4 @@ def _intraday_ordinals(index_ns: np.ndarray, exchange: str, step_ns: int) -> Ord
     j = np.maximum(i, 0)
     inside = np.clip(index_ns - starts[j], 0, lengths[j])
     values = np.where(i < 0, 0, cum[j] + inside).astype("int64")
-    return Ordinals("intraday", values, covered, starts, cum)
+    return Ordinals("intraday", values, covered, known, local_day.astype("int64"), starts, cum)

@@ -42,8 +42,10 @@ Buchi con il calendario della borsa (`symbol` dato, `utils.market_calendar`; dat
   intera mancante o un buco dentro la seduta sì.
 * giornaliere: buco se manca almeno una seduta prevista fra due candele (più severo della regola generica).
 * settimanali e mensili: regola generica.
+* oltre gli anni delle tabelle: intraday sedute feriali con la pausa pranzo e buchi solo dentro lo stesso giorno
+  di borsa (festività e mezze giornate sconosciute non sono buchi); giornaliere con la regola generica.
 
-Regola generica (nessun simbolo, simbolo senza calendario, coppie fuori dagli anni delle tabelle), per
+Regola generica (nessun simbolo, simbolo senza calendario, futures, giornaliere fuori dalle tabelle), per
 mercato (`market` come `strategy.metrics.infer_market`):
 
 * `crypto` (24/7): ogni distanza fra due candele oltre 1,5 volte l'intervallo.
@@ -140,11 +142,17 @@ def _analyze(idx: pd.DatetimeIndex, step: pd.Timedelta, market: str, exchange: s
     if step < pd.Timedelta(days=1):
         ords = _mc.session_ordinals(ns, exchange, "intraday", step_ns)
         cal = np.diff(ords.values) > int(step_ns * GAP_FACTOR)
+        covered = ords.covered[1:] & ords.covered[:-1]
+        # Fuori dalle tabelle (sedute feriali senza festività): solo i buchi dentro lo stesso giorno di borsa,
+        # così una festività o una mezza giornata sconosciute non diventano buchi (né falsi blocchi).
+        known = ords.known[1:] & ords.known[:-1] & ~covered
+        same_day = ords.day[1:] == ords.day[:-1]
+        gaps[1:] = np.where(covered, cal, np.where(known, cal & same_day, gaps[1:]))
     else:
         ords = _mc.session_ordinals(ns, exchange, "daily")
         cal = ords.missing_sessions() > 0
-    covered = ords.covered[1:] & ords.covered[:-1]
-    gaps[1:] = np.where(covered, cal, gaps[1:])
+        covered = ords.covered[1:] & ords.covered[:-1]
+        gaps[1:] = np.where(covered, cal, gaps[1:])
     return gaps, ords
 
 
@@ -182,7 +190,7 @@ def recent_gaps(data: pd.DataFrame, interval: str, market: str, symbol=None,
         window = np.zeros(n, dtype=bool)
         window[-1] = True
         out["since"] = _iso(idx[-2])
-    elif ords is not None and bool(ords.covered[-1]):
+    elif ords is not None and (bool(ords.covered[-1]) or (len(ords.known) and bool(ords.known[-1]))):
         lo = int(ords.values[-1]) - int(window_minutes) * 60_000_000_000
         window = ords.values >= lo
         since = ords.to_ns(lo)
