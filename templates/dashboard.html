@@ -3017,8 +3017,12 @@ function wakeJob(name) { if (studyJobs[name]) studyJobs[name].wake(); }
 // Sempre al server `b` dell'elenco, con il tempo massimo delle sezioni per ogni richiesta.
 const jobFetch = (b, path, opts = {}) => fetchT(b.url + path, { cache: "no-store", ...opts }, SECTION_TIMEOUT_MS);
 const jobHeaders = () => ($("apikey").value ? { "X-API-Key": $("apikey").value } : {});
+// Rifiuto della chiave (401/403) per server e valore della casella: con la stessa chiave niente POST destinata a fallire;
+// cambiata la casella, la chiave nuova si prova.
+const jobsKeyId = (b) => b.url + "|" + $("apikey").value;
 async function jobsOn(b) {
   if (STATIC) return false;
+  if (jobsByServer[jobsKeyId(b)] === false) return false;
   if (has(jobsByServer, b.url)) return jobsByServer[b.url];
   try {
     const r = await jobFetch(b, "/api/jobs/stats");
@@ -3056,7 +3060,7 @@ async function runJob(name, q, live) {
   try { r = await jobFetch(b, "/api/jobs?" + jq, { method: "POST", headers: jobHeaders() }); } catch (e) { return null; }
   const sent = (await readJson(r)) ?? {};
   if (r.status === 404 || r.status === 405) { jobsByServer[b.url] = false; return null; }
-  if (r.status === 401 || r.status === 403) return null;   // lavori protetti dalla chiave: la GET pubblica
+  if (r.status === 401 || r.status === 403) { jobsByServer[jobsKeyId(b)] = false; return null; }   // lavori protetti dalla chiave: la GET pubblica
   if (r.status === 503 && typeof sent.detail === "string" && JOB_KEY_MISSING.test(sent.detail)) { jobsByServer[b.url] = false; return null; }
   if (r.status !== 202) {
     if (r.ok) throw new LoadError("invalid", "risposta non valida");

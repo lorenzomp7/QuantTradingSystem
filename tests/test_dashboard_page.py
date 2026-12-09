@@ -5942,7 +5942,6 @@ def test_jobs_fall_back_to_the_get_on_old_servers_switched_off_or_protected_jobs
         await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
         // Un secondo studio: lo stato dei lavori si è letto una volta per server.
         await openBox(p, "study-mc");
-        if (name === "p401" || name === "p403") await p.respond("/api/jobs?", postStatus, {{ detail: "x" }});
         out[name] = {{ get, stats: p.sentTo("/api/jobs/stats"), posts: p.sentTo("/api/jobs?"), mcGet: p.open("/api/backtest/monte-carlo").length,
                       ok: p.el("study-signal-body").textContent.includes("passaggi") }};
       }}
@@ -5952,7 +5951,30 @@ def test_jobs_fall_back_to_the_get_on_old_servers_switched_off_or_protected_jobs
         assert u[name] == {"get": 1, "stats": 1, "posts": 0, "mcGet": 1, "ok": True}, (name, u[name])
     assert u["off"] == {"get": 1, "stats": 1, "posts": 1, "mcGet": 1, "ok": True}, "spenti (404 della POST): poi solo GET"
     for name in ("p401", "p403"):
-        assert u[name] == {"get": 1, "stats": 1, "posts": 2, "mcGet": 1, "ok": True}, (name, u[name])
+        assert u[name] == {"get": 1, "stats": 1, "posts": 1, "mcGet": 1, "ok": True}, (name, u[name])
+
+
+def test_refused_key_is_remembered_until_the_key_changes(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      p.el("apikey").value = "sbagliata";
+      await p.backtested(BT());
+      await openBox(p, "study-signal");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 401, {{ detail: "API key mancante o non valida" }});
+      await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
+      await openBox(p, "study-mc");
+      const sameKey = {{ posts: p.sentTo("/api/jobs?"), get: p.open("/api/backtest/monte-carlo").length }};
+      await p.respond("/api/backtest/monte-carlo", 200, {json.dumps(MC)});
+      // Chiave nuova: si riprova il lavoro (e con quella giusta passa).
+      p.input("apikey", "giusta");
+      await openBox(p, "study-holdout");
+      const posts = p.sentTo("/api/jobs?"), headers = p.calls.filter(c => c.url.includes("/api/jobs?")).at(-1).opts.headers;
+      return {{ sameKey, posts, headers, stats: p.sentTo("/api/jobs/stats") }};
+    """)
+    assert u["sameKey"] == {"posts": 1, "get": 1}, "stessa chiave rifiutata: nessuna seconda POST destinata al 401"
+    assert u["posts"] == 2 and u["headers"] == {"X-API-Key": "giusta"} and u["stats"] == 1
 
 
 def test_jobs_closed_without_the_server_key_fall_back_to_the_get(page):
