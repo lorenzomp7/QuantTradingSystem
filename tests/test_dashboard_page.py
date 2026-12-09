@@ -6338,6 +6338,36 @@ def test_history_redo_puts_the_parameters_back_and_uses_the_saved_fingerprint(pa
     assert u["redoFocus"] == "bt-run"
 
 
+def test_history_redo_with_a_value_out_of_the_limits_leaves_the_focus_on_the_marked_field(page):
+    stored = json.dumps([hist_entry(1, params={"fee_bps": 999.0})])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      await p.backtested(BT());
+      {OPEN_HISTORY}
+      const before = p.sentTo("/api/backtest");
+      p.el("history-table").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
+        sel === "button[data-redo]" ? {{ dataset: {{ redo: "k1-x" }} }} : null }} }}));
+      await p.settle();
+      return {{ focus: p.look().focus, invalid: p.invalid(), sent: p.sentTo("/api/backtest") - before,
+               params: p.el("bt-params").textContent }};
+    """)
+    assert u["invalid"] == ["fee_bps"] and u["sent"] == 0 and u["params"].startswith("Errore: Commissione")
+    assert u["focus"] == "bt-fee", "il fuoco della validazione vince su quello di «Rifai»"
+
+
+def test_a_new_backtest_empties_the_studies_live_region(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/holdout", 500, {{ detail: "guasto" }});
+      const said = p.el("studies-live").textContent;
+      p.el("bt-run").click(); await p.settle();
+      return {{ said, after: p.el("studies-live").textContent }};
+    """)
+    assert u == {"said": "Training e test: Errore: guasto", "after": ""}
+
+
 def test_static_gone_dataset_becomes_a_404_without_the_class_name(page):
     u = page("""
       const s = makePage({ staticSite: true }); await s.settle();
