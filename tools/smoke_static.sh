@@ -38,6 +38,8 @@
 # Giro 7: per finestra «Rifai con gli stessi dati» e «Rifai» dallo storico (voce 24, dataset=…) con le stesse metriche, un'impronta
 # inventata che dà il testo 404 dell'API con «Rifai con i dati di oggi», la qualità delle candele di SPY con il calendario
 # NYSE/Nasdaq (voce 25; utils/market_calendar.py nel manifesto) e nessuna richiesta a /api/jobs (voce 22: solo con il server).
+# Giro 9: consenso tecnico senza server (15m e 1h «solo con il server», giornaliero calcolato in Pyodide uguale al Python
+# locale, pulsante #rating-load che sparisce) e pivot classici sul grafico dei prezzi dopo il backtest.
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
 # e si caricano con l'integrity dei tag della pagina).
@@ -548,6 +550,42 @@ EOF
 }
 
 # ------------------------------------------------------------- Browser
+# Giro 9 (voce 42). Senza server il consenso tecnico ha solo il giornaliero: 15m e 1h dicono «solo con il server»; il
+# giornaliero si calcola da solo quando Python c'è già (dopo il backtest dell'apertura), così il pulsante «Calcola il consenso
+# giornaliero (carica Python)» (#rating-load) sparisce, e il risultato è quello del Python locale sullo stesso snapshot
+# (web/static_api.rating con la stessa ora). I pivot classici dopo il backtest: 7 linee con i prezzi del Python locale.
+check_round9_static() {   # check_round9_static <etichetta>
+  local label="$1" rating
+  AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '[...document.querySelectorAll("#rating-badges li")].some(li => /^1d · /.test(li.textContent.trim()) && !/da calcolare/.test(li.textContent))
+    && (!window.LightweightCharts || !!(priceChart && priceChart.pivotLines && priceChart.pivotLines.length === 7))' >/dev/null \
+    || fail "$label consenso giornaliero non calcolato nel browser: $(ab get text '#rating-card' 2>/dev/null)"
+  rating="$(js '({ badges: [...document.querySelectorAll("#rating-badges li")].map(li => li.textContent.trim()),
+    load: document.getElementById("rating-load").hidden, evaluated: ratingBody && ratingBody.evaluated_at,
+    pivots: window.LightweightCharts && priceChart && priceChart.pivotLines ? priceChart.pivotLines.map(l => l.options().price) : null,
+    legend: document.getElementById("price-pivots-note").textContent, choice: document.getElementById("price-pivots").value,
+    overflow: document.documentElement.scrollWidth - innerWidth })')"
+  python - "$rating" "$OUT_DIR/state/data/SPY.csv" "${ALLOW_NO_LWC:-0}" <<'PYEOF' || fail "$label consenso tecnico o pivot diversi dal Python locale: $rating"
+import json, sys
+from pathlib import Path
+import pandas as pd
+from web import static_api
+u, csv, allow = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8"), sys.argv[3] == "1"
+local = static_api.rating({"symbol": "SPY"}, csv, now=pd.Timestamp(u["evaluated"]))
+d = local["timeframes"]["1d"]
+want = ["15m · solo con il server", "1h · solo con il server", "1d · " + (d["label_text"] if d.get("label") else "dati insufficienti")]
+assert u["badges"] == want, (u["badges"], want)
+assert u["load"] is True, "il pulsante «Calcola il consenso giornaliero» resta dopo il calcolo"
+assert u["overflow"] <= 0, u["overflow"]
+if u["pivots"] is not None:
+    c = local["pivots"]["classic"]
+    assert u["pivots"] == [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")], (u["pivots"], c)
+    assert u["choice"] == "classic" and u["legend"].startswith("Pivot classici dalla candela giornaliera del "), u
+elif not allow:
+    sys.exit("pivot non disegnati (Lightweight Charts mancante?)")
+PYEOF
+  ok "$label consenso tecnico senza server: $(python3 -c 'import json,sys; print(" | ".join(json.loads(sys.argv[1])["badges"]))' "$rating"); pivot uguali al Python locale"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -622,6 +660,7 @@ EOF
   ok "[$W×$H] scheda del backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "La pagina non scorre di lato.")' "$card")"
   check_history "[$W×$H]" "$W" "$([[ "$W" -lt 600 ]] && echo 1 || echo 0)"
   check_same_data "[$W×$H]"
+  check_round9_static "[$W×$H]"
   # Calcoli in background (giro 7, I16): solo con il server; il sito senza server non li chiede mai.
   jobs_req="$(js 'performance.getEntriesByType("resource").filter(e => e.name.includes("/api/jobs")).length')"
   [[ "$jobs_req" == 0 ]] || fail "[$W×$H] il sito senza server ha chiesto /api/jobs ($jobs_req volte)"

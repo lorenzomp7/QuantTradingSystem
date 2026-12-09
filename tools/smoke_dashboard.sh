@@ -40,6 +40,8 @@
 # uno studio lungo a 390 e 1280 px, con /api/status che risponde e «Esegui un ciclo» che passa durante il calcolo; la POST da
 # un'altra origine senza preflight), «Rifai con gli stessi dati» e «Rifai» dallo storico con dataset=… e le stesse metriche,
 # un'impronta inventata con il testo 404 dell'API (voce 24), il calendario NYSE/Nasdaq nella qualità delle candele (voce 25).
+# Giro 9: riquadro «Consenso tecnico» (tre badge col testo uguali a /api/rating, niente scorrimento laterale a 390 px), 7 linee
+# dei pivot classici sul grafico dei prezzi e un backtest col rischio fisso per trade (sizer=volatility) uguale all'API.
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
@@ -638,6 +640,85 @@ assert g["scrollWidth"] <= g["innerWidth"], "la pagina scorre di lato: %s" % g
 EOF
   ok "$label dati ripetibili: «Rifai con gli stessi dati» e «Rifai» dallo storico (dataset=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["first"]["sha"][:12])' "$got")…) danno le stesse metriche; impronta inventata: 404 e «Rifai con i dati di oggi»; calendario NYSE/Nasdaq"
 }
+# Giro 9 (voci 39 e 42). Consenso tecnico: tre badge con il testo («15m · acquisto», non solo il colore), role listitem, uguali a
+# GET /api/rating (cache di 300 s sul server: la stessa risposta), e la pagina che non scorre di lato. Pivot: 7 linee tratteggiate
+# sulle candele con i prezzi di /api/rating?symbol=SPY&timeframes=1d e la legenda. Rischio fisso per trade: «Dimensionamento» →
+# «Rischio fisso per trade (ATR)» porta il motore a eventi, il backtest chiede sizer=volatility e dà gli stessi numeri e le stesse
+# ipotesi dell'API; poi il modulo torna alla quota della cassa e al motore vettorizzato.
+check_round9() {   # check_round9 <etichetta>
+  local label="$1" rating pivots vol
+  ab wait --fn 'document.querySelectorAll("#rating-badges li").length === 3' >/dev/null \
+    || fail "$label consenso tecnico: badge non comparsi: $(ab get text '#rating-card' 2>/dev/null)"
+  rating="$(js '({ badges: [...document.querySelectorAll("#rating-badges li")].map(li => li.textContent.trim()),
+    roles: [...document.querySelectorAll("#rating-badges li")].map(li => li.getAttribute("role")),
+    details: document.getElementById("rating-details").textContent, note: document.getElementById("rating-note").textContent,
+    overflow: document.documentElement.scrollWidth - innerWidth })')"
+  curl -fs --max-time 60 "$API_URL/api/rating" -o "$OUT_DIR/rating.json" || fail "$label $API_URL/api/rating non risponde"
+  python3 - "$rating" "$OUT_DIR/rating.json" <<'PYEOF' || fail "$label consenso tecnico diverso da /api/rating: $rating"
+import json, sys
+u, api = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+def badge(tf, f):
+    if not f.get("available"):
+        return f"{tf} · non disponibile"
+    return f"{tf} · " + (f["label_text"] if f.get("label") else "dati insufficienti")
+want = [badge(tf, api["timeframes"][tf]) for tf in ("15m", "1h", "1d")]
+assert u["badges"] == want, (u["badges"], want)
+assert u["roles"] == ["listitem"] * 3, u["roles"]
+assert u["note"] == "", u["note"]
+assert u["overflow"] <= 0, "la pagina scorre di lato di %d px" % u["overflow"]
+print(" · ".join(u["badges"]))
+PYEOF
+  ok "$label consenso tecnico: $(python3 -c 'import json,sys; print(" | ".join(json.loads(sys.argv[1])["badges"]))' "$rating"), nessuno scorrimento laterale"
+  if [[ "$(js '!!window.LightweightCharts')" == true ]]; then
+    ab wait --fn '!!(priceChart && priceChart.pivotLines && priceChart.pivotLines.length === 7)' >/dev/null \
+      || fail "$label pivot: linee non disegnate: $(ab get text '#price-pivots-note' 2>/dev/null)"
+    pivots="$(js '({ prices: priceChart.pivotLines.map(l => l.options().price), styles: priceChart.pivotLines.map(l => l.options().lineStyle),
+      titles: priceChart.pivotLines.map(l => l.options().title), legend: document.getElementById("price-pivots-note").textContent,
+      choice: document.getElementById("price-pivots").value })')"
+    curl -fs --max-time 60 "$API_URL/api/rating?symbol=SPY&timeframes=1d" -o "$OUT_DIR/rating-1d.json" || fail "$label /api/rating?timeframes=1d non risponde"
+    python3 - "$pivots" "$OUT_DIR/rating-1d.json" "$label" <<'PYEOF' || fail "$label pivot diversi da /api/rating: $pivots"
+import json, sys
+u, api, label = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
+c = api["pivots"]["classic"]
+assert u["choice"] == "classic", u["choice"]
+assert u["prices"] == [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")], (u["prices"], c)
+assert set(u["styles"]) == {2}, "linee tratteggiate (LineStyle.Dashed)"
+narrow = "390" in label
+assert u["titles"] == ([""] * 7 if narrow else ["R3", "R2", "R1", "P", "S1", "S2", "S3"]), u["titles"]
+assert u["legend"].startswith("Pivot classici dalla candela giornaliera del "), u["legend"]
+PYEOF
+    ok "$label pivot classici: 7 linee tratteggiate con i prezzi di /api/rating ($(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["legend"])' "$pivots"))"
+  fi
+  vol="$(js '(async () => {
+    const set = (id, v) => { const e = document.getElementById(id); e.value = v; e.dispatchEvent(new Event("change", { bubbles: true })); };
+    document.getElementById("bt-advanced").open = true;
+    set("bt-size", "100"); set("bt-qty", "0"); set("bt-sizer", "volatility");
+    const engine = document.getElementById("bt-engine").value, fields = !document.getElementById("bt-vol-fields").hidden;
+    set("bt-risk-pct", "1"); set("bt-atr-mult", "2"); set("bt-atr-window", "14");
+    await backtest(true);
+    const out = { engine, fields, query: lastBq ? lastBq.toString() : "", sizing: (document.querySelector("#bt-assumptions-body [data-field=sizing]") || {}).textContent,
+      used: document.getElementById("bt-engine-used").textContent, ret: lastMetricsBody ? lastMetricsBody.metrics.total_return_pct : null,
+      overflow: document.documentElement.scrollWidth - innerWidth };
+    set("bt-sizer", "percent"); set("bt-engine", "vectorized"); document.getElementById("bt-advanced").open = false;
+    await backtest(true);
+    return out; })()')"
+  local vq; vq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["query"])' "$vol")"
+  curl -fs --max-time 60 "$API_URL/api/backtest?$vq" -o "$OUT_DIR/backtest-volatility.json" || fail "$label /api/backtest?$vq non risponde"
+  python3 - "$vol" "$OUT_DIR/backtest-volatility.json" <<'PYEOF' || fail "$label rischio fisso per trade diverso da /api/backtest: $vol"
+import json, sys
+u, api = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+assert u["engine"] == "events" and u["fields"], u
+for part in ("engine=events", "sizer=volatility", "risk_pct=1", "atr_mult=2", "atr_window=14", "trade_quantity=0"):
+    assert part in u["query"].split("&"), (part, u["query"])
+assert u["sizing"] == "rischio 1% della cassa per trade, stop teorico a 2 × ATR(14) della candela del segnale, al massimo 100% della cassa", u["sizing"]
+assert api["assumptions"]["sizing"]["sizer"] == "volatility", api["assumptions"]["sizing"]
+assert u["ret"] == api["metrics"]["total_return_pct"], (u["ret"], api["metrics"]["total_return_pct"])
+assert "rischio fisso per trade" in u["used"], u["used"]
+assert u["overflow"] <= 0, u["overflow"]
+PYEOF
+  ok "$label rischio fisso per trade: motore a eventi, ipotesi «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sizing"])' "$vol")», rendimento uguale a /api/backtest"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -720,6 +801,7 @@ import json, sys
 g, api, code = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
 assert code == "404" and g["gone"]["text"] == "Errore: " + api["detail"], (code, g["gone"]["text"], api)
 PYEOF
+  check_round9 "[$W×$H]"
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
   # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.
