@@ -621,7 +621,8 @@ class RatingFilter:
     bot, posizione aperta, `review(None, …)` di /api/status. Consenso senza etichetta (dati
     insufficienti) o errore del provider = non disponibile = niente BUY (regola prudente).
     Un BUY negato è `RiskDecision(None, None, nota)`: mai `blocked`, quindi non conta tra i cicli
-    con gli ordini sospesi.
+    con gli ordini sospesi. Ha la forma di un `RiskManager`, ma `TradingEngine` lo chiama fuori dalla
+    catena del rischio, per ultimo, solo per un BUY che partirebbe davvero.
 
     `last_check` è l'esito dell'ultima valutazione ({"label", "score", "bar", "allowed"}); il motore
     lo azzera prima di ogni ciclo e lo mette in `signal["rating_filter"]` se il filtro ha valutato.
@@ -672,17 +673,6 @@ class RatingFilter:
         """Per `/api/status["rating_filter"]` (contratto I20)."""
         return {"mode": self.mode, "timeframe": self.timeframe, "last": self.last, "last_note": self.last_note,
                 "error": self.error}
-
-
-def find_rating_filter(risk: Any) -> "RatingFilter | None":
-    """Il `RatingFilter` dentro `risk` (lui stesso o in una `ChainedRisk`), o None."""
-    if isinstance(risk, RatingFilter):
-        return risk
-    for manager in getattr(risk, "managers", ()) if isinstance(risk, ChainedRisk) else ():
-        found = find_rating_filter(manager)
-        if found is not None:
-            return found
-    return None
 
 
 # --------------------------------------------------------------- Esecuzione

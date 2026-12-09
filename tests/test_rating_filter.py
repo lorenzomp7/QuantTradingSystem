@@ -310,15 +310,33 @@ def test_daily_rating_is_cached_for_15_minutes(monkeypatch):
     assert len(daily.calls) == 2
 
 
-def test_engine_builds_the_chain_with_the_filter_last():
+def test_filter_stays_out_of_the_risk_chain():
+    # Il filtro si chiama per ultimo, solo per un BUY che partirebbe: non è nella catena del rischio
+    # (che gira prima del blocco per la qualità delle candele e dell'attesa dell'incrocio).
     from core.pipeline import ChainedRisk, DataGuard, ProtectionRisk
 
     eng, _, _ = _engine(risk_stop_loss_pct=5.0)
-    assert isinstance(eng.risk, ChainedRisk)
-    kinds = [type(m) for m in eng.risk.managers]
-    assert kinds == [DataGuard, ProtectionRisk, RatingFilter] and eng.rating_filter is eng.risk.managers[-1]
+    assert isinstance(eng.risk, ChainedRisk) and [type(m) for m in eng.risk.managers] == [DataGuard, ProtectionRisk]
+    assert isinstance(eng.rating_filter, RatingFilter) and eng.rating_filter.mode == "not_sell"
     eng2, _, _ = _engine()
-    assert [type(m) for m in eng2.risk.managers] == [DataGuard, RatingFilter]
+    assert isinstance(eng2.risk, DataGuard) and isinstance(eng2.rating_filter, RatingFilter)
+
+
+def test_filter_waits_for_the_quality_block():
+    eng, clock, daily = _engine(data_quality_block=True)
+    data = eng.fetcher.data
+    bad = data.index[-2]                                     # ultima candela chiusa: high < low
+    data.loc[bad, ["high", "low"]] = [99.0, 101.0]
+    s = eng.run_cycle()
+    assert s["order"] is None and s["orders_blocked"] and "rating_filter" not in s
+    assert daily.calls == [] and eng.status()["rating_filter"]["last"] is None
+
+
+def test_filter_waits_for_a_new_cross():
+    eng, _, daily = _engine(entry_after_new_cross=True)
+    s = eng.run_cycle()
+    assert s["order"] is None and "ENTRY_AFTER_NEW_CROSS" in s["skipped"]
+    assert daily.calls == [] and "rating_filter" not in s
 
 
 def test_rating_fetcher_is_lazy_and_separate():

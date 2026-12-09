@@ -48,7 +48,6 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     account_view,
     exit_intent,
     find_protection,
-    find_rating_filter,
     fit_quantity,
     sizer_from_settings,
     target_from_signal,
@@ -347,17 +346,18 @@ class TradingEngine:
             protection = ProtectionRisk.from_settings(cfg)
             guard = DataGuard(self._block_reason)
             risk = ChainedRisk(guard, protection) if protection is not None else guard
-            # Filtro del consenso tecnico (RATING_FILTER, voce 42): ultimo della catena, solo se acceso.
-            mode = getattr(cfg, "rating_filter", "off") or "off"
-            if mode != "off":
-                steps = [guard] + ([protection] if protection is not None else [])
-                risk = ChainedRisk(*steps, RatingFilter(mode, self._daily_rating))
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
-        # Il filtro del consenso dentro `risk` (None se spento) e i suoi dati: un fetcher a parte (creato al
-        # primo uso, anche da /api/rating), così `last_source_used` del bot non cambia; consenso in cache.
-        self.rating_filter: RatingFilter | None = find_rating_filter(risk)
+        # Filtro del consenso tecnico (RATING_FILTER, voce 42; None se spento). Fuori dalla catena del rischio:
+        # run_cycle lo chiama per ultimo, solo per un BUY che partirebbe (dopo il blocco per la qualità delle
+        # candele e l'attesa dell'incrocio), così non scarica nulla quando il BUY non partirebbe comunque.
+        # I suoi dati: un fetcher a parte (creato al primo uso, anche da /api/rating), così
+        # `last_source_used` del bot non cambia; il consenso resta in cache RATING_FILTER_TTL secondi.
+        mode = getattr(cfg, "rating_filter", "off") or "off"
+        self.rating_filter: RatingFilter | None = (RatingFilter(mode, self._daily_rating)
+                                                   if mode != "off" else None)
+        self._last_rating_note: str | None = None
         self._rating_fetcher = rating_fetcher
         self._rating_fetcher_lock = threading.Lock()
         self._rating_cache: tuple | None = None       # (ora del calcolo, consenso)
@@ -643,7 +643,8 @@ class TradingEngine:
             # candela, equity e prezzo d'ingresso; non sospendono gli ordini, scrivono una nota.
             if self.rating_filter is not None:
                 self.rating_filter.last_check = None   # esito del filtro solo se valuta in questo ciclo
-            decision = self.risk.review(target, self._risk_context(info, price, position, closed))
+            context = self._risk_context(info, price, position, closed)
+            decision = self.risk.review(target, context)
             # Candele non valide (DATA_QUALITY_BLOCK): sospesi solo i nuovi BUY, le uscite (SELL, stop) passano.
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             self.last_hard_block = hard_block
@@ -669,6 +670,7 @@ class TradingEngine:
             self._track_quality_block(quality, hard_block)
             order = None
             skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
+            rating_note = None  # BUY negato dal filtro del consenso (RATING_FILTER)
             if hard_block:
                 # Il blocco dei soli nuovi BUY per la qualità delle candele ha il suo log (_track_quality_block).
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
@@ -680,6 +682,9 @@ class TradingEngine:
                 skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
                            "(ENTRY_AFTER_NEW_CROSS)")
                 logger.info("%s", skipped)
+            elif target is not None and target.weight > 0 and position <= 0 and \
+                    (rating_note := self._rating_review(target, context)) is not None:
+                skipped = rating_note                  # filtro del consenso, per ultimo: niente BUY
             elif target is not None and target.weight > 0 and position <= 0:
                 sizing = self._size_buy(price, target, position)
                 if sizing.intent is not None:
@@ -713,7 +718,7 @@ class TradingEngine:
             if self.protection is not None or self.rating_filter is not None or decision.note is not None:
                 # Solo con le protezioni o il filtro del consenso accesi (o un controllo che scrive note):
                 # senza, il segnale resta quello di sempre.
-                signal["risk_note"] = decision.note
+                signal["risk_note"] = "; ".join(n for n in (decision.note, rating_note) if n) or None
             if self.rating_filter is not None and self.rating_filter.last_check is not None:
                 # Il filtro ha valutato un BUY dovuto in questo ciclo: etichetta, saldo, candela e se è passato.
                 signal["rating_filter"] = dict(self.rating_filter.last_check)
@@ -1151,6 +1156,21 @@ class TradingEngine:
             if self._rating_fetcher is None:
                 self._rating_fetcher = MarketDataFetcher(source=self.cfg.data_source, cache_ttl_seconds=300)
             return self._rating_fetcher
+
+    def _rating_review(self, target: Target, context: RiskContext) -> str | None:
+        """
+        Filtro del consenso per un BUY che partirebbe: None se è spento o lascia passare, altrimenti la
+        nota del BUY negato. Log con un prefisso proprio: WARNING quando la nota cambia, INFO quando si ripete.
+        """
+        if self.rating_filter is None:
+            return None
+        decision = self.rating_filter.review(target, context)
+        note = decision.note if decision.target is None else None
+        if note:
+            level = logger.warning if note != self._last_rating_note else logger.info
+            level("Filtro del consenso su %s: %s", self.symbol, note)
+        self._last_rating_note = note
+        return note
 
     def _daily_rating(self) -> dict:
         """
