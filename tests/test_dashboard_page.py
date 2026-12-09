@@ -5455,7 +5455,7 @@ def test_holdout_panel_has_the_method_and_the_seed():
     assert row and '<select id="ho-method"' in row.group(1)
     assert re.search(r'<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off"[^>]*value="12345"', row.group(1))
     assert row.start() < box.index('id="study-holdout-body"')
-    assert 'fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid")' in SCRIPT
+    assert 'fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid", false)' in SCRIPT
 
 
 def test_page_genetic_holdout_sends_method_and_seed_and_grid_sends_neither(page):
@@ -5668,3 +5668,49 @@ def test_page_group_rows_of_the_comparison_keep_their_name_on_the_left(page):
     narrow = re.search(r"@media \(max-width:480px\) \{ #history-actions button \{[^}]*\}(.*?)\}\n", HTML).group(1)
     assert "#history-cmp tr.grp th" in narrow
     assert re.search(r"#history-cmp table th\[scope=row\], #history-cmp table th:first-child \{ position:sticky; left:0;", HTML)
+
+
+def test_page_holdout_method_labels_seed_changes_and_static_note(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const labels = p.el("ho-method").options.map(o => o.textContent);
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      const n = () => p.sentTo("/api/backtest/holdout");
+      // Con la griglia il seme non conta: cambiarlo non manda nulla; poi «genetica» manda una richiesta sola.
+      p.change("ho-seed", "7"); await p.settle();
+      const gridSeed = n();
+      p.change("ho-method", "genetic"); await p.settle();
+      const gen = [n(), p.query("/api/backtest/holdout").seed];
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      // Stesso seme di nuovo: nessuna richiesta in più; un seme nuovo: una.
+      p.change("ho-seed", " 7 "); await p.settle();
+      const same = n();
+      p.change("ho-seed", "8"); await p.settle();
+      return {{ labels, gridSeed, gen, same, eight: n() }};
+    """)
+    assert u["labels"] == ["Griglia delle coppie", "Ricerca genetica (seme fisso)"]
+    assert u["gridSeed"] == 1 and u["gen"] == [2, "7"] and u["same"] == 2 and u["eight"] == 3
+    note = re.search(r'id="ho-method-note"[^>]*>(.*?)</div>', HTML).group(1)
+    assert "Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica." in note
+
+
+def test_page_genetic_space_history_and_no_valid_combination(page):
+    narrow = {**GENETIC, "genetic": {**GENETIC["genetic"], "space": {"short_window": [5, 49], "long_window": [60, 200]},
+                                     "history": [None, None, 0.2]}}
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.change("ho-method", "genetic");
+      p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(narrow)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-seed", "9"); await p.settle();
+      await p.respond("/api/backtest/holdout", 422, {{ detail: "Nessuna combinazione valida trovata dalla ricerca genetica: allarga gli intervalli di short_windows e long_windows (serve corta < lunga) o cambia seed." }});
+      return {{ html, text: p.el("study-holdout-body").textContent, invalid: p.el("ho-seed").getAttribute("aria-invalid") }};
+    """)
+    assert "SMA brevi 5–49, lunghe 60–200." in text_of(u["html"]), "gli intervalli veri della ricerca, da genetic.space"
+    assert u["text"].startswith("Errore: Nessuna combinazione valida trovata dalla ricerca genetica: prova un altro «Seme» "
+                                "(le SMA provate sono quelle predefinite).")
+    assert "short_windows" not in u["text"] and "seed" not in u["text"] and u["invalid"] == "true"

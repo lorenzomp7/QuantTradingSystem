@@ -218,12 +218,17 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   utilizzabile» (`usable`) e «degradato» (`degraded`, con il motivo) e la nota «Non riscegliere dopo
   aver visto il test». Sopra il riquadro si sceglie il metodo (giro 6, voce 16): «Griglia delle coppie» (la
   richiesta di sempre, senza `method` né `seed`) o «Ricerca genetica (seme fisso)», che manda `method=genetic` e il
-  seme (intero tra 0 e 4294967295, 12345 all'apertura; con la griglia il campo è spento). Il seme si controlla nel
+  seme (intero tra 0 e 4294967295, 12345 all'apertura; con la griglia il campo è spento e cambiarlo non rifà lo
+  studio; una scelta uguale a quella già calcolata non manda una seconda richiesta). Nel sito senza server la pagina
+  resta ferma qualche secondo durante la ricerca genetica, e la nota sotto il menu lo dice. Il seme si controlla nel
   browser e un valore sbagliato segna il campo senza mandare la richiesta; un 422 del server sul seme segna lo
   stesso campo. Con la ricerca genetica il riquadro dice «Ricerca genetica solo sul training: 16 individui × 10
-  generazioni, seme 7, 91 combinazioni valutate, SMA brevi 5–50, lunghe 50–200» e la tabella diventa «Migliori
+  generazioni, seme 7, 91 combinazioni valutate, SMA brevi 5–50, lunghe 50–200» (gli intervalli veri della ricerca,
+  da `genetic.space`) e la tabella diventa «Migliori
   combinazioni valutate (prime 20)», con la scelta in testa; se il server non ha la ricerca genetica (risposta
-  senza `method`) la pagina dice «Questo server non ha la ricerca genetica: risultato con la griglia».
+  senza `method`) la pagina dice «Questo server non ha la ricerca genetica: risultato con la griglia». Se la ricerca
+  non trova nessuna combinazione valida il 422 diventa «…prova un altro «Seme» (le SMA provate sono quelle
+  predefinite)» e segna il campo del seme.
   **Monte Carlo sui trade**: percentili 5–95 di rendimento finale e drawdown
   contro il reale, scenari «rimescolati» o «bootstrap», e la banda p5–p95 sul grafico dell'equity agli
   istanti d'uscita dei trade chiusi (con `next_open` la barra dell'uscita, con `close` quella dopo), solo

@@ -295,7 +295,7 @@
         <label>Scelta dei parametri sul training<select id="ho-method" aria-describedby="ho-method-note"></select></label>
         <label>Seme (solo ricerca genetica)<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" value="12345"></label>
       </div>
-      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato.</div>
+      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica.</div>
       <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
     </details>
     <details id="study-mc" class="fold study">
@@ -2093,11 +2093,12 @@ async function control(action) {
 // Le opzioni dei due elenchi vengono dalle tabelle qui sopra (le stesse dell'API). All'apertura
 // la pagina propone SPY con candele giornaliere su 2 anni; il pulsante «Usa la configurazione
 // del bot» porta nel modulo ciò che usa il bot.
-function fillSelect(id, table, value) {
+// `showCode`: il codice dell'API accanto all'etichetta («5 minuti (5m)»); false dove non dice nulla alla persona.
+function fillSelect(id, table, value, showCode = true) {
   const select = $(id);
   for (const [code, label] of Object.entries(table)) {
     const option = document.createElement("option");
-    option.value = code; option.textContent = code === label ? label : `${label} (${code})`;
+    option.value = code; option.textContent = code === label || !showCode ? label : `${label} (${code})`;
     select.append(option);
   }
   select.value = value;
@@ -2754,7 +2755,7 @@ function drawChart(body) {
 // riquadro è aperto, sui parametri dell'ultimo backtest riuscito (la richiesta dei costi: motore vettorizzato).
 // Come per backtest e costi, una risposta superata (nuovo backtest, nuovo calcolo dello stesso studio) si scarta.
 fillSelect("mc-method", { shuffle: "ordine dei trade rimescolato", bootstrap: "trade ricampionati (bootstrap)" }, "shuffle");
-fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid");
+fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid", false);
 // Il seme conta solo con la ricerca genetica: con la griglia il campo è spento.
 const syncHoldoutSeed = () => { $("ho-seed").disabled = $("ho-method").value !== "genetic"; };
 syncHoldoutSeed();
@@ -2762,7 +2763,10 @@ const STUDIES = {
   // Giro 6 (voce 16, I15): griglia (richiesta di sempre) o ricerca genetica con il seme.
   holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed"],
              check: () => checkHoldout($("ho-method").value, $("ho-seed").value), extra: () => checkHoldout($("ho-method").value, $("ho-seed").value).value,
-             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : null },
+             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : null,
+             // Nella pagina le SMA dell'holdout sono quelle predefinite: l'unica cosa da cambiare è il seme.
+             detail: (d) => /^Nessuna combinazione valida trovata dalla ricerca genetica/.test(d)
+               ? "Nessuna combinazione valida trovata dalla ricerca genetica: prova un altro «Seme» (le SMA provate sono quelle predefinite)." : userNames(d) },
   mc: { title: "Monte Carlo sui trade", box: "study-mc", body: "study-mc-body", path: "/api/backtest/monte-carlo", extra: () => ({ method: $("mc-method").value }),
         html: (o) => monteCarloHtml(o, studyEngine()), after: drawMcBand },
   signal: { title: "Studio del segnale", box: "study-signal", body: "study-signal-body", path: "/api/backtest/signal-study", field: "sig-horizons",
@@ -2785,7 +2789,7 @@ const studyFields = (st) => st.fields || (st.field ? [st.field] : []);
 // riceverebbe 503. Uno studio finito in errore non è «fatto»: si ricalcola alla prossima apertura, o con «Riprova»;
 // con il 503 (server occupato) si riprova da solo una volta dopo STUDY_RETRY_MS.
 const STUDY_RETRY_MS = 5000;
-const studySeq = {}, studyDone = {}, studyQueued = {};
+const studySeq = {}, studyDone = {}, studyQueued = {}, studyAsked = {};   // studyAsked: opzioni e backtest dell'ultima richiesta in fila
 let studyQuery = null, studyBody = null, studyChain = Promise.resolve();   // parametri e risposta dell'ultimo backtest riuscito
 const studyEngine = () => (studyBody && studyBody.assumptions && studyBody.assumptions.engine) || null;
 function resetStudies() {
@@ -2826,6 +2830,7 @@ function queueStudy(name, retried = false) {
   // in fila non manda una richiesta con valori non controllati (prima partiva senza liste: la griglia predefinita).
   const extra = st.extra();
   const seq = studySeq[name] = (studySeq[name] || 0) + 1, bt = btSeq;
+  studyAsked[name] = { bt, key: JSON.stringify(extra) };
   studyQueued[name] = bt;
   body.textContent = "In attesa degli altri studi…"; $(st.box).setAttribute("aria-busy", "true");
   const run = studyChain.then(() => runStudy(name, seq, bt, retried, extra));
@@ -2851,7 +2856,7 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
       setTimeout(() => { if (current() && $(st.box).open) queueStudy(name, true); }, STUDY_RETRY_MS);
       return;
     }
-    const raw = detailText(r.body && r.body.detail, r.status), detail = userNames(raw);
+    const raw = detailText(r.body && r.body.detail, r.status), detail = st.detail ? st.detail(raw) : userNames(raw);
     let wrongField = st.field && /horizons/.test(raw) ? st.field : st.errField ? st.errField(raw) : null;
     if (wrongField) $(wrongField).setAttribute("aria-invalid", "true");
     // Un 422 è un valore rifiutato: si corregge (il campo segnato fa ripartire lo studio quando cambia), non si riprova.
@@ -2873,8 +2878,17 @@ for (const [name, st] of Object.entries(STUDIES)) {
   });
 }
 $("mc-method").addEventListener("change", () => { if ($("study-mc").open) queueStudy("mc"); });
-$("ho-method").addEventListener("change", () => { syncHoldoutSeed(); if ($("study-holdout").open) queueStudy("holdout"); });
-$("ho-seed").addEventListener("change", () => { if ($("study-holdout").open) queueStudy("holdout"); });
+// Lo studio si aggiorna una volta sola per ogni scelta nuova: il seme conta solo con la ricerca genetica, e una scelta
+// uguale a quella già calcolata (o in fila) per questo backtest non manda una seconda richiesta.
+function holdoutChanged(fromSeed) {
+  if (!$("study-holdout").open || (fromSeed && $("ho-method").value !== "genetic")) return;
+  const res = checkHoldout($("ho-method").value, $("ho-seed").value), last = studyAsked.holdout;
+  if (!res.error && last && last.bt === btSeq && last.key === JSON.stringify(res.value) &&
+      (studyDone.holdout === btSeq || studyQueued.holdout === btSeq)) return;
+  queueStudy("holdout");
+}
+$("ho-method").addEventListener("change", () => { syncHoldoutSeed(); holdoutChanged(false); });
+$("ho-seed").addEventListener("change", () => holdoutChanged(true));
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
