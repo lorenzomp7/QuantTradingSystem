@@ -403,7 +403,10 @@ def _fr(x) -> Fraction:
 
 
 def _psar_ref(high, low, af_start="0.02", af_step="0.02", af_max="0.2"):
-    """Riferimento indipendente in frazioni esatte (Wilder 1978), sulle sole barre con H e L validi."""
+    """
+    Riferimento in frazioni esatte (Wilder 1978), sulle sole barre con H e L validi. Controlla l'aritmetica
+    esatta e il salto dei NaN; le regole (partenza, vincoli, inversione) sono coperte dai valori a mano.
+    """
     h_all, l_all = np.asarray(high, dtype=float), np.asarray(low, dtype=float)
     keep = np.flatnonzero(~(np.isnan(h_all) | np.isnan(l_all)))
     h, lo = [_fr(v) for v in h_all[keep]], [_fr(v) for v in l_all[keep]]
@@ -451,7 +454,11 @@ def _atr_ref(high, low, close, window):
 
 
 def _atr_stop_ref(close, atr_values, k):
-    """Stop-and-reverse sul close in frazioni esatte; salta le barre con close o ATR mancanti."""
+    """
+    Stop-and-reverse sul close in frazioni esatte; salta le barre con close o ATR mancanti. Controlla
+    l'aritmetica esatta e il salto dei NaN; le regole (partenza, trascinamento, inversione) sono coperte
+    dai valori a mano.
+    """
     k = _fr(k)
     stop, trend = [NAN] * len(close), [NAN] * len(close)
     level, up = None, True
@@ -496,6 +503,16 @@ def test_parabolic_sar_by_hand(bars27):
     ref_sar, ref_trend = _psar_ref(H27, L27)
     _close(ref_sar, expected)                                     # il riferimento a frazioni conferma i numeri
     _close(ref_trend, out["trend"])
+
+
+def test_parabolic_sar_other_params_by_hand(bars27):
+    # af_start 0,1, af_step 0,05, af_max 0,15. Barre 0 e 1: lunga, SAR = min(9; 9,5) = 9, EP = 11, AF 0,1.
+    # Barra 2: 9 + 0,1·(11 − 9) = 9,2, vincolo min(L1 9,5; L0 9) = 9 -> 9; nuovo massimo 12, AF 0,15 (tetto).
+    # Barra 3: 9 + 0,15·(12 − 9) = 9,45 (sotto L2 10,5 e L1 9,5); EP 13, AF resta 0,15.
+    # Barra 4: 9,45 + 0,15·(13 − 9,45) = 9,9825. Barra 5: 9,9825 + 0,15·(14 − 9,9825) = 10,585125.
+    out = ind.parabolic_sar(bars27["high"], bars27["low"], af_start=0.1, af_step=0.05, af_max=0.15)
+    _close(out["sar"].iloc[:6], [NAN, 9, 9, 9.45, 9.9825, 10.585125])
+    _close(out["trend"].iloc[:6], [NAN, 1, 1, 1, 1, 1])
 
 
 @pytest.mark.parametrize("params", [("0.1", "0.05", "0.15"), ("0.02", "0.02", "0.2"), ("0.05", "0.1", "0.5")])
@@ -672,6 +689,25 @@ def test_round8_nan_inputs(bars27):
     assert cloud["senkou_a"].iloc[14:19].isna().all() and cloud["senkou_a"].iloc[19:].notna().all()
     assert cloud["senkou_b"].iloc[14:22].isna().all() and cloud["senkou_b"].iloc[22:].notna().all()
     assert cloud["tenkan"].iloc[2:10].notna().all() and cloud["senkou_b"].iloc[11:14].notna().all()
+
+
+def test_atr_trailing_stop_keeps_short_state_across_a_nan(bars27):
+    # Close NaN alla barra 16, in pieno tratto corto (corti dalla barra 14, stop 21,1094… alla 15).
+    # Barre 16 e 17 NaN (alla 17 manca il close precedente per il true range). Alla barra 18 lo stato è
+    # quello della 15: close 14,5 non supera 21,1094… -> restano corti, stop = min(21,1094…, 14,5 + 2·ATR_18)
+    # = 18,5486…. Uno stato azzerato dopo il NaN ripartirebbe lungo (14,5 − 2·ATR) e qui fallirebbe.
+    h, lo, c = bars27["high"], bars27["low"], bars27["close"].copy()
+    c.iloc[16] = np.nan
+    trail = ind.atr_trailing_stop(h, lo, c, window=3, k=2.0)
+    assert trail.iloc[16:18].isna().all().all() and trail.iloc[18:].notna().all().all()
+    _close(trail["trend"].iloc[14:16], [-1.0, -1.0])
+    _close(trail["trend"].iloc[18:21], [-1.0, -1.0, -1.0])
+    a18 = ind.atr(h, lo, c, 3).iloc[18]
+    assert trail["stop"].iloc[18] == pytest.approx(min(trail["stop"].iloc[15], 14.5 + 2 * a18), rel=1e-12)
+    assert trail["stop"].iloc[18] < trail["stop"].iloc[15]
+    ref_stop, ref_trend = _atr_stop_ref(c.tolist(), ind.atr(h, lo, c, 3).tolist(), 2)
+    _close(trail["stop"], ref_stop)
+    _close(trail["trend"], ref_trend)
 
 
 @pytest.mark.parametrize("call", [
