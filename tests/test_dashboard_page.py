@@ -233,7 +233,7 @@ const SCRIPT = require("fs").readFileSync(process.argv[2], "utf-8");
 const DEFAULTS = JSON.parse(require("fs").readFileSync(require("path").join(require("path").dirname(process.argv[2]), "defaults.json"), "utf-8"));
 
 function makePage({ online = true, staticSite = false, chartLib = true, lwcLib = true, wide = true, saved = {}, confirmAnswer = true, crypto = undefined, apis = null,
-                   local = "empty", localSaved = {}, quotaChars = Infinity } = {}) {
+                   local = "empty", localSaved = {}, quotaChars = Infinity, jobs = "off" } = {}) {
   const els = {}, calls = [], timers = [], winListeners = {};
   let interval = null, now = Date.now(), timerId = 0;
   const net = { online, confirm: confirmAnswer };
@@ -319,6 +319,10 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     fetch: (url, opts = {}) => new Promise((resolve, reject) => {
       const call = { url: String(url), opts, resolve, reject, done: false };
       calls.push(call);
+      // Calcoli in background (giro 7, I16): con `jobs` "off" (predefinito) /api/jobs/stats risponde subito 404, come un
+      // server di prima, e gli studi restano sulle GET; con "manual" la risposta la dà la prova.
+      if (jobs === "off" && call.url.includes("/api/jobs/stats")) {
+        call.done = true; resolve({ ok: false, status: 404, json: async () => ({ detail: "Not Found" }) }); return; }
       if (opts.signal) opts.signal.addEventListener("abort", () => {
         if (call.done) return;
         call.done = true; const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
@@ -5813,3 +5817,519 @@ def test_page_seed_then_grid_sends_one_request_and_seed_then_elsewhere_sends_one
     assert u["elsewhere"] == [1, "9"]
     assert u["kept"] == 0 and u["menuLeft"] == [1, "10"]
     assert u["enter"] == [1, "11"]
+
+
+# --------------------------------------------- Giro 7: calcoli in background, dati ripetibili, calendari
+# Voce 22 (I16): con il server gli studi passano da POST /api/jobs e poi interrogano lo stato; voce 24 (I17): «Rifai
+# con gli stessi dati» manda `dataset=<impronta>`; voce 25 (I18): calendario delle borse e blocco per buchi recenti.
+JOB_ID = "Jx_" + "a1-" * 6 + "b"
+assert len(JOB_ID) == 22
+STATS = {"enabled": True, "runner": "process", "running": False, "queued": 0, "max_queued": 3, "timeout_seconds": 120,
+         "result_ttl_seconds": 600}
+SUBMIT = {"id": JOB_ID, "kind": "holdout", "status": "queued", "queue_position": 1, "created_at": "2026-12-09T10:00:00+00:00",
+          "timeout_seconds": 120, "poll_after_seconds": 1, "status_url": f"/api/jobs/{JOB_ID}", "cancel_url": f"/api/jobs/{JOB_ID}/cancel"}
+JOB = {"id": JOB_ID, "kind": "holdout", "status": "queued", "phase": "queued", "queue_position": 1, "created_at": SUBMIT["created_at"],
+       "started_at": None, "finished_at": None, "elapsed_seconds": None, "timeout_seconds": 120, "progress": None, "error": None,
+       "result": None, "expires_at": None, "poll_after_seconds": 1}
+# Apre un riquadro degli studi come fa la persona; `jobsUp` risponde a /api/jobs/stats con i lavori accesi.
+JOBS_JS = f"""
+const STATS = {json.dumps(STATS)}, SUBMIT = {json.dumps(SUBMIT)}, JOB = (x = {{}}) => ({{ ...{json.dumps(JOB)}, ...x }});
+const openBox = async (p, id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); await p.settle(); }};
+const jobsUp = async (p) => p.respond("/api/jobs/stats", 200, STATS);
+const poll = async (p, body, status = 200) => {{ await p.fireTimersOf(1000); await p.fireTimersOf(2000);
+  await p.respond("/api/jobs/{JOB_ID}", status, body); }};
+const live = (p, box) => {{ const b = p.el(box + "-body"); const s = b.children.find(c => c.attrs.role === "status");
+  return {{ phase: s ? s.textContent : null, text: b.textContent, button: b.querySelector("button") && b.querySelector("button").textContent,
+           label: b.querySelector("button") && b.querySelector("button").attrs["aria-label"] }}; }};
+"""
+
+
+def test_studies_use_background_jobs_when_the_server_has_them(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      const before = p.sentTo("/api/backtest/holdout");
+      await jobsUp(p);
+      const post = p.calls.filter(c => c.url.includes("/api/jobs?"));
+      const sent = {{ n: post.length, method: post[0].opts.method, headers: post[0].opts.headers, q: p.query("/api/jobs?") }};
+      await p.respond("/api/jobs?", 202, SUBMIT);
+      const queued = live(p, "study-holdout");
+      // Una scrittura della regione annunciata per fase: i secondi cambiano solo il contatore.
+      const span = p.el("study-holdout-body").children.find(c => c.attrs.role === "status");
+      let writes = 0; const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(span), "textContent");
+      Object.defineProperty(span, "textContent", {{ get() {{ return desc.get.call(this); }}, set(v) {{ writes++; desc.set.call(this, v); }} }});
+      await poll(p, JOB({{ phase: "waiting", queue_position: 0 }}));
+      const waiting = live(p, "study-holdout");
+      await poll(p, JOB({{ status: "running", phase: "computing", queue_position: null, elapsed_seconds: 3.4, started_at: "x" }}));
+      const c1 = live(p, "study-holdout");
+      await poll(p, JOB({{ status: "running", phase: "computing", queue_position: null, elapsed_seconds: 12.9, started_at: "x" }}));
+      const c2 = live(p, "study-holdout");
+      const timers = p.timers();
+      await poll(p, JOB({{ status: "done", phase: null, result: {json.dumps(HOLDOUT)} }}));
+      const html = p.el("study-holdout-body").innerHTML;
+      // Lo stesso studio con la GET (server di prima): stesso HTML.
+      const g = await loaded();
+      await g.backtested(BT());
+      await openBox(g, "study-holdout");
+      await g.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      return {{ before, sent, queued, waiting, c1, c2, writes, timers, html, get: g.el("study-holdout-body").innerHTML,
+               busy: p.el("study-holdout").getAttribute("aria-busy"), stats: p.sentTo("/api/jobs/stats"),
+               getCalls: p.sentTo("/api/backtest/holdout") }};
+    """)
+    assert u["before"] == 0, "con i lavori nessuna GET dello studio"
+    assert u["sent"]["n"] == 1 and u["sent"]["method"] == "POST" and u["sent"]["headers"] == {}, "senza chiave: nessun header (niente preflight)"
+    assert u["sent"]["q"] == {"kind": "holdout", **FIRST_QUERY}
+    assert u["queued"]["text"] == "In coda: 1 calcolo prima del tuo…Annulla" and u["queued"]["phase"] == "In coda: 1 calcolo prima del tuo…"
+    assert u["queued"]["button"] == "Annulla" and u["queued"]["label"] == "Annulla: Training e test"
+    assert u["waiting"]["phase"] == "In attesa che finisca un altro studio…"
+    assert u["c1"]["text"] == "Calcolo in corso da 3 s (massimo 120 s)…Annulla" and u["c1"]["phase"] == "Calcolo in corso"
+    assert u["c2"]["text"] == "Calcolo in corso da 12 s (massimo 120 s)…Annulla"
+    assert u["writes"] == 2, "la regione viva si riscrive solo quando cambia la fase (attesa, calcolo), non a ogni secondo"
+    assert u["html"] == u["get"] and "scelto SMA 5/50 solo sul training" in text_of(u["html"])
+    assert u["busy"] == "false" and u["stats"] == 1 and u["getCalls"] == 0
+
+
+def test_job_progress_texts():
+    got = run_js("""[jobText({ status: "queued", phase: "queued", queue_position: 0 }), jobText({ status: "queued", phase: "queued", queue_position: 3 }),
+      jobText({ status: "queued", phase: "waiting", queue_position: 0 }),
+      jobText({ status: "running", phase: "loading", progress: { done: 2, total: 6, unit: "simboli" } }),
+      jobText({ status: "running", phase: "loading", progress: null }),
+      jobText({ status: "running", phase: "computing", elapsed_seconds: 61.7, timeout_seconds: 120 }),
+      jobText({ status: "running", phase: "computing", elapsed_seconds: null, timeout_seconds: 120 }),
+      jobText({ status: "running", phase: "computing", elapsed_seconds: "<b>", timeout_seconds: "x" })]""")
+    assert got == [["In coda: nessun calcolo prima del tuo…", ""], ["In coda: 3 calcoli prima del tuo…", ""],
+                   ["In attesa che finisca un altro studio…", ""], ["Caricamento dei dati…", " (2/6 simboli)"],
+                   ["Caricamento dei dati…", ""], ["Calcolo in corso", " da 61 s (massimo 120 s)…"],
+                   ["Calcolo in corso", " (massimo 120 s)…"], ["Calcolo in corso", "…"]]
+
+
+def test_polling_slows_down_after_ten_seconds_and_progress_counts_symbols(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      p.el("multi-symbols").value = "SPY,QQQ"; await openBox(p, "study-multi");
+      await jobsUp(p);
+      const q = p.query("/api/jobs?");
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "multi", queue_position: 0 }});
+      const first = p.timers().filter(t => t === 1000 || t === 2000);
+      await poll(p, JOB({{ kind: "multi", status: "running", phase: "loading", progress: {{ done: 1, total: 2, unit: "simboli" }} }}));
+      const loading = live(p, "study-multi");
+      p.advance(11);
+      await poll(p, JOB({{ kind: "multi", status: "running", phase: "loading", progress: {{ done: 2, total: 2, unit: "simboli" }} }}));
+      return {{ q, first, loading, later: p.timers().filter(t => t === 1000 || t === 2000), text: live(p, "study-multi").text }};
+    """)
+    assert u["q"] == {"kind": "multi", **FIRST_QUERY, "symbols": "SPY,QQQ"}
+    assert u["first"] == [1000] and u["later"] == [2000], "poll_after_seconds, poi ogni 2 s dopo 10 s"
+    assert u["loading"]["text"] == "Caricamento dei dati… (1/2 simboli)Annulla" and u["loading"]["phase"] == "Caricamento dei dati…"
+    assert u["text"] == "Caricamento dei dati… (2/2 simboli)Annulla"
+
+
+def test_jobs_fall_back_to_the_get_on_old_servers_switched_off_or_protected_jobs(page):
+    u = page(f"""
+      {JOBS_JS}
+      const out = {{}};
+      for (const [name, statsStatus, postStatus] of [["s404", 404, null], ["s405", 405, null], ["off", 200, 404], ["p401", 200, 401], ["p403", 200, 403]]) {{
+        const p = await loaded({{ jobs: "manual" }});
+        await p.backtested(BT());
+        await openBox(p, "study-signal");
+        await p.respond("/api/jobs/stats", statsStatus, statsStatus === 200 ? STATS : {{ detail: "Not Found" }});
+        if (postStatus) await p.respond("/api/jobs?", postStatus, {{ detail: "x" }});
+        const get = p.open("/api/backtest/signal-study").length;
+        await p.respond("/api/backtest/signal-study", 200, {json.dumps(SIGNAL)});
+        // Un secondo studio: lo stato dei lavori si è letto una volta per server.
+        await openBox(p, "study-mc");
+        if (name === "p401" || name === "p403") await p.respond("/api/jobs?", postStatus, {{ detail: "x" }});
+        out[name] = {{ get, stats: p.sentTo("/api/jobs/stats"), posts: p.sentTo("/api/jobs?"), mcGet: p.open("/api/backtest/monte-carlo").length,
+                      ok: p.el("study-signal-body").textContent.includes("passaggi") }};
+      }}
+      return out;
+    """)
+    for name in ("s404", "s405"):
+        assert u[name] == {"get": 1, "stats": 1, "posts": 0, "mcGet": 1, "ok": True}, (name, u[name])
+    assert u["off"] == {"get": 1, "stats": 1, "posts": 1, "mcGet": 1, "ok": True}, "spenti (404 della POST): poi solo GET"
+    for name in ("p401", "p403"):
+        assert u[name] == {"get": 1, "stats": 1, "posts": 2, "mcGet": 1, "ok": True}, (name, u[name])
+
+
+def test_static_site_never_asks_for_jobs(page):
+    u = page("""
+      const s = makePage({ staticSite: true, jobs: "manual" }); await s.settle();
+      s.run("globalThis.__bt = " + JSON.stringify(BT()));
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: () => { throw new Error("no"); }, backtest: () => __bt, costs: () => ({ rows: [], break_even_brackets: [] }) },
+        index: { symbols: {} }, studies: { holdout: () => ({ candidates: [], note: "nel browser" }) } })`);
+      s.el("bt-run").click(); await s.settle(); await s.settle();
+      s.el("study-holdout").open = true; s.el("study-holdout").listeners.toggle.forEach(f => f({})); await s.settle();
+      return { jobs: s.sentTo("/api/jobs"), text: s.el("study-holdout-body").textContent };
+    """)
+    assert u["jobs"] == 0 and "Nel browser." in u["text"]
+
+
+def test_cancel_waits_for_the_final_state_and_moves_the_focus_to_retry(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      p.el("apikey").value = "k1";
+      await p.backtested(BT());
+      await openBox(p, "study-grid");
+      await jobsUp(p);
+      const postHeaders = p.calls.find(c => c.url.includes("/api/jobs?")).opts.headers;
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "grid" }});
+      await poll(p, JOB({{ kind: "grid", status: "running", phase: "loading" }}));
+      const button = p.el("study-grid-body").querySelector("button");
+      button.focus(); button.click(); await p.settle();
+      const cancel = p.calls.find(c => c.url.includes("/cancel"));
+      const sentCancel = {{ url: cancel.url, method: cancel.opts.method, headers: cancel.opts.headers }};
+      const during = live(p, "study-grid");
+      const disabled = button.getAttribute("aria-disabled");
+      // La cancel arriva mentre i dati si caricano: lo stato è ancora «running». La pagina non dice ancora «annullato».
+      await p.respond("/cancel", 200, {{ id: "{JOB_ID}", status: "running", cancelled: true }});
+      const after = live(p, "study-grid");
+      const polled = p.open("/api/jobs/{JOB_ID}").length;
+      await p.respond("/api/jobs/{JOB_ID}", 200, JOB({{ kind: "grid", status: "running", phase: "loading" }}));
+      const still = live(p, "study-grid");
+      await poll(p, JOB({{ kind: "grid", status: "cancelled", phase: null }}));
+      const body = p.el("study-grid-body");
+      return {{ postHeaders, sentCancel, during, disabled, after, polled, still, text: body.textContent,
+               focus: p.run("document.activeElement && document.activeElement.textContent"),
+               label: body.querySelector("button").attrs["aria-label"], busy: p.el("study-grid").getAttribute("aria-busy") }};
+    """)
+    assert u["postHeaders"] == {"X-API-Key": "k1"}
+    assert u["sentCancel"] == {"url": f"/api/jobs/{JOB_ID}/cancel", "method": "POST", "headers": {"X-API-Key": "k1"}}
+    assert u["during"]["phase"] == "Annullamento in corso…" and u["disabled"] == "true"
+    assert u["after"]["phase"] == "Annullamento in corso…" and "annullato" not in u["after"]["text"]
+    assert u["polled"] == 1, "dopo la cancel la pagina chiede subito lo stato"
+    assert u["still"]["phase"] == "Annullamento in corso…", "finché lo stato non è finale resta «annullamento in corso»"
+    assert u["text"] == "Calcolo annullato. Riprova" and u["focus"] == "Riprova" and u["label"] == "Riprova: Griglia delle SMA"
+    assert u["busy"] == "false"
+
+
+def test_cancel_that_arrives_too_late_shows_the_result(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-signal");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "signal-study" }});
+      p.el("study-signal-body").querySelector("button").click(); await p.settle();
+      await p.respond("/cancel", 200, {{ id: "{JOB_ID}", status: "done", cancelled: false }});
+      await p.respond("/api/jobs/{JOB_ID}", 200, JOB({{ kind: "signal-study", status: "done", phase: null, result: {json.dumps(SIGNAL)} }}));
+      return p.el("study-signal-body").textContent;
+    """)
+    assert "passaggi del segnale" in u
+
+
+def test_a_new_backtest_cancels_the_superseded_job(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, SUBMIT);
+      await poll(p, JOB({{ status: "running", phase: "computing", elapsed_seconds: 2 }}));
+      p.el("bt-run").click(); await p.settle();
+      const cancels = p.calls.filter(c => c.url.endsWith("/cancel")).map(c => [c.url, c.opts.method]);
+      await p.respond("/cancel", 200, {{ id: "{JOB_ID}", status: "cancelled", cancelled: true }});
+      await p.backtested(BT()); await p.settle();
+      // Lo studio aperto riparte con un lavoro nuovo (lo stato dei lavori è già noto).
+      return {{ cancels, posts: p.sentTo("/api/jobs?"), stats: p.sentTo("/api/jobs/stats"), polls: p.sentTo("/api/jobs/{JOB_ID}") }};
+    """)
+    assert u["cancels"] == [[f"/api/jobs/{JOB_ID}/cancel", "POST"]]
+    assert u["posts"] == 2 and u["stats"] == 1
+    assert u["polls"] == 2, "una interrogazione e la cancel: nessuna interrogazione del lavoro superato dopo la cancel"
+
+
+def test_lost_job_busy_queue_and_failed_job(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-mc");
+      await jobsUp(p);
+      // Coda piena: 503 della POST, un solo nuovo tentativo dopo 5 s, come con la GET.
+      await p.respond("/api/jobs?", 503, {{ detail: "Coda dei calcoli piena (uno in corso e 3 in attesa): riprova tra qualche secondo." }});
+      const full = {{ text: p.el("study-mc-body").textContent, timers: p.timers() }};
+      await p.fireTimersOf(5000);
+      const again = p.open("/api/jobs?").length;
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "monte-carlo" }});
+      // Il server ha perso il lavoro (riavvio): 404 sullo stato.
+      await poll(p, {{ detail: "Calcolo sconosciuto o scaduto" }}, 404);
+      const lost = {{ text: p.el("study-mc-body").textContent, button: p.el("study-mc-body").querySelector("button").textContent }};
+      // «Riprova»: nuovo lavoro, che fallisce con il testo della GET (422 senza «Riprova»; 504 con «Riprova»).
+      p.el("study-mc-body").querySelector("button").click(); await p.settle();
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "monte-carlo" }});
+      await poll(p, JOB({{ kind: "monte-carlo", status: "failed", phase: null, error: {{ status_code: 504,
+        detail: "Tempo scaduto: il calcolo ha superato 120 s ed è stato interrotto." }} }}));
+      const timeout = p.el("study-mc-body").textContent;
+      p.el("study-mc-body").querySelector("button").click(); await p.settle();
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "monte-carlo" }});
+      await poll(p, JOB({{ kind: "monte-carlo", status: "cancelled", phase: null, error: {{ status_code: 410,
+        detail: "Annullato: nessuno ha chiesto lo stato del calcolo per 120 s." }} }}));
+      const abandoned = p.el("study-mc-body").textContent;
+      p.el("study-mc-body").querySelector("button").click(); await p.settle();
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "monte-carlo" }});
+      await poll(p, JOB({{ kind: "monte-carlo", status: "failed", phase: null, error: {{ status_code: 422, detail: "n deve essere tra 10 e 2000" }} }}));
+      return {{ full, again, lost, timeout, abandoned, bad: p.el("study-mc-body").textContent, retry: !!p.el("study-mc-body").querySelector("button") }};
+    """)
+    assert u["full"]["text"] == "Server occupato con un altro calcolo: nuovo tentativo tra 5 secondi…" and 5000 in u["full"]["timers"]
+    assert u["again"] == 1
+    assert u["lost"] == {"text": "Il server ha perso il calcolo (riavvio o cambio di server). Riprova", "button": "Riprova"}
+    assert u["timeout"] == "Errore: Tempo scaduto: il calcolo ha superato 120 s ed è stato interrotto. Riprova"
+    assert u["abandoned"] == "Errore: Annullato: nessuno ha chiesto lo stato del calcolo per 120 s. Riprova"
+    assert u["bad"].startswith("Errore: n deve essere tra 10 e 2000") and not u["retry"]
+
+
+def test_network_errors_while_polling_are_retried_before_giving_up(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, SUBMIT);
+      await p.fireTimersOf(1000); await p.fail("/api/jobs/{JOB_ID}");
+      const one = live(p, "study-holdout").text;
+      await p.fireTimersOf(1000); await p.fail("/api/jobs/{JOB_ID}");
+      await p.fireTimersOf(1000); await p.fail("/api/jobs/{JOB_ID}");
+      return {{ one, last: p.el("study-holdout-body").textContent }};
+    """)
+    assert u["one"].startswith("In coda"), "un errore di rete isolato non ferma il calcolo"
+    assert u["last"].startswith("API non raggiungibile") and u["last"].endswith("Riprova")
+
+
+def test_job_stays_on_the_server_where_it_started(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual", apis: [{{ url: "https://vm.test", name: "VM Oracle", sleeps: false }},
+                                                        {{ url: "https://render.test", name: "Render", sleeps: true }}] }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, SUBMIT);
+      p.run("useServer(1)");
+      await poll(p, JOB({{ status: "running", phase: "computing", elapsed_seconds: 1 }}));
+      p.el("study-holdout-body").querySelector("button").click(); await p.settle();
+      return p.calls.filter(c => c.url.includes("/api/jobs")).map(c => c.url.split("?")[0]);
+    """)
+    assert u == ["https://vm.test/api/jobs/stats", "https://vm.test/api/jobs", f"https://vm.test/api/jobs/{JOB_ID}",
+                 f"https://vm.test/api/jobs/{JOB_ID}/cancel"]
+
+
+def test_jobs_carry_only_the_study_parameters(page):
+    # Motore a eventi, quantità fissa e dettaglio dei costi aperto: valgono solo per /api/backtest (kind=backtest),
+    # mai nei lavori degli studi.
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      p.change("bt-engine", "events"); p.el("bt-qty").value = "2";
+      await p.userRun(BT({{}}, {{ costs_breakdown: null }}));
+      p.el("bt-costs-more").click(); await p.settle();
+      const bt = p.query("/api/backtest", -1);
+      const out = {{ bt }};
+      for (const [box, kind] of [["study-holdout", "holdout"], ["study-mc", "monte-carlo"], ["study-signal", "signal-study"],
+                                 ["study-grid", "grid"], ["study-multi", "multi"]]) {{
+        await openBox(p, box);
+        if (kind === "holdout") await jobsUp(p);
+        out[kind] = p.query("/api/jobs?");
+        await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind }});
+        await poll(p, JOB({{ kind, status: "failed", phase: null, error: {{ status_code: 500, detail: "x" }} }}));
+      }}
+      return out;
+    """)
+    assert {"engine", "trade_quantity", "costs_breakdown"} <= set(u["bt"])
+    for kind in ("holdout", "monte-carlo", "signal-study", "grid", "multi"):
+        q = u[kind]
+        assert q["kind"] == kind and not {"engine", "trade_quantity", "costs_breakdown"} & set(q), (kind, q)
+        assert {k: q[k] for k in FIRST_QUERY} == FIRST_QUERY
+
+
+def test_job_error_details_and_labels_are_text_not_markup(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-holdout");
+      await jobsUp(p);
+      await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "<img src=x onerror=alert(1)>" }});
+      await poll(p, JOB({{ kind: "<b>k</b>", status: "running", phase: "loading", progress: {{ done: "<i>", total: 2, unit: "<s>" }} }}));
+      const mid = p.el("study-holdout-body").innerHTML;
+      await poll(p, JOB({{ status: "failed", phase: null, error: {{ status_code: 502, detail: "<img src=x onerror=alert(1)>" }} }}));
+      return {{ mid, html: p.look().markup, text: p.el("study-holdout-body").textContent }};
+    """)
+    assert "<img" not in u["html"] and "<b>k" not in u["html"] and u["mid"] == ""
+    assert "Errore: <img src=x onerror=alert(1)>" in u["text"], "il testo del server com'è, come testo"
+
+
+def test_job_controls_fit_a_phone():
+    assert re.search(r"@media \(max-width:480px\) \{[^@]*\.job-cancel \{[^}]*width:100%", HTML), "«Annulla» a tutta larghezza sul telefono"
+
+
+# --------------------------------------------------------- Dati ripetibili (I17)
+def test_same_data_button_sends_the_fingerprint_once(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ local: "real" }});
+      await p.backtested({hb()});
+      await p.userRun({hb()});
+      const same = p.el("bt-same").hidden;
+      // Il modulo cambia dopo il backtest: «Rifai con gli stessi dati» rifà la prova mostrata, non il modulo.
+      p.input("bt-short", "7");
+      p.el("bt-same").click(); await p.settle();
+      const q = p.query("/api/backtest", -1);
+      await p.respond("/api/backtest", 200, {hb()});
+      const qc = p.query("/api/backtest/costs", -1);
+      await p.respond("/api/backtest/costs", 200, {{ rows: [], break_even_brackets: [] }});
+      const params = p.el("bt-params").textContent, short = p.el("bt-short").value;
+      // Studi dopo una prova sugli stessi dati: il dataset va con loro (tranne «Più simboli», dove l'API lo rifiuta).
+      await openBox(p, "study-holdout");
+      const ho = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("multi-symbols").value = "SPY,QQQ"; await openBox(p, "study-multi");
+      const multi = p.query("/api/backtest/multi");
+      // Il backtest dopo non porta più il dataset.
+      p.el("bt-run").click(); await p.settle();
+      const next = p.query("/api/backtest", -1);
+      const saved = JSON.parse(p.localMap.get("{HKEY}"));
+      return {{ same, q, qc, params, short, ho, multi, next, saved: saved.length }};
+    """)
+    assert u["same"] is False
+    assert u["q"] == {**FIRST_QUERY, "dataset": SHA_A} and u["qc"] == {**FIRST_QUERY, "dataset": SHA_A}
+    assert u["short"] == "20", "i parametri della prova rimessi nel modulo"
+    assert "Stessi dati della prova scelta (impronta aaaaaaaa)." in u["params"]
+    assert u["ho"] == {**FIRST_QUERY, "dataset": SHA_A}
+    assert "dataset" not in u["multi"] and u["multi"]["symbols"] == "SPY,QQQ"
+    assert u["next"] == FIRST_QUERY, "il backtest dopo non porta più il dataset"
+    assert u["saved"] == 1, "la prova ripetuta (stessa impronta) sostituisce quella di prima nello storico"
+
+
+def test_same_data_button_is_hidden_without_a_fingerprint(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT({}, { assumptions: { data_source: "mock" } }));
+      return p.el("bt-same").hidden;
+    """)
+    assert u is True
+
+
+def test_gone_dataset_shows_the_server_text_and_a_button_for_todays_data(page):
+    gone = ("Dati con impronta aaaaaaaaaaaa… non disponibili per SPY 1d 2y: non sono fra quelli salvati e i dati di oggi sono "
+            "diversi (…). Rifai il backtest senza dataset per usare i dati di oggi.")
+    u = page(f"""
+      const p = await loaded({{ local: "real" }});
+      await p.backtested({hb()});
+      p.el("bt-same").click(); await p.settle();
+      await p.respond("/api/backtest", 404, {{ detail: {json.dumps(gone)} }});
+      const shown = {{ params: p.el("bt-params").textContent, today: p.el("bt-today").hidden }};
+      p.el("bt-today").click(); await p.settle();
+      return {{ shown, q: p.query("/api/backtest", -1), hidden: p.el("bt-today").hidden, focus: p.look().focus }};
+    """)
+    assert u["shown"] == {"params": f"Errore: {gone}", "today": False}
+    assert u["q"] == FIRST_QUERY and u["hidden"] is True and u["focus"] == "bt-run"
+
+
+def test_history_redo_puts_the_parameters_back_and_uses_the_saved_fingerprint(page):
+    stored = json.dumps([hist_entry(1, params={"short_window": 7, "long_window": 60, "fee_bps": 2.5, "stop_loss_pct": 5.0}),
+                         hist_entry(2, assumptions={"dataset_sha256": None}, symbol="QQQ")])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      await p.backtested(BT());
+      {OPEN_HISTORY}
+      const html = p.el("history-table").innerHTML;
+      const redo = (id) => p.el("history-table").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
+        sel === "button[data-redo]" ? {{ dataset: {{ redo: id }} }} : null }} }}));
+      redo("k1-x"); await p.settle();
+      const form = p.form(), q = p.query("/api/backtest", -1);
+      await p.backtested({hb(short=7, long=60)});
+      const older = JSON.parse(p.localMap.get("{HKEY}")).length;
+      redo("k2-x"); await p.settle();
+      return {{ html, form, q, older, q2: p.query("/api/backtest", -1) }};
+    """)
+    buttons = re.findall(r"<button [^>]*data-redo=[^>]*>[^<]*</button>", u["html"])
+    assert len(buttons) == 2 and all('type="button"' in b and ">Rifai<" in b for b in buttons)
+    assert 'aria-label="Rifai la prova delle' in buttons[0] and "sugli stessi dati" in buttons[0] and "sugli stessi dati" not in buttons[1]
+    assert (u["form"]["short_window"], u["form"]["long_window"], u["form"]["fee_bps"], u["form"]["stop_loss_pct"]) == ("7", "60", "2,5", "5")
+    assert u["q"]["dataset"] == SHA_A and u["q"]["short_window"] == "7" and u["q"]["fee_bps"] == "2.5" and u["q"]["stop_loss_pct"] == "5"
+    assert u["older"] == 3, "la risposta ha parametri diversi dalle due voci salvate: una voce nuova"
+    assert u["q2"]["symbol"] == "QQQ" and "dataset" not in u["q2"], "voce senza impronta: rifatta con i dati di oggi"
+
+
+def test_static_gone_dataset_becomes_a_404_without_the_class_name(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: () => { throw new Error("no"); },
+               backtest: () => { throw new Error("Traceback (most recent call last):\\\\n  File x\\\\nweb.report.DatasetUnavailableError: Dati con impronta abc… non disponibili per SPY 1d 2y: …") },
+               costs: () => { throw new Error("ValueError: dataset deve essere un'impronta SHA-256 di 64 caratteri esadecimali (0-9, a-f), ricevuto 'x'") } },
+        index: { symbols: {} }, studies: null })`);
+      return [await s.run(`staticGet("/api/backtest", new URLSearchParams({ symbol: "SPY", dataset: "${"a" * 64}" }))`),
+              await s.run(`staticGet("/api/backtest/costs", new URLSearchParams({ symbol: "SPY", dataset: "x" }))`)];
+    """)
+    assert u[0] == {"ok": False, "status": 404, "body": {"detail": "Dati con impronta abc… non disponibili per SPY 1d 2y: …"}}
+    assert u[1]["status"] == 422 and u[1]["body"]["detail"].startswith("dataset deve essere")
+
+
+# ------------------------------------------------- Calendari e blocco per buchi recenti (I18)
+@needs_node
+def test_quality_text_with_calendar_and_block_reasons():
+    got = run_js("""[
+      qualityText({ ok: true, bars: 504, errors: [], warnings: [], calendar: { name: "XNYS", label: "NYSE/Nasdaq", holidays_through: 2027 } }),
+      qualityText({ ok: true, bars: 50, errors: [], warnings: ["1 buchi nella serie"], calendar: { name: null, label: "regola generica", holidays_through: null } }),
+      qualityText({ ok: true, bars: 50, errors: [], warnings: [], calendar: { name: "24/7", label: "Crypto 24/7", holidays_through: null } }),
+      qualityText({ ok: true, bars: 50, errors: [], warnings: [], calendar: "x" }),
+      qualityText({ ok: true, bars: 120, errors: [], warnings: ["2 buchi nella serie"], block_reasons: ["recent_gaps"],
+        window: { recent_gaps: { window_minutes: 60, since: "2026-12-09T09:00:00", gaps: 2, last: { from: "2026-12-09T09:20:00", to: "2026-12-09T09:40:00" } } } }),
+      qualityText({ ok: false, bars: 120, errors: ["1 candele con high < low"], warnings: [], block_reasons: ["candle_errors", "recent_gaps", "boh"],
+        window: { recent_gaps: null } }),
+      qualityText({ ok: true, bars: 120, errors: [], warnings: [], block_reasons: [], window: { recent_gaps: { gaps: 0 } } }),
+      blockedSinceText("2026-12-09T08:15:00+00:00"), blockedSinceText(null), blockedSinceText("ieri")]""")
+    assert got[0] == "nessun problema su 504 candele · calendario NYSE/Nasdaq, festività fino al 2027"
+    assert got[1] == "avvisi: 1 buchi nella serie · regola generica"
+    assert got[2] == "nessun problema su 50 candele · calendario Crypto 24/7"
+    assert got[3] == "nessun problema su 50 candele", "un calendario che non è un oggetto si ignora"
+    assert got[4] == ("avvisi: 2 buchi nella serie · nuovi BUY sospesi: buchi nelle candele dell'ultima ora "
+                      "(2, ultimo da 2026-12-09 09:20 a 2026-12-09 09:40)")
+    assert got[5] == ("errori: 1 candele con high < low (dati sbagliati) · nuovi BUY sospesi: candele con errori; "
+                      "buchi nelle candele dell'ultima ora")
+    assert got[6] == "nessun problema su 120 candele"
+    assert got[7] == "2026-12-09 08:15 UTC" and got[8] is None and got[9] is None
+
+
+def test_page_status_shows_the_calendar_the_block_and_since_when(page):
+    q = {"ok": True, "bars": 120, "errors": [], "warnings": ["1 buchi nella serie"], "block_reasons": ["recent_gaps"],
+         "blocked_since": "2026-12-09T08:15:00+00:00",
+         "calendar": {"name": "XNYS", "label": "NYSE/<b>Nasdaq</b>", "holidays_through": 2027},
+         "window": {"recent_gaps": {"window_minutes": 60, "since": "2026-12-09T09:00:00", "gaps": 1,
+                                    "last": {"from": "<img src=x>", "to": "2026-12-09T09:40:00"}}}}
+    u = page(f"""
+      const p = await loaded({{}}, STATUS({{ data: {{ quality: {json.dumps(q)} }} }}));
+      const a = await p.backtested(BT({{}}, {{ assumptions: {{ ...{json.dumps(ASSUMPTIONS)}, candle_quality: {{ ok: true, bars: 504, errors: [],
+        warnings: [], calendar: {{ name: "XNYS", label: "NYSE/Nasdaq", holidays_through: 2027 }} }} }} }}));
+      return {{ status: p.look().statusHtml, text: p.look().status, assumptions: a["bt-assumptions-body"].html }};
+    """)
+    t = html.unescape(u["text"])
+    assert "Qualità candeleavvisi: 1 buchi nella serie · calendario NYSE/<b>Nasdaq</b>, festività fino al 2027 · nuovi BUY sospesi" in t
+    assert "Nuovi BUY sospesi da2026-12-09 08:15 UTC" in t
+    assert "<b>" not in u["status"] and "<img" not in u["status"]
+    assert "calendario NYSE/Nasdaq, festività fino al 2027" in u["assumptions"]
+
+
+def test_page_status_without_the_new_quality_keys_is_unchanged(page):
+    u = page("""
+      const p = await loaded({}, STATUS({ data: { quality: { ok: true, bars: 50, errors: [], warnings: [] } } }));
+      return p.look().status;
+    """)
+    assert "Qualità candelenessun problema su 50 candele" in html.unescape(u) and "sospesi da" not in u
+
+
+def test_new_buttons_are_in_the_page_once():
+    for element_id in ("bt-same", "bt-today"):
+        assert len(re.findall(rf'id="{element_id}"', HTML)) == 1
+    assert re.search(r'<button id="bt-same" type="button" class="secondary"[^>]*hidden>Rifai con gli stessi dati</button>', HTML)
+    assert re.search(r'<button id="bt-today" type="button" class="secondary"[^>]*hidden>Rifai con i dati di oggi</button>', HTML)
+

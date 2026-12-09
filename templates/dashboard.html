@@ -124,6 +124,9 @@
   table.study th { color:var(--muted); font-weight:500; } table.study th:first-child, table.study td:first-child { text-align:left; }
   table.study td.pos { color:#22c55e; } table.study td.neg { color:#f87171; }
   table.study tr.chosen td { background:rgba(59,130,246,.08); }
+  /* Calcolo in background (giro 7): fase, contatore e «Annulla»; sul telefono il pulsante è a tutta larghezza. */
+  .job-cancel { margin-left:10px; padding:6px 12px; }
+  @media (max-width:480px) { .job-cancel { display:block; width:100%; margin:8px 0 0; } }
   .badge.on { background:rgba(34,197,94,.15); color:var(--green); }
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
     background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
@@ -224,6 +227,7 @@
     </div>
     <div class="bt-note" id="bt-bot-note">Configurazione del bot: in caricamento…</div>
     <div class="bt-note" id="bt-params" role="status" aria-live="polite"></div>
+    <button id="bt-today" type="button" class="secondary" style="margin-top:8px;" hidden>Rifai con i dati di oggi</button>
     <div class="bt-alert danger" id="bt-mock" hidden><span class="badge danger">dati simulati</span><span>Dati simulati, non di mercato: serie di prova generata dal programma.</span></div>
     <div class="bt-note" id="bt-period-note" hidden></div>
     <div class="bt-note" id="bt-execution" hidden></div>
@@ -239,6 +243,8 @@
     <details id="bt-assumptions" class="more" hidden>
       <summary>Ipotesi del backtest</summary>
       <div class="kv" id="bt-assumptions-body">—</div>
+      <button id="bt-same" type="button" class="secondary" style="margin-top:8px;" aria-describedby="bt-same-note" hidden>Rifai con gli stessi dati</button>
+      <div class="bt-note" id="bt-same-note">«Rifai con gli stessi dati» rimette nel modulo i parametri di questa prova e la rifà sui dati con questa impronta, anche se intanto ne sono arrivati di nuovi.</div>
     </details>
     <details id="more-stats" class="more">
       <summary>Altre statistiche</summary>
@@ -975,14 +981,52 @@ function standbyText(sb) {
 }
 // Qualità delle candele (contratto I14, `validate_ohlcv`): «nessun problema su 504 candele» oppure errori e avvisi
 // del server così come sono; null se il controllo non c'è (API più vecchia, modulo mancante nel sito senza server).
+// Giro 7 (I18): poi il calendario con cui si contano i buchi («calendario NYSE/Nasdaq, festività fino al 2027» o
+// «regola generica») e, nello stato del bot, i motivi per cui i nuovi BUY sono sospesi (`block_reasons`, con i buchi
+// dell'ultima ora da `window.recent_gaps`). Una risposta senza queste chiavi (server di prima) dà il testo di prima.
+const BLOCK_REASONS = { candle_errors: "candele con errori", recent_gaps: "buchi nelle candele dell'ultima ora" };
 function qualityText(q) {
   if (!q || typeof q !== "object") return null;
   const list = (v) => Array.isArray(v) ? v.filter(x => typeof x === "string" && x) : [];
   const errors = list(q.errors), warnings = list(q.warnings);
   const bars = typeof q.bars === "number" && Number.isFinite(q.bars) ? ` su ${num(q.bars)} candele` : "";
-  if (!errors.length && !warnings.length) return q.ok === false ? `problemi${bars}` : `nessun problema${bars}`;
-  return [errors.length ? `errori: ${errors.join("; ")}` : "", warnings.length ? `avvisi: ${warnings.join("; ")}` : ""]
-    .filter(Boolean).join(" · ") + (q.ok === false ? " (dati sbagliati)" : "");
+  const base = !errors.length && !warnings.length ? (q.ok === false ? `problemi${bars}` : `nessun problema${bars}`)
+    : [errors.length ? `errori: ${errors.join("; ")}` : "", warnings.length ? `avvisi: ${warnings.join("; ")}` : ""]
+      .filter(Boolean).join(" · ") + (q.ok === false ? " (dati sbagliati)" : "");
+  const cal = q.calendar && typeof q.calendar === "object" && !Array.isArray(q.calendar) ? q.calendar : null;
+  const calText = !cal ? "" : typeof cal.name === "string" && cal.name
+    ? `calendario ${typeof cal.label === "string" && cal.label ? cal.label : cal.name}` +
+      (typeof cal.holidays_through === "number" && Number.isFinite(cal.holidays_through) ? `, festività fino al ${cal.holidays_through}` : "")
+    : "regola generica";
+  const gaps = q.window && typeof q.window === "object" && q.window.recent_gaps && typeof q.window.recent_gaps === "object" ? q.window.recent_gaps : null;
+  const last = gaps && gaps.last && typeof gaps.last === "object" ? gaps.last : null;
+  const gapsText = gaps && typeof gaps.gaps === "number" && Number.isFinite(gaps.gaps) && gaps.gaps > 0
+    ? ` (${num(gaps.gaps)}${last ? `, ultimo da ${when(last.from)} a ${when(last.to)}` : ""})` : "";
+  const reasons = list(q.block_reasons).filter(r => has(BLOCK_REASONS, r))
+    .map(r => BLOCK_REASONS[r] + (r === "recent_gaps" ? gapsText : ""));
+  return [base, calText, reasons.length ? `nuovi BUY sospesi: ${reasons.join("; ")}` : ""].filter(Boolean).join(" · ");
+}
+// Da quando i nuovi BUY sono sospesi (`quality.blocked_since`, I18): «2026-12-09 08:15 UTC»; null se non è una data.
+function blockedSinceText(iso) {
+  if (typeof iso !== "string" || !STAMP.test(iso)) return null;
+  return when(iso) + (timeKind(iso) === "utc" ? " UTC" : "");
+}
+// Calcolo in background (I16): [testo della fase, contatore]. La fase va nella regione annunciata e cambia di rado; il
+// contatore (secondi, simboli caricati) cambia a ogni interrogazione e non si annuncia.
+function jobText(s) {
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  if (!s || typeof s !== "object") return ["Calcolo in corso", "…"];
+  if (s.status === "queued" && s.phase === "waiting") return ["In attesa che finisca un altro studio…", ""];
+  if (s.status === "queued") {
+    const n = isNum(s.queue_position) && s.queue_position > 0 ? s.queue_position : 0;
+    return [`In coda: ${n === 0 ? "nessun calcolo" : n === 1 ? "1 calcolo" : `${num(n)} calcoli`} prima del tuo…`, ""];
+  }
+  if (s.phase === "loading") {
+    const p = s.progress && typeof s.progress === "object" ? s.progress : null;
+    return ["Caricamento dei dati…", p && isNum(p.done) && isNum(p.total) ? ` (${num(p.done)}/${num(p.total)} simboli)` : ""];
+  }
+  return ["Calcolo in corso", (isNum(s.elapsed_seconds) ? ` da ${num(Math.floor(s.elapsed_seconds))} s` : "") +
+    (isNum(s.timeout_seconds) ? ` (massimo ${num(s.timeout_seconds)} s)` : "") + "…"];
 }
 // Nomi degli indicatori per chi legge (le colonne di generate_signals); gli altri restano come sono.
 const INDICATOR_NAMES = { sma_short: "SMA breve", sma_long: "SMA lunga", rsi: "RSI", macd_z: "MACD (z-score)", sto: "Stocastico" };
@@ -1666,7 +1710,9 @@ async function staticGet(path, q, ms = 0) {
   } catch (e) {
     const msg = String(e.message || e).trim().split("\n").filter(Boolean).pop() || "";
     // Come l'API (str(exc)): via il nome della classe, anche qualificato (strategy.quant_model.InsufficientDataError).
-    return { ok: false, status: 422, body: { detail: msg.replace(/^[\w.]*(?:Error|Exception):\s*/, "") } };
+    // Dati di un'impronta che non ci sono più (I17, web/report.DatasetUnavailableError): 404 come l'API, non 422.
+    const gone = /^[\w.]*DatasetUnavailableError:/.test(msg);
+    return { ok: false, status: gone ? 404 : 422, body: { detail: msg.replace(/^[\w.]*(?:Error|Exception):\s*/, "") } };
   }
 }
 
@@ -1837,6 +1883,7 @@ function drawStatus(s) {
     return null;
   }
   const sig = s.last_signal || {};
+  const quality = s.data && s.data.quality && typeof s.data.quality === "object" ? s.data.quality : {};
   const actions = s.mode === "github-actions";
   // Prima il markup (se manca un campo si ferma qui, senza toccare la pagina), poi il badge.
   const html = kv({
@@ -1854,6 +1901,8 @@ function drawStatus(s) {
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
     // Qualità delle ultime candele (voce 25, I14 in status.data.quality): la riga c'è solo se il bot la scrive.
     ...(qualityText(s.data && s.data.quality) ? { "Qualità candele": qualityText(s.data.quality) } : {}),
+    // Giro 7 (I18): da quando i nuovi BUY sono sospesi per la qualità delle candele (DATA_QUALITY_BLOCK).
+    ...(blockedSinceText(quality.blocked_since) ? { "Nuovi BUY sospesi da": blockedSinceText(quality.blocked_since) } : {}),
     // Protezioni (voce 23, I3): una riga sempre; la nota dell'ultimo ciclo solo se c'è (risk_note assente = null).
     Protezioni: riskText(s.risk),
     ...(typeof sig.risk_note === "string" && sig.risk_note ? { "Nota delle protezioni": sig.risk_note } : {}),
@@ -2171,7 +2220,7 @@ let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
   for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-pending", "bt-sample", "trades-more",
                     "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note", "bt-costs-more",
-                    "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly"]) $(id).hidden = true;
+                    "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly", "bt-same", "bt-today"]) $(id).hidden = true;
   clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
@@ -2331,13 +2380,19 @@ function failureText(e) {
 // configurazione del bot»), non quello che parte da solo all'apertura, che altrimenti spingerebbe fuori le prove fatte a mano.
 async function backtest(byUser = false, save = byUser === true) {
   const seq = ++btSeq;
+  // «Rifai con gli stessi dati» (giro 7, I17): l'impronta vale per questo backtest soltanto, e per costi e studi che lo seguono.
+  const dataset = nextDataset;
+  nextDataset = null;
   const { q, bq, errors } = readForm();
+  if (dataset) { q.set("dataset", dataset); bq.set("dataset", dataset); }
   // L'errore è scritto come testo, mai come markup (può contenere il «detail» del server),
-  // nella riga annunciata dagli screen reader.
-  const fail = (text) => {
+  // nella riga annunciata dagli screen reader. `today`: i dati di quell'impronta non ci sono più (404), e
+  // «Rifai con i dati di oggi» rifà lo stesso backtest senza impronta.
+  const fail = (text, today = false) => {
     clearBacktest();
     $("metrics").textContent = "";
     $("bt-params").textContent = text; $("bt-params").className = "bt-note error";
+    $("bt-today").hidden = !today;
   };
   // Valori sbagliati nel modulo: nessuna richiesta (né al server né a Python nel browser);
   // l'errore dice in italiano quale campo correggere.
@@ -2364,7 +2419,7 @@ async function backtest(byUser = false, save = byUser === true) {
   setBusy(false);
   if (why !== null) return fail(why);
   const body = r.body;
-  if (!r.ok) return fail(`Errore: ${detailText(body && body.detail, r.status)}`);
+  if (!r.ok) return fail(`Errore: ${detailText(body && body.detail, r.status)}`, !!dataset && r.status === 404);
   // Un 200 con un corpo inatteso (manca metrics o la curva, un punto non è un oggetto) è un
   // errore detto chiaramente, non un «Calcolo in corso…» che resta per sempre.
   try {
@@ -2372,6 +2427,7 @@ async function backtest(byUser = false, save = byUser === true) {
     lastTrips = Array.isArray(body.round_trips) ? body.round_trips : null;
     drawMetrics(body);
     drawNotes(body);
+    if (dataset) $("bt-params").textContent += ` Stessi dati della prova scelta (impronta ${dataset.slice(0, 8)}).`;
     drawAssumptions(body);
     drawMoreStats(body.metrics);
     drawTrades();
@@ -2499,7 +2555,41 @@ function drawAssumptions(body) {
   $("bt-assumptions").hidden = !rows.length;
   $("bt-assumptions-body").innerHTML = rows.map(([field, label, value]) =>
     `<span>${esc(label)}</span><span data-field="${esc(field)}">${field === "dataset_sha256" ? hashMarkup(value) : esc(value)}</span>`).join("");
+  const sha = body.assumptions && body.assumptions.dataset_sha256;
+  $("bt-same").hidden = !(typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha));
 }
+
+// Rifare una prova (giro 7, voce 24, I17): i suoi parametri tornano nel modulo e il backtest parte con
+// `dataset=<impronta>`, cioè sugli stessi dati (sul server dall'archivio dei dati, senza scaricarli; se non ci sono più
+// e i dati di oggi sono diversi, 404 con il testo del server e «Rifai con i dati di oggi»). Una voce senza impronta
+// (API di prima) si rifà con i dati di oggi. `e` è una voce dello storico (historyEntry).
+let nextDataset = null;
+function fillForm(e) {
+  const set = (id, v) => { $(id).value = v === null || v === undefined ? "" : typeof v === "number" ? plain(v) : String(v); $(id).removeAttribute("aria-invalid"); };
+  const p = e.params || {};
+  set("bt-symbol", e.symbol);
+  if (has(BT_INTERVALS, e.interval)) $("bt-interval").value = e.interval;
+  if (has(BT_PERIODS, e.period)) $("bt-period").value = e.period;
+  set("bt-short", p.short_window); set("bt-long", p.long_window); set("bt-capital", p.initial_capital);
+  set("bt-fee", p.fee_bps); set("bt-slippage", p.slippage_bps);
+  if (p.execution === "next_open" || p.execution === "close") $("bt-exec").value = p.execution;
+  if (typeof p.position_size_pct === "number") set("bt-size", p.position_size_pct);
+  set("bt-stop", p.stop_loss_pct); set("bt-target", p.take_profit_pct); set("bt-trailing", p.trailing_pct);
+  const fixed = typeof p.trade_quantity === "number" && p.trade_quantity > 0;
+  $("bt-engine").value = e.engine === "events" || fixed ? "events" : "vectorized";
+  set("bt-qty", fixed ? p.trade_quantity : 0);
+  syncPeriods(true);
+  if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
+}
+function redo(e) {
+  if (!e || btBusy) return;
+  fillForm(e);
+  const sha = e.assumptions && e.assumptions.dataset_sha256;
+  nextDataset = typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) ? sha : null;
+  backtest(true);
+}
+$("bt-same").addEventListener("click", () => { if (lastMetricsBody) redo(historyEntry(lastMetricsBody)); });
+$("bt-today").addEventListener("click", () => { if (btBusy) return; backtest(true); $("bt-run").focus(); });
 // L'impronta in <code> (va a capo dove serve), il numero di barre accanto come testo normale.
 function hashMarkup(value) {
   const [hash, ...rest] = String(value).split(" · ");
@@ -2797,6 +2887,7 @@ function resetStudies() {
   studyQuery = null; studyBody = null;
   for (const [name, st] of Object.entries(STUDIES)) {
     studySeq[name] = (studySeq[name] || 0) + 1; studyDone[name] = null; studyQueued[name] = null;
+    wakeJob(name);   // un calcolo in background superato si annulla subito
     $(st.body).textContent = "—"; $(st.box).setAttribute("aria-busy", "false");
     for (const id of studyFields(st)) $(id).removeAttribute("aria-invalid");
   }
@@ -2823,6 +2914,7 @@ function queueStudy(name, retried = false) {
   if (bad) {
     // Un errore supera anche il calcolo in corso: il suo risultato, quando arriva, si scarta (studySeq).
     studySeq[name] = (studySeq[name] || 0) + 1; studyQueued[name] = null; studyDone[name] = null;
+    wakeJob(name);
     $(st.box).setAttribute("aria-busy", "false");
     body.textContent = `Errore: ${bad}`;
     return Promise.resolve();
@@ -2831,6 +2923,7 @@ function queueStudy(name, retried = false) {
   // in fila non manda una richiesta con valori non controllati (prima partiva senza liste: la griglia predefinita).
   const extra = st.extra();
   const seq = studySeq[name] = (studySeq[name] || 0) + 1, bt = btSeq;
+  wakeJob(name);   // il calcolo di prima dello stesso studio è superato: si annulla e libera il posto
   studyAsked[name] = { bt, key: JSON.stringify(extra) };
   studyQueued[name] = bt;
   body.textContent = "In attesa degli altri studi…"; $(st.box).setAttribute("aria-busy", "true");
@@ -2845,12 +2938,25 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
   body.textContent = "Calcolo in corso…";
   const q = new URLSearchParams(studyQuery);
   for (const [k, v] of Object.entries(extra)) q.set(k, v);
+  if (name === "multi") q.delete("dataset");   // I17: con più simboli ogni simbolo ha i suoi dati (l'API darebbe 422)
   let r, why = null;
-  try { r = await backtestGet(st.path, q); } catch (e) { why = failureText(e); }
+  try {
+    // Con il server, se ha i calcoli in background (I16), lo studio è un lavoro con stato e «Annulla»; altrimenti la GET.
+    const jobs = !STATIC && await jobsOn(API_LIST[apiIdx]);
+    if (!current()) return;
+    r = (jobs ? await runJob(name, q, current) : null) || await backtestGet(st.path, q);
+  } catch (e) { why = failureText(e); }
   if (!current()) return;   // superata: c'è un calcolo più recente
   $(st.box).setAttribute("aria-busy", "false");
   studyQueued[name] = null;
   if (why !== null) return studyError(name, why);
+  if (r.cancelled) {
+    studyError(name, JOB_CANCELLED);
+    // Il fuoco era su «Annulla», che non c'è più: va su «Riprova».
+    if (r.focus) body.querySelector("button").focus();
+    return;
+  }
+  if (r.lost) return studyError(name, JOB_LOST);
   if (!r.ok) {
     if (r.status === 503 && !retried) {
       body.textContent = `Server occupato con un altro calcolo: nuovo tentativo tra ${STUDY_RETRY_MS / 1000} secondi…`;
@@ -2873,6 +2979,121 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
   studyDone[name] = bt;
 }
 function runOpenStudies() { for (const [name, st] of Object.entries(STUDIES)) if ($(st.box).open) queueStudy(name); }
+
+// Calcoli in background (giro 7, voce 22, contratto I16 in web/jobs.py). Con il server, se GET /api/jobs/stats dice
+// che i lavori sono accesi (letto una volta per server), uno studio parte con POST /api/jobs?kind=…&<parametri della
+// GET> e poi la pagina ne chiede lo stato ogni `poll_after_seconds` (ogni 2 s dopo i primi 10): fase e contatori nel
+// riquadro, «Annulla» che ferma davvero il calcolo sul server. Il risultato è lo stesso JSON della GET e si disegna
+// allo stesso modo. Si torna alla GET di prima con un server che non ha i lavori (404 o 405: server di prima, oppure
+// JOBS_ENABLED=false) e quando la POST chiede la chiave (401, 403: JOBS_REQUIRE_API_KEY senza la chiave giusta); nel
+// sito senza server non si chiede mai. Il lavoro resta sul server su cui è nato: stato e annullamento vanno lì anche
+// se intanto la pagina è passata a un altro server. Uno studio superato (nuovo backtest, nuovo calcolo dello stesso
+// studio) annulla da solo il suo lavoro. La POST non ha header propri (resta una «simple request» CORS, senza
+// preflight) tranne X-API-Key quando la casella è compilata.
+const JOB_KINDS = { holdout: "holdout", mc: "monte-carlo", signal: "signal-study", grid: "grid", multi: "multi" };
+const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown"];   // solo kind=backtest: mai negli studi
+const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const JOB_SLOW_AFTER_MS = 10000, JOB_SLOW_POLL_S = 2, JOB_POLL_MISSES = 3;
+const JOB_CANCELLED = "Calcolo annullato.";
+const JOB_LOST = "Il server ha perso il calcolo (riavvio o cambio di server).";
+const jobsByServer = {};   // indirizzo del server → true (lavori accesi) o false (GET)
+const studyJobs = {};      // studio → il suo lavoro in corso ({ wake }): svegliato, si accorge di essere superato
+function wakeJob(name) { if (studyJobs[name]) studyJobs[name].wake(); }
+// Sempre al server `b` dell'elenco, con il tempo massimo delle sezioni per ogni richiesta.
+const jobFetch = (b, path, opts = {}) => fetchT(b.url + path, { cache: "no-store", ...opts }, SECTION_TIMEOUT_MS);
+const jobHeaders = () => ($("apikey").value ? { "X-API-Key": $("apikey").value } : {});
+async function jobsOn(b) {
+  if (STATIC) return false;
+  if (has(jobsByServer, b.url)) return jobsByServer[b.url];
+  try {
+    const r = await jobFetch(b, "/api/jobs/stats");
+    let body = null;
+    try { body = await r.json(); } catch (e) {}
+    const on = r.ok && !!body && typeof body === "object" && body.enabled === true;
+    // Si ricorda solo una risposta chiara (sì, oppure 404/405 di un server di prima); un 5xx si richiede la prossima volta.
+    if (r.ok || r.status === 404 || r.status === 405) jobsByServer[b.url] = on;
+    return on;
+  } catch (e) { return false; }   // rete o tempo scaduto: questa volta la GET
+}
+// Fase, contatore e «Annulla» nel riquadro dello studio, come elementi (mai markup): la fase è la regione annunciata
+// (role=status) e si riscrive solo quando cambia; il contatore no.
+function jobView(name) {
+  const st = STUDIES[name], body = $(st.body);
+  body.textContent = "";
+  const phase = document.createElement("span"), count = document.createElement("span"), button = document.createElement("button");
+  phase.setAttribute("role", "status"); phase.className = "job-phase"; count.className = "job-count";
+  button.type = "button"; button.className = "secondary job-cancel"; button.textContent = "Annulla";
+  button.setAttribute("aria-label", `Annulla: ${st.title}`);
+  body.append(phase, count, button);
+  return { phase, count, button, say(text, extra) {
+    if (phase.textContent !== text) phase.textContent = text;
+    if (count.textContent !== extra) count.textContent = extra;
+  } };
+}
+// Esegue lo studio come lavoro. Restituisce null per tornare alla GET, altrimenti { ok, status, body } come la GET
+// (il risultato o l'errore del lavoro, con lo stesso codice e testo), { cancelled } dopo «Annulla», { lost } se il
+// server non conosce più il lavoro, { superseded } se lo studio è stato superato (chi chiama lo scarta).
+async function runJob(name, q, live) {
+  const b = API_LIST[apiIdx];
+  const jq = new URLSearchParams([["kind", JOB_KINDS[name]], ...[...q.entries()].filter(([k]) => !JOB_BACKTEST_ONLY.includes(k))]);
+  let r;
+  // Server che non risponde: la GET, che con più server sa passare a quello di riserva (apiFetch).
+  try { r = await jobFetch(b, "/api/jobs?" + jq, { method: "POST", headers: jobHeaders() }); } catch (e) { return null; }
+  const sent = (await readJson(r)) ?? {};
+  if (r.status === 404 || r.status === 405) { jobsByServer[b.url] = false; return null; }
+  if (r.status === 401 || r.status === 403) return null;   // lavori protetti dalla chiave: la GET pubblica
+  if (r.status !== 202) {
+    if (r.ok) throw new LoadError("invalid", "risposta non valida");
+    return { ok: false, status: r.status, body: sent };    // 422 dei parametri, 503 coda piena (nuovo tentativo come per la GET)
+  }
+  if (!sent || typeof sent !== "object" || typeof sent.id !== "string" || !JOB_ID_RE.test(sent.id)) throw new LoadError("invalid", "risposta non valida");
+  const path = "/api/jobs/" + encodeURIComponent(sent.id), started = Date.now();
+  const cancel = () => jobFetch(b, path + "/cancel", { method: "POST", headers: jobHeaders() });
+  if (!live()) { cancel().catch(() => {}); return { superseded: true }; }
+  const view = jobView(name), job = { wake() {}, cancelling: false };
+  studyJobs[name] = job;
+  // «Annulla»: la cancel può rispondere ancora «running» (dati in caricamento): si continua a chiedere lo stato finché non
+  // è finale (cancelled, oppure done/failed se il calcolo è finito prima). Se la cancel non parte, il pulsante torna attivo.
+  view.button.addEventListener("click", async () => {
+    if (job.cancelling) return;
+    job.cancelling = true;
+    view.button.setAttribute("aria-disabled", "true");
+    view.say("Annullamento in corso…", "");
+    try { await cancel(); } catch (e) { job.cancelling = false; view.button.removeAttribute("aria-disabled"); }
+    job.wake();
+  });
+  let state = sent, misses = 0;
+  try {
+    for (;;) {
+      if (!job.cancelling) view.say(...jobText(state));
+      const every = Number(state.poll_after_seconds) > 0 ? Number(state.poll_after_seconds) : 1;
+      const wait = (Date.now() - started > JOB_SLOW_AFTER_MS ? Math.max(every, JOB_SLOW_POLL_S) : every) * 1000;
+      await new Promise(done => { const t = setTimeout(done, wait); job.wake = () => { clearTimeout(t); done(); }; });
+      if (!live()) { cancel().catch(() => {}); return { superseded: true }; }
+      let res;
+      try { res = await jobFetch(b, path); }
+      catch (e) { if (++misses >= JOB_POLL_MISSES) throw e; continue; }   // un errore di rete isolato non ferma il calcolo
+      if (res.status === 404) return { lost: true };
+      let s = null;
+      try { s = await res.json(); } catch (e) {}
+      if (!live()) { cancel().catch(() => {}); return { superseded: true }; }
+      if (!res.ok || !s || typeof s !== "object") {
+        if (++misses >= JOB_POLL_MISSES) return { ok: false, status: res.status, body: s && typeof s === "object" ? s : {} };
+        continue;
+      }
+      misses = 0;
+      if (s.status === "done") return { ok: true, status: 200, body: s.result };
+      const err = s.error && typeof s.error === "object" ? s.error : null;
+      if (s.status === "failed" || (s.status === "cancelled" && err))
+        return { ok: false, status: Number(err && err.status_code) || 502, body: { detail: err ? err.detail : null } };
+      if (s.status === "cancelled") {
+        const a = document.activeElement;
+        return { cancelled: true, focus: !a || a === view.button || a === document.body };
+      }
+      state = s;
+    }
+  } finally { if (studyJobs[name] === job) delete studyJobs[name]; }
+}
 for (const [name, st] of Object.entries(STUDIES)) {
   $(st.box).addEventListener("toggle", () => {
     if ($(st.box).open && studyDone[name] !== btSeq && studyQueued[name] !== btSeq) queueStudy(name);
@@ -3196,7 +3417,7 @@ function drawHistory() {
     : "Spunta da 2 a 4 prove per confrontarle (al massimo 4).";
   $("history-limit").hidden = n < 2;
   if (!n) { $("history-table").innerHTML = "<small>—</small>"; drawHistoryCompare(); return; }
-  const head = ["Scegli", "Quando", "Simbolo", "SMA", "Costi (bps)", "Periodo", "Rendimento %", "Buy & Hold %", "Sharpe", "Max DD %", "Dati"];
+  const head = ["Scegli", "Quando", "Simbolo", "SMA", "Costi (bps)", "Periodo", "Rendimento %", "Buy & Hold %", "Sharpe", "Max DD %", "Dati", "Rifai"];
   const rows = historyList.map(e => {
     const at = historyPicked.indexOf(e.id), on = at >= 0, a = e.assumptions, m = e.metrics;
     const r = shown(m.total_return_pct, 2), b = shown(e.benchmark.total_return_pct, 2);
@@ -3210,7 +3431,10 @@ function drawHistory() {
       `<td>${esc(smaText(e.params))}</td><td>${esc(num(e.params.fee_bps))} + ${esc(num(e.params.slippage_bps))}</td>` +
       `<td>${esc(when(a.period_start))} → ${esc(when(a.period_end))}</td><td${cls(r)}>${esc(signed(m.total_return_pct, 2))}</td>` +
       `<td${cls(b)}>${esc(signed(e.benchmark.total_return_pct, 2))}</td><td>${esc(num(m.sharpe_ratio, 3))}</td>` +
-      `<td>${esc(num(m.max_drawdown_pct, 2))}</td><td>${data}</td></tr>`;
+      `<td>${esc(num(m.max_drawdown_pct, 2))}</td><td>${data}</td>` +
+      // Giro 7 (I17): la stessa prova, con i suoi parametri e, se c'è l'impronta, sugli stessi dati.
+      `<td><button type="button" class="secondary" data-redo="${esc(e.id)}" aria-label="${esc(`Rifai la prova delle ${savedText(e.saved_at)}: ` +
+        `${txt(e.symbol)} ${txt(e.interval)} ${smaText(e.params)}` + (a.dataset_sha256 ? " sugli stessi dati" : " con i dati di oggi"))}">Rifai</button></td></tr>`;
   });
   $("history-table").innerHTML = SCROLL_HINT + `<table class="study hist"><thead><tr>${head.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>` +
     `<tbody>${rows.join("")}</tbody></table>`;
@@ -3264,6 +3488,12 @@ $("history-table").addEventListener("change", (e) => {
   try {
     const box = e && e.target && typeof e.target.closest === "function" ? e.target.closest("input[data-hid]") : null;
     if (box) pickHistory(String(box.dataset.hid), !!box.checked);
+  } catch (err) {}
+});
+$("history-table").addEventListener("click", (e) => {
+  try {
+    const b = e && e.target && typeof e.target.closest === "function" ? e.target.closest("button[data-redo]") : null;
+    if (b) redo(historyList.find(x => x.id === String(b.dataset.redo)));
   } catch (err) {}
 });
 $("history-remove").addEventListener("click", () => {
