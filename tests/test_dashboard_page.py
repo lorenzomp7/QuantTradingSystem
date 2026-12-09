@@ -2526,7 +2526,8 @@ def test_period_changed_by_the_page_is_said_in_a_visible_line_that_is_not_live(p
     # Una sola regione viva per il backtest: la riga breve. L'altra è il riepilogo dello storico (voce 21), che cambia
     # solo dopo un'azione della persona (togliere o cancellare prove) e riceve il fuoco.
     card = re.search(r"<h2>Backtest.*?</section>", HTML, re.S).group(0)
-    assert re.findall(r'id="([\w-]+)"[^>]*(?:role="status"|aria-live)', card) == ["bt-params", "history-status"]
+    # Giro 7: anche gli esiti finali degli studi (annullamento, errori) si annunciano, da una regione che resta in pagina.
+    assert re.findall(r'id="([\w-]+)"[^>]*(?:role="status"|aria-live)', card) == ["bt-params", "history-status", "studies-live"]
     assert "history-status" not in function_body("drawHistory") and "history-status" not in function_body("rememberBacktest")
     assert 'role="status"' not in re.search(r'<div[^>]*id="bt-pending"[^>]*>', HTML).group(0)
 
@@ -6030,7 +6031,8 @@ def test_cancel_waits_for_the_final_state_and_moves_the_focus_to_retry(page):
       const body = p.el("study-grid-body");
       return {{ postHeaders, sentCancel, during, disabled, after, polled, still, text: body.textContent,
                focus: p.run("document.activeElement && document.activeElement.textContent"),
-               label: body.querySelector("button").attrs["aria-label"], busy: p.el("study-grid").getAttribute("aria-busy") }};
+               label: body.querySelector("button").attrs["aria-label"], busy: p.el("study-grid").getAttribute("aria-busy"),
+               live: p.el("studies-live").textContent }};
     """)
     assert u["postHeaders"] == {"X-API-Key": "k1"}
     assert u["sentCancel"] == {"url": f"/api/jobs/{JOB_ID}/cancel", "method": "POST", "headers": {"X-API-Key": "k1"}}
@@ -6039,6 +6041,7 @@ def test_cancel_waits_for_the_final_state_and_moves_the_focus_to_retry(page):
     assert u["polled"] == 1, "dopo la cancel la pagina chiede subito lo stato"
     assert u["still"]["phase"] == "Annullamento in corso…", "finché lo stato non è finale resta «annullamento in corso»"
     assert u["text"] == "Calcolo annullato. Riprova" and u["focus"] == "Riprova" and u["label"] == "Riprova: Griglia delle SMA"
+    assert u["live"] == "Griglia delle SMA: Calcolo annullato.", "annunciato da una regione che resta nella pagina"
     assert u["busy"] == "false"
 
 
@@ -6109,7 +6112,8 @@ def test_lost_job_busy_queue_and_failed_job(page):
       p.el("study-mc-body").querySelector("button").click(); await p.settle();
       await p.respond("/api/jobs?", 202, {{ ...SUBMIT, kind: "monte-carlo" }});
       await poll(p, JOB({{ kind: "monte-carlo", status: "failed", phase: null, error: {{ status_code: 422, detail: "n deve essere tra 10 e 2000" }} }}));
-      return {{ full, again, lost, timeout, abandoned, bad: p.el("study-mc-body").textContent, retry: !!p.el("study-mc-body").querySelector("button") }};
+      return {{ full, again, lost, timeout, abandoned, bad: p.el("study-mc-body").textContent, retry: !!p.el("study-mc-body").querySelector("button"),
+               live: p.el("studies-live").textContent }};
     """)
     assert u["full"]["text"] == "Server occupato con un altro calcolo: nuovo tentativo tra 5 secondi…" and 5000 in u["full"]["timers"]
     assert u["again"] == 1
@@ -6118,6 +6122,7 @@ def test_lost_job_busy_queue_and_failed_job(page):
                          "button": "Riprova"}
     assert u["timeout"] == "Errore: Tempo scaduto: il calcolo ha superato 120 s ed è stato interrotto. Riprova"
     assert u["abandoned"] == "Errore: Annullato: nessuno ha chiesto lo stato del calcolo per 120 s. Riprova"
+    assert u["live"].startswith("Monte Carlo sui trade: Errore: n deve essere tra 10 e 2000"), "anche gli errori si annunciano"
     assert u["bad"].startswith("Errore: n deve essere tra 10 e 2000") and not u["retry"]
 
 
@@ -6377,6 +6382,12 @@ def test_page_status_without_the_new_quality_keys_is_unchanged(page):
       return p.look().status;
     """)
     assert "Qualità candelenessun problema su 50 candele" in html.unescape(u) and "sospesi da" not in u
+
+
+def test_studies_live_region_stays_in_the_page():
+    tag = re.search(r'<div [^>]*id="studies-live"[^>]*>', HTML).group(0)
+    assert 'role="status"' in tag and 'aria-live="polite"' in tag and "hidden" not in tag
+    assert "studies-live" in function_body("studyError")
 
 
 def test_new_buttons_are_in_the_page_once():

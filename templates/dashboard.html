@@ -126,6 +126,8 @@
   table.study tr.chosen td { background:rgba(59,130,246,.08); }
   /* Calcolo in background (giro 7): fase, contatore e «Annulla»; sul telefono il pulsante è a tutta larghezza. */
   .job-cancel { margin-left:10px; padding:6px 12px; }
+  /* Testo per gli screen reader, fuori dallo schermo (esiti finali degli studi). */
+  .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
   @media (max-width:480px) { .job-cancel { display:block; width:100%; margin:8px 0 0; } }
   .badge.on { background:rgba(34,197,94,.15); color:var(--green); }
   time.ago:focus::after { content:attr(title); position:absolute; left:0; top:calc(100% + 4px); z-index:2; width:max-content; max-width:min(260px, 60vw);
@@ -294,6 +296,7 @@
         <small style="color:var(--muted)">Equity in % dal capitale iniziale; una linea per prova (colore e tratteggio diversi), <span style="color:#9ca3af">grigio tratteggiato</span> = Buy &amp; Hold degli stessi dati. Dove una prova non ha la data la linea prosegue.</small>
       </div>
     </details>
+    <div id="studies-live" class="sr-only" role="status" aria-live="polite"></div>
     <div class="bt-note" id="studies-note">Studi sui parametri del backtest qui sopra, sempre con il motore vettorizzato: si calcolano quando apri il riquadro.</div>
     <details id="study-holdout" class="fold study">
       <summary><h2>Training e test (holdout)</h2></summary>
@@ -2900,6 +2903,8 @@ function resetStudies() {
 // `retry` false (un 422, cioè parametri rifiutati): niente «Riprova», che rimanderebbe la stessa richiesta.
 function studyError(name, text, retry = true) {
   const st = STUDIES[name], body = $(st.body);
+  // Annunciato da una regione che resta nella pagina (lo span qui sotto si toglie al prossimo calcolo).
+  $("studies-live").textContent = `${st.title}: ${text}`;
   body.textContent = "";
   const msg = document.createElement("span");
   msg.textContent = text + " ";
