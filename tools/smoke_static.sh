@@ -32,7 +32,8 @@
 # Giro 4: grafico dei prezzi (Lightweight Charts) controllato come nella dashboard, Subresource Integrity
 # (una copia alterata della libreria viene rifiutata) e un backtest con il motore a eventi calcolato nel
 # browser uguale al Python locale.
-# Giro 6: storico dei backtest nel browser (voce 21), per finestra: due backtest con SMA diverse, confronto di due
+# Giro 6: holdout con la ricerca genetica in Pyodide uguale al Python locale, con il tempo stampato (voce 16);
+# storico dei backtest nel browser (voce 21), per finestra: due backtest con SMA diverse, confronto di due
 # prove con tabella e grafico, storico ancora presente alla seconda finestra, pagina che non scorre di lato.
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
@@ -869,6 +870,44 @@ PYEOF
 ab scrollintoview "#study-holdout" >/dev/null
 ab screenshot "$OUT_DIR/static-studi.png" >/dev/null
 ok "studi nel browser uguali al Python locale: $summary"
+
+# Training e test con la ricerca genetica (giro 6, voce 16) in Pyodide, contro web/studies.py nel Python locale: stessa
+# scelta, stesse combinazioni valutate, stessi intervalli. Il tempo si stampa (Pyodide ferma la pagina mentre calcola),
+# senza soglie. Alla fine il menu torna alla griglia senza un nuovo calcolo.
+gen="$(AGENT_BROWSER_DEFAULT_TIMEOUT=300000 js '(async () => {
+  const m = document.getElementById("ho-method"), body = document.getElementById("study-holdout-body");
+  m.value = "genetic"; const t0 = performance.now(); m.dispatchEvent(new Event("change", { bubbles: true }));
+  for (let i = 0; i < 1200; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    if (document.getElementById("study-holdout").getAttribute("aria-busy") !== "true" && /combinazioni valutate|Errore/.test(body.textContent)) break;
+  }
+  const out = { ms: Math.round(performance.now() - t0), q: studyQuery.toString(), seed: document.getElementById("ho-seed").value,
+                text: body.textContent, rows: body.querySelectorAll("tbody tr").length };
+  m.value = "grid"; syncHoldoutSeed();
+  return out; })()')" || fail "holdout genetico nel browser: prova non eseguita"
+python - "$gen" "$OUT_DIR/state/data/SPY.csv" "$OUT_DIR/study-holdout-genetic.json" <<'PYEOF' || fail "holdout genetico nel browser diverso dal Python locale: $gen"
+import json, sys, urllib.parse as up
+from pathlib import Path
+from web import studies
+u = json.loads(sys.argv[1])
+q = dict(up.parse_qsl(u["q"], keep_blank_values=True))
+Path(sys.argv[3]).write_text(json.dumps(studies.holdout({**q, "method": "genetic", "seed": u["seed"]}, Path(sys.argv[2]).read_text(encoding="utf-8"))), encoding="utf-8")
+PYEOF
+genok="$(python3 - "$gen" "$OUT_DIR/study-holdout-genetic.json" <<'PYEOF'
+import json, sys
+u, ho = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
+g, t = ho["genetic"], u["text"]
+assert ho["method"] == "genetic" and "Errore" not in t, t[:300]
+assert ("seme %d, %d combinazioni valutate" % (g["seed"], g["evaluations"])) in t, (t[:300], g)
+sp = g["space"]
+assert ("SMA brevi %d–%d, lunghe %d–%d." % (*sp["short_window"], *sp["long_window"])) in t, (t[:300], sp)
+assert ("scelto SMA %d/%d" % (ho["chosen"]["short_window"], ho["chosen"]["long_window"])) in t, (t[:300], ho["chosen"])
+assert ("Candidati: %d;" % ho["candidates_count"]) in t and "Migliori combinazioni valutate" in t
+print("scelto SMA %d/%d, seme %d, %d combinazioni valutate in %.1f s nel browser (Pyodide)" % (
+    ho["chosen"]["short_window"], ho["chosen"]["long_window"], g["seed"], g["evaluations"], u["ms"] / 1000))
+PYEOF
+)" || fail "holdout genetico nel browser diverso dal Python locale: $gen"
+ok "holdout genetico nel browser uguale al Python locale: $genok"
 js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = false; return true; })()' >/dev/null
 
 # «Usa la configurazione del bot»: il modulo prende simbolo e parametri di state/status.json
