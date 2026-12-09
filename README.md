@@ -825,7 +825,8 @@ same_bar=...)` la conta con la stessa formula.
 `GET /api/rating?symbol=SPY&timeframes=15m,1h,1d` (contratto I20, entrambi facoltativi: simbolo del
 bot, tutti i timeframe) dà un riepilogo «a consenso» per 15 minuti, 1 ora e 1 giorno: 21 indicatori di
 `strategy/indicators.py` votano +1 (compra), 0 o −1 (vende) sull'**ultima candela chiusa** (la regola
-del bot, `strategy.rating.last_closed`); quelli non calcolabili (riscaldamento, MFI senza volume) non
+del bot: chiusa sia adesso sia all'ora del download, così una candela presa dalla cache mentre si formava
+non vota; senza l'ora del download l'ultima resta aperta); quelli non calcolabili (riscaldamento, MFI senza volume) non
 contano. Saldo = (compra − vende)/votanti: neutro entro ±0,1, «forte» oltre ±0,5, con almeno 8 votanti
 (altrimenti «dati insufficienti»). Votanti, in ordine: SMA ed EMA 10/20/50/100/200 (close sopra o sotto),
 RSI 14 (30/70), stocastico 14/3/3 (20/80 e K contro D), CCI 20 (±100), ADX 14 (sopra 20, +DI contro −DI),
@@ -838,17 +839,20 @@ Ichimoku, PSAR, ATR stop) e `oscillators` (gli altri otto).
 Nella risposta anche i **pivot** classici e di Fibonacci dall'ultima candela giornaliera chiusa (solo
 quando 1d è fra i timeframe chiesti). Storia scaricata: 1 mese a 15 minuti, 3 mesi a 1 ora, 2 anni
 giornaliera, con un fetcher a parte (cache di 5 minuti) che non cambia la fonte dell'ultimo download del
-bot. Un timeframe che non si scarica resta `available: false` con il motivo; `data_warning` è vero sulla
-serie simulata. Nel sito senza server (`web/static_api.rating`) c'è solo il giornaliero, dallo snapshot
-o dalla serie mock: 15m e 1h restano «solo con il server». API e sito danno la stessa risposta e gli
+bot; al massimo 2 richieste insieme (oltre: 503 con `Retry-After: 5`) e un solo WARNING per tipo
+d'errore di download. Un timeframe che non si scarica resta `available: false` con il motivo;
+`data_warning` è vero sulla serie simulata. Nel sito senza server (`web/static_api.rating`) c'è solo il
+giornaliero, dallo snapshot (con la sua ora, `updated_at` di `data/index.json`) o dalla serie mock (ultima
+candela aperta): 15m e 1h restano «solo con il server». API e sito danno la stessa risposta e gli
 stessi testi d'errore (`tests/test_rating.py`). È una lettura tecnica, non un consiglio né una previsione.
 
 **Filtro facoltativo del bot (`RATING_FILTER`).** Spento per predefinito (nessun download). Con
 `not_sell` il bot invia un nuovo BUY solo se il consenso giornaliero non è «vendita» né «vendita forte»;
 con `buy` solo con «acquisto» o «acquisto forte». Consenso non disponibile (dati di ripiego, dati
-insufficienti, errore) = niente BUY. Vendite, stop del bot e posizioni aperte non lo consultano mai. Il
-BUY negato è «saltato» (`skipped` e `risk_note` del segnale), non un blocco degli ordini; il consenso si
-riusa per 15 minuti. Stato in `/api/status` → `rating_filter` (null se spento) e nel segnale
+insufficienti, errore) = niente BUY. Vendite, stop del bot e posizioni aperte non lo consultano mai, e
+il bot lo chiama per ultimo, solo per un BUY che partirebbe (dopo il blocco per la qualità delle candele e
+l'attesa dell'incrocio). Il BUY negato è «saltato» (`skipped` e `risk_note` del segnale, log «Filtro del
+consenso su …»), non un blocco degli ordini; il consenso si riusa per 15 minuti. Stato in `/api/status` → `rating_filter` (null se spento) e nel segnale
 `rating_filter` (`label`, `score`, `bar`, `allowed`) nei cicli in cui il filtro ha valutato. Il backtest
 non simula il filtro.
 
