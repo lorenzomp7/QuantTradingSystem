@@ -152,6 +152,15 @@
   @media (max-width:480px) { #history-actions button { flex:1 1 100%; } #history-cmp th[scope=row], #history-cmp thead th:first-child, #history-cmp tr.grp th { white-space:normal; min-width:8.5em; max-width:8.5em; } }
   #server { background:rgba(59,130,246,.15); color:var(--accent); font-weight:500; }
   #server.backup { background:rgba(245,158,11,.15); color:#f59e0b; }
+  /* Consenso tecnico (giro 9, voce 42): badge con il testo (non solo il colore), che vanno a capo sul telefono. */
+  .rating-badges { list-style:none; margin:0; padding:0; display:flex; flex-wrap:wrap; gap:6px; }
+  .rating-badges .badge { display:inline-block; }
+  .badge.neutral { background:rgba(139,149,161,.18); color:#cbd5e1; } .badge.none { background:#0b0f14; color:var(--muted); border:1px solid var(--border); }
+  .rating-details { font-size:13px; color:var(--muted); margin-top:8px; overflow-wrap:anywhere; }
+  .rating-details div + div { margin-top:2px; }
+  #rating-meta { font-size:13px; color:var(--muted); margin:0 0 8px; overflow-wrap:anywhere; }
+  #rating-badges:focus-visible, #rating-load:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .pivot-row { margin-top:8px; } .pivot-row label { flex:0 1 260px; }
 </style>
 </head>
 <body>
@@ -180,6 +189,16 @@
     <h2>Account (paper)</h2>
     <div class="kv" id="account" tabindex="-1"><span>Caricamento…</span></div>
     <div class="note" id="account-note" hidden></div>
+  </section>
+
+  <section class="card" id="rating-card" aria-labelledby="rating-title">
+    <h2 id="rating-title">Consenso tecnico</h2>
+    <div id="rating-meta">Caricamento…</div>
+    <ul id="rating-badges" class="rating-badges" role="list" tabindex="-1"></ul>
+    <div id="rating-details" class="rating-details"></div>
+    <button id="rating-load" type="button" class="secondary" style="margin-top:10px;" hidden>Calcola il consenso giornaliero (carica Python)</button>
+    <div class="note" id="rating-note" role="status" aria-live="polite" hidden></div>
+    <div class="bt-note" id="rating-help">21 indicatori sull'ultima candela chiusa (10 medie mobili, Ichimoku, Parabolic SAR, ATR trailing stop, RSI, stocastico, CCI, ADX, Williams %R, MACD, MFI, Bollinger) votano compra, neutro o vende; saldo = (compra − vende) / indicatori calcolabili: neutro entro ±0,1, forte oltre ±0,5. Regole ispirate ai «Technical Ratings» di TradingView, scritte da zero. Si aggiorna ogni 5 minuti. Non è un consiglio d'investimento.</div>
   </section>
 
   <section class="card wide">
@@ -217,7 +236,14 @@
       <div class="row">
         <label>Motore del backtest<select id="bt-engine" aria-describedby="bt-engine-help"></select></label>
         <label>Quantità fissa<input id="bt-qty" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-engine-help" value="0"></label>
+        <label for="bt-sizer">Dimensionamento<select id="bt-sizer" aria-describedby="bt-sizer-help"></select></label>
       </div>
+      <div class="row" id="bt-vol-fields" hidden>
+        <label for="bt-risk-pct">Rischio per trade (% della cassa)<input id="bt-risk-pct" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-sizer-help" value="1"></label>
+        <label for="bt-atr-mult">Stop teorico (× ATR)<input id="bt-atr-mult" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-sizer-help" value="2"></label>
+        <label for="bt-atr-window">Finestra dell'ATR (candele)<input id="bt-atr-window" type="text" inputmode="numeric" autocomplete="off" aria-describedby="bt-sizer-help" value="14"></label>
+      </div>
+      <div class="bt-note" id="bt-sizer-help">Dimensionamento: «Quota della cassa» compra la quota investita (o la quantità fissa); «Rischio fisso per trade (ATR)» compra quanto basta a perdere il rischio scelto se il prezzo scende dello stop teorico: quantità = cassa × rischio % / (stop × ATR di Wilder della candela del segnale), al massimo la quota investita, come SIZER=volatility del bot. Solo con il motore a eventi: la pagina lo sceglie da sola.</div>
       <div class="bt-note" id="bt-engine-help">Motore a eventi: ordini veri del PaperBroker, barra per barra come il bot, stop compresi. Quantità fissa: unità comprate a ogni acquisto, come TRADE_QUANTITY del bot; solo con il motore a eventi, 0 = quota investita. Sensibilità ai costi e studi usano sempre il motore vettorizzato.</div>
       <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Gli stop valgono solo nel backtest: il bot non li applica.</div>
       <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
@@ -235,6 +261,7 @@
     <div class="bt-note" id="bt-execution" hidden></div>
     <div class="bt-note" id="bt-stops" hidden></div>
     <div class="bt-note" id="bt-engine-used" hidden></div>
+    <div class="bt-note" id="bt-rating-note" hidden></div>
     <div class="bt-alert" id="bt-pending" hidden></div>
     <div class="metrics" id="metrics"></div>
     <button id="metrics-more" type="button" class="secondary" aria-controls="metrics" aria-expanded="false" hidden></button>
@@ -258,6 +285,8 @@
     <h2 style="margin-top:16px;">Prezzi e drawdown</h2>
     <div id="price-wrap">
       <div id="price-box" role="img" aria-label="Grafico dei prezzi: nessun grafico disegnato"></div>
+      <div class="row pivot-row"><label for="price-pivots">Pivot sul grafico<select id="price-pivots" aria-describedby="price-pivots-note"></select></label></div>
+      <div class="bt-note" id="price-pivots-note" hidden></div>
       <small style="color:var(--muted)">Candele del periodo valutato · <span style="color:#60a5fa">blu</span> = SMA breve · <span style="color:#f59e0b">arancio</span> = SMA lunga · <span style="color:var(--green)">▲</span> BUY / <span style="color:var(--red)">▼</span> SELL, un segno per ordine eseguito · sotto: drawdown % della strategia<span id="price-utc" hidden> · ore in UTC</span>. Grafico: <a href="https://www.tradingview.com/" target="_blank" rel="noopener" style="color:var(--accent)">TradingView Lightweight Charts™</a>, Copyright © TradingView, Inc.</small>
     </div>
     <div class="bt-note" id="price-note" hidden></div>
@@ -346,6 +375,8 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let chart, priceChart = null;
+// Pivot del grafico dei prezzi (giro 9): dati dell'ultima risposta di /api/rating e motivo se mancano.
+let pivotData = null, pivotError = "";
 // La chiave resta solo per questa scheda (sessionStorage): su GitHub Pages l'origine
 // lorenzomp7.github.io è condivisa da tutte le pagine dell'account, e localStorage con lei.
 try { localStorage.removeItem("qts_api_key"); $("apikey").value = sessionStorage.getItem("qts_api_key") || ""; } catch (e) {}
@@ -572,6 +603,13 @@ const FORM_NUMBERS = [
 // Il motore a eventi modella gli stop? Sì dall'integrazione del giro 4 (stop, target e trailing come il
 // vettorizzato): il controllo del modulo resta, spento, per un motore che non li avesse.
 const EVENTS_MODEL_STOPS = true;
+// Rischio fisso per trade (giro 9, contratto I19): campo, etichetta, minimo (escluso per i decimali), massimo, intero.
+const VOL_NUMBERS = [["risk_pct", "Rischio per trade (%)", 0, 100, false], ["atr_mult", "Stop teorico (× ATR)", 0, 100, false],
+                     ["atr_window", "Finestra dell'ATR (candele)", 1, 500, true]];
+// «rischio 1% della cassa, stop teorico a 2 × ATR(14)»: il rischio fisso in parole (numeri come nel modulo).
+function volParts(v) {
+  return `rischio ${plain(v.risk_pct)}% della cassa, stop teorico a ${plain(v.atr_mult)} × ATR(${plain(v.atr_window)})`;
+}
 function withinLimits(n, min, max, minOut = false, maxOut = false) {
   return Number.isFinite(n) && (minOut ? n > min : n >= min) && (maxOut ? n < max : n <= max);
 }
@@ -612,7 +650,26 @@ function checkValues(raw) {
   // Come l'API: il backtest vettorizzato non modella la quantità fissa (422 se la si chiede).
   if (parsed.trade_quantity > 0 && !(raw && raw.engine === "events"))
     errors.push({ field: "trade_quantity", text: "Quantità fissa: vale solo con il motore a eventi. Scegli «A eventi» in Motore del backtest, oppure scrivi 0." });
-  const order = ["symbol", ...FORM_NUMBERS.map(f => f[0])];
+  // Rischio fisso per trade (giro 9, I19): i tre campi contano (e vanno nei valori) solo con sizer=volatility, con i limiti
+  // di web/report.check_sizing; come l'API, niente quantità fissa e solo il motore a eventi.
+  if (raw && raw.sizer === "volatility") {
+    values.sizer = "volatility";
+    for (const [field, label, min, max, whole] of VOL_NUMBERS) {
+      const t = text(field);
+      values[field] = t;
+      const n = (whole ? /^\d+$/ : /^\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
+      if (!(whole ? withinLimits(n, min, max) : withinLimits(n, min, max, true, false))) {
+        errors.push({ field, text: `${label}: scrivi un numero ${whole ? `intero tra ${plain(min)} e ${plain(max)}` : `maggiore di ${plain(min)} e al massimo ${plain(max)}`}.` });
+        continue;
+      }
+      parsed[field] = n; values[field] = String(n);
+    }
+    if (parsed.trade_quantity > 0)
+      errors.push({ field: "trade_quantity", text: "Quantità fissa: con «Rischio fisso per trade» non vale. Scrivi 0, oppure scegli «Quota della cassa» in Dimensionamento." });
+    if (raw.engine !== "events")
+      errors.push({ field: "sizer", text: "Rischio fisso per trade: vale solo con il motore a eventi. Scegli «A eventi» in Motore del backtest, oppure «Quota della cassa» in Dimensionamento." });
+  }
+  const order = ["symbol", ...FORM_NUMBERS.map(f => f[0]), "sizer", ...VOL_NUMBERS.map(f => f[0])];
   errors.sort((a, b) => order.indexOf(a.field) - order.indexOf(b.field));
   return { values, errors };
 }
@@ -646,6 +703,11 @@ function botConfig(s) {
   for (const k of ["short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps"]) if (isNum(p[k])) out[k] = p[k];
   if (isNum(p.position_size_pct)) out.position_size_pct = Math.min(Math.max(p.position_size_pct, 0), 100);
   if (isNum(p.trade_quantity) && p.trade_quantity > 0) out.trade_quantity = p.trade_quantity;
+  // Giro 9 (I19): il bot dimensiona con il rischio fisso per trade (SIZER=volatility); gli altri sizer non aggiungono nulla.
+  if (p.sizer === "volatility") {
+    out.sizer = "volatility";
+    for (const k of ["risk_pct", "atr_mult", "atr_window"]) if (isNum(p[k])) out[k] = p[k];
+  }
   const interval = p.interval ?? s.data_interval, period = p.period ?? s.data_period;
   if (typeof interval === "string" && interval) out.interval = interval;
   if (typeof period === "string" && period) out.period = period;
@@ -694,7 +756,10 @@ function assumptionRows(a, asOf, warm = null) {
     ["execution", "Esecuzione", txt(execution.rule)],
     ["fee_bps", "Commissione", `${num(a.fee_bps)} bps a ogni cambio di posizione`],
     ["slippage_bps", "Slippage", `${num(a.slippage_bps)} bps sul prezzo eseguito, a sfavore`],
-    ["sizing", "Dimensionamento", fixedQty ? `quantità fissa ${plain(sizing.trade_quantity)} a ogni acquisto (TRADE_QUANTITY)`
+    ["sizing", "Dimensionamento", sizing.sizer === "volatility"
+      ? `rischio ${plain(sizing.risk_pct)}% della cassa per trade, stop teorico a ${plain(sizing.atr_mult)} × ATR(${plain(sizing.atr_window)}) ` +
+        `della candela del segnale, al massimo ${shareText(sizing.position_size_pct)}% della cassa`
+      : fixedQty ? `quantità fissa ${plain(sizing.trade_quantity)} a ogni acquisto (TRADE_QUANTITY)`
       : `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
         (sizing.trade_quantity_modeled === false ? "; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest" : "")],
     ["stops", "Stop", stops.length ? `${stops.join(" · ")} (solo nel backtest: il bot non li applica)` : "spenti"],
@@ -1227,6 +1292,8 @@ const HISTORY_KEY = "qts_backtest_history_v1";
 const HISTORY_MAX = 20, HISTORY_BYTES = 256 * 1024, HISTORY_POINTS = 120, HISTORY_PICK_MAX = 4;
 const HISTORY_PARAMS = ["short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "execution", "position_size_pct",
   "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity"];
+// Rischio fisso per trade (giro 9): nei parametri della voce solo se la prova l'ha usato.
+const HISTORY_SIZING = ["sizer", "risk_pct", "atr_mult", "atr_window"];
 const HISTORY_ASSUMPTIONS = ["period_start", "period_end", "bars", "warmup_bars", "data_warning", "bars_per_year", "annualization_method",
   "dataset_sha256", "dataset_rows"];
 const HISTORY_METRICS = ["total_return_pct", "cagr_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct", "annual_volatility_pct",
@@ -1264,6 +1331,8 @@ function cleanHistoryEntry(e) {
     else if (k === "trade_quantity") { if (finiteOr(p[k]) > 0) params[k] = p[k]; }
     else params[k] = finiteOr(p[k]);
   }
+  if (p.sizer === "volatility" && ["risk_pct", "atr_mult", "atr_window"].every(k => finiteOr(p[k]) !== null))
+    Object.assign(params, { sizer: "volatility", risk_pct: p.risk_pct, atr_mult: p.atr_mult, atr_window: p.atr_window });
   const assumptions = {};
   for (const k of HISTORY_ASSUMPTIONS) {
     assumptions[k] = k === "data_warning" ? (typeof a[k] === "boolean" ? a[k] : null)
@@ -1292,6 +1361,8 @@ function historyEntry(body, now = Date.now(), id = null) {
   const pts = Array.isArray(body.equity_curve) ? body.equity_curve.filter(q => q && typeof q.date === "string") : [];
   const params = Object.fromEntries(HISTORY_PARAMS.filter(k => k !== "trade_quantity").map(k => [k, p[k]]));
   if (sizing.trade_quantity_modeled === true) params.trade_quantity = sizing.trade_quantity;
+  if (sizing.sizer === "volatility")
+    Object.assign(params, { sizer: "volatility", risk_pct: sizing.risk_pct, atr_mult: sizing.atr_mult, atr_window: sizing.atr_window });
   return cleanHistoryEntry({ v: 1, id: id || historyId(now), saved_at: new Date(now).toISOString(),
     symbol: body.symbol, interval: body.interval, period: body.period, data_source: body.data_source ?? a.data_source, engine: a.engine ?? m.engine,
     params,
@@ -1303,7 +1374,8 @@ function historyEntry(body, now = Date.now(), id = null) {
 }
 // La stessa prova: parametri, motore, simbolo, candele, periodo e impronta dei dati uguali.
 function historyKey(e) {
-  return JSON.stringify([HISTORY_PARAMS.map(k => e.params[k] ?? null), e.engine, e.symbol, e.interval, e.period, e.assumptions.dataset_sha256]);
+  return JSON.stringify([HISTORY_PARAMS.map(k => e.params[k] ?? null), e.engine, e.symbol, e.interval, e.period, e.assumptions.dataset_sha256,
+    HISTORY_SIZING.map(k => e.params[k] ?? null)]);
 }
 // La voce nuova in cima; una prova ripetuta sostituisce la vecchia; al massimo `max` voci e `bytes` byte di JSON
 // (si tolgono le più vecchie, in fondo).
@@ -1401,6 +1473,70 @@ function historyCompare(entries) {
     (labels.length ? `, dal ${when(labels[0])} al ${when(labels[labels.length - 1])}.` : ".");
   return { heads: entries.map((e, i) => ({ title: `Prova ${i + 1}`, sub: `${txt(e.symbol)} ${txt(e.interval)} · ${smaText(e.params)}`, when: savedText(e.saved_at) })),
     groups, warnings, chart: { labels, lines, aria } };
+}
+
+// Consenso tecnico (giro 9, voce 42, contratto I20). Timeframe nell'ordine dell'API; testo di web/rating.STATIC_INTRADAY_REASON.
+const RATING_TFS = ["15m", "1h", "1d"];
+const STATIC_INTRADAY_REASON = "senza server ci sono solo le candele giornaliere: 15m e 1h si calcolano con l'API";
+const RATING_PYTHON_TEXT = "1d: si calcola con Python nel browser: premi «Calcola il consenso giornaliero (carica Python)» oppure esegui un backtest.";
+// Inizio della candela che ha votato: «09/12 14:30 UTC» intraday, «08/12/2026» per il giornaliero; «—» se non è una data.
+function ratingBarText(bar, tf) {
+  const m = typeof bar === "string" ? /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/.exec(bar) : null;
+  if (!m) return "—";
+  return tf === "1d" || m[4] === undefined ? `${m[3]}/${m[2]}/${m[1]}` : `${m[3]}/${m[2]} ${m[4]}:${m[5]} UTC`;
+}
+// Il filtro del consenso del bot (status.rating_filter, I20) in parole: null se lo stato non ha la chiave (bot di prima).
+function ratingFilterText(rf) {
+  if (rf === undefined) return null;
+  if (!rf || typeof rf !== "object") return "spento (RATING_FILTER=off)";
+  let t = rf.mode === "not_sell" ? "acceso: nuovi BUY solo se il consenso 1d non è «vendita» né «vendita forte» (RATING_FILTER=not_sell)"
+        : rf.mode === "buy" ? "acceso: nuovi BUY solo con consenso 1d «acquisto» o «acquisto forte» (RATING_FILTER=buy)"
+        : `acceso (RATING_FILTER=${txt(rf.mode)})`;
+  const last = rf.last && typeof rf.last === "object" ? rf.last : null;
+  if (last) t += `; ultimo consenso «${txt(last.label_text)}» (saldo ${signed(last.score, 2)}, candela del ${ratingBarText(last.bar, "1d")})`;
+  if (typeof rf.error === "string" && rf.error) t += `; consenso non disponibile: ${rf.error}`;
+  return t;
+}
+// Badge (testo «15m · acquisto forte» e tipo per il colore) e riga di dettaglio per timeframe, solo testo: chi li mostra li
+// passa da esc(). `staticSite`: senza server 15m e 1h si dicono «solo con il server»; body null = Python non ancora caricato.
+function ratingView(body, staticSite = false) {
+  const kindOf = (l) => (l === "strong_buy" || l === "buy" ? "buy" : l === "strong_sell" || l === "sell" ? "sell" : l === "neutral" ? "neutral" : "none");
+  if (body === null && staticSite) return { symbol: null,
+    badges: [{ tf: "15m", text: "15m · solo con il server", kind: "none" }, { tf: "1h", text: "1h · solo con il server", kind: "none" },
+             { tf: "1d", text: "1d · da calcolare", kind: "none" }],
+    details: [`15m: ${STATIC_INTRADAY_REASON}`, `1h: ${STATIC_INTRADAY_REASON}`, RATING_PYTHON_TEXT] };
+  const frames = body && typeof body === "object" && body.timeframes && typeof body.timeframes === "object" && !Array.isArray(body.timeframes) ? body.timeframes : {};
+  const badges = [], details = [];
+  for (const tf of RATING_TFS) {
+    const f = frames[tf];
+    if (!f || typeof f !== "object") continue;
+    if (f.available !== true) {
+      badges.push({ tf, text: `${tf} · ${staticSite && tf !== "1d" ? "solo con il server" : "non disponibile"}`, kind: "none" });
+      details.push(`${tf}: ${txt(f.reason)}`);
+    } else if (typeof f.label !== "string" || !f.label) {
+      badges.push({ tf, text: `${tf} · dati insufficienti`, kind: "none" });
+      details.push(`${tf}: ${txt(f.reason)}`);
+    } else {
+      const missing = typeof f.missing === "number" && f.missing > 0 ? ` · ${num(f.missing)} ${f.missing === 1 ? "non calcolabile" : "non calcolabili"}` : "";
+      badges.push({ tf, text: `${tf} · ${txt(f.label_text)}`, kind: kindOf(f.label) });
+      details.push(`${tf}: ${num(f.buy)} compra · ${num(f.sell)} vende · ${num(f.neutral)} neutri · saldo ${signed(f.score, 2)} · ` +
+        `candela chiusa ${ratingBarText(f.bar, tf)}${missing}${f.data_warning === true ? " · dati simulati" : ""}`);
+    }
+  }
+  return { symbol: body && typeof body.symbol === "string" ? body.symbol : null, badges, details };
+}
+// Pivot (I20, `pivots` di /api/rating) come linee del grafico, dall'alto: [] se mancano o se un livello non è un numero.
+const PIVOT_ORDER = ["R3", "R2", "R1", "P", "S1", "S2", "S3"];
+function pivotLines(pv, kind) {
+  const set = pv && typeof pv === "object" && (kind === "classic" || kind === "fibonacci") ? pv[kind] : null;
+  if (!set || typeof set !== "object") return [];
+  const out = PIVOT_ORDER.map(title => ({ title, price: set[title] }));
+  return out.every(l => typeof l.price === "number" && Number.isFinite(l.price)) ? out : [];
+}
+function pivotLegend(pv, kind) {
+  if (!pivotLines(pv, kind).length) return "";
+  return `Pivot ${kind === "classic" ? "classici" : "di Fibonacci"} dalla candela giornaliera del ${ratingBarText(pv.based_on, "1d")} ` +
+    `(H ${num(pv.high)}, L ${num(pv.low)}, C ${num(pv.close)}): linee tratteggiate, dall'alto ${PIVOT_ORDER.join(", ")}.`;
 }
 // --- funzioni pure: fine ---
 
@@ -1682,7 +1818,7 @@ async function staticGet(path, q, ms = 0) {
     return { ok: true, status: 200, body: { symbol: lastStatus && lastStatus.symbol || null, initial_capital: null, source: "equity.csv",
                                             rows: rows.slice(-Number(q.get("limit") || 1000)) } };
   }, ms);
-  const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs" }[path];
+  const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs", "/api/rating": "rating" }[path];
   const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study",
                   "/api/backtest/grid": "grid", "/api/backtest/multi": "multi" }[path];
   if (!fn && !study) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
@@ -1910,6 +2046,8 @@ function drawStatus(s) {
     // Protezioni (voce 23, I3): una riga sempre; la nota dell'ultimo ciclo solo se c'è (risk_note assente = null).
     Protezioni: riskText(s.risk),
     ...(typeof sig.risk_note === "string" && sig.risk_note ? { "Nota delle protezioni": sig.risk_note } : {}),
+    // Giro 9 (I20): filtro del consenso tecnico sui nuovi BUY; la riga c'è se lo stato ha la chiave (null = spento).
+    ...(ratingFilterText(s.rating_filter) !== null ? { "Filtro del consenso": ratingFilterText(s.rating_filter) } : {}),
     // Solo sul server di riserva (Render): chi ha il bot adesso.
     ...(standbyText(s.standby) ? { Staffetta: standbyText(s.standby) } : {}),
     Errore: s.last_error,
@@ -2054,11 +2192,92 @@ $("boteq-box").addEventListener("toggle", () => { if ($("boteq-box").open) loadB
 RETRY.status = RETRY.account = () => loadBot(true);
 RETRY.logs = () => loadLogs(true);
 
+// Consenso tecnico (giro 9, voce 42, contratto I20): GET /api/rating con simbolo e timeframe del bot (predefiniti dell'API),
+// al più una volta ogni 5 minuti dal giro periodico; una risposta superata si scarta. Senza server Python non si carica per
+// questo: 15m e 1h si dicono «solo con il server» e il giornaliero si calcola quando Python c'è già (dopo un backtest) o col
+// pulsante. Gli errori stanno nella riga #rating-note (role=status), con «Riprova»; i badge di prima restano.
+const RATING_EVERY_MS = 5 * 60 * 1000;
+const RATING_CLASS = { buy: "on", sell: "off", neutral: "neutral", none: "none" };
+let ratingSeq = 0, ratingPending = null, ratingAt = 0, ratingBody = null, ratingAsked = false, ratingNoteKey = "";
+const utcIso = (v) => (typeof v === "string" && STAMP.test(v) && !/(Z|[+-]\d{2}:?\d{2})$/.test(v) ? v + "Z" : v);
+function drawRating(body) {
+  if (body !== null && (!body || typeof body !== "object")) throw new Error("forma");
+  const v = ratingView(body, !!STATIC);
+  $("rating-badges").innerHTML = v.badges.map(b => `<li role="listitem"><span class="badge ${RATING_CLASS[b.kind] || "none"}">${esc(b.text)}</span></li>`).join("");
+  $("rating-details").innerHTML = v.details.map(d => `<div>${esc(d)}</div>`).join("");
+  const at = body ? ago(utcIso(body.evaluated_at), "calcolato ") : null;
+  $("rating-meta").innerHTML = body === null ? "Senza server: 15m e 1h solo con il server, il giornaliero con Python nel browser."
+    : `${esc(txt(v.symbol))} · ` + (at instanceof Markup ? at.html : esc(txt(at)));
+  $("rating-load").hidden = !(STATIC && body === null && !ratingAsked);
+}
+function ratingSay(text, retry = false) {
+  const note = $("rating-note"), key = text + "|" + retry;
+  if (key === ratingNoteKey) return;   // stesso avviso: non si riscrive, così non si rilegge
+  ratingNoteKey = key;
+  note.textContent = ""; note.hidden = !text; note.className = "note" + (retry ? " error" : "");
+  if (!text) return;
+  const span = document.createElement("span");
+  span.textContent = text; note.append(span);
+  if (!retry) return;
+  const button = document.createElement("button");
+  button.type = "button"; button.className = "secondary"; button.textContent = "Riprova";
+  button.setAttribute("aria-label", "Riprova: consenso tecnico");
+  button.addEventListener("click", retryRating);
+  note.append(button);
+}
+function loadRating(force = false) {
+  if (ratingPending && !force) return ratingPending;
+  if (STATIC && !pyLoaded && !ratingAsked) { if (!ratingBody) drawRating(null); return Promise.resolve("idle"); }
+  if (!force && ratingAt && Date.now() - ratingAt < RATING_EVERY_MS) return Promise.resolve("idle");
+  const seq = ++ratingSeq, loadingPy = STATIC && !pyLoaded, ms = loadingPy ? PYTHON_LOAD_TIMEOUT_MS : SECTION_TIMEOUT_MS;
+  ratingAt = Date.now();
+  // Sul server simbolo e timeframe sono quelli del bot (predefiniti dell'API); senza server il simbolo dello stato del bot.
+  const q = new URLSearchParams();
+  if (STATIC && lastStatus && typeof lastStatus.symbol === "string" && lastStatus.symbol.trim()) q.set("symbol", lastStatus.symbol.trim());
+  if (loadingPy) ratingSay("Preparo Python nel browser (la prima volta scarica circa 20 MB)…");
+  const run = (async () => {
+    let r = null, why = null;
+    try {
+      const sent = apiGet("/api/rating", q, ms);
+      sent.catch(() => {});
+      r = STATIC ? await within(sent, ms) : await sent;
+    } catch (e) { why = errorText(e, navigator.onLine !== false); }
+    if (seq !== ratingSeq) return "superseded";
+    if (why === null && r.ok) {
+      try { drawRating(r.body); ratingBody = r.body; ratingSay(""); return "ok"; } catch (e) { why = "risposta non valida"; }
+    }
+    if (why === null && r.status === 404 && !STATIC) { ratingSay("Consenso tecnico non disponibile: questo server non ha /api/rating."); return "error"; }
+    if (why === null) { const d = r.body && r.body.detail; why = `errore ${r.status}` + (typeof d === "string" && d ? `: ${d}` : ""); }
+    ratingSay(`Consenso tecnico: caricamento non riuscito (${why}).` + (ratingBody ? " Dati mostrati: quelli di prima." : ""), true);
+    return "error";
+  })();
+  ratingPending = run;
+  run.finally(() => { if (ratingPending === run) ratingPending = null; });
+  return run;
+}
+// «Riprova»: il pulsante dice «Riprovo…»; se va bene il fuoco va sui badge, altrimenti resta sul pulsante (se era lì).
+async function retryRating() {
+  const button = $("rating-note").querySelector("button");
+  if (!button || button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true"); button.textContent = "Riprovo…";
+  const active = document.activeElement;
+  const state = await loadRating(true);
+  const mine = !active || active === button || active === document.body;
+  if (state === "ok") { if (mine) $("rating-badges").focus(); return; }
+  const now = $("rating-note").querySelector("button");
+  if (!now) return;
+  now.removeAttribute("aria-disabled"); now.textContent = "Riprova";
+  if (mine) now.focus();
+}
+$("rating-load").addEventListener("click", () => { ratingAsked = true; $("rating-load").hidden = true; loadRating(true); });
+
 // Giro periodico (force = false): le sezioni che stanno già caricando non ripartono.
 // Restituisce una Promise che si chiude quando tutte le sezioni hanno finito (bene o male).
 function refresh(force = false) {
   tickTimes();
   if (lastStatus) drawLate(lastStatus);
+  // Il consenso tecnico ha il suo ritmo (5 minuti) e non si aspetta: un /api/rating lento non tiene occupati i comandi.
+  loadRating();
   return Promise.all([loadBot(force === true), loadLogs(force === true), $("boteq-box").open ? loadBotEquity() : null]);
 }
 
@@ -2161,6 +2380,10 @@ fillSelect("bt-interval", BT_INTERVALS, "1d");
 fillSelect("bt-period", BT_PERIODS, "2y");
 fillSelect("bt-exec", { next_open: "All'apertura della barra successiva", close: "Al close del segnale (solo per confronto)" }, "next_open");
 fillSelect("bt-engine", { vectorized: "Vettorizzato (veloce)", events: "A eventi (ordini del PaperBroker)" }, "vectorized");
+// Dimensionamento (giro 9, I19): col rischio fisso compaiono i suoi tre campi e il motore passa a eventi.
+fillSelect("bt-sizer", { percent: "Quota della cassa", volatility: "Rischio fisso per trade (ATR)" }, "percent", false);
+function syncSizer() { $("bt-vol-fields").hidden = $("bt-sizer").value !== "volatility"; }
+$("bt-sizer").addEventListener("change", () => { if ($("bt-sizer").value === "volatility") $("bt-engine").value = "events"; syncSizer(); });
 // I periodi che l'API rifiuterebbe per l'intervallo scelto non si possono scegliere; se quello
 // scelto non è più ammesso si passa al più lungo ammesso, e una riga sotto il modulo lo dice
 // (visibile, non annunciata: la regione viva della scheda è una sola). `byUser`: la persona
@@ -2190,8 +2413,10 @@ syncPeriods();
 // col motore predefinito la richiesta del backtest è quella di sempre.
 const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "bt-long", initial_capital: "bt-capital",
                    fee_bps: "bt-fee", slippage_bps: "bt-slippage", position_size_pct: "bt-size", stop_loss_pct: "bt-stop",
-                   take_profit_pct: "bt-target", trailing_pct: "bt-trailing", trade_quantity: "bt-qty" };
-const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity"];
+                   take_profit_pct: "bt-target", trailing_pct: "bt-trailing", trade_quantity: "bt-qty",
+                   sizer: "bt-sizer", risk_pct: "bt-risk-pct", atr_mult: "bt-atr-mult", atr_window: "bt-atr-window" };
+const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity",
+                         "sizer", "risk_pct", "atr_mult", "atr_window"];
 const STOP_FIELDS = ["stop_loss_pct", "take_profit_pct", "trailing_pct"];
 function readForm() {
   syncPeriods();
@@ -2203,7 +2428,15 @@ function readForm() {
     position_size_pct: values.position_size_pct });
   for (const k of STOP_FIELDS) if (values[k]) q.set(k, values[k]);
   const bq = new URLSearchParams(q);
-  if (engine === "events") { bq.set("engine", "events"); bq.set("trade_quantity", values.trade_quantity || "0"); }
+  // Col motore a eventi il dimensionamento va sempre esplicito (I19): senza, l'API userebbe quello del bot (SIZER), non
+  // quello del modulo. Rischio fisso: i suoi tre numeri; altrimenti quantità fissa (> 0) o quota della cassa.
+  if (values.sizer === "volatility") {
+    bq.set("engine", "events"); bq.set("trade_quantity", "0"); bq.set("sizer", "volatility");
+    for (const k of ["risk_pct", "atr_mult", "atr_window"]) bq.set(k, values[k]);
+  } else if (engine === "events") {
+    bq.set("engine", "events"); bq.set("trade_quantity", values.trade_quantity || "0");
+    bq.set("sizer", Number(values.trade_quantity) > 0 ? "fixed" : "percent");
+  }
   return { q, bq, errors };
 }
 function formQuery() { return readForm().q; }
@@ -2222,7 +2455,7 @@ const TRADE_ROWS = 10;
 const CHART_LABEL = $("chart").getAttribute("aria-label");
 let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
-  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-pending", "bt-sample", "trades-more",
+  for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-rating-note", "bt-pending", "bt-sample", "trades-more",
                     "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note", "bt-costs-more",
                     "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly", "bt-same", "bt-today"]) $(id).hidden = true;
   clearPriceChart();
@@ -2260,7 +2493,7 @@ $("bt-run").addEventListener("click", runBacktest);
 // «Usa la configurazione del bot»: attivo quando lo stato del bot è arrivato e dice almeno un
 // parametro; altrimenti disattivato (aria-disabled), con il motivo scritto sotto.
 let botKnown = false;   // lo stato del bot è stato chiesto almeno una volta (bene o male)
-const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi, quota investita e quantità fissa del bot (stop spenti) ed esegue il backtest; con una quantità fissa usa il motore a eventi.";
+const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi, quota investita, quantità fissa e dimensionamento del bot (stop spenti) ed esegue il backtest; con una quantità fissa o il rischio fisso per trade usa il motore a eventi.";
 function syncBotButton() {
   const button = $("bt-bot"), note = $("bt-bot-note"), cfg = botConfig(lastStatus);
   const why = cfg ? "" : !botKnown ? "Configurazione del bot: in caricamento…"
@@ -2279,7 +2512,7 @@ function syncBotButton() {
 // Modulo toccato dopo «Usa la configurazione del bot»: non è più la configurazione del bot,
 // e la riga torna a dire cosa fa il pulsante.
 for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec",
-                  "bt-size", "bt-stop", "bt-target", "bt-trailing", "bt-engine", "bt-qty"]) {
+                  "bt-size", "bt-stop", "bt-target", "bt-trailing", "bt-engine", "bt-qty", "bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window"]) {
   for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
     if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
   });
@@ -2301,6 +2534,15 @@ function useBotConfig() {
   $("bt-engine").value = fixed ? "events" : "vectorized";
   $("bt-qty").value = fixed ? plain(cfg.trade_quantity) : "0";
   $("bt-qty").removeAttribute("aria-invalid");
+  // Rischio fisso per trade del bot (SIZER=volatility, giro 9): i suoi numeri nel modulo e il motore a eventi.
+  const vol = cfg.sizer === "volatility";
+  $("bt-sizer").value = vol ? "volatility" : "percent";
+  if (vol) {
+    set("bt-risk-pct", cfg.risk_pct); set("bt-atr-mult", cfg.atr_mult); set("bt-atr-window", cfg.atr_window);
+    $("bt-engine").value = "events";
+  }
+  for (const id of ["bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window"]) $(id).removeAttribute("aria-invalid");
+  syncSizer();
   // Gli stop sono solo del backtest (Piano 37): il bot non li ha, quindi si spengono.
   const cleared = ["bt-stop", "bt-target", "bt-trailing"].some(id => $(id).value.trim() !== "");
   for (const id of ["bt-stop", "bt-target", "bt-trailing"]) { $(id).value = ""; $(id).removeAttribute("aria-invalid"); }
@@ -2314,7 +2556,9 @@ function useBotConfig() {
   const mineOk = !mine.errors.some(e => e.field === "position_size_pct");
   const formSize = mineOk ? `la quota del modulo, ${plain(Number(mine.values.position_size_pct))}%`
                           : "la quota del modulo, che ora non è valida: correggila";
+  const volText = `rischio ${$("bt-risk-pct").value}% della cassa, stop teorico a ${$("bt-atr-mult").value} × ATR(${$("bt-atr-window").value})`;
   const sizing = (fixed ? ` Il bot compra una quantità fissa (${plain(cfg.trade_quantity)}): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker.`
+                        : vol ? ` Il bot usa il rischio fisso per trade (${volText}): il backtest usa il motore a eventi.`
                         : size === 0 ? ` Il bot non investe (quota 0%): il backtest usa ${formSize}.` : "")
     + (cleared ? " Stop svuotati: il bot non li usa." : "");
   // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
@@ -2442,6 +2686,8 @@ async function backtest(byUser = false, save = byUser === true) {
   } catch (e) { return fail("Errore: risposta non valida."); }
   if (save) { try { rememberBacktest(body); } catch (e) {} }   // storico (voce 21): un suo errore non ferma grafico, costi e studi
   safeDrawPriceChart(body);   // un errore nel grafico dei prezzi non ferma costi e studi
+  loadPivots(body).catch(() => {});   // pivot (giro 9): una richiesta a parte, che non ferma nulla
+  if (STATIC && !ratingBody && pyLoaded) loadRating(true);   // Python ora c'è: il consenso giornaliero si può calcolare
   costs(q, seq);
   studyQuery = q; studyBody = body;   // gli studi usano i parametri del backtest, senza motore né quantità
   runOpenStudies();
@@ -2582,8 +2828,13 @@ function fillForm(e) {
   if (typeof p.position_size_pct === "number") set("bt-size", p.position_size_pct);
   set("bt-stop", p.stop_loss_pct); set("bt-target", p.take_profit_pct); set("bt-trailing", p.trailing_pct);
   const fixed = typeof p.trade_quantity === "number" && p.trade_quantity > 0;
-  $("bt-engine").value = e.engine === "events" || fixed ? "events" : "vectorized";
+  // Rischio fisso per trade (giro 9): rimesso com'era nella prova, motore a eventi.
+  const vol = p.sizer === "volatility";
+  $("bt-sizer").value = vol ? "volatility" : "percent"; $("bt-sizer").removeAttribute("aria-invalid");
+  if (vol) { set("bt-risk-pct", p.risk_pct); set("bt-atr-mult", p.atr_mult); set("bt-atr-window", p.atr_window); }
+  $("bt-engine").value = e.engine === "events" || fixed || vol ? "events" : "vectorized";
   set("bt-qty", fixed ? p.trade_quantity : 0);
+  syncSizer();
   syncPeriods(true);
   if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
 }
@@ -2631,11 +2882,21 @@ function drawNotes(body) {
   const count = (list, total) => (typeof total === "number" && Number.isFinite(total) ? total : Array.isArray(list) ? list.length : null);
   const qty = typeof m.trade_quantity === "number" && Number.isFinite(m.trade_quantity) && m.trade_quantity > 0 ? m.trade_quantity : 0;
   const rejected = count(body.rejected, body.rejected_total), skipped = count(body.skipped, body.skipped_total);
+  // Rischio fisso per trade (giro 9): da assumptions.sizing, o dalle metriche di un'API che non lo scrive lì.
+  const as = body.assumptions && typeof body.assumptions === "object" && body.assumptions.sizing && typeof body.assumptions.sizing === "object" ? body.assumptions.sizing : null;
+  const vs = as && as.sizer === "volatility" ? as
+    : m.sizing === "volatility" && m.volatility_sizing && typeof m.volatility_sizing === "object" ? { ...m.volatility_sizing, position_size_pct: m.position_size_pct } : null;
   $("bt-engine-used").textContent = !events ? "" : "Motore a eventi: ordini veri del PaperBroker, " +
-    (qty ? `quantità fissa ${plain(qty)} a ogni acquisto` : `quota ${shareText(m.position_size_pct ?? params.position_size_pct)}% della cassa a ogni acquisto`) +
+    (qty ? `quantità fissa ${plain(qty)} a ogni acquisto`
+      : vs ? `rischio fisso per trade (${volParts(vs)}), al massimo ${shareText(vs.position_size_pct)}% della cassa`
+      : `quota ${shareText(m.position_size_pct ?? params.position_size_pct)}% della cassa a ogni acquisto`) +
     (rejected === null && skipped === null ? "." : `; ordini rifiutati ${num(rejected ?? 0)}, saltati ${num(skipped ?? 0)}.`) +
     " La sensibilità ai costi resta del motore vettorizzato.";
   $("bt-engine-used").hidden = !events;
+  // Filtro del consenso del bot (RATING_FILTER, giro 9): il backtest non lo simula, e lo dice.
+  const rf = lastStatus && lastStatus.rating_filter && typeof lastStatus.rating_filter === "object" ? lastStatus.rating_filter : null;
+  $("bt-rating-note").textContent = rf ? `Il bot ha il filtro del consenso tecnico acceso (RATING_FILTER=${txt(rf.mode)}): il filtro del consenso del bot non è simulato nel backtest.` : "";
+  $("bt-rating-note").hidden = !rf;
   // Avviso rosso (Piano 20): dati simulati, chiesti o di ripiego (`assumptions.data_warning`).
   $("bt-mock").hidden = !(body.data_source === "mock" || (body.assumptions && body.assumptions.data_warning === true));
 
@@ -3003,7 +3264,7 @@ function runOpenStudies() { for (const [name, st] of Object.entries(STUDIES)) if
 // studio) annulla da solo il suo lavoro. La POST non ha header propri (resta una «simple request» CORS, senza
 // preflight) tranne X-API-Key quando la casella è compilata.
 const JOB_KINDS = { holdout: "holdout", mc: "monte-carlo", signal: "signal-study", grid: "grid", multi: "multi" };
-const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown"];   // solo kind=backtest: mai negli studi
+const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown", "sizer", "risk_pct", "atr_mult", "atr_window"];   // solo kind=backtest: mai negli studi
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const JOB_SLOW_AFTER_MS = 10000, JOB_SLOW_POLL_S = 2, JOB_POLL_MISSES = 3;
 const JOB_CANCELLED = "Calcolo annullato.";
@@ -3226,8 +3487,60 @@ function drawMcBand(o) {
 // vecchia) la riga sotto dice perché.
 const PRICE_LABEL = $("price-box").getAttribute("aria-label");
 function clearPriceChart() {
-  if (priceChart) { try { priceChart.chart.remove(); } catch (e) {} priceChart = null; }
+  if (priceChart) {
+    removePivotLines();   // le linee dei pivot prima del grafico
+    try { priceChart.chart.remove(); } catch (e) {}
+    priceChart = null;
+  }
+  pivotData = null; pivotError = "";
+  $("price-pivots-note").textContent = ""; $("price-pivots-note").hidden = true;
   $("price-box").setAttribute("aria-label", PRICE_LABEL);
+}
+// Pivot sul grafico dei prezzi (giro 9, voce 42): dall'ultima candela giornaliera chiusa (GET /api/rating?timeframes=1d), linee
+// orizzontali tratteggiate sulle candele; la scelta (nessuno, classici, Fibonacci) le ridisegna senza scaricare di nuovo.
+// Sul telefono niente titolo né etichetta sull'asse (si accavallano): la legenda dice l'ordine dall'alto.
+fillSelect("price-pivots", { none: "Nessuno", classic: "Classici", fibonacci: "Fibonacci" }, "classic", false);
+const PIVOT_COLORS = { R: "#f87171", P: "#cbd5e1", S: "#4ade80" };
+function removePivotLines() {
+  if (!priceChart) return;
+  for (const l of priceChart.pivotLines || []) { try { priceChart.candles.removePriceLine(l); } catch (e) {} }
+  priceChart.pivotLines = [];
+}
+function drawPivots() {
+  const note = $("price-pivots-note"), kind = $("price-pivots").value;
+  if (!priceChart || !priceChart.candles) { note.hidden = true; return; }
+  removePivotLines();
+  const L = window.LightweightCharts;
+  const dashed = L && L.LineStyle && Number.isInteger(L.LineStyle.Dashed) ? L.LineStyle.Dashed : 2;
+  const narrow = typeof window.matchMedia === "function" && !window.matchMedia(FOLD_WIDE).matches;
+  for (const { title, price } of pivotLines(pivotData, kind))
+    priceChart.pivotLines.push(priceChart.candles.createPriceLine({ price, color: PIVOT_COLORS[title[0]], lineWidth: 1, lineStyle: dashed,
+      axisLabelVisible: !narrow, title: narrow ? "" : title }));
+  const text = kind === "none" ? "" : pivotError || pivotLegend(pivotData, kind);
+  note.textContent = text; note.hidden = !text;
+}
+$("price-pivots").addEventListener("change", drawPivots);
+async function loadPivots(body) {
+  if (!priceChart || !priceChart.candles || typeof body.symbol !== "string" || !body.symbol) return;
+  const seq = btSeq, mine = priceChart;
+  let r = null, why = null;
+  try {
+    const sent = apiGet("/api/rating", new URLSearchParams({ symbol: body.symbol, timeframes: "1d" }), SECTION_TIMEOUT_MS);
+    sent.catch(() => {});
+    r = STATIC ? await within(sent, SECTION_TIMEOUT_MS) : await sent;
+  } catch (e) { why = errorText(e, navigator.onLine !== false); }
+  if (seq !== btSeq || priceChart !== mine) return;   // nel frattempo è partito un altro backtest
+  if (why === null && !r.ok) {
+    const d = r.body && r.body.detail;
+    why = r.status === 404 && !STATIC ? "questo server non ha /api/rating" : `errore ${r.status}` + (typeof d === "string" && d ? `: ${d}` : "");
+  }
+  if (why === null) {
+    const pv = r.body && r.body.pivots, f = r.body && r.body.timeframes && r.body.timeframes["1d"];
+    if (pivotLines(pv, "classic").length && pivotLines(pv, "fibonacci").length) pivotData = pv;
+    else why = f && typeof f.reason === "string" && f.reason ? f.reason : "risposta senza pivot";
+  }
+  pivotError = why === null ? "" : `Pivot non disponibili: ${why}.`;
+  drawPivots();
 }
 // Il grafico dei prezzi non deve fermare il resto: un suo errore lascia la riga che lo dice.
 function safeDrawPriceChart(body) {
