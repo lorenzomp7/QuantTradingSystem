@@ -56,6 +56,7 @@ GET /api/jobs (elenco) non esiste: 405.
 `error` di un lavoro (stesso codice e testo della GET corrispondente):
     422 ValueError (testo della GET); 404 HTTPException di `req.load` (dataset assente, voce 24);
     502 errore inatteso: "<what> non riuscito: <Tipo>: <testo, 200 caratteri>" (come `main.run_job`);
+    502 risultato non convertibile in JSON (`encode_detail`, errore del server e non della richiesta);
     502 figlio uscito con codice 0 ma senza risposta leggibile (`garbled_detail`);
     504 scadenza (`timeout_detail`): si conta dall'inizio del caricamento, ma ferma solo il calcolo
         (il figlio); un download più lungo non si interrompe e il lavoro finisce 504 subito dopo; 502 figlio chiuso senza risposta (`crash_detail`);
@@ -134,6 +135,12 @@ def garbled_detail(code=0) -> str:
     """Errore 502 di un processo figlio uscito senza errori (codice 0) ma senza una risposta leggibile."""
     return (f"Il processo del calcolo è finito (codice {code}) senza una risposta leggibile: "
             "errore interno dei calcoli in background.")
+
+
+def encode_detail(what: str, exc: BaseException) -> str:
+    """Errore 502 di un risultato che non si riesce a convertire in JSON (per esempio un NaN): colpa del server."""
+    return (f"{what} non riuscito: risultato non convertibile in JSON ({type(exc).__name__}: {str(exc)[:200]}): "
+            "errore del server, la richiesta era valida.")
 
 
 def abandoned_detail(seconds: int = ABANDON_SECONDS) -> str:
@@ -623,11 +630,19 @@ class JobManager:
         try:
             if job.spec.finish is not None:
                 result = job.spec.finish(result)
-            if self.encode_result is not None:
-                encoded, result = self.encode_result(result), None
         except Exception as exc:  # noqa: BLE001
             self._fail(job, exc)
             return
+        if self.encode_result is not None:
+            try:
+                encoded, result = self.encode_result(result), None
+            except Exception as exc:  # noqa: BLE001 — un NaN o un tipo strano è un difetto del server: 502, mai 422
+                logger.error("%s: risultato non convertibile in JSON [calcolo %s]", job.spec.what,
+                             short_id(job.id), exc_info=exc)
+                with self._cond:
+                    self._finish(job, "failed", error={"status_code": 502,
+                                                       "detail": encode_detail(job.spec.what, exc)})
+                return
         with self._cond:
             job.result_json = encoded
             self._finish(job, "done", result=result)

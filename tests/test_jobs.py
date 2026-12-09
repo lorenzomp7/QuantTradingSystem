@@ -415,6 +415,23 @@ def test_result_is_encoded_once_when_the_job_ends(mgr_factory):
     assert tuple(queued) == jobs_mod.STATUS_KEYS
 
 
+def test_encoding_error_is_502_and_does_not_blame_the_client(mgr_factory, caplog):
+    def strict(result):
+        return json.dumps(result, allow_nan=False)
+
+    mgr = mgr_factory(encode_result=strict)
+    with caplog.at_level(logging.ERROR):
+        st = done(mgr, mgr.submit("holdout", spec("tests.job_helpers:nan", what="Studio holdout"))["id"])
+    assert st["status"] == "failed" and st["error"]["status_code"] == 502
+    detail = st["error"]["detail"]
+    assert detail.startswith("Studio holdout non riuscito: risultato non convertibile in JSON (ValueError: ")
+    assert detail.endswith("errore del server, la richiesta era valida.")
+    with pytest.raises(ValueError) as exc:
+        strict({"x": float("nan")})
+    assert detail == jobs_mod.encode_detail("Studio holdout", exc.value)
+    assert any("Traceback" in (r.exc_text or "") or r.exc_info for r in caplog.records if r.levelno >= logging.ERROR)
+
+
 def test_stats_have_exact_keys_and_no_ids(mgr_factory):
     mgr = mgr_factory()
     stats = mgr.stats()

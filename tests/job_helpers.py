@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 
-NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime", "big", "noisy", "unpicklable")
+NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime", "big", "noisy", "unpicklable", "nan")
 FUNCS = tuple(f"tests.job_helpers:{name}" for name in NAMES)
 
 
@@ -58,3 +58,8 @@ def noisy():
 def unpicklable():
     """Un risultato che pickle non sa serializzare: il figlio risponde 502 con il nome del calcolo."""
     return {"f": lambda: None}
+
+
+def nan():
+    """Un risultato con NaN: la codifica JSON rigida (allow_nan=False) lo rifiuta."""
+    return {"x": float("nan")}
