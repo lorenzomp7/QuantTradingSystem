@@ -23,7 +23,10 @@ import contextvars
 import importlib
 import os
 import pickle
+import signal
 import sys
+import threading
+import time
 import traceback
 
 from web.jobs import error_for
@@ -38,6 +41,7 @@ ALLOWED_FUNCS = frozenset({
     "web.job_worker:run_multi_preloaded",
 })
 EXTRA_FUNCS_ENV = "QTS_JOBS_EXTRA_FUNCS"
+PARENT_PID_ENV = "QTS_JOBS_PARENT_PID"
 REFUSED_DETAIL = "Funzione non ammessa nei calcoli in background: {func!r}"
 
 _LOG: contextvars.ContextVar[list | None] = contextvars.ContextVar("qts_job_log", default=None)
@@ -101,7 +105,23 @@ def execute(payload: dict, extra_allowed=()) -> dict:
         _LOG.reset(token)
 
 
+def _watch_parent(parent: int, every: float = 1.0) -> None:
+    """Se il padre muore (SIGKILL, OOM) il figlio non resta orfano a consumare CPU: esce da solo."""
+    while True:
+        if os.getppid() != parent:
+            os._exit(1)
+        time.sleep(every)
+
+
 def main() -> int:
+    # Ctrl-C (o un SIGINT al gruppo) non deve uccidere il calcolo con un traceback: lo ferma il padre,
+    # che chiude il lavoro come annullato (lifespan → JobManager.shutdown).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:                                  # il pid scritto dal padre: se è già morto all'avvio lo si vede subito
+        parent = int(os.environ.get(PARENT_PID_ENV, ""))
+    except ValueError:
+        parent = os.getppid()
+    threading.Thread(target=_watch_parent, args=(parent,), name="qts-job-parent", daemon=True).start()
     try:
         os.nice(10)                       # dopo il bot e gli altri progetti sulle 2 OCPU condivise
     except (AttributeError, OSError):     # Windows o permessi

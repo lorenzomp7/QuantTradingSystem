@@ -632,9 +632,10 @@ class JobManager:
         env = {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
         env.update(CHILD_ENV)
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        from web.job_worker import EXTRA_FUNCS_ENV
+        from web.job_worker import EXTRA_FUNCS_ENV, PARENT_PID_ENV
 
         env.pop(EXTRA_FUNCS_ENV, None)
+        env[PARENT_PID_ENV] = str(os.getpid())
         if self.extra_funcs:
             env[EXTRA_FUNCS_ENV] = ",".join(self.extra_funcs)
         return env
@@ -642,8 +643,11 @@ class JobManager:
     def _run_child(self, job: Job, payload: dict, stop: threading.Event) -> dict | None:
         """Esegue il payload in `python -m web.job_worker`; None se il lavoro è già stato chiuso qui."""
         data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+        # Su POSIX in una sessione sua: il Ctrl-C del terminale (SIGINT al gruppo) non arriva al figlio, che
+        # comunque lo ignora; lo ferma il padre con SIGTERM/SIGKILL e, se il padre muore, esce da solo.
         proc = subprocess.Popen([sys.executable, "-m", "web.job_worker"], cwd=str(ROOT), env=self._child_env(),
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=os.name == "posix")
         with self._cond:
             job.proc = proc
         out: list[bytes] = []

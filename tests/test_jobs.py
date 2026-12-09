@@ -14,6 +14,7 @@ import logging
 import os
 import pickle
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -507,6 +508,57 @@ def test_process_pipes_are_closed_and_the_reference_dropped(mgr_factory):
     assert done(mgr, view["id"])["status"] == "done"
     assert mgr._jobs[view["id"]].proc is None
     assert proc.stdout.closed and proc.stderr.closed and proc.stdin.closed and proc.returncode == 0
+
+
+def _ignores_sigint(pid: int) -> bool:
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("SigIgn:"):
+            return bool(int(line.split()[1], 16) & (1 << (signal.SIGINT - 1)))
+    return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="serve /proc (Linux)")
+def test_ctrl_c_does_not_kill_the_child_and_shutdown_cancels_it(mgr_factory, caplog):
+    mgr = mgr_factory(runner="process")
+    view = mgr.submit("grid", spec("tests.job_helpers:sleep", 30))
+    proc = _proc_of(mgr, view["id"])
+    wait_for(lambda: _ignores_sigint(proc.pid), timeout=30, what="SIGINT ignorato dal figlio")
+    assert os.getpgid(proc.pid) != os.getpgid(0)           # Ctrl-C del terminale non arriva al figlio
+    os.kill(proc.pid, signal.SIGINT)                        # e nemmeno un SIGINT mandato a lui
+    with pytest.raises(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+    with caplog.at_level(logging.INFO, logger="quant.jobs"):
+        mgr.shutdown()
+    assert proc.returncode is not None
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"Calcolo {view['id'][:6]} (grid) finito: cancelled" in text
+    assert "Traceback" not in text and "KeyboardInterrupt" not in text
+
+
+ORPHAN_SCRIPT = """
+import os, pickle, subprocess, sys
+from web import job_worker
+env = {**os.environ, job_worker.EXTRA_FUNCS_ENV: "tests.job_helpers:sleep",
+       job_worker.PARENT_PID_ENV: str(os.getpid())}
+p = subprocess.Popen([sys.executable, "-m", "web.job_worker"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+p.stdin.write(pickle.dumps({"func": "tests.job_helpers:sleep", "args": (30,), "kwargs": {}, "what": "x"}))
+p.stdin.close()
+print(p.pid, flush=True)
+os._exit(9)
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="serve /proc (Linux)")
+def test_child_exits_by_itself_when_the_parent_dies():
+    out = subprocess.run([sys.executable, "-c", ORPHAN_SCRIPT], capture_output=True, cwd=ROOT, timeout=60,
+                         check=False)
+    pid = int(out.stdout.split()[0])
+    try:
+        wait_for(lambda: not Path(f"/proc/{pid}").exists(), timeout=10, what="figlio orfano uscito")
+    finally:
+        if Path(f"/proc/{pid}").exists():
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_process_value_error_gives_422(mgr_factory):
