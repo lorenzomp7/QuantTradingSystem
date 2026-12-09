@@ -21,6 +21,8 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
     GET  /api/backtest/grid          -> griglia SMA in campione (≤ 400 celle) e Buy & Hold  (503 se occupato)
     GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
+                                 dataset=<impronta> (backtest, costi e studi tranne multi): stessi dati di una
+                                 prova precedente, senza scaricarli; 404 se non più disponibili (contratto I17)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
     GET  /docs                -> documentazione OpenAPI interattiva (Swagger)

@@ -33,6 +33,7 @@ import copy
 import hashlib
 import math
 import numbers
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -436,3 +437,44 @@ def parse_flag(raw, name: str, default: bool = False) -> bool:
     if text in FLAG_FALSE:
         return False
     raise ValueError(f"{name} deve essere true o false, ricevuto {str(raw)[:40]!r}")
+
+
+# ------------------------------------------------- Dati ripetibili (giro 7, voce 24, contratto I17)
+# Parametro `dataset` di /api/backtest, /costs, /holdout, /monte-carlo, /signal-study, /grid (e dei lavori
+# POST /api/jobs, che usano gli stessi parametri) e delle funzioni del sito senza server
+# (`static_api.backtest`, `costs`; `studies.holdout`, `monte_carlo`, `signal_study`, `grid`).
+#
+# * Valore: l'impronta `assumptions.data_sha256` di una risposta (`dataset_sha256`), 64 caratteri
+#   esadecimali; spazi ai bordi tolti, maiuscole portate in minuscolo; vuoto = assente.
+# * La risposta NON ha chiavi nuove: con gli stessi dati è identica, byte per byte, a quella senza dataset.
+# * Regola (uguale per API e sito; il sito non ha il passo 1):
+#   1. sul server, se l'archivio dei dati (`utils/dataset_store.py`) ha quell'impronta per lo stesso
+#      simbolo (maiuscolo), intervallo e periodo già risolti, si usano quei dati e la loro `data_source`,
+#      senza scaricare nulla;
+#   2. altrimenti si caricano i dati come senza dataset (cache, Yahoo; nel sito lo snapshot o il mock):
+#      se la loro impronta coincide, si usano;
+#   3. altrimenti 404 nell'API (`detail` = DATASET_GONE) e `DatasetUnavailableError` nel sito, con lo
+#      stesso testo.
+# * Errori 422, stesso testo per API e sito (ValueError nel sito):
+#   - formato: DATASET_FORMAT_TEXT (oltre DATASET_MAX_TEXT caratteri si rifiuta senza altre letture);
+#   - più simboli (/api/backtest/multi e `studies.multi`, anche `studies.multi_symbols`): DATASET_MULTI_TEXT.
+DATASET_RE = re.compile(r"[0-9a-f]{64}")
+DATASET_MAX_TEXT = 300                 # caratteri del valore ricevuto: oltre, errore prima di ogni altra lettura
+_DATASET_ECHO = 40                     # caratteri del valore ripetuti nel messaggio (come studies._echo)
+DATASET_FORMAT_TEXT = ("dataset deve essere un'impronta SHA-256 di 64 caratteri esadecimali (0-9, a-f), "
+                       "ricevuto {received}")
+DATASET_MULTI_TEXT = "dataset non vale con più simboli: ogni simbolo ha i suoi dati; togli dataset."
+DATASET_GONE = ("Dati con impronta {short}… non disponibili per {symbol} {interval} {period}: non sono fra "
+                "quelli salvati e i dati di oggi sono diversi (sul server i dati salvati si perdono a ogni "
+                "aggiornamento e i meno usati si tolgono oltre il limite; il sito senza server ha solo lo "
+                "snapshot di oggi). Rifai il backtest senza dataset per usare i dati di oggi.")
+
+
+class DatasetUnavailableError(LookupError):
+    """
+    I dati con l'impronta chiesta non ci sono più (regola I17, passo 3): 404 con il testo DATASET_GONE.
+    Non è un ValueError, così chi traduce i ValueError in 422 (`main.run_job`) non lo confonde; il sito
+    senza server lo riconosce dal nome della classe e lo mostra come un 404 dell'API.
+    """
+
+    status_code = 404

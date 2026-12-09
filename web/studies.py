@@ -86,6 +86,13 @@ serve corta minima < lunga massima (short_windows e long_windows).», «Nessuna 
 trovata dalla ricerca genetica: allarga gli intervalli di short_windows e long_windows (serve corta <
 lunga) o cambia seed.». Una risposta senza `method` (server di prima del giro 6) è una griglia.
 
+Contratto I17 (giro 7, voce 24), parametro `dataset` di holdout, monte_carlo, signal_study e grid (e degli
+endpoint): l'impronta `assumptions.data_sha256` di un backtest fissa i dati (regola e testi in `web/report.py`,
+blocco «Dati ripetibili»). La risposta non cambia forma: con gli stessi dati è identica a quella senza dataset.
+Formato sbagliato → 422 «dataset deve essere un'impronta SHA-256 …»; dati non più disponibili → 404 nell'API
+e `DatasetUnavailableError` qui, stesso testo. Con più simboli (`multi`, `multi_symbols`) un dataset valido
+è un 422 «dataset non vale con più simboli: …».
+
 Limiti (contratto I4 del giro 4; endpoint pubblici su una VM da 1 GB):
 al massimo 40 candidati (con la ricerca genetica 176 valutazioni), n ≤ 2000 scenari (bande solo se n · (trade + 1) ≤
 2 000 000, vedi `research.monte_carlo`), al massimo 5 orizzonti ≤ 250 barre e,
