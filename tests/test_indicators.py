@@ -7,6 +7,7 @@ sulla serie intera, per ogni t. I test girano con pandas 2 e 3 (Pyodide ha panda
 """
 
 import math
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -129,6 +130,14 @@ def test_flat_prices_give_neutral_values():
     assert (out.iloc[3:][["plus_di", "minus_di"]] == 0.0).all().all() and (out["adx"].iloc[5:] == 0.0).all()
     band = ind.bollinger(flat, window=3)
     assert (band["upper"].iloc[2:] == 50.0).all() and (band["lower"].iloc[2:] == 50.0).all()
+    # Giro 8: SAR e stop ATR sul prezzo, sempre lunghi; Ichimoku sul prezzo in tutte e quattro le colonne.
+    sar = ind.parabolic_sar(flat, flat)
+    assert (sar["sar"].iloc[1:] == 50.0).all() and (sar["trend"].iloc[1:] == 1.0).all()
+    trail = ind.atr_trailing_stop(flat, flat, flat, window=3)
+    assert (trail["stop"].iloc[2:] == 50.0).all() and (trail["trend"].iloc[2:] == 1.0).all()
+    cloud = ind.ichimoku(flat, flat, tenkan=2, kijun=3, senkou=4, displacement=2)
+    for col, first in {"tenkan": 1, "kijun": 2, "senkou_a": 4, "senkou_b": 5}.items():
+        assert (cloud[col].iloc[first:] == 50.0).all(), col
 
 
 def test_only_rising_money_flow_is_100():
@@ -171,7 +180,10 @@ WINDOW = 14
 # Prima barra definita di ogni colonna con finestra 14 (OBV non ha riscaldamento).
 FIRST_VALID = {"atr": 13, "bb_middle": 19, "bb_upper": 19, "bb_lower": 19, "dc_upper": 19, "dc_lower": 19,
                "dc_middle": 19, "williams_r": 13, "cci": 19, "obv": 0, "plus_di": 14, "minus_di": 14,
-               "adx": 27, "mfi": 14}
+               "adx": 27, "mfi": 14,
+               # Giro 8: PSAR dalla barra 1; Ichimoku 9/26/52 spostato di 26 (8, 25, 51, 77); stop ATR 14 dalla 13.
+               "psar": 1, "psar_trend": 1, "tenkan": 8, "kijun": 25, "senkou_a": 51, "senkou_b": 77,
+               "atr_stop": 13, "atr_stop_trend": 13}
 
 
 def _all(df: pd.DataFrame) -> pd.DataFrame:
@@ -179,6 +191,9 @@ def _all(df: pd.DataFrame) -> pd.DataFrame:
     bb = ind.bollinger(c)                          # predefiniti: 20 barre, 2σ
     dc = ind.donchian(h, lo)                       # predefinito: 20 barre
     dmi = ind.adx(h, lo, c, WINDOW)
+    sar = ind.parabolic_sar(h, lo)                 # predefiniti: 0,02 / 0,02 / 0,2
+    cloud = ind.ichimoku(h, lo)                    # predefiniti: 9 / 26 / 52, spostamento 26
+    trail = ind.atr_trailing_stop(h, lo, c)        # predefiniti: 14 barre, 3 ATR
     return pd.DataFrame({
         "atr": ind.atr(h, lo, c, WINDOW),
         "bb_middle": bb["middle"], "bb_upper": bb["upper"], "bb_lower": bb["lower"],
@@ -188,6 +203,10 @@ def _all(df: pd.DataFrame) -> pd.DataFrame:
         "obv": ind.obv(c, v),
         "plus_di": dmi["plus_di"], "minus_di": dmi["minus_di"], "adx": dmi["adx"],
         "mfi": ind.mfi(h, lo, c, v, WINDOW),
+        "psar": sar["sar"], "psar_trend": sar["trend"],
+        "tenkan": cloud["tenkan"], "kijun": cloud["kijun"], "senkou_a": cloud["senkou_a"],
+        "senkou_b": cloud["senkou_b"],
+        "atr_stop": trail["stop"], "atr_stop_trend": trail["trend"],
     })
 
 
@@ -214,11 +233,11 @@ def test_nan_only_during_warmup(market):
 
 
 def test_value_at_t_uses_only_data_up_to_t(market):
-    # L'indicatore calcolato su data[:t+1] vale fino alla barra t come sulla serie intera: ogni t fino a 60
-    # (riscaldamenti: il più lungo è l'ADX, prima barra 27) e poi uno ogni 9 fino a 400.
+    # L'indicatore calcolato su data[:t+1] vale fino alla barra t come sulla serie intera: ogni t fino a 90
+    # (riscaldamenti: il più lungo è senkou_b di Ichimoku, prima barra 77) e poi uno ogni 9 fino a 400.
     data = market.iloc[:400]
     full = _all(data)
-    for t in [*range(61), *range(61, len(data), 9), len(data) - 1]:
+    for t in [*range(91), *range(91, len(data), 9), len(data) - 1]:
         part = _all(data.iloc[: t + 1])
         _close(part.to_numpy(), full.iloc[: t + 1].to_numpy())
 
@@ -261,6 +280,19 @@ def test_flat_prices_not_representable_in_binary(level):
     band = ind.bollinger(moved)
     assert (band["upper"].iloc[25 + 19:] == level).all() and (band["lower"].iloc[25 + 19:] == level).all()
     assert (ind.cci(moved, moved, moved).iloc[19:25 + 19] != 0).any()      # prima no: c'è movimento
+    # Giro 8: SAR, stop ATR e Ichimoku esattamente sul livello, sempre lunghi.
+    sar = ind.parabolic_sar(s, s)
+    assert (sar["sar"].iloc[1:] == level).all() and (sar["trend"].iloc[1:] == 1.0).all()
+    trail = ind.atr_trailing_stop(s, s, s)
+    assert (trail["stop"].iloc[13:] == level).all() and (trail["trend"].iloc[13:] == 1.0).all()
+    cloud = ind.ichimoku(s, s, tenkan=3, kijun=5, senkou=8, displacement=4)
+    for col, first in {"tenkan": 2, "kijun": 4, "senkou_a": 8, "senkou_b": 11}.items():
+        assert (cloud[col].iloc[first:] == level).all(), col
+    # Rialzo fino al livello e poi tratto fermo: nessuna inversione, SAR mai sopra il livello e mai in discesa.
+    rise = pd.Series(list(np.linspace(level * 0.5, level, 25)) + [level] * 30)
+    out = ind.parabolic_sar(rise, rise)
+    assert (out["trend"].iloc[1:] == 1.0).all()
+    assert (out["sar"].iloc[1:] <= level).all() and (out["sar"].iloc[1:].diff().dropna() >= 0).all()
 
 
 def test_bollinger_after_a_level_jump_matches_numpy():
@@ -347,3 +379,341 @@ def test_obv_skips_bars_with_missing_close_or_volume():
     _close(ind.obv(close, vol), [0, 7, NAN, NAN, 3, 5])
     first_nan = ind.obv(pd.Series([np.nan, 1.0, 2.0]), pd.Series([1.0, 1.0, 1.0]))
     _close(first_nan, [NAN, 0, 1])
+
+
+# ================================================================ Giro 8 (voce 38, completamento)
+# Parabolic SAR, Ichimoku (senza chikou) e stop ATR stop-and-reverse sul close. 27 barre: salita, discesa
+# con una barra esterna (21), poi una barra esterna al rialzo (23).
+H27 = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 20.5, 20, 19.5, 19, 18, 17, 16, 15, 14, 17.5, 17, 19, 20,
+       19.5, 19]
+L27 = [9, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 19, 18.5, 17, 16.5, 16, 15, 14, 13.5,
+       12.5, 13, 12.8, 12, 18, 18.5, 18]
+C27 = [9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 19.5, 19, 17.5, 17, 16.5, 15.5, 14.5,
+       14, 13, 17, 13, 18.5, 19.5, 19, 18.5]
+
+
+@pytest.fixture
+def bars27() -> pd.DataFrame:
+    idx = pd.date_range("2025-01-06", periods=27, freq="B")
+    return pd.DataFrame({"high": H27, "low": L27, "close": C27}, index=idx, dtype=float)
+
+
+def _fr(x) -> Fraction:
+    return Fraction(str(x)) if isinstance(x, str) else Fraction(float(x))
+
+
+def _psar_ref(high, low, af_start="0.02", af_step="0.02", af_max="0.2"):
+    """Riferimento indipendente in frazioni esatte (Wilder 1978), sulle sole barre con H e L validi."""
+    h_all, l_all = np.asarray(high, dtype=float), np.asarray(low, dtype=float)
+    keep = np.flatnonzero(~(np.isnan(h_all) | np.isnan(l_all)))
+    h, lo = [_fr(v) for v in h_all[keep]], [_fr(v) for v in l_all[keep]]
+    a0, step, top = _fr(af_start), _fr(af_step), _fr(af_max)
+    sar, trend = [NAN] * len(h_all), [NAN] * len(h_all)
+    if len(h) < 2:
+        return sar, trend
+    up = h[1] - h[0] >= lo[0] - lo[1]
+    s, ep = (min(lo[0], lo[1]), max(h[0], h[1])) if up else (max(h[0], h[1]), min(lo[0], lo[1]))
+    af = a0
+    sar[keep[1]], trend[keep[1]] = float(s), 1.0 if up else -1.0
+    for j in range(2, len(h)):
+        if up:
+            cand = min(s + af * (ep - s), lo[j - 1], lo[j - 2])
+            if lo[j] < cand:
+                s, up, ep, af = max(ep, h[j], h[j - 1]), False, lo[j], a0
+            else:
+                s = cand
+                if h[j] > ep:
+                    ep, af = h[j], min(af + step, top)
+        else:
+            cand = max(s + af * (ep - s), h[j - 1], h[j - 2])
+            if h[j] > cand:
+                s, up, ep, af = min(ep, lo[j], lo[j - 1]), True, h[j], a0
+            else:
+                s = cand
+                if lo[j] < ep:
+                    ep, af = lo[j], min(af + step, top)
+        sar[keep[j]], trend[keep[j]] = float(s), 1.0 if up else -1.0
+    return sar, trend
+
+
+def _atr_ref(high, low, close, window):
+    """ATR di Wilder in frazioni esatte (TR della barra 0 = H − L), senza NaN."""
+    h, lo, c = ([_fr(v) for v in x] for x in (high, low, close))
+    tr = [h[0] - lo[0]] + [max(h[i] - lo[i], abs(h[i] - c[i - 1]), abs(lo[i] - c[i - 1])) for i in range(1, len(h))]
+    out = [None] * len(h)
+    if len(h) >= window:
+        m = sum(tr[:window]) / window
+        out[window - 1] = m
+        for i in range(window, len(h)):
+            m = (m * (window - 1) + tr[i]) / window
+            out[i] = m
+    return out
+
+
+def _atr_stop_ref(close, atr_values, k):
+    """Stop-and-reverse sul close in frazioni esatte; salta le barre con close o ATR mancanti."""
+    k = _fr(k)
+    stop, trend = [NAN] * len(close), [NAN] * len(close)
+    level, up = None, True
+    for i, (c, a) in enumerate(zip(close, atr_values)):
+        if c is None or a is None or (isinstance(c, float) and math.isnan(c)) or \
+                (isinstance(a, float) and math.isnan(a)):
+            continue
+        c, a = _fr(c), (a if isinstance(a, Fraction) else _fr(a))
+        if level is None:
+            level, up = c - k * a, True
+        elif up:
+            if c < level:
+                level, up = c + k * a, False
+            else:
+                level = max(level, c - k * a)
+        else:
+            if c > level:
+                level, up = c - k * a, True
+            else:
+                level = min(level, c + k * a)
+        stop[i], trend[i] = float(level), 1.0 if up else -1.0
+    return stop, trend
+
+
+def test_parabolic_sar_by_hand(bars27):
+    # Partenza sulle barre 0 e 1: H1 − H0 = 1 ≥ L0 − L1 = −0,5 -> lunga, SAR = min(L0, L1) = 9, EP = 11, AF 0,02.
+    # Barra 2: 9 + 0,02·(11 − 9) = 9,04, vincolo min(L1, L0) = 9 -> 9; nuovo massimo 12, AF 0,04.
+    # Barra 3: 9 + 0,04·(12 − 9) = 9,12. AF sale di 0,02 a ogni nuovo massimo e alla barra 10 arriva a 0,2,
+    # poi resta al tetto. Barra 14: L 17 < 17,23810… + 0,2·(21 − 17,23810…) -> inversione al vecchio EP,
+    # max(21, H14, H13) = 21; EP 17, AF 0,02. Barra 15: 21 + 0,02·(17 − 21) = 20,92.
+    # Barra 22: il SAR calcolato (17,0…) sta sotto il massimo della barra 21: vincolo corto max(H21, H20) = 17,5.
+    # Barra 23 (esterna): H 19 > 17,5 -> inversione a min(EP 12,5; L23 12; L22 12,8) = 12; EP 19, AF 0,02.
+    # Barre 24 e 25: 12 + 0,02·(19 − 12) = 12,14 e oltre, ma il vincolo sui minimi (12) tiene il SAR a 12.
+    # Barra 26: EP 20 con AF 0,04 -> 12 + 0,04·(20 − 12) = 12,32.
+    out = ind.parabolic_sar(bars27["high"], bars27["low"])
+    assert list(out.columns) == ["sar", "trend"] and out.index.equals(bars27.index)
+    expected = [NAN, 9, 9, 9.12, 9.3528, 9.724576, 10.2521184, 10.941864192, 11.79000320512, 12.7836026923008,
+                13.902554207686656, 15.122043366149326, 16.29763469291946, 17.23810775433557, 21, 20.92, 20.7432,
+                20.458608, 20.02191936, 19.419727424, 18.70936013312, 17.8400497144832, 17.5, 12, 12, 12, 12.32]
+    _close(out["sar"], expected)
+    _close(out["trend"], [NAN] + [1.0] * 13 + [-1.0] * 9 + [1.0] * 4)
+    ref_sar, ref_trend = _psar_ref(H27, L27)
+    _close(ref_sar, expected)                                     # il riferimento a frazioni conferma i numeri
+    _close(ref_trend, out["trend"])
+
+
+@pytest.mark.parametrize("params", [("0.1", "0.05", "0.15"), ("0.02", "0.02", "0.2"), ("0.05", "0.1", "0.5")])
+def test_parabolic_sar_other_params(bars27, params):
+    a0, step, top = params
+    out = ind.parabolic_sar(bars27["high"], bars27["low"], af_start=float(a0), af_step=float(step),
+                            af_max=float(top))
+    ref_sar, ref_trend = _psar_ref(H27, L27, a0, step, top)
+    _close(out["sar"], ref_sar)
+    _close(out["trend"], ref_trend)
+
+
+def test_parabolic_sar_invariants(market):
+    out = ind.parabolic_sar(market["high"], market["low"])
+    sar, trend = out["sar"].iloc[1:], out["trend"].iloc[1:]
+    assert set(trend.unique()) <= {1.0, -1.0}
+    assert (sar[trend == 1.0] <= market["low"].iloc[1:][trend == 1.0]).all()
+    assert (sar[trend == -1.0] >= market["high"].iloc[1:][trend == -1.0]).all()
+    assert (trend.diff().fillna(0) != 0).sum() > 3                 # su dati veri il SAR si inverte
+    # Senza inversione il SAR è monotono: sale nei tratti lunghi, scende in quelli corti.
+    step = sar.diff().iloc[1:]
+    same = (trend == trend.shift(1)).iloc[1:]
+    assert (step[same & (trend.iloc[1:] == 1.0)] >= 0).all()
+    assert (step[same & (trend.iloc[1:] == -1.0)] <= 0).all()
+    ref_sar, ref_trend = _psar_ref(market["high"], market["low"])
+    _close(out["sar"], ref_sar)
+    _close(out["trend"], ref_trend)
+
+
+def test_atr_trailing_stop_by_hand(bars27):
+    # ATR 3 di Wilder: TR = 1; 1,5; 1,5; … -> ATR alla barra 2 = 4/3. Partenza lunga: stop = 11,5 − 2·4/3 = 53/6.
+    # Da lunghi lo stop sale a max(stop prima, C − 2·ATR); barre 12 e 13: il close scende, lo stop resta 17,5087….
+    # Barra 14: close 17,5 < 17,5087… -> corti, stop = 17,5 + 2·ATR = 21,164…; da corti scende a min(stop, C + 2·ATR).
+    # Barra 21: close 17 > 16,4589… -> lunghi, stop = 17 − 2·ATR = 11,694…; barre 22 e 23 fermo, poi sale.
+    out = ind.atr_trailing_stop(bars27["high"], bars27["low"], bars27["close"], window=3, k=2.0)
+    assert list(out.columns) == ["stop", "trend"] and out.index.equals(bars27.index)
+    expected = [NAN, NAN, 8.833333333333334, 9.722222222222221, 10.648148148148149, 11.598765432098766,
+                12.565843621399177, 13.543895747599452, 14.529263831732967, 15.519509221155312, 16.513006147436876,
+                17.508670764957916, 17.508670764957916, 17.508670764957916, 21.16409755112358, 21.10939836741572,
+                20.572932244943814, 19.54862149662921, 18.53241433108614, 17.68827622072409, 16.458850813816063,
+                11.694099457455959, 11.694099457455959, 11.694099457455959, 12.238992431838803,
+                13.492661621225869, 14.161774414150578]
+    _close(out["stop"], expected)
+    _close(out["trend"], [NAN, NAN] + [1.0] * 12 + [-1.0] * 7 + [1.0] * 6)
+    ref_stop, ref_trend = _atr_stop_ref(C27, _atr_ref(H27, L27, C27, 3), 2)
+    _close(ref_stop, expected)                                    # il riferimento a frazioni conferma i numeri
+    _close(ref_trend, out["trend"])
+
+
+def test_atr_trailing_stop_defaults_and_ratchet(market):
+    h, lo, c = market["high"], market["low"], market["close"]
+    out = ind.atr_trailing_stop(h, lo, c)
+    ref_stop, ref_trend = _atr_stop_ref(c.tolist(), ind.atr(h, lo, c, 14).tolist(), 3)
+    _close(out["stop"], ref_stop)
+    _close(out["trend"], ref_trend)
+    stop, trend, close = out["stop"].iloc[13:], out["trend"].iloc[13:], c.iloc[13:]
+    assert ((trend == 1.0) | (trend == -1.0)).all()
+    assert (stop[trend == 1.0] <= close[trend == 1.0]).all()
+    assert (stop[trend == -1.0] >= close[trend == -1.0]).all()
+    same = (trend == trend.shift(1)).iloc[1:]
+    step = stop.diff().iloc[1:]
+    assert (step[same & (trend.iloc[1:] == 1.0)] >= 0).all()      # da lunghi lo stop non scende
+    assert (step[same & (trend.iloc[1:] == -1.0)] <= 0).all()     # da corti non sale
+    # Inversione solo se il close passa lo stop della barra prima.
+    flip = (trend != trend.shift(1)).iloc[1:]
+    prev_stop, prev_trend = stop.shift(1).iloc[1:], trend.shift(1).iloc[1:]
+    now = close.iloc[1:]
+    assert (now[flip & (prev_trend == 1.0)] < prev_stop[flip & (prev_trend == 1.0)]).all()
+    assert (now[flip & (prev_trend == -1.0)] > prev_stop[flip & (prev_trend == -1.0)]).all()
+    assert (now[~flip & (prev_trend == 1.0)] >= prev_stop[~flip & (prev_trend == 1.0)]).all()
+    assert (now[~flip & (prev_trend == -1.0)] <= prev_stop[~flip & (prev_trend == -1.0)]).all()
+    assert flip.sum() > 3
+
+
+def test_ichimoku_by_hand(bars27):
+    # tenkan 3, kijun 5, senkou 8, spostamento 4. Linea = (massimo dei massimi + minimo dei minimi)/2 sulla finestra.
+    # Barra 2: tenkan (12 + 9)/2 = 10,5. Barra 4: kijun (14 + 9)/2 = 11,5. senkou_a alla barra 8 = (tenkan + kijun)/2
+    # della barra 4 = (12,25 + 11,5)/2 = 11,875. senkou_b alla barra 11 = linea a 8 barre della barra 7 = (17 + 9)/2 = 13.
+    out = ind.ichimoku(bars27["high"], bars27["low"], tenkan=3, kijun=5, senkou=8, displacement=4)
+    assert list(out.columns) == ["tenkan", "kijun", "senkou_a", "senkou_b"] and "chikou" not in out.columns
+    assert out.index.equals(bars27.index)
+    _close(out["tenkan"], [NAN, NAN, 10.5, 11.25, 12.25, 13.25, 14.25, 15.25, 16.25, 17.25, 18.25, 19.25, 19.75,
+                           19.75, 18.75, 18.25, 17.75, 17, 16, 15.25, 14.25, 15, 15, 15.5, 16, 16, 19])
+    _close(out["kijun"], [NAN] * 4 + [11.5, 12.25, 13.25, 14.25, 15.25, 16.25, 17.25, 18.25, 18.75, 19.25, 19, 18.75,
+                                      18.25, 17.5, 16.75, 16.25, 15.25, 15, 15, 15.5, 16, 16, 16])
+    _close(out["senkou_a"], [NAN] * 8 + [11.875, 12.75, 13.75, 14.75, 15.75, 16.75, 17.75, 18.75, 19.25, 19.5, 18.875,
+                                         18.5, 18, 17.25, 16.375, 15.75, 14.75, 15, 15])
+    _close(out["senkou_b"], [NAN] * 11 + [13, 13.75, 14.75, 15.75, 16.75, 17.25, 17.75, 18.25, 18.75, 18.5, 18, 17.5,
+                                          17, 16.25, 16, 15.75])
+
+
+def test_ichimoku_cloud_is_a_past_value(bars27):
+    # La nube alla barra t è la linea calcolata con i soli dati fino a t − spostamento (ultima riga di quel tratto).
+    h, lo = bars27["high"], bars27["low"]
+    d = 4
+    out = ind.ichimoku(h, lo, tenkan=3, kijun=5, senkou=8, displacement=d)
+    assert len(out) == len(bars27) and out.index.equals(bars27.index)
+    assert out[["senkou_a", "senkou_b"]].iloc[:d].isna().all().all()
+    for t in range(d, len(bars27)):
+        ph, pl = h.iloc[: t - d + 1], lo.iloc[: t - d + 1]
+        tk = ind.donchian(ph, pl, 3)["middle"].iloc[-1]
+        kj = ind.donchian(ph, pl, 5)["middle"].iloc[-1]
+        sb = ind.donchian(ph, pl, 8)["middle"].iloc[-1]
+        _close([out["senkou_a"].iloc[t], out["senkou_b"].iloc[t]], [(tk + kj) / 2, sb])
+    # Spostamento 0: i valori «di testa», cioè le linee della barra stessa.
+    head = ind.ichimoku(h, lo, tenkan=3, kijun=5, senkou=8, displacement=0)
+    _close(head["senkou_a"], (head["tenkan"] + head["kijun"]) / 2)
+    _close(head["senkou_b"], ind.donchian(h, lo, 8)["middle"])
+    _close(head["senkou_a"].shift(d), out["senkou_a"])
+    _close(head["senkou_b"].shift(d), out["senkou_b"])
+
+
+def _reads_future(fn, data: pd.DataFrame, times) -> list:
+    """Barre t per cui cambiare le barre dopo t (in NaN o in 1e9) sposta una colonna fino a t."""
+    base = fn(data)
+    bad = []
+    for t in times:
+        for filler in (np.nan, 1e9):
+            moved = data.copy()
+            moved.iloc[t + 1:, :] = filler
+            got = fn(moved)
+            if not np.array_equal(got.iloc[: t + 1].to_numpy(), base.iloc[: t + 1].to_numpy(), equal_nan=True):
+                bad.append(t)
+                break
+    return bad
+
+
+def test_ichimoku_never_reads_future_bars(market):
+    data = market.iloc[:400]
+    times = [*range(0, 120), *range(120, len(data) - 1, 7)]
+
+    def cloud(df):
+        return ind.ichimoku(df["high"], df["low"])
+
+    assert _reads_future(cloud, data, times) == []
+
+    # Controllo negativo: un chikou ingenuo (close spostato indietro di 26) legge il futuro e viene scoperto.
+    def naive_chikou(df):
+        return pd.DataFrame({"chikou": df["close"].shift(-26)})
+
+    assert len(_reads_future(naive_chikou, data, times)) > 0
+
+
+def test_round8_nan_inputs(bars27):
+    h, lo, c = bars27["high"].copy(), bars27["low"].copy(), bars27["close"].copy()
+    # PSAR con buchi (iniziale, in mezzo, solo in H): uguale a dropna + reindex, e al riferimento.
+    hh, ll = h.copy(), lo.copy()
+    hh.iloc[[0, 9, 15]] = np.nan
+    ll.iloc[[9, 22]] = np.nan
+    out = ind.parabolic_sar(hh, ll)
+    pair = pd.DataFrame({"h": hh, "l": ll}).dropna()
+    dense = ind.parabolic_sar(pair["h"], pair["l"]).reindex(bars27.index)
+    pd.testing.assert_frame_equal(out, dense)
+    ref_sar, ref_trend = _psar_ref(hh, ll)
+    _close(out["sar"], ref_sar)
+    _close(out["trend"], ref_trend)
+    assert out.iloc[[0, 9, 15, 22]].isna().all().all() and out.iloc[1].isna().all()   # 1 è la prima barra valida
+    # Stop ATR con close NaN alla barra 10: NaN alle barre 10 e 11 (manca il close precedente per il TR),
+    # poi uguale al riferimento che salta le barre mancanti con lo stato invariato.
+    cc = c.copy()
+    cc.iloc[10] = np.nan
+    trail = ind.atr_trailing_stop(h, lo, cc, window=3, k=2.0)
+    assert trail.iloc[10:12].isna().all().all() and trail.iloc[12:].notna().all().all()
+    a = ind.atr(h, lo, cc, 3)
+    ref_stop, ref_trend = _atr_stop_ref(cc.tolist(), a.tolist(), 2)
+    _close(trail["stop"], ref_stop)
+    _close(trail["trend"], ref_trend)
+    # Ichimoku con un massimo NaN alla barra 10: ogni linea è NaN finché la sua finestra lo contiene.
+    hh = h.copy()
+    hh.iloc[10] = np.nan
+    cloud = ind.ichimoku(hh, lo, tenkan=3, kijun=5, senkou=8, displacement=4)
+    assert cloud["tenkan"].iloc[10:13].isna().all() and cloud["tenkan"].iloc[13:].notna().all()
+    assert cloud["kijun"].iloc[10:15].isna().all() and cloud["kijun"].iloc[15:].notna().all()
+    assert cloud["senkou_a"].iloc[14:19].isna().all() and cloud["senkou_a"].iloc[19:].notna().all()
+    assert cloud["senkou_b"].iloc[14:22].isna().all() and cloud["senkou_b"].iloc[22:].notna().all()
+    assert cloud["tenkan"].iloc[2:10].notna().all() and cloud["senkou_b"].iloc[11:14].notna().all()
+
+
+@pytest.mark.parametrize("call", [
+    lambda s: ind.parabolic_sar(s, s, af_start=0),
+    lambda s: ind.parabolic_sar(s, s, af_step=-0.02),
+    lambda s: ind.parabolic_sar(s, s, af_max=0.01),                 # tetto sotto il valore iniziale 0,02
+    lambda s: ind.parabolic_sar(s, s, af_start="x"),
+    lambda s: ind.parabolic_sar(s, s, af_step=True),
+    lambda s: ind.parabolic_sar(s, s, af_max=float("nan")),
+    lambda s: ind.ichimoku(s, s, tenkan=0),
+    lambda s: ind.ichimoku(s, s, kijun=2.5),
+    lambda s: ind.ichimoku(s, s, senkou=True),
+    lambda s: ind.ichimoku(s, s, displacement=-1),
+    lambda s: ind.ichimoku(s, s, displacement=2.5),
+    lambda s: ind.atr_trailing_stop(s, s, s, window=0),
+    lambda s: ind.atr_trailing_stop(s, s, s, k=0),
+    lambda s: ind.atr_trailing_stop(s, s, s, k=True),
+    lambda s: ind.atr_trailing_stop(s, s, s, k=-3),
+])
+def test_round8_invalid_params_raise(call):
+    with pytest.raises(ValueError):
+        call(pd.Series([1.0, 2.0, 3.0]))
+
+
+def test_round8_short_series_are_all_nan():
+    one = pd.Series([5.0])
+    sar = ind.parabolic_sar(one, one)
+    assert list(sar.columns) == ["sar", "trend"] and len(sar) == 1 and sar.isna().all().all()
+    empty = ind.parabolic_sar(pd.Series([], dtype=float), pd.Series([], dtype=float))
+    assert list(empty.columns) == ["sar", "trend"] and len(empty) == 0
+    s = pd.Series(np.arange(1.0, 26.0))
+    cloud = ind.ichimoku(s, s)                                      # 25 barre: tenkan sì, il resto no
+    assert cloud[["kijun", "senkou_a", "senkou_b"]].isna().all().all() and cloud["tenkan"].iloc[8:].notna().all()
+    assert ind.ichimoku(s.iloc[:8], s.iloc[:8]).isna().all().all()
+    trail = ind.atr_trailing_stop(s.iloc[:13], s.iloc[:13], s.iloc[:13])
+    assert list(trail.columns) == ["stop", "trend"] and trail.isna().all().all()
+
+
+def test_round8_inputs_are_not_modified(bars27):
+    before = bars27.copy()
+    h, lo, c = bars27["high"], bars27["low"], bars27["close"]
+    ind.parabolic_sar(h, lo)
+    ind.ichimoku(h, lo, tenkan=3, kijun=5, senkou=8, displacement=4)
+    ind.atr_trailing_stop(h, lo, c, window=3, k=2.0)
+    pd.testing.assert_frame_equal(bars27, before)

@@ -339,7 +339,7 @@ QuantTradingSystem/
 │   ├── __init__.py
 │   ├── quant_model.py       # Moving Average Crossover, backtest e metriche
 │   ├── rsi_macd.py          # RSI + MACD + stocastico con regole fuzzy (long-only)
-│   ├── indicators.py        # RSI, MACD, stocastico, ATR, ADX, Bollinger, Donchian, %R, CCI, OBV, MFI
+│   ├── indicators.py        # RSI, MACD, stocastico, ATR, ADX, Bollinger, Donchian, %R, CCI, OBV, MFI, PSAR, Ichimoku, ATR trailing stop
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
 │   ├── metrics.py           # Barre/anno per mercato e intervallo, statistiche per trade
 │   └── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali

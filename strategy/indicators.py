@@ -22,6 +22,14 @@ Bollinger e CCI si calcolano finestra per finestra con NumPy, non con
 `rolling().std()`, che con pandas 2 e 3 dà numeri diversi dopo salti di livello
 e su prezzi fermi.
 
+Giro 8 (voce 38, completamento): Parabolic SAR (Wilder, 1978), Ichimoku Kinko
+Hyo (Goichi Hosoda) e ATR trailing stop nella forma pubblica stop-and-reverse sul
+close (thinkorswim, StockCharts). Codice scritto da zero dalle definizioni
+pubbliche, nessuna strategia li usa ancora. SAR e stop sono cicli NumPy con lo
+stato in float Python; Ichimoku non restituisce la chikou span (userebbe barre
+future) e allinea la nube alla barra in cui il grafico la disegna, calcolata con
+le sole barre fino a t − spostamento.
+
 Solo NumPy e pandas a livello di modulo: il file gira anche nel browser
 (Pyodide, pandas 3).
 """
@@ -292,3 +300,143 @@ def mfi(high: pd.Series, low: pd.Series, close: pd.Series, volume: pd.Series, wi
     with np.errstate(divide="ignore", invalid="ignore"):
         out = 100 * pos_sum / total
     return out.where(total != 0, 50.0).where(total.notna())
+
+
+# ================================================================ Giro 8
+def parabolic_sar(high: pd.Series, low: pd.Series, af_start: float = 0.02, af_step: float = 0.02,
+                  af_max: float = 0.2) -> pd.DataFrame:
+    """
+    Parabolic SAR di Wilder (1978). Colonne `sar` e `trend` (+1.0 lunga, −1.0 corta, NaN).
+
+    Partenza sulle prime due barre valide b0, b1: lunga se H1 − H0 ≥ L0 − L1 (SAR = min(L0, L1),
+    EP = max(H0, H1)), altrimenti corta (SAR = max(H0, H1), EP = min(L0, L1)); AF = `af_start`.
+    b0 resta NaN, la prima barra definita è b1. Poi, da lunghi:
+    cand = SAR + AF·(EP − SAR), limitato a min(cand, L delle due barre valide precedenti); se
+    L_t < cand (rottura stretta) si inverte: SAR = max(EP, H_t, H_{t−1}), EP = L_t, AF = af_start;
+    altrimenti SAR = cand e, a ogni nuovo massimo sopra EP, EP = H_t e AF = min(AF + af_step, af_max).
+    Da corti è simmetrico (max con i massimi, H_t > cand, SAR = min(EP, L_t, L_{t−1})).
+    Altre piattaforme partono in modo diverso: i valori convergono dopo la prima inversione.
+
+    Una barra con H o L NaN vale NaN e lo stato resta com'è: uguale a calcolare su `dropna()`
+    e poi `reindex`. Su prezzi fermi SAR = prezzo esatto e trend +1, senza alternanze.
+    """
+    af_start = _check_positive("af_start", af_start)
+    af_step = _check_positive("af_step", af_step)
+    af_max = _check_positive("af_max", af_max)
+    if af_start > af_max:
+        raise ValueError(f"af_start ({af_start!r}) non può superare af_max ({af_max!r}).")
+    h_all = high.to_numpy(dtype=float)
+    l_all = low.to_numpy(dtype=float)
+    sar = np.full(len(h_all), np.nan)
+    trend = np.full(len(h_all), np.nan)
+    keep = np.flatnonzero(~(np.isnan(h_all) | np.isnan(l_all)))
+    if len(keep) >= 2:
+        h = [float(v) for v in h_all[keep]]
+        lo = [float(v) for v in l_all[keep]]
+        up = h[1] - h[0] >= lo[0] - lo[1]
+        if up:
+            s, ep = min(lo[0], lo[1]), max(h[0], h[1])
+        else:
+            s, ep = max(h[0], h[1]), min(lo[0], lo[1])
+        af = af_start
+        sar[keep[1]] = s
+        trend[keep[1]] = 1.0 if up else -1.0
+        for j in range(2, len(h)):
+            if up:
+                cand = min(s + af * (ep - s), lo[j - 1], lo[j - 2])
+                if lo[j] < cand:
+                    s, up, ep, af = max(ep, h[j], h[j - 1]), False, lo[j], af_start
+                else:
+                    s = cand
+                    if h[j] > ep:
+                        ep, af = h[j], min(af + af_step, af_max)
+            else:
+                cand = max(s + af * (ep - s), h[j - 1], h[j - 2])
+                if h[j] > cand:
+                    s, up, ep, af = min(ep, lo[j], lo[j - 1]), True, h[j], af_start
+                else:
+                    s = cand
+                    if lo[j] < ep:
+                        ep, af = lo[j], min(af + af_step, af_max)
+            sar[keep[j]] = s
+            trend[keep[j]] = 1.0 if up else -1.0
+    return pd.DataFrame({"sar": sar, "trend": trend}, index=high.index)
+
+
+def ichimoku(high: pd.Series, low: pd.Series, tenkan: int = 9, kijun: int = 26, senkou: int = 52,
+             displacement: int = 26) -> pd.DataFrame:
+    """
+    Ichimoku Kinko Hyo di Goichi Hosoda, senza look-ahead. Colonne:
+    `tenkan` e `kijun` = metà del canale di Donchian su `tenkan` e `kijun` barre (barra corrente
+    compresa); `senkou_a` = (tenkan + kijun)/2 e `senkou_b` = metà del canale su `senkou` barre,
+    **spostati in avanti** di `displacement`: la riga t contiene la nube che il grafico disegna
+    sulla barra t, calcolata con le sole barre fino a t − displacement. Nessun valore proiettato
+    oltre l'ultima barra; per i valori «di testa» (quelli che il grafico disegna nel futuro) si
+    chiama con `displacement=0`.
+
+    La chikou span (close spostato indietro) NON è restituita: alla barra t userebbe il close di
+    t + displacement. Il confronto equivalente senza futuro è close contro
+    `close.shift(displacement)`.
+
+    Prima barra definita con i predefiniti 9/26/52/26: tenkan 8, kijun 25, senkou_a 51, senkou_b 77.
+    Un NaN in H o L dà NaN finché la finestra lo contiene. Prezzi fermi: livello esatto ovunque.
+    """
+    tenkan = _check_window("tenkan", tenkan)
+    kijun = _check_window("kijun", kijun)
+    senkou = _check_window("senkou", senkou)
+    displacement = _check_window("displacement", displacement, 0)
+    conv = donchian(high, low, tenkan)["middle"]
+    base = donchian(high, low, kijun)["middle"]
+    span_b = donchian(high, low, senkou)["middle"]
+    return pd.DataFrame({
+        "tenkan": conv.to_numpy(dtype=float),
+        "kijun": base.to_numpy(dtype=float),
+        "senkou_a": ((conv + base) / 2).shift(displacement).to_numpy(dtype=float),
+        "senkou_b": span_b.shift(displacement).to_numpy(dtype=float),
+    }, index=high.index)
+
+
+def atr_trailing_stop(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14,
+                      k: float = 3.0) -> pd.DataFrame:
+    """
+    ATR trailing stop nella forma pubblica stop-and-reverse sul close (thinkorswim ATRTrailingStop,
+    StockCharts «ATR Trailing Stops»). Colonne `stop` e `trend` (+1.0 lunga, −1.0 corta, NaN).
+    Predefiniti 14 barre e 3 ATR, quelli delle due fonti; non verificati su Plus500.
+
+    A = `atr(high, low, close, window)`. Partenza alla prima barra con close e A validi: lunga,
+    stop = C − k·A. Da lunghi: se C_t < stop_{t−1} (rottura stretta) si va corti con
+    stop = C_t + k·A_t, altrimenti stop = max(stop_{t−1}, C_t − k·A_t). Da corti: se
+    C_t > stop_{t−1} si va lunghi con stop = C_t − k·A_t, altrimenti stop = min(stop_{t−1}, C_t + k·A_t).
+    Uso long-only: barre con trend +1; la riga t si confronta con il close di t + 1.
+
+    Una barra con close o A NaN vale NaN e lo stato resta com'è (un close NaN alla barra j dà NaN
+    anche in j + 1, dove manca il close precedente per il true range). Prezzi fermi: A = 0,
+    stop = prezzo, trend +1.
+    """
+    window = _check_window("window", window)
+    k = _check_positive("k", k)
+    c = close.to_numpy(dtype=float)
+    a = atr(high, low, close, window).to_numpy(dtype=float)
+    stop = np.full(len(c), np.nan)
+    trend = np.full(len(c), np.nan)
+    level = None
+    up = True
+    for i in range(len(c)):
+        ci, ai = float(c[i]), float(a[i])
+        if np.isnan(ci) or np.isnan(ai):
+            continue
+        if level is None:
+            level, up = ci - k * ai, True
+        elif up:
+            if ci < level:
+                level, up = ci + k * ai, False
+            else:
+                level = max(level, ci - k * ai)
+        else:
+            if ci > level:
+                level, up = ci - k * ai, True
+            else:
+                level = min(level, ci + k * ai)
+        stop[i] = level
+        trend[i] = 1.0 if up else -1.0
+    return pd.DataFrame({"stop": stop, "trend": trend}, index=high.index)
