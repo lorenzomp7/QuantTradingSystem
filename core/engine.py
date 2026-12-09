@@ -278,6 +278,16 @@ def _fixed_quantity(value) -> float:
     return qty if math.isfinite(qty) and qty > 0 else 0.0
 
 
+def _sizer_name(cfg) -> str:
+    """Dimensionamento del bot come lo sceglie `sizer_from_settings`: volatility, fixed o percent."""
+    sizer = str(getattr(cfg, "sizer", "auto") or "auto")
+    if sizer == "volatility":
+        return "volatility"
+    if sizer == "fixed" or (sizer == "auto" and _fixed_quantity(cfg.trade_quantity) > 0):
+        return "fixed"
+    return "percent"
+
+
 # Storia dell'equity del bot (voce 65, contratto I13): stesse colonne di equity.csv del bot senza VM
 # (tools/bot_once.py, EQUITY_FIELDS più order_reason). In memoria al massimo EQUITY_HISTORY_MAX righe;
 # con l'archivio acceso si legge da equity_snapshots.
@@ -531,6 +541,12 @@ class TradingEngine:
                 # stessa regola di sizer_from_settings (> 0; valori ≤ 0 non la attivano, i non
                 # finiti li rifiuta Settings all'avvio).
                 "trade_quantity": _fixed_quantity(self.cfg.trade_quantity),
+                # Dimensionamento usato (contratto I19): percent, fixed o volatility, con la regola di
+                # sizer_from_settings, e i parametri del rischio fisso (SIZER_*), nomi di /api/backtest.
+                "sizer": _sizer_name(self.cfg),
+                "risk_pct": float(getattr(self.cfg, "sizer_risk_pct", 1.0)),
+                "atr_mult": float(getattr(self.cfg, "sizer_atr_mult", 2.0)),
+                "atr_window": int(getattr(self.cfg, "sizer_atr_window", 14)),
                 "interval": self.cfg.data_interval,
                 "period": self.data_period,
             },
@@ -658,7 +674,10 @@ class TradingEngine:
                            "(ENTRY_AFTER_NEW_CROSS)")
                 logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0:
-                sizing = self._size_buy(price, target, position)
+                # Volatilità della candela del segnale (ultima chiusa, mai quella in formazione), solo per un
+                # dimensionatore che la usa (SIZER=volatility): gli altri non la calcolano.
+                market = self.sizer.market_view(closed) if hasattr(self.sizer, "market_view") else None
+                sizing = self._size_buy(price, target, position, market)
                 if sizing.intent is not None:
                     # Stesso BUY già rifiutato con la stessa cassa e un prezzo non più basso: non
                     # ripeterlo a ogni ciclo.
@@ -1117,13 +1136,20 @@ class TradingEngine:
     def _cash(self) -> float | None:
         return self.executor.cash()
 
-    def _size_buy(self, price: float, target: Target, position: float | None = None):
-        """Dimensiona l'acquisto per `target` con il `Sizer` del motore; annota il motivo se salta."""
+    def _size_buy(self, price: float, target: Target, position: float | None = None, market=None):
+        """
+        Dimensiona l'acquisto per `target` con il `Sizer` del motore; annota il motivo se salta. `market`
+        (`MarketView`, contratto I19) arriva al dimensionatore solo se ha `market_view`: quelli a tre argomenti
+        continuano a funzionare.
+        """
         # Si legge solo ciò che serve: con un broker vero ogni lettura è una richiesta di rete.
         account = account_view(self.broker, self.symbol, position=position, read_position=False,
                                read_cash=getattr(self.sizer, "needs_cash", True),
                                fee_bps=self.strategy.params.fee_bps, slippage_bps=self.cfg.slippage_bps)
-        sizing = self.sizer.size(target, price, account)
+        if hasattr(self.sizer, "market_view"):
+            sizing = self.sizer.size(target, price, account, market)
+        else:
+            sizing = self.sizer.size(target, price, account)
         self._buy_skip_reason = None if sizing.intent is not None else sizing.skipped
         return sizing
 
@@ -1133,7 +1159,9 @@ class TradingEngine:
         fissa (TRADE_QUANTITY > 0) oppure una percentuale della liquidità
         disponibile (POSITION_SIZE_PCT), al netto dei costi e arrotondata per
         difetto a 6 decimali. 0.0 se l'acquisto salta: il motivo è in
-        `_buy_skip_reason`. Delega al `Sizer` (core/pipeline.py).
+        `_buy_skip_reason`. Delega al `Sizer` (core/pipeline.py). Senza candele non c'è
+        la volatilità: con SIZER=volatility dà 0.0 con il motivo dell'ATR mancante (il ciclo
+        invece passa l'ATR della candela del segnale).
         """
         sizing = self._size_buy(price, Target(self.symbol, 1.0))
         return sizing.intent.quantity if sizing.intent is not None else 0.0

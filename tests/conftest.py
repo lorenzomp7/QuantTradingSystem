@@ -9,12 +9,13 @@ os.environ.setdefault("CONTROL_API_KEY", "test-key")
 os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
 # Protezioni, archivio (giro 4), staffetta di Render, blocco per la qualità delle candele (giro 5) e archivio dei
-# dati dei backtest (DATASET_DIR, giro 7): spenti nei test, qualunque sia l'ambiente di chi li
+# dati dei backtest (DATASET_DIR, giro 7) e dimensionamento per volatilità (SIZER*, giro 9): spenti nei test, qualunque sia l'ambiente di chi li
 # lancia. Vuoti e non tolti: load_dotenv() di config.py non sovrascrive una variabile già impostata, mentre
 # una variabile tolta tornerebbe dal .env dello sviluppatore (vuoto = spento). Con STANDBY_PRIMARY_URL
 # impostata main.py creerebbe la staffetta, che sonda la VM in rete.
 for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH", "STANDBY_PRIMARY_URL",
-              "DATA_QUALITY_BLOCK", "RENDER", "ENTRY_AFTER_NEW_CROSS", "DATASET_DIR"):
+              "DATA_QUALITY_BLOCK", "RENDER", "ENTRY_AFTER_NEW_CROSS", "DATASET_DIR", "SIZER", "SIZER_RISK_PCT",
+              "SIZER_ATR_MULT", "SIZER_ATR_WINDOW"):
     os.environ[_name] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

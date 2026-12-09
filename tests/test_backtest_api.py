@@ -476,6 +476,7 @@ def test_status_params_describe_the_bot_config():
     params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
     assert params == {"short_window": 8, "long_window": 21, "fee_bps": 9.0, "slippage_bps": 6.0,
                       "initial_capital": 2_500.0, "position_size_pct": 40.0, "trade_quantity": 0.0,
+                      "sizer": "percent", "risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14,
                       "interval": "1h", "period": "60d"}
     # Il periodo è quello che il bot usa davvero (ridotto se troppo lungo per l'intervallo).
     clamped = TradingEngine(replace(cfg, data_interval="5m", data_period="2y"),

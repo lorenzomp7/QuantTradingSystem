@@ -7,22 +7,31 @@ della candela del segnale (mai di quella in formazione o di quella d'esecuzione)
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from config import Settings
+from core.engine import TradingEngine
 from core.pipeline import (
     AccountView,
+    FixedQuantitySizer,
     MarketView,
+    NoRisk,
     OrderIntent,
     PercentOfCashSizer,
     Sizing,
     Target,
     VolatilitySizer,
     fit_quantity,
+    sizer_from_settings,
 )
+from execution.broker import PaperBroker
 from strategy.indicators import atr
+from strategy.quant_model import BaseStrategy, StrategyParams
+from utils.data_fetcher import DataInfo
 
 
 def _account(cash=10_000.0, fee=0.0, slip=0.0) -> AccountView:
@@ -200,8 +209,6 @@ def test_atr_is_prefix_invariant():
 
 
 def test_other_sizers_accept_and_ignore_the_market():
-    from core.pipeline import FixedQuantitySizer
-
     account = _account()
     assert PercentOfCashSizer(50).size(Target("X", 1.0), 10.0, account, MarketView(atr=1.0)) == \
         PercentOfCashSizer(50).size(Target("X", 1.0), 10.0, account)
@@ -213,3 +220,196 @@ def test_zero_atr_has_no_risk_limit():
     # ATR = 0 (prezzi fermi): il rischio non limita (quantità infinita), comanda il tetto.
     got = _sizer(cap=10.0).size(Target("X", 1.0), 100.0, _account(), MarketView(atr=0.0))
     assert _qty(got) == 10.0 and math.isfinite(_qty(got))
+
+
+# ------------------------------------------------------------------ 7. Configurazione (SIZER*)
+
+_SIZER_ENV = ("SIZER", "SIZER_RISK_PCT", "SIZER_ATR_MULT", "SIZER_ATR_WINDOW", "TRADE_QUANTITY", "POSITION_SIZE_PCT")
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in _SIZER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_settings_defaults_keep_todays_bot(clean_env):
+    cfg = Settings()
+    assert (cfg.sizer, cfg.sizer_risk_pct, cfg.sizer_atr_mult, cfg.sizer_atr_window) == ("auto", 1.0, 2.0, 14)
+    sizer = sizer_from_settings(cfg)
+    assert type(sizer) is PercentOfCashSizer and sizer.pct == 100.0
+    clean_env.setenv("TRADE_QUANTITY", "3")
+    assert type(sizer_from_settings(Settings())) is FixedQuantitySizer
+
+
+@pytest.mark.parametrize("raw, value", [("", "auto"), ("  ", "auto"), (" Volatility ", "volatility"),
+                                        ("percent", "percent"), ("AUTO", "auto")])
+def test_settings_sizer_names(clean_env, raw, value):
+    clean_env.setenv("SIZER", raw)
+    assert Settings().sizer == value
+
+
+def test_settings_volatility_builds_the_sizer(clean_env):
+    for name, raw in (("SIZER", "volatility"), ("SIZER_RISK_PCT", "0.5"), ("SIZER_ATR_MULT", "3"),
+                      ("SIZER_ATR_WINDOW", " 10 "), ("POSITION_SIZE_PCT", "40")):
+        clean_env.setenv(name, raw)
+    sizer = sizer_from_settings(Settings(), fit=fit_quantity)
+    assert type(sizer) is VolatilitySizer
+    assert (sizer.risk_pct, sizer.atr_mult, sizer.atr_window, sizer.cap_pct) == (0.5, 3.0, 10, 40.0)
+    clean_env.setenv("SIZER", "fixed")
+    clean_env.setenv("TRADE_QUANTITY", "2")
+    assert type(sizer_from_settings(Settings())) is FixedQuantitySizer
+    clean_env.setenv("SIZER", "percent")
+    clean_env.setenv("TRADE_QUANTITY", "0")
+    assert type(sizer_from_settings(Settings())) is PercentOfCashSizer
+
+
+@pytest.mark.parametrize("env, text", [
+    ({"SIZER": "x"}, "SIZER deve essere auto, percent, fixed o volatility (vuota = auto), ricevuto 'x'"),
+    ({"SIZER_RISK_PCT": "0"}, "SIZER_RISK_PCT deve essere un numero finito maggiore di 0 e al massimo 100, "
+                              "ricevuto 0.0"),
+    ({"SIZER_RISK_PCT": "101"}, "SIZER_RISK_PCT deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                "ricevuto 101.0"),
+    ({"SIZER_RISK_PCT": "nan"}, "SIZER_RISK_PCT deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                "ricevuto nan"),
+    ({"SIZER_RISK_PCT": "uno"}, "SIZER_RISK_PCT deve essere un numero, ricevuto 'uno'"),
+    ({"SIZER_ATR_MULT": "-2"}, "SIZER_ATR_MULT deve essere un numero finito maggiore di 0 e al massimo 100, "
+                               "ricevuto -2.0"),
+    ({"SIZER_ATR_MULT": "inf"}, "SIZER_ATR_MULT deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                "ricevuto inf"),
+    ({"SIZER_ATR_WINDOW": "0"}, "SIZER_ATR_WINDOW deve essere un intero tra 1 e 500, ricevuto 0"),
+    ({"SIZER_ATR_WINDOW": "501"}, "SIZER_ATR_WINDOW deve essere un intero tra 1 e 500, ricevuto 501"),
+    ({"SIZER_ATR_WINDOW": "2.5"}, "SIZER_ATR_WINDOW deve essere un numero intero, ricevuto '2.5'"),
+    ({"SIZER": "fixed"}, "SIZER=fixed richiede TRADE_QUANTITY > 0"),
+    ({"SIZER": "volatility", "TRADE_QUANTITY": "2"},
+     "TRADE_QUANTITY > 0 vale solo con SIZER=auto o fixed, ricevuto SIZER=volatility"),
+    ({"SIZER": "percent", "TRADE_QUANTITY": "2"},
+     "TRADE_QUANTITY > 0 vale solo con SIZER=auto o fixed, ricevuto SIZER=percent"),
+    # Validati sempre, anche con un altro dimensionamento: un refuso non aspetta il giorno in cui si accende.
+    ({"SIZER": "auto", "SIZER_ATR_WINDOW": "0"}, "SIZER_ATR_WINDOW deve essere un intero tra 1 e 500, ricevuto 0"),
+])
+def test_settings_errors(clean_env, env, text):
+    for name, raw in env.items():
+        clean_env.setenv(name, raw)
+    with pytest.raises(ValueError) as err:
+        Settings()
+    assert str(err.value) == text
+
+
+def test_settings_empty_numbers_are_defaults(clean_env):
+    for name in ("SIZER_RISK_PCT", "SIZER_ATR_MULT", "SIZER_ATR_WINDOW"):
+        clean_env.setenv(name, " ")
+    cfg = Settings()
+    assert (cfg.sizer_risk_pct, cfg.sizer_atr_mult, cfg.sizer_atr_window) == (1.0, 2.0, 14)
+    with pytest.raises(ValueError, match="SIZER_RISK_PCT"):
+        replace(cfg, sizer_risk_pct=True)
+
+
+# ------------------------------------------------------------------ 4. Bot: candela del segnale, niente look-ahead
+
+
+class _Always(BaseStrategy):
+    """Segnale fisso (1 di norma, oppure `script[i]` sulla barra i): per isolare il dimensionamento."""
+
+    name = "test_always_long"
+
+    def __init__(self, params=None, script=None):
+        super().__init__(params or StrategyParams(fee_bps=0))
+        self.script = script
+
+    def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
+        df = data.copy()
+        sig = np.ones(len(df)) if self.script is None else np.asarray(self.script[: len(df)], dtype=float)
+        df["signal"] = sig
+        df["position"] = pd.Series(sig, index=df.index).diff().fillna(0)
+        return df
+
+
+class _Fetcher:
+    last_source_used = "mock"
+
+    def __init__(self, data, clock):
+        self.data, self.clock = data, clock
+
+    def pin(self, *a):
+        pass
+
+    def get_ohlcv_with_info(self, symbol, period, interval):
+        df = self.data.copy()
+        fetched = (self.clock() - pd.Timestamp(0)).total_seconds()
+        return df, DataInfo(symbol=symbol, interval=interval, requested_source="mock", source="mock",
+                            rows=len(df), last_bar=df.index[-1].isoformat(), fetched_at=fetched)
+
+
+def _flat(n=40, spread=2.0, freq="h") -> pd.DataFrame:
+    """Close 100 fermo, H − L = `spread` senza gap: true range = spread, quindi ATR = spread esatto."""
+    idx = pd.date_range("2026-03-02", periods=n, freq=freq)
+    close = np.full(n, 100.0)
+    return pd.DataFrame({"open": close, "high": close + spread / 2, "low": close - spread / 2, "close": close,
+                         "volume": 1.0}, index=idx)
+
+
+def _bot(data, **cfg_changes):
+    cfg = replace(Settings(), data_source="mock", symbol="X", data_interval="1h", data_period="60d", fee_bps=0.0,
+                  slippage_bps=0.0, sizer="volatility", sizer_risk_pct=1.0, sizer_atr_mult=2.0,
+                  sizer_atr_window=14, position_size_pct=100.0, trade_quantity=0.0, **cfg_changes)
+    clock = {"now": data.index[-1] + pd.Timedelta(minutes=30)}           # ultima candela in formazione
+    eng = TradingEngine(cfg, strategy=_Always(), fetcher=_Fetcher(data, lambda: clock["now"]),
+                        broker=PaperBroker(initial_cash=10_000.0, fee_bps=0.0), risk=NoRisk(),
+                        clock=lambda: clock["now"])
+    return eng
+
+
+@pytest.mark.parametrize("last_range", [2.0, 1_000.0])
+def test_bot_uses_the_atr_of_the_last_closed_candle(last_range):
+    data = _flat()
+    data.iloc[-1, data.columns.get_loc("high")] = 100 + last_range / 2     # candela in formazione: range enorme
+    data.iloc[-1, data.columns.get_loc("low")] = 100 - last_range / 2
+    eng = _bot(data)
+    assert type(eng.sizer) is VolatilitySizer
+    signal = eng.run_cycle()
+    # 10 000 × 1% / (2 × ATR 2) = 25 unità, qualunque sia la candela in formazione.
+    assert signal["action"] == "BUY" and signal["order"]["quantity"] == 25.0, signal
+    closed = data.iloc[:-1]
+    assert eng.sizer.market_view(closed).atr == float(atr(closed["high"], closed["low"], closed["close"], 14).iloc[-1])
+
+
+def test_bot_skips_the_buy_without_enough_candles_for_the_atr():
+    eng = _bot(_flat(10))                      # 9 candele chiuse, ATR(14) non c'è
+    signal = eng.run_cycle()
+    assert signal["action"] == "HOLD" and signal["orders_blocked"] is None
+    assert signal["skipped"] == ("BUY saltato: ATR(14) di X non disponibile sulla candela del segnale "
+                                 "(servono almeno 14 candele con high, low e close)")
+
+
+def test_buy_quantity_without_market_skips_with_the_atr_reason():
+    eng = _bot(_flat())
+    assert eng._buy_quantity(100.0) == 0.0 and eng._buy_skip_reason.startswith("BUY saltato: ATR(14) di X")
+
+
+def test_three_argument_sizers_still_work():
+    class _Old:
+        needs_cash = False
+
+        def size(self, target, price, account):
+            return Sizing(OrderIntent(target.symbol, "BUY", 0.5, price, target.reason))
+
+    data = _flat()
+    eng = _bot(data)
+    eng.sizer = _Old()
+    assert eng.run_cycle()["order"]["quantity"] == 0.5
+
+
+@pytest.mark.parametrize("changes, shown", [
+    ({}, {"sizer": "percent", "risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14}),
+    ({"trade_quantity": 3.0}, {"sizer": "fixed", "risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14}),
+    ({"sizer": "volatility", "sizer_risk_pct": 0.5, "sizer_atr_mult": 3.0, "sizer_atr_window": 10},
+     {"sizer": "volatility", "risk_pct": 0.5, "atr_mult": 3.0, "atr_window": 10}),
+])
+def test_status_params_say_the_sizer(clean_env, changes, shown):
+    from utils.data_fetcher import MarketDataFetcher
+
+    cfg = replace(Settings(), data_source="mock", **changes)
+    params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
+    assert {k: params[k] for k in shown} == shown
