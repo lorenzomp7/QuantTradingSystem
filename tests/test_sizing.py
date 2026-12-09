@@ -1,5 +1,6 @@
 """Dimensionamento parziale della posizione nel backtest, come `_buy_quantity` del bot (punto 13 del Piano)."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -112,16 +113,20 @@ def test_full_size_is_bit_identical(monkeypatch):
         assert (a.equity_curve.to_numpy() == b.equity_curve.to_numpy()).all()
         assert a.metrics == b.metrics
         assert a.round_trips.equals(b.round_trips) and a.trades.equals(b.trades)
-    # Valori di riferimento presi prima della modifica (commit 8ce7446): non devono muoversi di un bit.
+    # Valori di riferimento presi prima della modifica (commit 8ce7446). Bit per bit vale solo il
+    # confronto a contro b qui sopra, nello stesso processo; questi numeri scritti a mano vanno
+    # confrontati entro 1e-12 relativo, perché l'ultima cifra dipende dalla macchina (CPU e somme
+    # NumPy: in CI una esecuzione su 3.10 ha dato ...713 invece di ...7135). Un cambio vero del
+    # backtest sposta l'equity ben più di 1e-8 su ~11 000.
     ref = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30)).backtest(data)
     assert ref.metrics["params"]["position_size_pct"] == 100.0
-    assert repr(float(ref.equity_curve.iloc[-1])) == REFERENCE_FINAL_EQUITY
-    assert repr(float(ref.round_trips["pnl"].sum())) == REFERENCE_PNL_SUM
+    assert math.isclose(float(ref.equity_curve.iloc[-1]), REFERENCE_FINAL_EQUITY, rel_tol=1e-12, abs_tol=0.0)
+    assert math.isclose(float(ref.round_trips["pnl"].sum()), REFERENCE_PNL_SUM, rel_tol=1e-12, abs_tol=0.0)
 
 
 # Calcolati sul commit 8ce7446 (prima del punto 13) con lo stesso codice del test qui sopra.
-REFERENCE_FINAL_EQUITY = "10982.278173597135"
-REFERENCE_PNL_SUM = "982.2781735971325"
+REFERENCE_FINAL_EQUITY = 10982.278173597135
+REFERENCE_PNL_SUM = 982.2781735971325
 
 
 # ---------------------------------------------------------------- Come il bot

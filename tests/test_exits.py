@@ -1,5 +1,6 @@
 """Stop loss, take profit e trailing stop nel backtest (punto 37 del Piano), su candele costruite a mano."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -242,9 +243,12 @@ def test_defaults_leave_results_bit_identical(monkeypatch):
         assert (a.equity_curve.to_numpy() == b.equity_curve.to_numpy()).all() and a.metrics == b.metrics
         assert "exit_reasons" not in a.metrics
         assert set(a.trades["reason"]) == {"signal"}
-    # Valori di riferimento del commit 8ce7446 (prima dei punti 13 e 37).
+    # Valore di riferimento del commit 8ce7446 (prima dei punti 13 e 37). Scritto a mano, quindi non
+    # bit per bit: l'ultima cifra dipende dalla macchina (CPU e somme NumPy; in CI una esecuzione su
+    # 3.10 ha dato ...713 invece di ...7135). 1e-12 relativo vuol dire meno di 1e-8 su ~11 000: un
+    # cambio vero del backtest resta ben fuori. Il confronto a contro b qui sopra resta esatto.
     ref = MovingAverageCrossover(StrategyParams(short_window=10, long_window=30)).backtest(data)
-    assert repr(float(ref.equity_curve.iloc[-1])) == "10982.278173597135"
+    assert math.isclose(float(ref.equity_curve.iloc[-1]), 10982.278173597135, rel_tol=1e-12, abs_tol=0.0)
     # Senza stop high e low non servono, e position_returns resta quello di prima.
     no_hl = data[["open", "close"]]
     assert MovingAverageCrossover(StrategyParams(short_window=10, long_window=30)).backtest(no_hl).metrics[
