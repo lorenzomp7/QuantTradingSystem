@@ -13,7 +13,8 @@ Il nome della funzione non arriva mai dalla richiesta HTTP (il padre mappa `kind
 ricontrolla comunque l'elenco fisso `ALLOWED_FUNCS`, per difesa in profondità. I test aggiungono le loro
 funzioni di prova con la variabile `QTS_JOBS_EXTRA_FUNCS`, che il padre imposta solo se gliele passano.
 
-Durante il calcolo `sys.stdout` punta a stderr: una `print` di una libreria non sporca la risposta.
+La risposta va su una copia del descrittore 1, che durante il calcolo punta allo stderr: una `print` o
+una scrittura in C di una libreria non sporca la risposta.
 """
 
 from __future__ import annotations
@@ -105,24 +106,31 @@ def main() -> int:
         os.nice(10)                       # dopo il bot e gli altri progetti sulle 2 OCPU condivise
     except (AttributeError, OSError):     # Windows o permessi
         pass
-    out = sys.stdout.buffer
     data = sys.stdin.buffer.read()
+    # La risposta va su una copia del descrittore 1; poi l'1 diventa lo stderr: una print o una scrittura
+    # di una libreria in C durante il calcolo finisce nello stderr e non sporca la risposta pickle.
+    sys.stdout.flush()
+    answer = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
     sys.stdout = sys.stderr
     extra = [f for f in os.environ.get(EXTRA_FUNCS_ENV, "").split(",") if f]
+    what = "Calcolo"
     try:
-        reply = execute(pickle.loads(data), extra_allowed=extra)
+        payload = pickle.loads(data)
+        what = str(payload.get("what") or what)
+        reply = execute(payload, extra_allowed=extra)
     except Exception as exc:  # noqa: BLE001 — payload illeggibile
-        reply = {"ok": False, "status_code": 502, "detail": f"Calcolo non riuscito: {type(exc).__name__}",
+        reply = {"ok": False, "status_code": 502, "detail": f"{what} non riuscito: {type(exc).__name__}",
                  "log": [traceback.format_exc()]}
     try:
         blob = pickle.dumps(reply, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception as exc:  # noqa: BLE001 — risultato non serializzabile
-        what = "Calcolo"
         blob = pickle.dumps({"ok": False, "status_code": 502,
                              "detail": f"{what} non riuscito: {type(exc).__name__}: {str(exc)[:200]}",
-                             "log": [traceback.format_exc()]})
-    out.write(blob)
-    out.flush()
+                             "log": [f"{what} non riuscito\n{traceback.format_exc()}"]})
+    answer.write(blob)
+    answer.flush()
+    answer.close()
     return 0
 
 

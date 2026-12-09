@@ -55,6 +55,7 @@ GET /api/jobs (elenco) non esiste: 405.
 `error` di un lavoro (stesso codice e testo della GET corrispondente):
     422 ValueError (testo della GET); 404 HTTPException di `req.load` (dataset assente, voce 24);
     502 errore inatteso: "<what> non riuscito: <Tipo>: <testo, 200 caratteri>" (come `main.run_job`);
+    502 figlio uscito con codice 0 ma senza risposta leggibile (`garbled_detail`);
     504 scadenza (`timeout_detail`): si conta dall'inizio del caricamento, ma ferma solo il calcolo
         (il figlio); un download più lungo non si interrompe e il lavoro finisce 504 subito dopo; 502 figlio chiuso senza risposta (`crash_detail`);
     410 abbandono (`abandoned_detail`, status "cancelled").
@@ -123,6 +124,12 @@ def timeout_detail(seconds: int = TIMEOUT_SECONDS_DEFAULT) -> str:
 def crash_detail(code) -> str:
     """Errore 502 di un processo figlio uscito senza risposta (codice d'uscita; negativo = segnale)."""
     return f"Il processo del calcolo si è chiuso senza risposta (codice {code}): forse memoria esaurita."
+
+
+def garbled_detail(code=0) -> str:
+    """Errore 502 di un processo figlio uscito senza errori (codice 0) ma senza una risposta leggibile."""
+    return (f"Il processo del calcolo è finito (codice {code}) senza una risposta leggibile: "
+            "errore interno dei calcoli in background.")
 
 
 def abandoned_detail(seconds: int = ABANDON_SECONDS) -> str:
@@ -672,6 +679,13 @@ class JobManager:
                 self._sweep(self._clock())
         for t in threads:
             t.join(5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except (OSError, ValueError):         # pragma: no cover - già chiusa
+                pass
+        with self._cond:
+            job.proc = None                       # niente riferimenti al processo finito nei lavori tenuti
         tail = bytes(err).decode("utf-8", "replace").strip()
         code = proc.returncode
         if stopped:
@@ -687,8 +701,9 @@ class JobManager:
         if not isinstance(reply, dict) or "ok" not in reply:
             logger.warning("Calcolo %s (%s): processo figlio uscito con codice %s senza risposta; stderr: %s",
                            short_id(job.id), job.kind, code, tail[-STDERR_TAIL:] or "(vuoto)")
+            detail = garbled_detail(code) if code == 0 else crash_detail(code)
             with self._cond:
-                self._finish(job, "failed", error={"status_code": 502, "detail": crash_detail(code)})
+                self._finish(job, "failed", error={"status_code": 502, "detail": detail})
             return None
         if code != 0:
             logger.warning("Calcolo %s (%s): processo figlio uscito con codice %s; stderr: %s",

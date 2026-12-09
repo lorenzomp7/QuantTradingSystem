@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 
-NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime", "big", "noisy")
+NAMES = ("add", "sleep", "crash", "env", "fail_value", "fail_runtime", "big", "noisy", "unpicklable")
 FUNCS = tuple(f"tests.job_helpers:{name}" for name in NAMES)
 
 
@@ -53,3 +53,8 @@ def noisy():
     print("rumore da print")
     os.write(1, b"rumore sul descrittore 1\n")
     return {"ok": True}
+
+
+def unpicklable():
+    """Un risultato che pickle non sa serializzare: il figlio risponde 502 con il nome del calcolo."""
+    return {"f": lambda: None}

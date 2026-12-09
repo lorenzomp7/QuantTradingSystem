@@ -480,6 +480,35 @@ def test_process_crash_gives_502_with_the_exit_code(mgr_factory, caplog):
     assert any(r.levelno == logging.WARNING and "codice 3" in r.getMessage() for r in caplog.records)
 
 
+def test_process_exit_0_without_answer_is_not_called_out_of_memory(mgr_factory):
+    mgr = mgr_factory(runner="process")
+    st = done(mgr, mgr.submit("grid", spec("tests.job_helpers:crash", 0))["id"])
+    assert st["error"] == {"status_code": 502, "detail": jobs_mod.garbled_detail(0)}
+    assert "memoria" not in st["error"]["detail"]
+
+
+def test_process_stdout_noise_does_not_spoil_the_answer(mgr_factory):
+    mgr = mgr_factory(runner="process")
+    st = done(mgr, mgr.submit("grid", spec("tests.job_helpers:noisy"))["id"])
+    assert st["status"] == "done" and st["result"] == {"ok": True}
+
+
+def test_process_unpicklable_result_names_the_computation(mgr_factory):
+    mgr = mgr_factory(runner="process")
+    st = done(mgr, mgr.submit("grid", spec("tests.job_helpers:unpicklable", what="Griglia"))["id"])
+    assert st["status"] == "failed" and st["error"]["status_code"] == 502
+    assert st["error"]["detail"].startswith("Griglia non riuscito: ")
+
+
+def test_process_pipes_are_closed_and_the_reference_dropped(mgr_factory):
+    mgr = mgr_factory(runner="process")
+    view = mgr.submit("grid", spec("tests.job_helpers:sleep", 0.5))
+    proc = _proc_of(mgr, view["id"])
+    assert done(mgr, view["id"])["status"] == "done"
+    assert mgr._jobs[view["id"]].proc is None
+    assert proc.stdout.closed and proc.stderr.closed and proc.stdin.closed and proc.returncode == 0
+
+
 def test_process_value_error_gives_422(mgr_factory):
     mgr = mgr_factory(runner="process")
     st = done(mgr, mgr.submit("holdout", spec("tests.job_helpers:fail_value", "n deve essere tra 1 e 2000"))["id"])
