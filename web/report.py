@@ -444,7 +444,7 @@ def parse_flag(raw, name: str, default: bool = False) -> bool:
 # POST /api/jobs, che usano gli stessi parametri) e delle funzioni del sito senza server
 # (`static_api.backtest`, `costs`; `studies.holdout`, `monte_carlo`, `signal_study`, `grid`).
 #
-# * Valore: l'impronta `assumptions.data_sha256` di una risposta (`dataset_sha256`), 64 caratteri
+# * Valore: l'impronta `assumptions.dataset_sha256` di una risposta (`dataset_sha256`), 64 caratteri
 #   esadecimali; spazi ai bordi tolti, maiuscole portate in minuscolo; vuoto = assente.
 # * La risposta NON ha chiavi nuove: con gli stessi dati è identica, byte per byte, a quella senza dataset.
 # * Regola (uguale per API e sito; il sito non ha il passo 1):
@@ -478,3 +478,41 @@ class DatasetUnavailableError(LookupError):
     """
 
     status_code = 404
+
+
+def _dataset_echo(text: str) -> str:
+    return repr(text if len(text) <= _DATASET_ECHO else text[:_DATASET_ECHO] + "…")
+
+
+def parse_dataset(raw) -> str | None:
+    """
+    Valore del parametro `dataset`: impronta in minuscolo, oppure None se manca o è vuoto.
+    ValueError (422) con DATASET_FORMAT_TEXT se non sono 64 caratteri esadecimali; oltre
+    DATASET_MAX_TEXT caratteri si rifiuta subito, ripetendo solo i primi 40.
+    """
+    if raw is None:
+        return None
+    text = str(raw)
+    if len(text) > DATASET_MAX_TEXT:
+        raise ValueError(DATASET_FORMAT_TEXT.format(received=_dataset_echo(text[:_DATASET_ECHO + 1])))
+    text = text.strip()
+    if not text:
+        return None
+    value = text.lower()
+    if not DATASET_RE.fullmatch(value):
+        raise ValueError(DATASET_FORMAT_TEXT.format(received=_dataset_echo(text)))
+    return value
+
+
+def dataset_gone_text(sha: str, symbol: str, interval: str, period: str) -> str:
+    """Testo del 404 (API) e di `DatasetUnavailableError` (sito): uguale nei due casi."""
+    return DATASET_GONE.format(short=sha[:12], symbol=symbol, interval=interval, period=period)
+
+
+def check_dataset(requested: str | None, data: pd.DataFrame, symbol: str, interval: str, period: str) -> None:
+    """
+    Passo 2 della regola I17: con `requested` (già passato da `parse_dataset`) i dati caricati devono avere
+    quell'impronta, altrimenti `DatasetUnavailableError`. Senza `requested` non fa nulla.
+    """
+    if requested is not None and dataset_sha256(data) != requested:
+        raise DatasetUnavailableError(dataset_gone_text(requested, symbol, interval, period))

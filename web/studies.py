@@ -87,7 +87,7 @@ trovata dalla ricerca genetica: allarga gli intervalli di short_windows e long_w
 lunga) o cambia seed.». Una risposta senza `method` (server di prima del giro 6) è una griglia.
 
 Contratto I17 (giro 7, voce 24), parametro `dataset` di holdout, monte_carlo, signal_study e grid (e degli
-endpoint): l'impronta `assumptions.data_sha256` di un backtest fissa i dati (regola e testi in `web/report.py`,
+endpoint): l'impronta `assumptions.dataset_sha256` di un backtest fissa i dati (regola e testi in `web/report.py`,
 blocco «Dati ripetibili»). La risposta non cambia forma: con gli stessi dati è identica a quella senza dataset.
 Formato sbagliato → 422 «dataset deve essere un'impronta SHA-256 …»; dati non più disponibili → 404 nell'API
 e `DatasetUnavailableError` qui, stesso testo. Con più simboli (`multi`, `multi_symbols`) un dataset valido
@@ -150,7 +150,7 @@ MAX_EVENTS = 500                      # eventi del segnale nella risposta: gli u
 # Parametri di BacktestRequest (main.py; un test controlla che coincidano) e opzioni degli studi.
 BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval", "initial_capital", "fee_bps",
                    "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
-                   "position_size_pct")
+                   "position_size_pct", "dataset")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
                  "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols")
 _KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS
@@ -412,6 +412,11 @@ def parse_multi_options(raw: dict) -> dict:
     sono lo stesso simbolo). I simboli restano come scritti (spazi tolti) per caricare i dati, come
     `symbol` di /api/backtest; nella risposta sono in maiuscolo.
     """
+    # `dataset` (contratto I17) fissa i dati di un simbolo solo: prima il formato, come l'API, poi il rifiuto.
+    from web.report import DATASET_MULTI_TEXT, parse_dataset
+
+    if parse_dataset(raw.get("dataset")) is not None:
+        raise ValueError(DATASET_MULTI_TEXT)
     text = _text(raw, "symbols")
     if not text:
         raise ValueError(f"symbols: indica da 1 a {MULTI_MAX_SYMBOLS} simboli separati da virgole (es. SPY,QQQ)")
@@ -655,14 +660,17 @@ def run_multi(params: StrategyParams, options: dict, load, on_error=None) -> dic
 def _static(params: dict, csv_text: str | None, parse, study) -> dict:
     """Come gli endpoint: parametri del backtest, poi opzioni dello studio, poi dati (stesso ordine degli errori)."""
     from utils.data_fetcher import backtest_bars_per_year, check_bar_count
+    from web.report import check_dataset, parse_dataset
     from web.static_api import load_data, parse_params
 
     # Come FastAPI per i parametri del backtest: di un parametro ripetuto vale l'ultimo valore.
     last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
     symbol, period, interval, strat = parse_params(last)
+    dataset = parse_dataset(last.get("dataset"))           # contratto I17: dopo i parametri, come l'API
     options = parse(check_query(params))
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)
+    check_dataset(dataset, data, symbol.upper(), interval, period)
     bpy = backtest_bars_per_year(symbol, interval, source)
     out = study(strat, data, bpy, options)
     out.update({"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source})
@@ -704,10 +712,12 @@ def multi(params: dict, csv_texts: dict | None) -> dict:
     usa la serie mock, come `static_api.backtest`, e lo dichiara in `data_source`.
     """
     from utils.data_fetcher import backtest_bars_per_year, check_bar_count
+    from web.report import parse_dataset
     from web.static_api import load_data, parse_params
 
     last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
     _, period, interval, strat = parse_params(last)
+    parse_dataset(last.get("dataset"))                     # formato prima di tutto, come BacktestRequest dell'API
     options = parse_multi_options(check_query(params))
     texts = {str(k).strip().upper(): v for k, v in dict(csv_texts or {}).items()}
 

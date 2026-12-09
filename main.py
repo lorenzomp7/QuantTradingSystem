@@ -68,8 +68,9 @@ from utils.data_fetcher import (
     check_bar_count,
     resolve_backtest_range,
 )
+from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
-from web.report import backtest_response
+from web.report import DatasetUnavailableError, backtest_response, check_dataset, dataset_sha256, parse_dataset
 
 __version__ = "1.0.0"
 
@@ -99,6 +100,9 @@ def make_relay(cfg, eng) -> StandbyRelay | None:
 
 
 relay = make_relay(settings, engine)
+# Dati delle ultime prove per `dataset=` (voce 24, contratto I17): archivio in /tmp, non persistente.
+dataset_store = DatasetStore.from_settings(settings)
+logger.info(dataset_store.describe())
 DASHBOARD_HTML = (Path(__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
 
 
@@ -404,6 +408,9 @@ class BacktestRequest:
         position_size_pct: float | None = Query(None, gt=0, le=100,
                                                 description="Quota della cassa investita a ogni BUY, in %."
                                                             " Predefinito: POSITION_SIZE_PCT del bot"),
+        # Niente pattern/max_length: il 422 deve avere lo stesso testo del sito senza server (parse_dataset).
+        dataset: str | None = Query(None, description="Impronta assumptions.dataset_sha256 di una prova: rifà il"
+                                                      " calcolo sugli stessi dati (404 se non più disponibili)"),
     ) -> None:
         cfg = settings
         # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
@@ -424,17 +431,55 @@ class BacktestRequest:
                 take_profit_pct=take_profit_pct,
                 trailing_pct=trailing_pct,
             )
+            # Dopo i parametri del backtest, come static_api._run (stesso ordine degli errori).
+            self.dataset = parse_dataset(dataset)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def load(self):
-        """Dati, barre per anno e campi comuni della risposta (da chiamare nel thread del calcolo)."""
-        data, info = engine.fetcher.get_ohlcv_with_info(self.symbol, self.period, self.interval)
-        check_bar_count(len(data), self.period, self.interval)
-        bpy = backtest_bars_per_year(self.symbol, self.interval, info.source)
-        tail = {"symbol": self.symbol.upper(), "interval": self.interval, "period": self.period,
-                "data_source": info.source}
+        """
+        Dati, barre per anno e campi comuni della risposta (da chiamare nel thread del calcolo).
+
+        Con `dataset` (contratto I17): 1) i dati dell'archivio con quell'impronta, stesso simbolo,
+        intervallo e periodo, senza scaricare nulla; 2) altrimenti i dati di oggi, se hanno quell'impronta;
+        3) altrimenti 404. I dati caricati si salvano nell'archivio (un tentativo: mai un errore).
+        """
+        symbol = self.symbol.upper()
+        stored = dataset_store.load(self.dataset, symbol, self.interval, self.period) if self.dataset else None
+        if stored is not None:
+            data, meta = stored
+            source = meta["data_source"]
+            check_bar_count(len(data), self.period, self.interval)
+        else:
+            data, info = engine.fetcher.get_ohlcv_with_info(self.symbol, self.period, self.interval)
+            source = info.source
+            check_bar_count(len(data), self.period, self.interval)
+            try:
+                check_dataset(self.dataset, data, symbol, self.interval, self.period)
+            except DatasetUnavailableError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            _save_dataset(data, {"symbol": symbol, "interval": self.interval, "period": self.period,
+                                 "data_source": source})
+        bpy = backtest_bars_per_year(self.symbol, self.interval, source)
+        tail = {"symbol": symbol, "interval": self.interval, "period": self.period, "data_source": source}
         return data, bpy, tail
+
+
+_dataset_save_errors: set[str] = set()      # tipi d'errore del salvataggio già scritti nel log (uno per tipo)
+
+
+def _save_dataset(data, meta: dict) -> None:
+    """Salva i dati della prova per `dataset=`; un errore finisce nel log (una volta per tipo), mai nella risposta."""
+    if not dataset_store.enabled:
+        return
+    try:
+        dataset_store.save(data, dataset_sha256(data), meta)
+    except Exception as exc:
+        kind = type(exc).__name__
+        if kind not in _dataset_save_errors:
+            _dataset_save_errors.add(kind)
+            logger.warning("Dati del backtest non salvati per dataset= (%s: %s); il backtest prosegue "
+                           "(altri errori dello stesso tipo non si ripetono nel log)", kind, str(exc)[:200])
 
 
 @app.get("/api/backtest", tags=["strategy"])
