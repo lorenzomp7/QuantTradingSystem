@@ -710,3 +710,36 @@ def test_status_params_of_a_volatility_bot_are_a_valid_backtest_query():
     assert r.status_code == 200, r.text
     assert r.json()["assumptions"]["sizing"]["sizer"] == "volatility" and r.json()["assumptions"]["engine"] == "events"
     assert static_api.backtest(q, None) == r.json()
+
+
+# ------------------------------------------------------------------ Numeri nel sito senza server come pydantic
+@pytest.mark.parametrize("bad", [
+    {"atr_window": "10."}, {"atr_window": "١٠"}, {"atr_window": "１０"}, {"atr_window": "10.0000000000000001"},
+    {"atr_window": "10.0_0"}, {"atr_window": "1e1"}, {"atr_window": "10.5"},
+    {"risk_pct": "١"}, {"risk_pct": "１"}, {"atr_mult": "٣.٥"}, {"atr_mult": "２"},
+    {"trade_quantity": "٢"}, {"trade_quantity": "２"},
+])
+def test_non_ascii_and_odd_numbers_fail_on_both_sides(bad):
+    import main
+
+    q = {**_Q, "sizer": "auto", **bad}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 422, r.text
+    with pytest.raises(ValueError):
+        static_api.backtest(q, None)
+
+
+@pytest.mark.parametrize("good", [
+    {"atr_window": " 10 "}, {"atr_window": "10.0"}, {"atr_window": "10.00"}, {"atr_window": "+1_0"},
+    {"atr_window": "1_0.0"}, {"atr_window": "0010"}, {"risk_pct": "1."}, {"risk_pct": " .5"}, {"atr_mult": "2e0"},
+    {"atr_mult": "1_0.5"}, {"trade_quantity": "0."},
+])
+def test_number_forms_pydantic_accepts_give_the_same_answer(good):
+    import main
+
+    q = {**_Q, "sizer": "volatility", **good} if "trade_quantity" not in good else {**_Q, **good}
+    with TestClient(main.app) as client:
+        r = client.get("/api/backtest", params=q)
+    assert r.status_code == 200, r.text
+    assert static_api.backtest(q, None) == r.json()

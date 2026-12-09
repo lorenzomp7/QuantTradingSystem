@@ -177,20 +177,32 @@ def _run(params: dict, csv_text: str | None):
     return MovingAverageCrossover(strat), data, bpy, tail
 
 
+# Interi come li accetta il Query `int` dell'API (pydantic, modalità lax, da testo): spazi ai bordi, segno,
+# cifre ASCII con «_» tra una cifra e l'altra, al più una parte decimale di soli zeri («10.0», «10.00»).
+# Niente «10.», «1e1», «10.5» né cifre non ASCII («١٠», «１０»), che int() di Python accetterebbe.
+_INT_TEXT = re.compile(r"[+-]?[0-9](?:_?[0-9])*(?:\.0+)?")
+
+
 def _window(raw) -> int:
-    """`atr_window` come lo converte il Query `int` dell'API (pydantic): spazi ai bordi, «10.0» = 10, «2.5» no."""
+    """`atr_window` come lo converte il Query `int` dell'API (pydantic): altrimenti ValueError."""
+    text = str(raw).strip()
+    if not _INT_TEXT.fullmatch(text):
+        raise ValueError(f"atr_window deve essere un intero, ricevuto {raw!r}")
+    return int(text.split(".")[0])
+
+
+def _float(raw, name: str) -> float:
+    """
+    Numero come lo converte il Query `float` dell'API: float() di Python, ma solo con caratteri ASCII dopo
+    aver tolto gli spazi ai bordi (pydantic rifiuta le cifre non ASCII, che float() accetterebbe).
+    """
     text = str(raw).strip()
     try:
-        return int(text)
-    except ValueError:
-        pass
-    try:
-        value = float(text)
-    except ValueError:
-        value = math.nan
-    if math.isfinite(value) and value.is_integer() and "e" not in text.lower():
-        return int(value)
-    raise ValueError(f"atr_window deve essere un intero, ricevuto {raw!r}")
+        if not text.isascii():
+            raise ValueError(text)
+        return float(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero") from exc
 
 
 def parse_engine(params: dict) -> tuple[str, float, dict]:
@@ -207,18 +219,12 @@ def parse_engine(params: dict) -> tuple[str, float, dict]:
     raw = params.get("trade_quantity")
     quantity = DEFAULT_TRADE_QUANTITY
     if raw is not None:
-        try:
-            quantity = float(raw)
-        except ValueError as exc:
-            raise ValueError("trade_quantity deve essere un numero") from exc
+        quantity = _float(raw, "trade_quantity")
     sizing = {"sizer": str(params.get("sizer", DEFAULT_SIZER)), "risk_pct": DEFAULT_RISK_PCT,
               "atr_mult": DEFAULT_ATR_MULT, "atr_window": DEFAULT_ATR_WINDOW}
     for name in ("risk_pct", "atr_mult"):
         if params.get(name) is not None:
-            try:
-                sizing[name] = float(params[name])
-            except ValueError as exc:
-                raise ValueError(f"{name} deve essere un numero") from exc
+            sizing[name] = _float(params[name], name)
     if params.get("atr_window") is not None:
         sizing["atr_window"] = _window(params["atr_window"])
     return engine, quantity, sizing
