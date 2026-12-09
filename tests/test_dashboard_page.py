@@ -5720,3 +5720,34 @@ def test_page_genetic_space_history_and_no_valid_combination(page):
     assert u["text"].startswith("Errore: Nessuna combinazione valida trovata dalla ricerca genetica: prova un altro «Seme» "
                                 "(le SMA provate sono quelle predefinite).")
     assert "short_windows" not in u["text"] and "seed" not in u["text"] and u["invalid"] == "true"
+
+
+# ------------------------------------------- Ultimo giro di correzioni (giro 6)
+def test_page_clear_all_leaves_memory_mode_and_its_notes(page):
+    stored = json.dumps([hist_entry(1), hist_entry(2, v=9)])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      p.quota.chars = 0;
+      await p.backtested(BT()); await p.userRun({hb()});
+      const before = p.el("history-note").textContent;
+      p.el("history-clear").click(); await p.settle();
+      const after = {{ has: p.localMap.has("{HKEY}"), hidden: p.el("history-note").hidden, note: p.el("history-note").textContent,
+                      memory: p.run("historyMemory") }};
+      p.quota.chars = Infinity;
+      p.change("bt-short", "10"); await p.userRun({hb(short=10)});
+      return {{ before, after, saved: JSON.parse(p.localMap.get("{HKEY}")).length }};
+    """)
+    assert "Storico non salvato" in u["before"] and "voce illeggibile" in u["before"]
+    assert u["after"] == {"has": False, "hidden": True, "note": "", "memory": False}, "il browser risponde: si esce dalla memoria"
+    assert u["saved"] == 1, "dopo la cancellazione lo storico torna a salvarsi nel browser"
+
+
+def test_page_clear_all_with_storage_denied_stays_in_memory(page):
+    u = page(f"""
+      const p = await loaded({{ local: "denied" }});
+      await p.backtested(BT()); await p.userRun({hb()});
+      p.el("history-clear").click(); await p.settle();
+      return {{ note: p.el("history-note").textContent, rows: (p.el("history-table").innerHTML.match(/data-hid=/g) || []).length,
+               status: p.el("history-status").textContent }};
+    """)
+    assert u == {"note": "Storico non salvato in questo browser: resta solo finché la pagina è aperta.", "rows": 0, "status": "Storico cancellato."}

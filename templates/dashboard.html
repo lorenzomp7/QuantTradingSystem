@@ -3147,10 +3147,15 @@ function saveHistory(list) {
     return list;
   }
 }
+// Si prova a togliere la chiave anche con lo storico in memoria: se il browser ora risponde (spazio liberato), si torna a
+// salvare lì e la nota se ne va; se nega ancora l'accesso, lo storico resta in memoria.
 function clearHistory() {
   historyList = []; historyPicked = [];
-  if (historyMemory) return;
-  try { historyStorage().removeItem(HISTORY_KEY); } catch (e) { historyToMemory(); }
+  clearHistoryNotes();
+  try {
+    historyStorage().removeItem(HISTORY_KEY);
+    historyMemory = false; historyNotes.delete(HISTORY_MEMORY_NOTE);
+  } catch (e) { historyToMemory(); }
 }
 // Dopo un backtest riuscito: si rilegge il browser (un'altra scheda può aver salvato), si aggiunge e si riscrive.
 function rememberBacktest(body) {
