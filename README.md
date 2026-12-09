@@ -342,6 +342,7 @@ QuantTradingSystem/
 │   ├── indicators.py        # RSI, MACD, stocastico, ATR, ADX, Bollinger, Donchian, %R, CCI, OBV, MFI, PSAR, Ichimoku, ATR trailing stop
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
 │   ├── metrics.py           # Barre/anno per mercato e intervallo, statistiche per trade
+│   ├── rating.py            # Consenso tecnico (21 votanti) e pivot classici e di Fibonacci
 │   └── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali
 ├── utils/
 │   ├── __init__.py
@@ -359,6 +360,7 @@ QuantTradingSystem/
 │   └── dashboard.html       # Dashboard web (stato, controlli, backtest, log); anche statica
 ├── web/
 │   ├── report.py            # Ipotesi del backtest, impronta dei dati, metriche del Buy & Hold
+│   ├── rating.py            # /api/rating: parametri e risposta, uguali per API e sito senza server
 │   └── static_api.py        # /api/backtest e /api/backtest/costs per Pyodide (sito senza server)
 ├── tools/                   # bot_once (un ciclo, stato su file), data_snapshot, build_static_site,
 │                            # prove nel browser, confronti esterni, benchmark
@@ -380,7 +382,7 @@ QuantTradingSystem/
 
 | File | Ruolo |
 |---|---|
-| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
+| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/rating`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
@@ -817,6 +819,38 @@ combinazioni dei test al massimo 3,5e-13; nella verifica indipendente del QA il 
 slippage di 150 bps). Un'uscita nella barra d'ingresso (2892 trade nella griglia) è un
 ingresso e un'uscita nella stessa barra: `in_market` resta 0 e `expected_event_equity(...,
 same_bar=...)` la conta con la stessa formula.
+
+### Consenso tecnico (voce 42)
+
+`GET /api/rating?symbol=SPY&timeframes=15m,1h,1d` (contratto I20, entrambi facoltativi: simbolo del
+bot, tutti i timeframe) dà un riepilogo «a consenso» per 15 minuti, 1 ora e 1 giorno: 21 indicatori di
+`strategy/indicators.py` votano +1 (compra), 0 o −1 (vende) sull'**ultima candela chiusa** (la regola
+del bot, `strategy.rating.last_closed`); quelli non calcolabili (riscaldamento, MFI senza volume) non
+contano. Saldo = (compra − vende)/votanti: neutro entro ±0,1, «forte» oltre ±0,5, con almeno 8 votanti
+(altrimenti «dati insufficienti»). Votanti, in ordine: SMA ed EMA 10/20/50/100/200 (close sopra o sotto),
+RSI 14 (30/70), stocastico 14/3/3 (20/80 e K contro D), CCI 20 (±100), ADX 14 (sopra 20, +DI contro −DI),
+Williams %R 14 (−80/−20), MACD 12/26/9 (istogramma), MFI 14 (20/80), Bollinger 20/2 (fuori dalle bande),
+Parabolic SAR, Ichimoku 9/26/52/26 (nube e tenkan/kijun) e ATR trailing stop 14/3; i dettagli sono nel
+docstring di `strategy/rating.py`. Regole scritte da zero, ispirate alla descrizione pubblica dei
+«Technical Ratings» di TradingView: i numeri possono differire dai suoi. Gruppi: `moving_averages` (medie,
+Ichimoku, PSAR, ATR stop) e `oscillators` (gli altri otto).
+
+Nella risposta anche i **pivot** classici e di Fibonacci dall'ultima candela giornaliera chiusa (solo
+quando 1d è fra i timeframe chiesti). Storia scaricata: 1 mese a 15 minuti, 3 mesi a 1 ora, 2 anni
+giornaliera, con un fetcher a parte (cache di 5 minuti) che non cambia la fonte dell'ultimo download del
+bot. Un timeframe che non si scarica resta `available: false` con il motivo; `data_warning` è vero sulla
+serie simulata. Nel sito senza server (`web/static_api.rating`) c'è solo il giornaliero, dallo snapshot
+o dalla serie mock: 15m e 1h restano «solo con il server». API e sito danno la stessa risposta e gli
+stessi testi d'errore (`tests/test_rating.py`). È una lettura tecnica, non un consiglio né una previsione.
+
+**Filtro facoltativo del bot (`RATING_FILTER`).** Spento per predefinito (nessun download). Con
+`not_sell` il bot invia un nuovo BUY solo se il consenso giornaliero non è «vendita» né «vendita forte»;
+con `buy` solo con «acquisto» o «acquisto forte». Consenso non disponibile (dati di ripiego, dati
+insufficienti, errore) = niente BUY. Vendite, stop del bot e posizioni aperte non lo consultano mai. Il
+BUY negato è «saltato» (`skipped` e `risk_note` del segnale), non un blocco degli ordini; il consenso si
+riusa per 15 minuti. Stato in `/api/status` → `rating_filter` (null se spento) e nel segnale
+`rating_filter` (`label`, `score`, `bar`, `allowed`) nei cicli in cui il filtro ha valutato. Il backtest
+non simula il filtro.
 
 ### Endpoint di controllo protetti
 
@@ -1506,6 +1540,7 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py` e `utils/market_calendar.py`): con `true` sospende i nuovi BUY per candele non valide fra quelle che decidono gli ordini o per buchi nell'ultima ora; le uscite passano. Vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
+| `RATING_FILTER` | no | `off` | Filtro dei nuovi BUY sul consenso tecnico giornaliero (voce 42): `off` o vuota (spento, nessun download), `not_sell` (niente BUY con «vendita» o «vendita forte»), `buy` (BUY solo con «acquisto» o «acquisto forte»). Consenso non disponibile = niente BUY; vendite e stop passano sempre. Altri valori = errore all'avvio. Vedi «Consenso tecnico (voce 42)» |
 | `JOBS_ENABLED` | no | `true` | Calcoli in background (voce 22, `POST /api/jobs`): con `false` la POST risponde 404 e restano le GET. Valori ammessi: `1/true/yes/on`, `0/false/no/off` o vuota (predefinito); altro = errore all'avvio |
 | `JOBS_RUNNER` | no | `process` | `process`: ogni calcolo in un processo figlio, che l'annullamento e la scadenza fermano durante il calcolo (il download dei dati non si interrompe); `thread` solo per sviluppo (il calcolo non si interrompe, il risultato si scarta) |
 | `JOB_TIMEOUT_SECONDS` | no | `120` | Scadenza di un calcolo in background, dall'inizio del caricamento dei dati; intero tra 5 e 600 |
