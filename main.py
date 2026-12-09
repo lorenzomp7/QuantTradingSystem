@@ -910,6 +910,7 @@ async def job_cancel(job_id: str) -> dict:
 from web.rating import RATING_BUSY_DETAIL, RATING_MAX_CONCURRENT  # noqa: E402
 
 _RATING_GATE = threading.BoundedSemaphore(RATING_MAX_CONCURRENT)
+_rating_errors: set[str] = set()     # tipi d'errore dei download del consenso già scritti nel log (uno per tipo)
 
 
 @app.get("/api/rating", tags=["strategy"])
@@ -947,8 +948,13 @@ async def technical_rating(
                 data, info = engine.rating_fetcher.get_ohlcv_with_info(sym, period, tf)
                 frames[tf] = (data, info.source, period, info.fetched_at)
             except Exception as exc:       # rete, Yahoo, dati illeggibili: solo quel timeframe manca
-                logger.warning("Consenso tecnico: %s %s non disponibile (%s: %s)", sym.upper(), tf,
-                               type(exc).__name__, str(exc)[:200])
+                kind = type(exc).__name__
+                if kind not in _rating_errors:
+                    # Un WARNING per tipo (endpoint pubblico, la pagina lo chiede ogni 5 minuti); simbolo e
+                    # messaggio con %r: un a capo nel simbolo non crea righe finte in /api/logs.
+                    _rating_errors.add(kind)
+                    logger.warning("Consenso tecnico: %r %s non disponibile (%s: %r); altri errori dello stesso "
+                                   "tipo non si ripetono nel log", sym.upper(), tf, kind, str(exc)[:200])
                 frames[tf] = download_reason(exc)
         return rating_response(sym, frames, now)
 

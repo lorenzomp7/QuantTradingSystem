@@ -384,6 +384,7 @@ def test_api_download_error_is_unavailable_not_an_error(monkeypatch, caplog):
             raise OSError("x" * 500)
 
     monkeypatch.setattr(main.engine, "_rating_fetcher", Broken())
+    monkeypatch.setattr(main, "_rating_errors", set())
     with TestClient(main.app) as client:
         r = _api(client, {"symbol": "SPY", "timeframes": "1h,1d"})
     assert r.status_code == 200
@@ -531,3 +532,30 @@ def test_third_concurrent_request_gets_503_and_the_bot_goes_on(monkeypatch):
                 w.join(10)
         assert [r.status_code for r in results] == [200, 200]
         assert _api(client, {"symbol": "SPY", "timeframes": "1d"}).status_code == 200   # posti liberati
+
+
+# ------------------------------------- Correzione: log, un WARNING per tipo e simbolo con %r
+def test_download_errors_are_logged_once_per_type_without_fake_lines(monkeypatch, caplog):
+    import logging
+
+    import main
+
+    errors = {"n": 0}
+
+    class Broken:
+        def get_ohlcv_with_info(self, symbol, period, interval):
+            errors["n"] += 1
+            raise (TimeoutError("lento") if interval == "15m" else OSError("riga\nfinta"))
+
+    monkeypatch.setattr(main.engine, "_rating_fetcher", Broken())
+    monkeypatch.setattr(main, "_rating_errors", set())
+    caplog.set_level(logging.WARNING)
+    with TestClient(main.app) as client:
+        for symbol in ("S\nPY", "QQQ", "SPY"):
+            assert _api(client, {"symbol": symbol}).status_code == 200
+    assert errors["n"] == 9
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "Consenso tecnico" in r.getMessage()]
+    assert len(warnings) == 2, warnings                       # OSError e TimeoutError, una volta ciascuno
+    assert any("OSError" in w for w in warnings) and any("TimeoutError" in w for w in warnings)
+    assert all("\n" not in w for w in warnings), warnings
+    assert "'S\\nPY'" in next(w for w in warnings if "TimeoutError" in w)
