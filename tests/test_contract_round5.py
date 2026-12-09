@@ -200,14 +200,17 @@ def test_i14_in_status_with_block_and_window(monkeypatch):
     eng = TradingEngine(cfg, fetcher=fetcher, clock=fetcher.now)
     eng.run_cycle()
     q = eng.status()["data"]["quality"]
-    assert set(q) == I14_KEYS | {"calendar", "block", "window"} and set(q["window"]) == {"bars", "ok", "errors"}
+    # giro 7 (I18): calendar, block_reasons, blocked_since e window.recent_gaps in più
+    assert set(q) == I14_KEYS | {"calendar", "block", "window", "block_reasons", "blocked_since"}
+    assert set(q["window"]) == {"bars", "ok", "errors", "recent_gaps"}
     import core.engine as ce
 
     monkeypatch.setattr(ce, "validate_ohlcv", lambda *a: 1 / 0)
     fetcher.k += 1
     eng.run_cycle()
     q = eng.status()["data"]["quality"]
-    assert set(q) == I14_KEYS | {"calendar", "block", "window", "error"} and q["ok"] is None
+    assert set(q) == I14_KEYS | {"calendar", "block", "window", "error", "block_reasons", "blocked_since"}
+    assert q["ok"] is None and q["block_reasons"] == [] and q["window"]["recent_gaps"] is None
 
 
 @pytest.mark.parametrize("bad", ["crypt", None])
