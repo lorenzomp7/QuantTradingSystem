@@ -969,6 +969,63 @@ async def job_cancel(job_id: str) -> dict:
     return out
 
 
+# Consenso tecnico: ogni richiesta può scaricare tre serie nello stesso pool di thread del bot. Al massimo
+# RATING_MAX_CONCURRENT insieme; oltre, 503 con Retry-After (posto preso e lasciato nel thread del calcolo,
+# come gli studi: una richiesta annullata non lo libera prima che i download finiscano).
+from web.rating import RATING_BUSY_DETAIL, RATING_MAX_CONCURRENT  # noqa: E402
+
+_RATING_GATE = threading.BoundedSemaphore(RATING_MAX_CONCURRENT)
+_rating_errors: set[str] = set()     # tipi d'errore dei download del consenso già scritti nel log (uno per tipo)
+
+
+@app.get("/api/rating", tags=["strategy"])
+async def technical_rating(
+    symbol: str | None = Query(None, description="Simbolo (1-20 caratteri). Predefinito: simbolo del bot"),
+    timeframes: str | None = Query(None, description="15m, 1h e/o 1d separati da virgola. Vuoto: tutti"),
+) -> dict:
+    """
+    Riepilogo tecnico a consenso (voce 42, contratto I20): 21 indicatori votano sull'ultima candela
+    chiusa di ogni timeframe, più i pivot dall'ultima candela giornaliera chiusa. Calcolo leggero:
+    fuori dal blocco degli studi, ma al massimo 2 richieste insieme (oltre: 503 con Retry-After). I dati
+    vengono da un fetcher a parte (`engine.rating_fetcher`, cache di 5 minuti), così la fonte
+    dell'ultimo download del bot non cambia. Un timeframe che non si scarica resta `available: false`
+    con il motivo; parametri non validi → 422 con lo stesso testo del sito senza server (`web/rating.py`).
+    """
+    from strategy.rating import TIMEFRAME_PERIODS
+    from web.rating import download_reason, parse_rating_query, rating_response
+
+    def _job() -> dict:
+        sym, wanted = parse_rating_query(symbol, timeframes, settings.symbol)
+        if not _RATING_GATE.acquire(blocking=False):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=RATING_BUSY_DETAIL,
+                                headers={"Retry-After": "5"})
+        try:
+            return _rate(sym, wanted)
+        finally:
+            _RATING_GATE.release()
+
+    def _rate(sym: str, wanted: list) -> dict:
+        now = engine._now()
+        frames: dict = {}
+        for tf in wanted:
+            period = TIMEFRAME_PERIODS[tf]
+            try:
+                data, info = engine.rating_fetcher.get_ohlcv_with_info(sym, period, tf)
+                frames[tf] = (data, info.source, period, info.fetched_at)
+            except Exception as exc:       # rete, Yahoo, dati illeggibili: solo quel timeframe manca
+                kind = type(exc).__name__
+                if kind not in _rating_errors:
+                    # Un WARNING per tipo (endpoint pubblico, la pagina lo chiede ogni 5 minuti); simbolo e
+                    # messaggio con %r: un a capo nel simbolo non crea righe finte in /api/logs.
+                    _rating_errors.add(kind)
+                    logger.warning("Consenso tecnico: %r %s non disponibile (%s: %r); altri errori dello stesso "
+                                   "tipo non si ripetono nel log", sym.upper(), tf, kind, str(exc)[:200])
+                frames[tf] = download_reason(exc)
+        return rating_response(sym, frames, now)
+
+    return await run_job(_job, "Consenso tecnico")
+
+
 @app.get("/api/data-health", tags=["system"])
 async def data_health() -> JSONResponse:
     """

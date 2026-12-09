@@ -772,6 +772,84 @@ RATING_FILTER_TIMEFRAME = "1d"
 RATING_FILTER_DENIED = "BUY non inviato: consenso tecnico 1d «{label_text}» (saldo {score}) con RATING_FILTER={mode}"
 RATING_FILTER_UNAVAILABLE = ("BUY non inviato: consenso tecnico 1d non disponibile ({reason}) "
                              "con RATING_FILTER={mode}")
+# Etichette ammesse per un BUY in ogni modalità.
+_RATING_ALLOWED = {"not_sell": ("strong_buy", "buy", "neutral"), "buy": ("strong_buy", "buy")}
+
+
+def _score_text(score) -> str:
+    """
+    Saldo con tre decimali alla italiana e segno: +0,095, −0,238, 0,000. Con al massimo 21 votanti tre
+    decimali non portano mai un saldo sulle soglie ±0,1 e ±0,5 (2/21 = 0,095 non appare come +0,10).
+    """
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        return "n.d."
+    text = f"{abs(score):.3f}".replace(".", ",")
+    if text == "0,000":
+        return text
+    return ("−" if score < 0 else "+") + text
+
+
+class RatingFilter:
+    """
+    Filtro del consenso tecnico giornaliero (RATING_FILTER, voce 42). `provider()` restituisce il
+    consenso 1d (`{"label", "label_text", "score", "bar", "data_source", "checked_at", "reason"?}`)
+    o solleva se non è disponibile; lo chiama solo per un BUY dovuto (target con peso > 0 e
+    posizione nota e ≤ 0). Ogni altro caso passa così com'è senza chiamarlo: vendite, stop del
+    bot, posizione aperta, `review(None, …)` di /api/status. Consenso senza etichetta (dati
+    insufficienti) o errore del provider = non disponibile = niente BUY (regola prudente).
+    Un BUY negato è `RiskDecision(None, None, nota)`: mai `blocked`, quindi non conta tra i cicli
+    con gli ordini sospesi. Ha la forma di un `RiskManager`, ma `TradingEngine` lo chiama fuori dalla
+    catena del rischio, per ultimo, solo per un BUY che partirebbe davvero.
+
+    `last_check` è l'esito dell'ultima valutazione ({"label", "score", "bar", "allowed"}); il motore
+    lo azzera prima di ogni ciclo e lo mette in `signal["rating_filter"]` se il filtro ha valutato.
+    """
+
+    timeframe = RATING_FILTER_TIMEFRAME
+
+    def __init__(self, mode: str, provider: Callable[[], dict]) -> None:
+        if mode not in _RATING_ALLOWED:
+            raise ValueError(f"modalità del filtro del consenso non valida: {mode!r} (attese not_sell o buy)")
+        self.mode = mode
+        self.provider = provider
+        self.last: dict | None = None
+        self.last_note: str | None = None
+        self.error: str | None = None
+        self.last_check: dict | None = None
+
+    def review(self, target: Target | None, context: RiskContext) -> RiskDecision:
+        account = context.account
+        position = account.position if account is not None else None
+        if target is None or target.weight <= 0 or position is None or position > 0:
+            return RiskDecision(target, None, None)
+        try:
+            rating = dict(self.provider())
+        except Exception as exc:          # rete, dati di ripiego, bug: consenso non disponibile
+            rating, reason = None, f"{type(exc).__name__}: {str(exc)[:200]}"
+        else:
+            self.last = {k: rating.get(k) for k in ("label", "label_text", "score", "bar", "data_source",
+                                                     "checked_at")}
+            reason = None if rating.get("label") else (rating.get("reason") or rating.get("label_text")
+                                                       or "consenso senza etichetta")
+        label = rating.get("label") if rating else None
+        allowed = reason is None and label in _RATING_ALLOWED[self.mode]
+        self.error = reason
+        self.last_check = {"label": label, "score": rating.get("score") if rating else None,
+                           "bar": rating.get("bar") if rating else None, "allowed": allowed}
+        if allowed:
+            return RiskDecision(target, None, None)
+        if reason is not None:
+            note = RATING_FILTER_UNAVAILABLE.format(reason=reason, mode=self.mode)
+        else:
+            note = RATING_FILTER_DENIED.format(label_text=rating.get("label_text") or label,
+                                               score=_score_text(rating.get("score")), mode=self.mode)
+        self.last_note = note
+        return RiskDecision(None, None, note)
+
+    def status(self) -> dict:
+        """Per `/api/status["rating_filter"]` (contratto I20)."""
+        return {"mode": self.mode, "timeframe": self.timeframe, "last": self.last, "last_note": self.last_note,
+                "error": self.error}
 
 
 # --------------------------------------------------------------- Esecuzione
