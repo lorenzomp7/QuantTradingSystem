@@ -5900,7 +5900,7 @@ def test_job_progress_texts():
       jobText({ status: "running", phase: "computing", elapsed_seconds: 61.7, timeout_seconds: 120 }),
       jobText({ status: "running", phase: "computing", elapsed_seconds: null, timeout_seconds: 120 }),
       jobText({ status: "running", phase: "computing", elapsed_seconds: "<b>", timeout_seconds: "x" })]""")
-    assert got == [["In coda: nessun calcolo prima del tuo…", ""], ["In coda: 3 calcoli prima del tuo…", ""],
+    assert got == [["In coda: il tuo è il prossimo…", ""], ["In coda: 3 calcoli prima del tuo…", ""],
                    ["In attesa che finisca un altro studio…", ""], ["Caricamento dei dati…", " (2/6 simboli)"],
                    ["Caricamento dei dati…", ""], ["Calcolo in corso", " da 61 s (massimo 120 s)…"],
                    ["Calcolo in corso", " (massimo 120 s)…"], ["Calcolo in corso", "…"]]

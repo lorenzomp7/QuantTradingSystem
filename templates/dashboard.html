@@ -1022,7 +1022,8 @@ function jobText(s) {
   if (s.status === "queued" && s.phase === "waiting") return ["In attesa che finisca un altro studio…", ""];
   if (s.status === "queued") {
     const n = isNum(s.queue_position) && s.queue_position > 0 ? s.queue_position : 0;
-    return [`In coda: ${n === 0 ? "nessun calcolo" : n === 1 ? "1 calcolo" : `${num(n)} calcoli`} prima del tuo…`, ""];
+    // 0: è il prossimo, dopo il calcolo in corso.
+    return [n === 0 ? "In coda: il tuo è il prossimo…" : `In coda: ${n === 1 ? "1 calcolo" : `${num(n)} calcoli`} prima del tuo…`, ""];
   }
   if (s.phase === "loading") {
     const p = s.progress && typeof s.progress === "object" ? s.progress : null;
