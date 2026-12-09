@@ -512,14 +512,19 @@ def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float 
 
 
 def _backtest_sizing(req: BacktestRequest, engine: str, sizer: str | None, risk_pct: float | None,
-                     atr_mult: float | None, atr_window: int | None) -> dict:
+                     atr_mult: float | None, atr_window: int | None, trade_quantity: float | None = None) -> dict:
     """
     Dimensionamento chiesto (contratto I19), da controllare con `web.report.check_sizing`. Senza `sizer`:
     `volatility` solo con engine=events su simbolo e candele del bot che usa SIZER=volatility (la regola di
-    `_backtest_quantity`), altrimenti `auto`. I numeri mancanti sono i SIZER_* del bot.
+    `_backtest_quantity`) e senza una `trade_quantity` > 0 nella richiesta, altrimenti `auto`. È la regola
+    simmetrica di `_backtest_quantity`: ciò che la richiesta dice (quantità o sizer) vince su ciò che il bot
+    usa, così engine=events&trade_quantity=2 resta una quantità fissa anche con un bot a volatilità. I numeri
+    mancanti sono i SIZER_* del bot.
     """
     if sizer is None:
-        own = engine == "events" and _bot_market(req) and settings.sizer == "volatility"
+        asked_quantity = trade_quantity is not None and trade_quantity > 0
+        own = (engine == "events" and _bot_market(req) and settings.sizer == "volatility"
+               and not asked_quantity)
         sizer = "volatility" if own else "auto"
     return {"sizer": sizer,
             "risk_pct": settings.sizer_risk_pct if risk_pct is None else risk_pct,
@@ -568,7 +573,7 @@ async def run_backtest(
     sizer=volatility il backtest a eventi compra rischiando `risk_pct`% della cassa con uno stop teorico a
     `atr_mult` × ATR(`atr_window`) della candela del segnale, al massimo `position_size_pct`% della cassa.
     """
-    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window)
+    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity)
     trade_quantity = _backtest_quantity(req, engine, trade_quantity, sizer)
 
     def _job() -> dict:
@@ -762,7 +767,8 @@ def _with_tail(state: dict):
 def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
     from web.report import check_sizing
 
-    sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"])
+    sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"],
+                              bt["trade_quantity"])
     quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"], bt["sizer"])
     try:
         check_sizing(bt["engine"], quantity, **sizing)     # stesso 422 della GET, ma prima di caricare i dati

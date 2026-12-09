@@ -1226,3 +1226,35 @@ def test_key_required_without_control_key_closes_jobs_with_503(api_jobs, monkeyp
         assert client.get("/api/status").status_code == 200          # il bot e il resto dell'API restano su
     assert any("JOBS_REQUIRE_API_KEY" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
 
+
+
+# ------------------------------------------- Giro 9 (contratto I19): quantità esplicita con un bot a volatilità
+@pytest.mark.parametrize("engine", ["events", "auto"])
+def test_explicit_quantity_wins_over_a_volatility_bot(engine, api_jobs, monkeypatch):
+    # La dashboard col motore «A eventi» e una quantità fissa manda engine=events&trade_quantity=2 senza sizer:
+    # con un bot a SIZER=volatility sullo stesso mercato vale la quantità chiesta (sizer auto → fixed), non il 422.
+    import dataclasses as dc
+
+    import main
+    from web import static_api
+
+    api_jobs()
+    bot = dc.replace(main.settings, symbol="SPY", data_interval="1d", data_period="5y", sizer="volatility",
+                     sizer_risk_pct=0.5, sizer_atr_mult=3.0, sizer_atr_window=10, trade_quantity=0.0)
+    monkeypatch.setattr(main, "settings", bot)
+    q = {**BASE, "engine": engine, "trade_quantity": "2"}
+    with TestClient(main.app) as client:
+        get = _get(client, "backtest", q)
+        r = post_job(client, "backtest", q)
+        assert r.status_code == 202, r.text
+        st = poll_done(client, r.json()["id"])
+        # Senza quantità (o con 0) resta il dimensionamento del bot, con engine=events.
+        own = _get(client, "backtest", {**BASE, "engine": "events"})
+        zero = _get(client, "backtest", {**BASE, "engine": "events", "trade_quantity": "0"})
+    assert get.status_code == 200, get.text
+    body = get.json()
+    assert body["assumptions"]["sizing"]["sizer"] == "fixed" and body["assumptions"]["sizing"]["trade_quantity"] == 2.0
+    assert st["status"] == "done" and st["result"] == body
+    assert static_api.backtest(q, None) == body
+    assert own.json()["assumptions"]["sizing"]["sizer"] == "volatility"
+    assert zero.json()["assumptions"]["sizing"]["sizer"] == "volatility"
