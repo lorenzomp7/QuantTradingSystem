@@ -315,7 +315,12 @@ def parabolic_sar(high: pd.Series, low: pd.Series, af_start: float = 0.02, af_st
     L_t < cand (rottura stretta) si inverte: SAR = max(EP, H_t, H_{t−1}), EP = L_t, AF = af_start;
     altrimenti SAR = cand e, a ogni nuovo massimo sopra EP, EP = H_t e AF = min(AF + af_step, af_max).
     Da corti è simmetrico (max con i massimi, H_t > cand, SAR = min(EP, L_t, L_{t−1})).
-    Altre piattaforme partono in modo diverso: i valori convergono dopo la prima inversione.
+
+    Uso senza look-ahead: il `trend` della riga t è noto alla chiusura di t e decide la posizione
+    sulla barra t + 1. Alla barra di inversione `sar` è già il nuovo SAR, calcolato con H_t/L_t.
+
+    La rottura stretta e la partenza possono differire da altre librerie (TA-Lib, per esempio,
+    inverte già al tocco): i valori convergono dopo la prima inversione.
 
     Una barra con H o L NaN vale NaN e lo stato resta com'è: uguale a calcolare su `dropna()`
     e poi `reindex`. Su prezzi fermi SAR = prezzo esatto e trend +1, senza alternanze.
@@ -372,7 +377,8 @@ def ichimoku(high: pd.Series, low: pd.Series, tenkan: int = 9, kijun: int = 26, 
     **spostati in avanti** di `displacement`: la riga t contiene la nube che il grafico disegna
     sulla barra t, calcolata con le sole barre fino a t − displacement. Nessun valore proiettato
     oltre l'ultima barra; per i valori «di testa» (quelli che il grafico disegna nel futuro) si
-    chiama con `displacement=0`.
+    chiama con `displacement=0`. TradingView sposta la nube di displacement − 1 barre: per
+    confrontare con i suoi valori si usa `displacement=25`.
 
     La chikou span (close spostato indietro) NON è restituita: alla barra t userebbe il close di
     t + displacement. Il confronto equivalente senza futuro è close contro
@@ -401,7 +407,11 @@ def atr_trailing_stop(high: pd.Series, low: pd.Series, close: pd.Series, window:
     """
     ATR trailing stop nella forma pubblica stop-and-reverse sul close (thinkorswim ATRTrailingStop,
     StockCharts «ATR Trailing Stops»). Colonne `stop` e `trend` (+1.0 lunga, −1.0 corta, NaN).
-    Predefiniti 14 barre e 3 ATR, quelli delle due fonti; non verificati su Plus500.
+    Corrisponde alla forma «unmodified» di thinkorswim con ATR di Wilder, stop dal close corrente e
+    rottura stretta. 14 barre e 3 ATR sono una scelta del progetto, non verificata su Plus500.
+    Altre piattaforme usano altri predefiniti e varianti (per esempio StockCharts: ATR a 21 periodi,
+    moltiplicatore 3 e stop lungo dal close più alto invece che dal close corrente), quindi i numeri
+    possono differire.
 
     A = `atr(high, low, close, window)`. Partenza alla prima barra con close e A validi: lunga,
     stop = C − k·A. Da lunghi: se C_t < stop_{t−1} (rottura stretta) si va corti con
