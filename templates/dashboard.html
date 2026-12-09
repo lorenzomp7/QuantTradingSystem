@@ -1339,7 +1339,8 @@ function historyCompare(entries) {
     color: HISTORY_COLORS[i % HISTORY_COLORS.length], dash: HISTORY_DASHES[i % HISTORY_DASHES.length], bench: false }));
   // Un Buy & Hold per dati e periodo valutato: con riscaldamenti diversi (SMA lunghe diverse) le curve partono da
   // date diverse e sono in % da capitali investiti in giorni diversi; mescolarle darebbe una linea a zig-zag.
-  const benchKey = (e) => JSON.stringify([historyPrint(e), e.assumptions.period_start]);
+  // Anche costi ed esecuzione: il Buy & Hold paga commissione e slippage ed entra con la stessa regola della strategia.
+  const benchKey = (e) => JSON.stringify([historyPrint(e), e.assumptions.period_start, e.params.fee_bps, e.params.slippage_bps, e.params.execution]);
   const prints = [...new Set(entries.map(benchKey))];
   for (const fp of prints) {
     const group = entries.map((e, i) => [e, i + 1]).filter(([e]) => benchKey(e) === fp);

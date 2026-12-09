@@ -5561,6 +5561,12 @@ def test_history_compare_keeps_one_buy_and_hold_per_data_and_period():
     bench = [l for l in u["lines"] if l["bench"]]
     assert [l["data"] for l in bench] == [[0, None, 1, None, 2], [None, 10, None, 11, 12]], "niente linea a zig-zag"
     assert "prova 1 e 3" in bench[0]["label"] and "prova 2" in bench[1]["label"]
+    # Stessi dati e periodo, ma costi ed esecuzione diversi: il Buy & Hold paga commissioni e slippage come la strategia.
+    d = hist_entry(4, params={"execution": "close", "fee_bps": 0}, curve=[["d1", 0, 0], ["d2", 1, 1]])
+    e = hist_entry(5, params={"execution": "next_open", "fee_bps": 50}, curve=[["d1", 0, -0.5], ["d2", 1, 0.4]])
+    f = hist_entry(6, params={"execution": "next_open", "fee_bps": 50, "slippage_bps": 10}, curve=[["d1", 0, -0.6], ["d2", 1, 0.3]])
+    v = run_js(f"historyCompare({json.dumps([d, e, f])}).chart")
+    assert [l["data"] for l in v["lines"] if l["bench"]] == [[0, 1], [-0.5, 0.4], [-0.6, 0.3]], "un Buy & Hold per costi ed esecuzione"
 
 
 def test_page_storage_event_reloads_the_history_and_keeps_the_picks(page):

@@ -99,8 +99,9 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   affiancata (metriche, Buy & Hold e scarto in punti, parametri, ipotesi; la prima colonna resta ferma quando si
   scorre, anche con i nomi dei gruppi) con gli avvisi «dati diversi» (impronte diverse: confronto non omogeneo) e
   «dati simulati», e un grafico con una linea per prova (colore e tratteggio diversi) e il Buy & Hold grigio
-  tratteggiato per ogni impronta e periodo valutato (con riscaldamenti diversi le curve partono da date diverse e non
-  si mescolano), sulle date di tutte le prove. «Togli le selezionate» e «Cancella tutto lo storico» chiedono conferma; dopo, il fuoco va al
+  tratteggiato per ogni impronta, periodo valutato, costi ed esecuzione (con riscaldamenti diversi le curve partono da
+  date diverse, e il Buy & Hold paga commissione e slippage ed entra con la stessa regola della strategia: non si
+  mescolano), sulle date di tutte le prove. «Togli le selezionate» e «Cancella tutto lo storico» chiedono conferma; dopo, il fuoco va al
   riepilogo che lo annuncia. L'origine `lorenzomp7.github.io` è condivisa da tutte le pagine Pages dell'account,
   quindi ciò che si rilegge non è fidato: ogni voce si ricostruisce campo per campo (numeri finiti, testi tagliati,
   nessuna chiave in più, `saved_at` solo nel formato ISO che scrive la pagina) e si mostra come testo; le voci
