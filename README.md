@@ -399,7 +399,8 @@ in `core/pipeline.py`, un modulo puro senza configurazione, rete né orologio: d
 strategia → `Target` (peso 0 = fuori, 1 = dentro) → `RiskManager` (oggi `DataGuard`: niente ordini
 con dati di ripiego o vecchi; lo stesso controllo dà `data.orders_blocked` in `/api/status`) →
 `Sizer` (`PercentOfCashSizer` con `POSITION_SIZE_PCT`, oppure `FixedQuantitySizer` se
-`TRADE_QUANTITY` > 0; un `TRADE_QUANTITY` o un `POSITION_SIZE_PCT` non finito (NaN, ±inf) ferma
+`TRADE_QUANTITY` > 0, oppure `VolatilitySizer` con `SIZER=volatility`, vedi «Dimensionamento per
+volatilità (voce 39)»; un `TRADE_QUANTITY` o un `POSITION_SIZE_PCT` non finito (NaN, ±inf) ferma
 l'avvio con un errore di `Settings`, mentre zero o un valore negativo di `TRADE_QUANTITY` valgono
 come «non usata» e resta `POSITION_SIZE_PCT`) → `Executor`, che invia l'ordine con `broker.place_order` e non ripete
 a ogni ciclo un acquisto già rifiutato: si riprova solo se prezzo o costi scendono, o cambiano lato, quantità o cassa. Un'ultima chiusura non finita o
@@ -601,8 +602,11 @@ backtest funziona comunque.
 | `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (solo backtest, il bot non li usa) |
 | `take_profit_pct` | maggiore di 0, fino a 1000 | spento (solo backtest) |
 | `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
-| `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`, stop compresi) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0, altrimenti `vectorized` (senza parametri, tutto come prima) |
+| `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`, stop compresi) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0 o `sizer=volatility`, altrimenti `vectorized` (senza parametri, tutto come prima) |
 | `trade_quantity` (solo `/api/backtest`) | numero finito ≥ 0 (0 = quota della cassa); > 0 con `engine=vectorized` è un 422 | 0; con `engine=events` `TRADE_QUANTITY` del bot (≤ 0 = quota) **solo se simbolo e candele sono quelli del bot** (2 BTC non sono 2 azioni SPY), altrimenti 0; nel sito senza server 0, come `Settings` |
+| `sizer` (solo `/api/backtest`, contratto I19) | `auto`, `percent`, `fixed` (richiede `trade_quantity` > 0), `volatility` (solo col motore a eventi: con `engine=vectorized` è un 422); `trade_quantity` > 0 solo con `auto` o `fixed`; nessuna pulizia del testo | `auto` (quantità fissa con `trade_quantity` > 0, altrimenti quota); con `engine=events` `SIZER` del bot **solo se simbolo e candele sono quelli del bot**; nel sito senza server `auto` |
+| `risk_pct` / `atr_mult` (solo `/api/backtest`) | numeri finiti, maggiori di 0 e al massimo 100 (controllati anche con un altro `sizer`) | `SIZER_RISK_PCT` / `SIZER_ATR_MULT` del bot; nel sito senza server 1 / 2 |
+| `atr_window` (solo `/api/backtest`) | intero da 1 a 500 | `SIZER_ATR_WINDOW` del bot; nel sito senza server 14 |
 | `costs_breakdown` (solo `/api/backtest`) | `true` o `false` (come FastAPI: anche `1`/`0`, `yes`/`no`, `on`/`off`; niente spazi ai bordi) | `false`: il campo `costs_breakdown` della risposta è `null`; con `true` lordo, commissioni, slippage e netto (fino a due backtest in più) |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
@@ -650,7 +654,10 @@ backtest funziona comunque.
   modella (prima del giro 4 veniva ignorata). Resta un 422 quando il bot non investe
   (`position_size_pct` 0: la quota deve essere maggiore di 0). `position_size_pct` è la quota che il bot
   investe davvero, `POSITION_SIZE_PCT` limitata a 0–100 (prima era il valore grezzo, e 150 dava
-  422); `trade_quantity` è `TRADE_QUANTITY` se il bot la usa (> 0), altrimenti 0.
+  422); `trade_quantity` è `TRADE_QUANTITY` se il bot la usa (> 0), altrimenti 0. Dal giro 9 anche
+  `sizer` (quello usato dal bot: `percent`, `fixed` o `volatility`), `risk_pct`, `atr_mult` e
+  `atr_window` (i `SIZER_*`): con un bot a rischio fisso `sizer=volatility` porta il motore `auto` su
+  quello a eventi.
 
 ### Trade e metriche
 
@@ -728,6 +735,7 @@ Dal giro 4 anche nel sito senza server, con `engine=events`: il broker non impor
 from backtest.event_driven import parity_report, run_event_backtest
 res = run_event_backtest(strategia, dati)                    # quota della cassa dei parametri
 res = run_event_backtest(strategia, dati, trade_quantity=2)  # quantità fissa, come TRADE_QUANTITY
+res = run_event_backtest(strategia, dati, volatility={"risk_pct": 1, "atr_mult": 2, "atr_window": 14})  # SIZER=volatility
 parity_report(strategia, dati, strict=False)                 # confronto con BaseStrategy.backtest
 ```
 
@@ -806,8 +814,9 @@ ideali arrotondate (`max_quantity_gap` tra 0 e 2e-6). Senza correzioni lo scarto
 (BTC, 15 ingressi a 5 bps) e a 7e-4 e oltre con 100–500 bps; con le correzioni è al massimo 1,7e-14
 su 144 combinazioni, a qualunque prezzo (tolleranza dei test 1e-9, `tests/test_event_driven.py`). Con `execution="close"` e
 `strict=True` il backtest a eventi coincide, barra per barra e ordine per ordine, con
-`TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa;
-SMA 10/30, 5/20 e 8/21, anche con il segnale già a 1 sulla prima barra valutata).
+`TradingEngine.run_cycle` chiamato sugli stessi dati giornalieri (quota 100% e 60%, quantità fissa,
+rischio fisso per trade con tetto 100% e 30%; SMA 10/30, 5/20 e 8/21, anche con il segnale già a 1
+sulla prima barra valutata).
 
 Con gli stop (`tests/test_event_stops.py`): stop loss, take profit, trailing e tutti e tre insieme ×
 `next_open`/`close` × commissione 0–500 × slippage 0–20 × quota 100/50/30 su SPY (griglia ridotta su
@@ -817,6 +826,36 @@ combinazioni dei test al massimo 3,5e-13; nella verifica indipendente del QA il 
 slippage di 150 bps). Un'uscita nella barra d'ingresso (2892 trade nella griglia) è un
 ingresso e un'uscita nella stessa barra: `in_market` resta 0 e `expected_event_equity(...,
 same_bar=...)` la conta con la stessa formula.
+
+### Dimensionamento per volatilità (voce 39)
+
+Con `SIZER=volatility` (contratto I19, spento per predefinito) a ogni BUY si rischia una quota fissa
+della cassa: lo stop teorico è a `SIZER_ATR_MULT` × ATR di Wilder (`SIZER_ATR_WINDOW` candele) della
+**candela del segnale**, quindi
+
+    quantità = cassa × SIZER_RISK_PCT / 100 / (SIZER_ATR_MULT × ATR)
+
+al massimo `POSITION_SIZE_PCT` % della cassa (al netto di commissione e slippage), per difetto a 6
+decimali. Esempio: cassa 10 000, rischio 1%, stop a 2 × ATR 50 → 100 / 100 = 1 unità; con ATR 25 → 2
+unità. Più il mercato si muove, meno si compra; con ATR minuscolo o nullo comanda il tetto, identico a
+`POSITION_SIZE_PCT`. Il capitale del rischio è la cassa: il BUY parte solo da posizione nulla, quando
+cassa ed equity coincidono. Lo stop serve solo a dimensionare: né il bot né il backtest lo piazzano. È la
+regola dello stop su multipli dell'ATR unita al dimensionamento per rischio (quota a rischio / distanza
+dello stop, per difetto); formula e codice scritti da zero (`core/pipeline.VolatilitySizer`).
+
+- Niente look-ahead: il bot calcola l'ATR sulle candele chiuse (mai su quella in formazione); il backtest
+  a eventi lo calcola una volta sulla serie intera e lo legge alla barra del segnale (t − 1 con
+  `next_open`, mai la barra d'esecuzione; t con `close`). Wilder è causale, quindi bot e backtest hanno lo
+  stesso valore (`tests/test_volatility_sizer.py` lo prova anche ordine per ordine).
+- Senza ATR (meno di `SIZER_ATR_WINDOW` candele con high, low e close) il BUY salta con il motivo
+  («BUY saltato: ATR(14) di … non disponibile sulla candela del segnale …»), uguale nei due motori.
+- Solo motore a eventi: con `sizer=volatility` il motore `auto` di `/api/backtest` diventa `events`,
+  `engine=vectorized` è un 422 e `parity_report` è un `ValueError`. Le ipotesi della risposta
+  (`assumptions.sizing`) dicono `sizer`, `risk_pct`, `atr_mult`, `atr_window` e la regola; commissioni e
+  Buy & Hold restano quelli di sempre. Stessi parametri nei lavori (`POST /api/jobs?kind=backtest`) e
+  nel sito senza server (predefiniti di `Settings`: 1, 2, 14).
+- `deploy/compose.yml` e i workflow non passano `SIZER*`: in produzione resta spento finché non si
+  decide di accenderlo.
 
 ### Endpoint di controllo protetti
 
@@ -1495,6 +1534,9 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore; `tools/bot_once.py` lo scrive in `status.json` (`last_error`) ed esce con 1 |
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria), limitata a 0-100. `nan` o `inf` bloccano l'avvio con un errore; un valore non numerico (per esempio `abc`) o vuoto ricade sul predefinito `100` |
 | `TRADE_QUANTITY` | no | `0` | Se > 0, quantità fissa per ogni BUY (ha la precedenza); con 0 o meno si usa `POSITION_SIZE_PCT`. `nan`, `inf` o `-inf` bloccano l'avvio con un errore (prima `inf` fermava il motore e `nan`/`-inf` ricadevano in silenzio sulla percentuale); un valore non numerico o vuoto ricade sul predefinito `0` |
+| `SIZER` | no | vuota = `auto` | Dimensionamento (voce 39): `auto` (`TRADE_QUANTITY` > 0, altrimenti `POSITION_SIZE_PCT`: il bot di sempre), `percent`, `fixed` (richiede `TRADE_QUANTITY` > 0) o `volatility` (rischio fisso per trade con l'ATR della candela del segnale, tetto `POSITION_SIZE_PCT`). `TRADE_QUANTITY` > 0 vale solo con `auto` o `fixed`. Maiuscole e spazi ai bordi non contano; altro testo blocca l'avvio |
+| `SIZER_RISK_PCT` / `SIZER_ATR_MULT` | no | `1` / `2` | Con `SIZER=volatility`: % della cassa rischiata per trade e stop teorico in multipli dell'ATR. Numeri finiti, maggiori di 0 e al massimo 100, controllati all'avvio anche con un altro `SIZER`; testo non numerico blocca l'avvio, vuoto = predefinito |
+| `SIZER_ATR_WINDOW` | no | `14` | Candele dell'ATR di Wilder (intero da 1 a 500); fuori limiti o non intero blocca l'avvio |
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
 | `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
 | `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero da 0 a 10000) |
