@@ -95,15 +95,47 @@ def download_reason(exc: BaseException) -> str:
     return DOWNLOAD_REASON.format(kind=type(exc).__name__, message=str(exc)[:200])
 
 
+def utc_time(value):
+    """
+    Ora in UTC senza fuso (`pd.Timestamp`) da secondi dal 1970 (`DataInfo.fetched_at`), da un testo ISO
+    (con o senza fuso: `updated_at` di data/index.json) o da un `Timestamp`; None se manca, è 0 o non si legge.
+    """
+    import math
+
+    import pandas as pd
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return pd.Timestamp(float(value), unit="s") if math.isfinite(value) and value > 0 else None
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if ts is pd.NaT:
+        return None
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def _closed(data, tf: str, now, fetched):
+    """Candele chiuse sia a `now` sia all'ora del download; senza ora del download l'ultima resta aperta."""
+    from strategy.rating import last_closed
+
+    fetched = utc_time(fetched)
+    if fetched is None:
+        return data.iloc[:-1]
+    return last_closed(data, tf, min(now, fetched))
+
+
 def _timeframe(tf: str, frame, now) -> tuple[dict, object]:
-    """(voce del timeframe, candele chiuse o None) per `frames[tf]`."""
-    from strategy.rating import last_closed, technical_rating
+    """(voce del timeframe, candele chiuse o None) per `frames[tf]` = (dati, fonte, periodo, fetched_at)."""
+    from strategy.rating import technical_rating
 
     if isinstance(frame, str):
         return {"available": False, "interval": tf, "reason": frame}, None
-    data, source, period = frame
+    data, source, period, fetched = frame
     try:
-        closed = last_closed(data, tf, now)
+        closed = _closed(data, tf, now, fetched)
         rated = technical_rating(closed)
     except ValueError as exc:            # nessuna candela chiusa, colonne mancanti
         return {"available": False, "interval": tf, "reason": str(exc)}, None
@@ -115,8 +147,9 @@ def _timeframe(tf: str, frame, now) -> tuple[dict, object]:
 
 def rating_response(symbol: str, frames: dict, now) -> dict:
     """
-    Risposta di /api/rating (contratto I20). `frames[tf]` = (dati, fonte, periodo) oppure il testo
-    del motivo per cui il timeframe non c'è; `now` (UTC senza fuso) decide quali candele sono chiuse.
+    Risposta di /api/rating (contratto I20). `frames[tf]` = (dati, fonte, periodo, ora del download o
+    None) oppure il testo del motivo per cui il timeframe non c'è; una candela vota solo se è chiusa sia
+    a `now` (UTC senza fuso) sia all'ora del download.
     `pivots` dall'ultima candela giornaliera chiusa, solo se 1d è fra i timeframe calcolati.
     """
     import pandas as pd

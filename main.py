@@ -928,7 +928,7 @@ async def technical_rating(
             period = TIMEFRAME_PERIODS[tf]
             try:
                 data, info = engine.rating_fetcher.get_ohlcv_with_info(sym, period, tf)
-                frames[tf] = (data, info.source, period)
+                frames[tf] = (data, info.source, period, info.fetched_at)
             except Exception as exc:       # rete, Yahoo, dati illeggibili: solo quel timeframe manca
                 logger.warning("Consenso tecnico: %s %s non disponibile (%s: %s)", sym.upper(), tf,
                                type(exc).__name__, str(exc)[:200])

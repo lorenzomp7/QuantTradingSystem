@@ -215,18 +215,20 @@ def costs(params: dict, csv_text: str | None) -> dict:
 RATING_DAILY_PERIOD = "2y"            # = strategy.rating.TIMEFRAME_PERIODS["1d"] (un test lo controlla)
 
 
-def rating(params: dict, csv_text: str | None, now=None) -> dict:
+def rating(params: dict, csv_text: str | None, now=None, fetched_at=None) -> dict:
     """
     Come GET /api/rating. Senza server ci sono solo le candele giornaliere (snapshot pubblicato o
-    serie mock, come il backtest): 15m e 1h restano `available: false` con il motivo. `now` (UTC
-    senza fuso) decide quali candele sono chiuse; predefinito: adesso.
+    serie mock, come il backtest): 15m e 1h restano `available: false` con il motivo. Una candela vota
+    se è chiusa sia a `now` (UTC senza fuso; predefinito: adesso) sia a `fetched_at`, l'ora dello
+    snapshot (`updated_at` di data/index.json, ISO con fuso, o secondi dal 1970): senza, l'ultima
+    candela resta aperta, come nel bot. A parità di `fetched_at` la risposta è quella dell'API.
     """
     symbol, timeframes = parse_rating_query(params.get("symbol"), params.get("timeframes"), DEFAULT_SYMBOL)
     frames = {}
     for tf in timeframes:
         if tf == "1d":
             data, source = load_data(symbol, RATING_DAILY_PERIOD, csv_text, "1d")
-            frames[tf] = (data, source, RATING_DAILY_PERIOD)
+            frames[tf] = (data, source, RATING_DAILY_PERIOD, fetched_at)
         else:
             frames[tf] = STATIC_INTRADAY_REASON
     if now is None:

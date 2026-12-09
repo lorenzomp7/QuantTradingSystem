@@ -62,7 +62,7 @@ def _vote(entry, name):
 def test_linear_trend_is_strong_on_every_timeframe(up):
     t = np.arange(300, dtype=float)
     close = 100 + t if up else 400 - t
-    frames = {tf: (_frame(close, tf), "mock", TIMEFRAME_PERIODS[tf]) for tf in TIMEFRAMES}
+    frames = {tf: (_frame(close, tf), "mock", TIMEFRAME_PERIODS[tf], FAR) for tf in TIMEFRAMES}
     out = rating_response("spy", frames, FAR)
     assert out["symbol"] == "SPY" and list(out["timeframes"]) == list(TIMEFRAMES)
     sign = 1 if up else -1
@@ -254,8 +254,8 @@ def test_response_pivots_ignore_the_daily_bar_in_formation():
     now = data.index[-1] + pd.Timedelta(hours=12)
     spoiled = data.copy()
     spoiled.iloc[-1] = [1e9, 1e9, 1.0, 5e8, 1.0]
-    a = rating_response("SPY", {"1d": (data, "mock", "2y")}, now)
-    b = rating_response("SPY", {"1d": (spoiled, "mock", "2y")}, now)
+    a = rating_response("SPY", {"1d": (data, "mock", "2y", now)}, now)
+    b = rating_response("SPY", {"1d": (spoiled, "mock", "2y", now)}, now)
     assert a == b and a["pivots"]["based_on"] == data.index[-2].date().isoformat()
     assert a["timeframes"]["1d"]["bar"] == data.index[-2].isoformat()
 
@@ -301,14 +301,15 @@ def test_parse_rating_query_texts_order_and_duplicates():
 
 def test_unavailable_timeframes_keep_their_reason():
     data = generate_mock_ohlcv("SPY", "2y", "1d")
-    out = rating_response("SPY", {"15m": "dati non disponibili: OSError: rete", "1d": (data, "yahoo", "2y")},
-                          data.index[-1] + pd.Timedelta(days=2))
+    later = data.index[-1] + pd.Timedelta(days=2)
+    out = rating_response("SPY", {"15m": "dati non disponibili: OSError: rete", "1d": (data, "yahoo", "2y", later)},
+                          later)
     assert out["timeframes"]["15m"] == {"available": False, "interval": "15m",
                                         "reason": "dati non disponibili: OSError: rete"}
     assert out["timeframes"]["1d"]["data_warning"] is False and out["pivots"] is not None
-    only = rating_response("SPY", {"15m": (generate_mock_ohlcv("SPY", "1mo", "15m"), "mock", "1mo")}, FAR)
+    only = rating_response("SPY", {"15m": (generate_mock_ohlcv("SPY", "1mo", "15m"), "mock", "1mo", FAR)}, FAR)
     assert only["pivots"] is None and list(only["timeframes"]) == ["15m"]
-    empty = rating_response("SPY", {"1d": (data.iloc[:1], "yahoo", "2y")}, data.index[0])
+    empty = rating_response("SPY", {"1d": (data.iloc[:1], "yahoo", "2y", FAR)}, data.index[0])
     assert empty["timeframes"]["1d"] == {"available": False, "interval": "1d",
                                          "reason": "dati insufficienti: nessuna candela chiusa"}
     assert empty["pivots"] is None
@@ -322,9 +323,14 @@ def _api(client, params):
 
 def test_api_and_static_give_the_same_rating(monkeypatch):
     import main
+    import utils.data_fetcher as df_mod
 
-    now = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
+    # Serie mock e ora del download fisse: il sito statico riceve lo stesso fetched_at dell'API.
+    fetched = pd.Timestamp("2026-12-09 13:37:11")
+    now = fetched + pd.Timedelta(minutes=3)
+    monkeypatch.setattr(df_mod, "utc_now", lambda: fetched)
     monkeypatch.setattr(main.engine, "clock", lambda: now)
+    main.engine.rating_fetcher.clear_cache()
     with TestClient(main.app) as client:
         api = _api(client, {"symbol": "SPY", "timeframes": "1d"})
         default = _api(client, {"symbol": "spy"})
@@ -332,12 +338,12 @@ def test_api_and_static_give_the_same_rating(monkeypatch):
         long_symbol = _api(client, {"symbol": "A" * 21})
         bot = _api(client, {"timeframes": "1d"})
     assert api.status_code == 200
-    mine = json.loads(json.dumps(static_api.rating({"symbol": "SPY", "timeframes": "1d"}, None, now=now),
-                                 allow_nan=False))
+    mine = json.loads(json.dumps(static_api.rating({"symbol": "SPY", "timeframes": "1d"}, None, now=now,
+                                                   fetched_at=fetched.isoformat() + "+00:00"), allow_nan=False))
     assert mine == api.json()
     assert mine["evaluated_at"] == now.isoformat() and mine["pivots"] is not None
     # Predefinito: tutti i timeframe; nel sito senza server 15m e 1h non ci sono.
-    body, static = default.json(), static_api.rating({"symbol": "spy"}, None, now=now)
+    body, static = default.json(), static_api.rating({"symbol": "spy"}, None, now=now, fetched_at=fetched)
     assert list(body["timeframes"]) == list(TIMEFRAMES) and body["timeframes"]["15m"]["available"] is True
     assert body["timeframes"]["1d"] == static["timeframes"]["1d"] and body["pivots"] == static["pivots"]
     for tf in ("15m", "1h"):
@@ -353,10 +359,20 @@ def test_api_and_static_give_the_same_rating(monkeypatch):
 def test_static_rating_uses_the_snapshot_for_the_daily_bars():
     d = generate_mock_ohlcv("QQQ", "5y", "1d").round(6)
     d.index.name = "date"
+    # Senza l'ora dello snapshot l'ultima candela resta aperta, come nel bot.
     out = static_api.rating({"symbol": "SPY", "timeframes": "1d"}, d.to_csv(), now=FAR)
     day = out["timeframes"]["1d"]
     assert day["data_source"] == "snapshot" and day["data_warning"] is False and day["period"] == "2y"
-    assert day["bar"] == d.index[-1].isoformat()
+    assert day["bar"] == d.index[-2].isoformat()
+    assert out["pivots"]["based_on"] == d.index[-2].date().isoformat()
+    # Snapshot scritto dopo la fine dell'ultima candela (updated_at di data/index.json, con fuso): chiusa.
+    after = (d.index[-1] + pd.Timedelta(days=1, minutes=5)).isoformat() + "+00:00"
+    day = static_api.rating({"symbol": "SPY", "timeframes": "1d"}, d.to_csv(), now=FAR, fetched_at=after)
+    assert day["timeframes"]["1d"]["bar"] == d.index[-1].isoformat()
+    # Scritto mentre l'ultima candela si formava: aperta anche se ora è passata.
+    during = (d.index[-1] + pd.Timedelta(hours=20)).tz_localize("Europe/Rome").isoformat()
+    day = static_api.rating({"symbol": "SPY", "timeframes": "1d"}, d.to_csv(), now=FAR, fetched_at=during)
+    assert day["timeframes"]["1d"]["bar"] == d.index[-2].isoformat()
     assert static_api.RATING_DAILY_PERIOD == TIMEFRAME_PERIODS["1d"]
 
 
@@ -424,3 +440,56 @@ def test_built_site_ships_the_rating_modules_and_runs_them_without_config(tmp_pa
     r = subprocess.run([sys.executable, "-I", "-c", code, str(out / "py"), str(build_static_site.ROOT)],
                        cwd=work, capture_output=True, text=True, timeout=180)
     assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr[-2000:]
+
+
+# ------------------------------------- Correzione: candele chiuse anche all'ora del download
+def _quarter_hours(end="2026-12-09 14:15"):
+    return _frame(100 + np.arange(300.0), "15m", start=pd.Timestamp(end) - pd.Timedelta(minutes=15 * 299))
+
+
+def test_api_ignores_a_bar_downloaded_while_it_was_forming(monkeypatch):
+    # Candela 14:15-14:30 scaricata alle 14:29 (in cache) e richiesta alle 14:33: non vota.
+    import main
+
+    data = _quarter_hours()
+    fetched = pd.Timestamp("2026-12-09 14:29")
+
+    class Cached:
+        def get_ohlcv_with_info(self, symbol, period, interval):
+            from utils.data_fetcher import DataInfo
+            return data.copy(), DataInfo(symbol=symbol, interval=interval, requested_source="yahoo",
+                                         source="yahoo", rows=len(data), last_bar=data.index[-1].isoformat(),
+                                         fetched_at=(fetched - pd.Timestamp(0)).total_seconds())
+
+    monkeypatch.setattr(main.engine, "_rating_fetcher", Cached())
+    monkeypatch.setattr(main.engine, "clock", lambda: pd.Timestamp("2026-12-09 14:33"))
+    with TestClient(main.app) as client:
+        body = _api(client, {"symbol": "SPY", "timeframes": "15m"}).json()
+    assert body["timeframes"]["15m"]["bar"] == "2026-12-09T14:00:00"
+
+
+def test_rating_response_uses_the_download_time_and_keeps_the_last_bar_open_without_it():
+    data = _quarter_hours()
+    now = pd.Timestamp("2026-12-09 14:33")
+    frames = lambda fetched: {"15m": (data, "yahoo", "1mo", fetched)}  # noqa: E731
+    assert rating_response("SPY", frames(pd.Timestamp("2026-12-09 14:29")), now)["timeframes"]["15m"]["bar"] \
+        == "2026-12-09T14:00:00"
+    assert rating_response("SPY", frames(pd.Timestamp("2026-12-09 14:32")), now)["timeframes"]["15m"]["bar"] \
+        == "2026-12-09T14:15:00"
+    assert rating_response("SPY", frames(None), now)["timeframes"]["15m"]["bar"] == "2026-12-09T14:00:00"
+    assert rating_response("SPY", frames(0.0), now)["timeframes"]["15m"]["bar"] == "2026-12-09T14:00:00"
+    # Secondi dal 1970 (DataInfo.fetched_at) e testo ISO con fuso danno la stessa ora.
+    secs = (pd.Timestamp("2026-12-09 14:32") - pd.Timestamp(0)).total_seconds()
+    assert rating_response("SPY", frames(secs), now) == rating_response("SPY", frames("2026-12-09T15:32:00+01:00"), now)
+
+
+def test_pivots_follow_the_download_time():
+    idx = pd.date_range("2026-12-07", periods=3, freq="D", name="date")
+    daily = pd.DataFrame({"open": [100.0, 104.0, 104.0], "high": [108.0, 110.0, 111.0],
+                          "low": [95.0, 100.0, 101.0], "close": [104.0, 105.0, 106.0], "volume": 1.0}, index=idx)
+    now = pd.Timestamp("2026-12-10 09:00")
+    fetched_during = pd.Timestamp("2026-12-09 22:00")          # l'ultima giornaliera era ancora in formazione
+    out = rating_response("SPY", {"1d": (daily, "yahoo", "2y", fetched_during)}, now)
+    assert out["pivots"]["based_on"] == "2026-12-08" and out["pivots"]["high"] == 110.0
+    out = rating_response("SPY", {"1d": (daily, "yahoo", "2y", pd.Timestamp("2026-12-10 00:05"))}, now)
+    assert out["pivots"]["based_on"] == "2026-12-09"
