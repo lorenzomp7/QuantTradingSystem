@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from backtest.event_driven import parity_report, run_event_backtest
 from config import Settings
 from core.engine import TradingEngine
 from core.pipeline import (
@@ -30,8 +31,8 @@ from core.pipeline import (
 )
 from execution.broker import PaperBroker
 from strategy.indicators import atr
-from strategy.quant_model import BaseStrategy, StrategyParams
-from utils.data_fetcher import DataInfo
+from strategy.quant_model import BaseStrategy, MovingAverageCrossover, StrategyParams
+from utils.data_fetcher import DataInfo, generate_mock_ohlcv
 
 
 def _account(cash=10_000.0, fee=0.0, slip=0.0) -> AccountView:
@@ -413,3 +414,97 @@ def test_status_params_say_the_sizer(clean_env, changes, shown):
     cfg = replace(Settings(), data_source="mock", **changes)
     params = TradingEngine(cfg, fetcher=MarketDataFetcher(source="mock")).status()["params"]
     assert {k: params[k] for k in shown} == shown
+
+
+# ------------------------------------------------------------------ 5. Backtest a eventi: candela del segnale
+
+_VOL = {"risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14}
+_SCRIPT = [0] * 20 + [1] * 20          # BUY deciso alla barra 20
+
+
+def _event(data, execution="next_open", volatility=None, cap=100.0, **kw):
+    strat = _Always(StrategyParams(fee_bps=0, execution=execution), script=_SCRIPT)
+    return run_event_backtest(strat, data, volatility=volatility or _VOL, position_size_pct=cap, **kw)
+
+
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+@pytest.mark.parametrize("spread, qty", [(2.0, 25.0), (4.0, 12.5)])
+def test_event_backtest_quantity_from_the_signal_bar(execution, spread, qty):
+    ev = _event(_flat(freq="D", spread=spread), execution)
+    buy = ev.trades.iloc[0]
+    assert buy["side"] == "BUY" and buy["quantity"] == qty
+    # next_open: deciso al close della barra 20, eseguito all'open della 21; close: al close della 20.
+    assert ev.trades.index[0] == _flat(freq="D").index[21 if execution == "next_open" else 20]
+    assert ev.metrics["sizing"] == "volatility" and ev.metrics["position_size_pct"] == 100.0
+    assert ev.metrics["volatility_sizing"] == _VOL and ev.metrics["trade_quantity"] == 0.0
+
+
+def test_execution_bar_range_does_not_change_the_quantity_with_next_open():
+    one = {**_VOL, "atr_window": 1}                       # ATR(1) = true range della barra
+    calm = _flat(freq="D")
+    wild = calm.copy()
+    wild.iloc[21, wild.columns.get_loc("high")] = 600.0   # barra d'esecuzione: range enorme
+    wild.iloc[21, wild.columns.get_loc("low")] = 1.0
+    assert _event(wild, volatility=one).trades["quantity"].iloc[0] == \
+        _event(calm, volatility=one).trades["quantity"].iloc[0] == 25.0
+    doubled = calm.copy()                                 # barra del segnale con range 4: ATR(1) = 4
+    doubled.iloc[20, doubled.columns.get_loc("high")] = 102.0
+    doubled.iloc[20, doubled.columns.get_loc("low")] = 98.0
+    assert _event(doubled, volatility=one).trades["quantity"].iloc[0] == 12.5
+    assert _event(doubled, "close", volatility=one).trades["quantity"].iloc[0] == 12.5
+
+
+def test_event_backtest_skips_without_atr():
+    strat = _Always(StrategyParams(fee_bps=0))            # segnale 1 dalla prima barra: ATR(14) ancora assente
+    ev = run_event_backtest(strat, _flat(30, freq="D"), volatility=_VOL)
+    first = ev.skipped.iloc[0]
+    assert first["side"] == "BUY" and first["reason"] == (
+        "BUY saltato: ATR(14) di ASSET non disponibile sulla candela del segnale "
+        "(servono almeno 14 candele con high, low e close)")
+    # Il primo BUY parte quando la candela del segnale ha 14 candele: barra 13, eseguito all'open della 14.
+    assert ev.trades.index[0] == _flat(30, freq="D").index[14] and ev.metrics["skipped_buys"] == 13
+
+
+def test_event_backtest_volatility_errors():
+    with pytest.raises(ValueError) as err:
+        _event(_flat(freq="D"), trade_quantity=2.0)
+    assert str(err.value) == "trade_quantity > 0 e il dimensionamento per volatilità si escludono"
+    with pytest.raises(ValueError) as err:
+        _event(_flat(freq="D").drop(columns=["high"]))
+    assert str(err.value) == "Il dimensionamento per volatilità richiede le colonne 'high', 'low' e 'close'."
+    with pytest.raises(ValueError, match="atr_window deve essere un intero"):
+        _event(_flat(freq="D"), volatility={**_VOL, "atr_window": 0})
+    with pytest.raises(ValueError) as err:
+        parity_report(MovingAverageCrossover(StrategyParams(short_window=5, long_window=20)),
+                      generate_mock_ohlcv("SPY", "1y", "1d"), volatility=_VOL)
+    assert str(err.value) == ("sizer=volatility: il vettorizzato non modella la quantità in base alla volatilità, "
+                              "nessun confronto.")
+
+
+def test_event_backtest_without_volatility_is_unchanged():
+    data = generate_mock_ohlcv("SPY", "1y", "1d")
+    strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20, fee_bps=5, slippage_bps=5))
+    ev = run_event_backtest(strat, data, volatility=None)
+    assert ev.metrics["sizing"] == "percent" and "volatility_sizing" not in ev.metrics
+
+
+# ------------------------------------------------------------------ 11. Coerenza dei conti
+@pytest.mark.parametrize("execution", ["next_open", "close"])
+@pytest.mark.parametrize("cap", [100.0, 25.0])
+def test_round_trip_pnl_adds_up_to_the_equity_change(execution, cap):
+    data = generate_mock_ohlcv("SPY", "2y", "1d")
+    strat = MovingAverageCrossover(StrategyParams(short_window=5, long_window=20, fee_bps=7, slippage_bps=4,
+                                                  execution=execution))
+    ev = run_event_backtest(strat, data, volatility={"risk_pct": 0.8, "atr_mult": 1.5, "atr_window": 10},
+                            position_size_pct=cap)
+    assert ev.metrics["num_trades"] >= 4 and ev.metrics["rejected_orders"] == 0
+    total = float(ev.round_trips["pnl"].sum())
+    assert total == pytest.approx(float(ev.equity_curve.iloc[-1]) - 10_000.0, abs=1e-6)
+    # Ogni BUY (commissione compresa) resta sotto il tetto della cassa che c'era prima dell'ordine (= equity, da
+    # posizione nulla): con next_open l'equity della barra prima, con close quella della barra registrata prima.
+    buys = ev.trades[ev.trades["side"] == "BUY"]
+    before = ev.equity_curve.shift(1) if execution == "next_open" else ev.equity_curve
+    spent = buys["quantity"] * buys["price"] + buys["fee"]
+    assert (spent <= before.loc[buys.index] * cap / 100 + 1e-6).all()
+    assert (spent < before.loc[buys.index] * cap / 100 * 0.999).any()          # il rischio, non solo il tetto
+    assert ev.metrics["buy_and_hold_return_pct"] == run_event_backtest(strat, data).metrics["buy_and_hold_return_pct"]

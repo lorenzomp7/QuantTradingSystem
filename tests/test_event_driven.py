@@ -437,7 +437,13 @@ WINDOWS = {(10, 30): 0, (5, 20): 1, (8, 21): 1}
 @pytest.mark.parametrize("windows", list(WINDOWS))
 @pytest.mark.parametrize("sizing", [{"position_size_pct": 100.0, "trade_quantity": 0.0},
                                     {"position_size_pct": 60.0, "trade_quantity": 0.0},
-                                    {"position_size_pct": 100.0, "trade_quantity": 30.0}])
+                                    {"position_size_pct": 100.0, "trade_quantity": 30.0},
+                                    # Rischio fisso per trade (giro 9, voce 39): ATR della candela del segnale,
+                                    # con il tetto al 100% e al 30% della cassa.
+                                    {"sizer": "volatility", "sizer_risk_pct": 1.0, "sizer_atr_mult": 2.0,
+                                     "sizer_atr_window": 14, "position_size_pct": 100.0, "trade_quantity": 0.0},
+                                    {"sizer": "volatility", "sizer_risk_pct": 1.0, "sizer_atr_mult": 2.0,
+                                     "sizer_atr_window": 14, "position_size_pct": 30.0, "trade_quantity": 0.0}])
 def test_matches_trading_engine_run_cycle(sizing, windows):
     # Il bot su dati giornalieri esegue al close dell'ultima barra con il segnale fino a lì:
     # è il backtest a eventi con execution="close" e strict=True, barra per barra.
@@ -455,8 +461,11 @@ def test_matches_trading_engine_run_cycle(sizing, windows):
     broker = PaperBroker(initial_cash=10_000.0, fee_bps=5, slippage_bps=5)
     engine = TradingEngine(cfg, strategy=strat, fetcher=fetcher, broker=broker, risk=NoRisk(),
                            clock=lambda: now["t"])
+    volatility = ({"risk_pct": sizing["sizer_risk_pct"], "atr_mult": sizing["sizer_atr_mult"],
+                   "atr_window": sizing["sizer_atr_window"]} if sizing.get("sizer") == "volatility" else None)
     ev = run_event_backtest(strat, data, symbol="SPY", strict=True, position_size_pct=sizing["position_size_pct"],
-                            trade_quantity=sizing["trade_quantity"])
+                            trade_quantity=sizing["trade_quantity"], volatility=volatility)
+    assert ev.metrics["sizing"] == ("volatility" if volatility else "fixed" if sizing["trade_quantity"] else "percent")
     t0 = strat.warmup_bars()
     assert engine.bars_needed == t0 + 1 == ev.metrics["signal_min_bars"]
     bot_equity, bot_bars = [], []
