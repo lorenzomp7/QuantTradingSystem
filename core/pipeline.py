@@ -590,6 +590,30 @@ class ProtectionRisk:
             self.stopped_out = False
 
 
+# ----------------------------------------- Filtro del consenso tecnico (voce 42, contratto I20)
+# RATING_FILTER: off (predefinito, nessun download) | not_sell (BUY solo se il consenso 1d non è
+# «vendita» né «vendita forte») | buy (BUY solo con «acquisto» o «acquisto forte»). Agisce solo sui
+# nuovi BUY: vendite, stop e `review(None, …)` di /api/status passano senza chiamare il provider.
+# Consenso non disponibile (errore, dati di ripiego, dati insufficienti) → niente BUY (regola prudente).
+# Un BUY negato è un `RiskDecision(None, None, nota)`: «saltato» con la nota, mai un blocco degli ordini.
+#
+# `/api/status["rating_filter"]` (null con il filtro spento)::
+#
+#     {"mode": "not_sell" | "buy", "timeframe": "1d",
+#      "last": {"label", "label_text", "score", "bar", "data_source", "checked_at"} | null,
+#      "last_note": str | null,     # ultima nota di un BUY negato
+#      "error": str | null}         # perché l'ultimo consenso non era disponibile (null se lo era)
+#
+# `signal["rating_filter"]` (solo nei cicli in cui il filtro ha valutato un BUY)::
+#
+#     {"label", "score", "bar", "allowed": bool}
+RATING_FILTER_MODES = ("off", "not_sell", "buy")
+RATING_FILTER_TIMEFRAME = "1d"
+RATING_FILTER_DENIED = "BUY non inviato: consenso tecnico 1d «{label_text}» (saldo {score}) con RATING_FILTER={mode}"
+RATING_FILTER_UNAVAILABLE = ("BUY non inviato: consenso tecnico 1d non disponibile ({reason}) "
+                             "con RATING_FILTER={mode}")
+
+
 # --------------------------------------------------------------- Esecuzione
 def _not_lower(now, before) -> bool:
     """`now` >= `before` per numeri; due None (broker senza costi) contano come uguali."""
