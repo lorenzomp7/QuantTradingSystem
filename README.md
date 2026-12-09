@@ -1439,12 +1439,12 @@ della borsa del simbolo, scritte in `quality.calendar` (`name`, `label`, `holida
 
 | Simbolo | Calendario | Sedute |
 |---|---|---|
-| senza suffisso, `^GSPC`, `^IXIC`, `^DJI`, `^RUT`, `^VIX` | `XNYS` (NYSE/Nasdaq) | 09:30-16:00 di New York (ora legale dal 2007), chiusure anticipate alle 13:00 |
-| `.T`, `^N225` | `XTKS` (Tokyo) | 09:00-11:30 e 12:30-15:30 JST (15:00 fino al 4/11/2024) |
+| senza suffisso (anche `BRK-B`, `BF-B`), `^GSPC`, `^IXIC`, `^DJI`, `^RUT`, `^VIX` | `XNYS` (NYSE/Nasdaq) | 09:30-16:00 di New York (ora legale dal 2007), chiusure anticipate alle 13:00 |
+| `.T`, `^N225` | `XTKS` (Tokyo) | 09:00-11:30 e 12:30-15:25 JST più l'asta delle 15:30 (fino al 4/11/2024 chiusura alle 15:00) |
 | `.HK`, `^HSI` | `XHKG` (Hong Kong) | 09:30-12:00 e 13:00-16:00 HKT; mezze giornate 09:30-12:00 |
-| `…=X` | `FX` | dalla domenica alle 17:00 al venerdì alle 17:00 di New York; pause tollerate il 25/12 e l'1/1 |
+| `…=X` | `FX` | dalla domenica alle 17:00 al venerdì alle 17:00 di New York (prima e ultima ora tollerate); pause dalle 17:00 della vigilia di Natale e di capodanno a fine giornata UTC della festa |
 | crypto (`BTC-USD`…) | `24/7` | sempre aperto |
-| altri suffissi (`.MI`, `.L`, `.DE`…) | nessuno | regola generica di prima |
+| altri suffissi (`.MI`, `.L`, `.DE`…) e futures (`GC=F`, `ES=F`) | nessuno | regola generica di prima |
 
 Intraday un buco è un tratto di mercato aperto senza candele più lungo di 1,5 candele: pause pranzo, notti,
 fine settimana, festività e mezze giornate non sono buchi, una seduta mancante o un buco dentro la seduta sì;
@@ -1452,8 +1452,12 @@ le candele fuori seduta (aste, mock 24/7) non contano. In giornaliero manca alme
 candele (più severo di prima, che tollerava fino a 4 giorni). Settimanali e mensili non cambiano. Le festività
 e le mezze giornate sono tabelle proprie per il **2024-2027**, trascritte dalle pagine ufficiali di NYSE, JPX
 (più il calendario dei giorni festivi del Cabinet Office per il 2024-2025) e dalle circolari HKEX, con l'elenco
-delle fonti e la data di consultazione nel docstring del modulo: **vanno aggiornate ogni anno**. Fuori dagli
-anni coperti si torna alla regola generica e la pagina mostra fino a quale anno arrivano (`holidays_through`).
+delle fonti e la data di consultazione nel docstring del modulo: **vanno aggiornate ogni anno** (un test
+promemoria fallisce dal 1/10/2027). Oltre gli anni coperti le borse usano le sedute dei giorni feriali con la
+pausa pranzo, senza festività, e un buco conta solo dentro lo stesso giorno di borsa (le giornaliere tornano
+alla regola generica); il bot lo scrive una volta nei log e la pagina mostra fino a quale anno arrivano le
+tabelle (`holidays_through`). Le tolleranze del forex e l'asta di Tokyo sono regole prudenti non verificate
+su dati reali di Yahoo.
 Niente librerie né database dei fusi (gira anche nel sito senza server, Pyodide con pandas 3).
 
 *Blocco.* Con `DATA_QUALITY_BLOCK=true` (spento per predefinito) si sospendono i **nuovi BUY** per un errore
@@ -1463,9 +1467,13 @@ Le uscite (SELL del segnale e stop delle protezioni) passano lo stesso, perché 
 prudente che restarci dentro con dati dubbi, e questi cicli non contano fra i `blocked_cycles` del bot senza VM.
 Una candela rotta o un buco vecchi non sospendono nulla; con il blocco spento i buchi restano avvisi e i
 conteggi compaiono lo stesso in `window.recent_gaps`. `blocked_since` dice da quando dura; nei log un WARNING
-quando i motivi cambiano, un INFO quando si ripetono e un ERROR se i nuovi BUY restano sospesi da più di 2 ore
-(poi ogni 2 ore). Nel bot senza VM `blocked_since` passa da una run all'altra in `status.json`
-(`quality_blocked_since`, `quality_alerted_at`) e dopo 2 ore la run mostra un avviso giallo, non una run rossa.
+quando i motivi cambiano, un INFO al massimo ogni ora quando si ripetono e un ERROR se i nuovi BUY restano
+sospesi da più di max(2 ore, 2 candele) (con le giornaliere 2 giorni), poi con la stessa cadenza. Se un'altra
+sospensione ha la precedenza (dati vecchi o mercato chiuso, dati insufficienti, archivio) l'avviso tace e
+l'attesa riparte da lì. `blocked_since` e `quality_alerted_at` sono ISO in UTC con «+00:00», come `evaluated_at`.
+Nel bot senza VM `blocked_since` passa da una run all'altra in `status.json` (`quality_blocked_since`,
+`quality_alerted_at`; valori illeggibili ripartono da zero con un avviso) e, passata la soglia, la run mostra
+un avviso giallo, non una run rossa.
 Con il blocco acceso anche `/api/data-health` risponde 503 con il motivo: un buco recente (per esempio Yahoo che
 salta una candela crypto) fa fallire il `curl -f` del controllo dopo un deploy.
 
