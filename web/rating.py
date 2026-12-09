@@ -16,7 +16,8 @@ timeframe)::
      "timeframes": {
         "15m": {"available": true, "interval": "15m", "period": "1mo",
                 "data_source": "yahoo" | "mock" | "snapshot", "data_warning": bool,   # true = serie simulata
-                "bar": "2026-12-09T14:15:00",  # inizio dell'ultima candela chiusa (quella che vota)
+                "bar": "2026-12-09T14:15:00",  # inizio dell'ultima candela chiusa (quella che vota): chiusa
+                                               # sia a evaluated_at sia all'ora del download dei dati
                 "close": float,                # close di quella candela
                 "label": "strong_buy" | "buy" | "neutral" | "sell" | "strong_sell" | null,
                 "label_text": "acquisto forte" | … | "dati insufficienti",
@@ -36,8 +37,18 @@ timeframe)::
 Solo i timeframe chiesti compaiono in `timeframes`, nell'ordine 15m, 1h, 1d. `pivots` si calcola
 solo quando 1d è fra i timeframe chiesti e disponibile (nessun download in più); altrimenti null.
 
+Candele chiuse (giro 9, correzione): una candela vota solo se è chiusa sia a `evaluated_at` sia all'ora
+del download (`fetched_at`, regola di `TradingEngine._closed_bars`): dati presi dalla cache o scaricati
+mentre la candela si formava non la chiudono. Senza ora del download l'ultima candela resta aperta.
+Stessa regola per i pivot. `frames[tf]` di `rating_response` = (dati, fonte, periodo, fetched_at | None).
+Nel sito senza server `static_api.rating(params, csv_text, now=None, fetched_at=None)`: la pagina passa
+come `fetched_at` l'ora dello snapshot (`data/index.json` → `symbols[SIMBOLO].updated_at`, ISO con fuso);
+senza (serie mock, indice mancante) l'ultima candela giornaliera resta aperta.
+
 Errori (422 dall'API con lo stesso testo del `ValueError` del sito statico):
-`SYMBOL_ERROR`, `TIMEFRAMES_ERROR`. Un timeframe che non si può calcolare non è un errore: resta
+`SYMBOL_ERROR`, `TIMEFRAMES_ERROR` (valore ricevuto troncato a `ECHO_MAX` caratteri più «…»). Solo
+dall'API: 503 con `Retry-After: 5` e `RATING_BUSY_DETAIL` quando sono già in corso
+`RATING_MAX_CONCURRENT` richieste (ognuna può scaricare tre serie). Un timeframe che non si può calcolare non è un errore: resta
 `available: false` con il motivo (`DOWNLOAD_REASON`, `STATIC_INTRADAY_REASON`, `NO_CLOSED_REASON`).
 """
 
@@ -46,6 +57,10 @@ from __future__ import annotations
 # Testi (contratto I20).
 SYMBOL_ERROR = "Il simbolo deve avere da 1 a 20 caratteri."
 TIMEFRAMES_ERROR = "timeframes deve contenere solo 15m, 1h e 1d separati da virgola, ricevuto {raw!r}"
+ECHO_MAX = 40                   # caratteri del valore ricevuto ripetuti nel testo d'errore (poi «…»)
+RATING_MAX_CONCURRENT = 2       # richieste di /api/rating in corso insieme sul server
+RATING_BUSY_DETAIL = ("Consenso tecnico occupato: già 2 richieste in corso (ognuna scarica fino a tre serie). "
+                      "Riprova tra qualche secondo.")
 # Download non riuscito sul server (tipo ed errore, 200 caratteri al massimo).
 DOWNLOAD_REASON = "dati non disponibili: {kind}: {message}"
 # Sito senza server: solo lo snapshot giornaliero.

@@ -78,6 +78,8 @@ INSUFFICIENT_TEXT = "dati insufficienti"
 # `reason` di un timeframe con meno di MIN_VOTES votanti calcolabili.
 INSUFFICIENT_REASON = ("dati insufficienti: {n} indicatori calcolabili su " + str(TOTAL_VOTERS)
                        + ", ne servono almeno " + str(MIN_VOTES))
+INSUFFICIENT_REASON_ONE = ("dati insufficienti: 1 indicatore calcolabile su " + str(TOTAL_VOTERS)
+                           + ", ne servono almeno " + str(MIN_VOTES))
 GROUPS = ("moving_averages", "oscillators")
 COLUMNS_ERROR = "Il consenso tecnico richiede le colonne 'high', 'low' e 'close'."
 
