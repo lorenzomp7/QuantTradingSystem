@@ -282,7 +282,8 @@ def test_recent_gap_blocks_new_buys_with_the_block_on(monkeypatch):
     assert eng.last_hard_block is None                       # non è una sospensione vera (blocked_cycles)
     st = eng.status()["data"]
     assert st["quality"]["block_reasons"] == ["recent_gaps"]
-    assert st["quality"]["blocked_since"] == fetcher.now().isoformat()
+    # ISO in UTC con «+00:00», come evaluated_at (contratto I18)
+    assert st["quality"]["blocked_since"] == fetcher.now().tz_localize("UTC").isoformat()
     assert "buchi nelle candele dell'ultima ora" in st["orders_blocked"]
 
 
@@ -330,7 +331,7 @@ def test_block_log_warning_once_then_info_and_blocked_since(monkeypatch, caplog)
     hits = [r for r in caplog.records if "Nuovi BUY sospesi" in r.getMessage()]
     assert [r.levelname for r in hits] == ["WARNING", "INFO"]
     assert not [r for r in caplog.records if r.getMessage().startswith("Ordini sospesi")]
-    assert eng.status()["data"]["quality"]["blocked_since"] == t0.isoformat()      # resta quello del primo ciclo
+    assert eng.status()["data"]["quality"]["blocked_since"] == t0.tz_localize("UTC").isoformat()  # quello del primo ciclo
     fetcher.k += 3                                        # il buco esce dall'ultima ora: sblocco
     eng.clock = fetcher.now
     sig = eng.run_cycle()

@@ -28,6 +28,12 @@ tabelle si torna alla regola generica coppia per coppia, ma `name` resta quello 
      "last": {"from": ISO, "to": ISO} | None}   # ultimo buco della finestra
 
 Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
+Gli istanti delle candele (`since`, `last.from`, `last.to`) sono ISO senza fuso, in UTC, come l'indice dei dati.
+
+Oltre `holidays_through` (dal 2028 con le tabelle di oggi) le borse note usano le sedute dei giorni feriali, con
+la pausa pranzo, senza festività né mezze giornate: un buco conta solo dentro lo stesso giorno di borsa (una
+festività o una mezza giornata non diventano mai buchi, la pausa pranzo nemmeno); le giornaliere tornano alla
+regola generica. Il bot lo scrive una volta nei log (WARNING): vanno aggiornate le tabelle.
 
 Calendari
 ---------
@@ -35,10 +41,11 @@ Calendari
 | Simbolo | Calendario |
 |---|---|
 | `…=X` | `FX`: dalla domenica alle 17:00 di New York al venerdì alle 17:00; pause tollerate il 25/12 e l'1/1 |
+| altri simboli con `=` (`GC=F`, `ES=F`: futures) | None: regola generica (sedute diverse da quelle delle borse) |
 | crypto (come `strategy.metrics.infer_market`) | `24/7`: nessuna pausa |
-| `.T`, `^N225` | `XTKS`: 09:00-11:30 e 12:30-15:00 JST (UTC+9) fino al 4/11/2024, 12:30-15:30 dal 5/11/2024 |
+| `.T`, `^N225` | `XTKS`: 09:00-11:30 e 12:30-15:00 JST (UTC+9) fino al 4/11/2024; dal 5/11/2024 12:30-15:25 più l'asta di chiusura delle 15:30 (la sua candela conta zero) |
 | `.HK`, `^HSI` | `XHKG`: 09:30-12:00 e 13:00-16:00 HKT (UTC+8); mezze giornate 09:30-12:00 |
-| senza suffisso, `^GSPC`, `^IXIC`, `^DJI`, `^RUT`, `^VIX` | `XNYS`: 09:30-16:00 di New York; chiusure anticipate alle 13:00 |
+| senza suffisso (anche le classi di azioni con il trattino, `BRK-B`, `BF-B`), `^GSPC`, `^IXIC`, `^DJI`, `^RUT`, `^VIX` | `XNYS`: 09:30-16:00 di New York; chiusure anticipate alle 13:00 |
 | altri suffissi (`.MI`, `.L`, `.DE`…) | None: regola generica |
 
 Fusi senza database: Tokyo e Hong Kong non hanno ora legale (UTC+9 e UTC+8 fissi); New York segue la regola

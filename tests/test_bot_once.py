@@ -644,7 +644,8 @@ def test_quality_alert_after_two_hours_is_a_yellow_warning(env, monkeypatch, cap
     assert "::warning::" in out and "nuovi BUY sospesi da più di 2 ore per la qualità delle candele" in out
     assert "::error::" not in out
     status = _status(env)
-    assert status["quality_blocked_since"] == old and status["quality_alerted_at"] and status["blocked_cycles"] == 0
+    assert status["quality_blocked_since"] == old + "+00:00" and status["blocked_cycles"] == 0
+    assert status["quality_alerted_at"].endswith("+00:00")
     logs = json.loads((env / "logs.json").read_text())
     assert any(l["level"] == "ERROR" and "più di 2 ore" in l["message"] for l in logs)
     # la run dopo (un'ora più tardi) non ripete l'avviso: il prossimo fra 2 ore
