@@ -670,3 +670,22 @@ def test_quality_block_keys_only_with_the_block_on(env):
     assert bot_once.main(["--state-dir", str(env)]) == 0
     status = _status(env)
     assert "quality_blocked_since" not in status and "quality_alerted_at" not in status
+
+
+@pytest.mark.parametrize("bad_data", ["x", 5, {"quality": "x"}, {"quality": {"block_reasons": "x"}},
+                                      {"quality": {"block_reasons": ["boh"]}}])
+def test_malformed_saved_quality_restarts_from_zero_with_a_warning(env, monkeypatch, capsys, bad_data):
+    """data / data.quality / block_reasons illeggibili in status.json: si riparte da zero con un ::warning::."""
+    monkeypatch.setenv("DATA_QUALITY_BLOCK", "true")
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = _status(env)
+    (env / "status.json").write_text(json.dumps({**status, "data": bad_data}))
+    capsys.readouterr()
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "riparte da zero" in out
+    rewritten = _status(env)
+    assert rewritten["cycles"] == status["cycles"] + 1 and isinstance(rewritten["data"], dict)
+    assert rewritten["written_at"] != status["written_at"]
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    assert _status(env)["cycles"] == status["cycles"] + 2

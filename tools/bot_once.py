@@ -150,6 +150,31 @@ def _count(prev: dict, name: str) -> int:
     return value
 
 
+def _saved_quality_reasons(prev: dict) -> tuple[list | None, str | None]:
+    """
+    Ultimi motivi del blocco della qualità (`data.quality.block_reasons`) salvati in status.json e, se la forma
+    è sbagliata, il problema. Campi assenti (stato di prima o nessun ciclo) non sono un problema.
+    """
+    from core.engine import QUALITY_BLOCK_REASONS
+
+    data = prev.get("data")
+    if data is None:
+        return None, None
+    if not isinstance(data, dict):
+        return None, f"data deve essere un oggetto, trovato {type(data).__name__}"
+    quality = data.get("quality")
+    if quality is None:
+        return None, None
+    if not isinstance(quality, dict):
+        return None, f"data.quality deve essere un oggetto, trovato {type(quality).__name__}"
+    reasons = quality.get("block_reasons")
+    if reasons is None:
+        return None, None
+    if not (isinstance(reasons, list) and all(r in QUALITY_BLOCK_REASONS for r in reasons)):
+        return None, f"data.quality.block_reasons non valido ({reasons!r})"
+    return reasons, None
+
+
 def _annotation(text: str) -> str:
     """Testo sicuro per un comando di GitHub Actions (`::error::`): niente a capo né `%` grezzi."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -273,9 +298,16 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             last = prev["last_signal"]
             engine._await_cross = not (last.get("signal") == 0 and not last.get("orders_blocked"))
     if cfg.data_quality_block:
-        # Blocco per la qualità delle candele: da quando dura e ultimo avviso, da status.json (giro 7).
-        note = engine.restore_quality_block(prev.get("quality_blocked_since"), prev.get("quality_alerted_at"),
-                                            ((prev.get("data") or {}).get("quality") or {}).get("block_reasons"))
+        # Blocco per la qualità delle candele: da quando dura, ultimo avviso e ultimi motivi, da status.json (giro 7).
+        # Valori di forma sbagliata non fermano il bot: si riparte da zero con un avviso.
+        reasons, problem = _saved_quality_reasons(prev)
+        try:
+            note = engine.restore_quality_block(prev.get("quality_blocked_since"), prev.get("quality_alerted_at"),
+                                                reasons)
+        except Exception as exc:     # difesa: lo stato è solo un diario del blocco
+            engine.restore_quality_block(None, None)
+            note = f"{type(exc).__name__}: {exc}"
+        note = "; ".join(n for n in (problem, note) if n)
         if note:
             note = f"status.json: {note}: il blocco della qualità delle candele riparte da zero."
             logger.warning("%s", note)
