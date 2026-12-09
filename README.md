@@ -242,6 +242,33 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   ultimi 500» (`events_total`, `events_truncated`). Come per il backtest, una
   risposta superata (nuovo backtest, nuovo calcolo) si scarta. Gli endpoint e `web/studies.py` sono del
   branch degli studi: senza quel modulo il sito senza server lo dice nel riquadro.
+- **Calcoli in background** (giro 7, voce 22, contratto I16): con il server, se `GET /api/jobs/stats` dice che i lavori
+  sono accesi (letto una volta per server), ogni studio parte come lavoro: `POST /api/jobs?kind=<studio>&<parametri della
+  GET>` (mai `engine`, `trade_quantity` né `costs_breakdown`, che valgono solo per `kind=backtest`), poi la pagina chiede lo
+  stato ogni `poll_after_seconds` (ogni 2 s dopo i primi 10). Il riquadro dice la fase («In coda: 1 calcolo prima del tuo…»,
+  «In attesa che finisca un altro studio…», «Caricamento dei dati… (2/6 simboli)», «Calcolo in corso da 12 s (massimo
+  120 s)…»): gli screen reader sentono solo il cambio di fase, i secondi e i simboli cambiano in silenzio. «Annulla»
+  (a tutta larghezza sul telefono) ferma davvero il calcolo sul server; se la cancel arriva mentre i dati si caricano la
+  pagina continua a chiedere lo stato finché non è finale, poi «Calcolo annullato.» con «Riprova», che prende il fuoco.
+  Un nuovo backtest, o un nuovo calcolo dello stesso studio, annulla da solo il lavoro superato. Il risultato è lo stesso
+  JSON della GET e si disegna allo stesso modo; gli errori hanno codice e testo della GET (422 senza «Riprova»; tempo
+  scaduto 504, abbandono 410 e gli altri con «Riprova»). Coda piena (503): un nuovo tentativo dopo 5 s, come per la GET.
+  Lavoro sconosciuto al server (riavvio): «Il server ha perso il calcolo (riavvio o cambio di server).» con «Riprova». Il
+  lavoro resta sul server su cui è nato, anche se intanto la pagina passa a quello di riserva. La POST non ha header propri
+  (niente preflight CORS da GitHub Pages) tranne `X-API-Key` se la casella è compilata. Si torna alle GET di prima con un
+  server senza lavori (404 o 405: server di prima o `JOBS_ENABLED=false`), con una POST che chiede la chiave (401, 403:
+  `JOBS_REQUIRE_API_KEY=true`) o che non arriva al server; nel sito senza server i lavori non si chiedono mai. Il backtest
+  principale resta una GET (è veloce).
+- **Dati ripetibili** (giro 7, voce 24, contratto I17): nelle «Ipotesi del backtest», accanto all'impronta, «Rifai con gli
+  stessi dati» rimette nel modulo i parametri della prova mostrata e la rifà con `dataset=<impronta>`: stessi dati anche se
+  intanto ne sono arrivati di nuovi (sul server dall'archivio dei dati, senza scaricarli; nel sito senza server finché lo
+  snapshot è quello). Nello storico ogni prova ha «Rifai», che fa lo stesso con l'impronta salvata (una voce senza
+  impronta si rifà con i dati di oggi). L'impronta vale per quel backtest, per i suoi costi e per gli studi che lo seguono
+  (non per «Più simboli», dove l'API la rifiuta); il backtest dopo non la porta più. La riga «Risultati per…» aggiunge
+  «Stessi dati della prova scelta (impronta 1a2b3c4d).» e la prova rifatta sostituisce la sua voce nello storico (stessa
+  chiave). Se quei dati non ci sono più compare il testo del 404 del server così com'è («Dati con impronta … non
+  disponibili per SPY 1d 2y: …») con «Rifai con i dati di oggi», che rifà lo stesso backtest senza impronta. Nel sito senza
+  server `DatasetUnavailableError` di Python diventa lo stesso 404, con lo stesso testo e senza il nome della classe.
 - **Griglia delle SMA** (giro 5, voce 15; riquadro tra gli studi, `/api/backtest/grid` o `web/studies.py`
   nel browser): SMA brevi e lunghe (virgole; controllate nel browser con i limiti dell'API: al massimo 400
   coppie breve < lunga; con quota diversa da 100 o uno stop ogni cella è un backtest e il limite è 40, con lo
@@ -264,7 +291,12 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   high < low, avvisi per buchi e volume a zero, «nessun problema su 504 candele» altrimenti) e la riga
   «Riscaldamento degli indicatori» (`warmup`, da quando ogni indicatore è definito; uguale nei due motori). Nel
   sito senza server `utils/candle_checks.py` è in `OPTIONAL_PY_FILES`: senza, la riga non c'è. Nello «Stato del
-  bot» la riga «Qualità candele» compare quando il bot scrive `data.quality`. La riga «Staffetta» dice anche
+  bot» la riga «Qualità candele» compare quando il bot scrive `data.quality`. Dal giro 7 (voce 25, contratto I18) le due
+  righe dicono anche con che calendario si contano i buchi («calendario NYSE/Nasdaq, festività fino al 2027», «calendario
+  Crypto 24/7», oppure «regola generica» per le borse senza tabella), e nello stato del bot, con `DATA_QUALITY_BLOCK=true`,
+  perché i nuovi BUY sono sospesi («nuovi BUY sospesi: buchi nelle candele dell'ultima ora (2, ultimo da 2026-12-09 09:20
+  a 2026-12-09 09:40)», oppure «candele con errori»); la riga «Nuovi BUY sospesi da» dice da quando (`blocked_since`).
+  Una risposta senza queste chiavi (server di prima) dà le righe di prima. La riga «Staffetta» dice anche
   fra quanto parte il bot (`take_in_seconds`), lo stop a mano (`manual_stop`) e gli ordini non partiti perché
   la VM rispondeva (`gate_skips`, con l'ora dell'ultima sonda del cancello, `last_gate_at`).
 - **Andamento del bot** (giro 5, voce 65; riquadro chiuso sopra il backtest): aperto, legge
@@ -1178,6 +1210,17 @@ stesso `integrity` dei suoi tag (il browser verifica l'hash), oppure `ALLOW_NO_C
 `ALLOW_NO_LWC=1` per saltare quei controlli.
 Entrambi provano anche lo storico dei backtest (voce 21): a 1280 e a 390 px due backtest con SMA diverse, due
 prove spuntate, confronto e grafico presenti, storico ancora lì dopo la riapertura e pagina che non scorre di lato.
+Dal giro 7, per finestra, anche i dati ripetibili (blocco comune `check_same_data`): «Rifai con gli stessi dati» e
+«Rifai» dallo storico mandano `dataset=<impronta>` e danno le stesse metriche, un'impronta inventata dà il testo del 404
+(con il server uguale a quello di `/api/backtest`) e «Rifai con i dati di oggi», e la qualità delle candele di SPY usa il
+calendario NYSE/Nasdaq. Con il server gli studi passano dai calcoli in background: lo script conta le `POST /api/jobs` e
+l'esito di ogni lavoro (prima contava i 503), annulla con un clic vero uno studio lungo (griglia con quota 50% su BTC-USD
+5m, o holdout genetico se la griglia finisce prima) a 390 e 1280 px, controllando che la pagina non scorra di lato, che
+«Annulla» si veda, che `/api/status` risponda in meno di 2 s e che «Esegui un ciclo» passi durante il calcolo, e che dopo
+l'annullamento `/api/jobs/stats` non abbia calcoli in corso entro 5 s. Con `PAGES=1` controlla che la `POST /api/jobs`
+da un'altra origine passi senza preflight e che il preflight con `X-API-Key` sia autorizzato. `tools/smoke_static.sh`
+controlla in più che il sito non chieda mai `/api/jobs` e che `py/manifest.json` contenga `utils/market_calendar.py`.
+Contro una dashboard pubblicata (`BASE_URL`) i controlli dei dati ripetibili richiedono un server con `dataset=`.
 `tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
