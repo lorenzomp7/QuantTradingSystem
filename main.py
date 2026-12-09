@@ -904,6 +904,14 @@ async def job_cancel(job_id: str) -> dict:
     return out
 
 
+# Consenso tecnico: ogni richiesta può scaricare tre serie nello stesso pool di thread del bot. Al massimo
+# RATING_MAX_CONCURRENT insieme; oltre, 503 con Retry-After (posto preso e lasciato nel thread del calcolo,
+# come gli studi: una richiesta annullata non lo libera prima che i download finiscano).
+from web.rating import RATING_BUSY_DETAIL, RATING_MAX_CONCURRENT  # noqa: E402
+
+_RATING_GATE = threading.BoundedSemaphore(RATING_MAX_CONCURRENT)
+
+
 @app.get("/api/rating", tags=["strategy"])
 async def technical_rating(
     symbol: str | None = Query(None, description="Simbolo (1-20 caratteri). Predefinito: simbolo del bot"),
@@ -912,16 +920,25 @@ async def technical_rating(
     """
     Riepilogo tecnico a consenso (voce 42, contratto I20): 21 indicatori votano sull'ultima candela
     chiusa di ogni timeframe, più i pivot dall'ultima candela giornaliera chiusa. Calcolo leggero:
-    fuori dal blocco degli studi. I dati vengono da un fetcher a parte (`engine.rating_fetcher`,
-    cache di 5 minuti), così la fonte dell'ultimo download del bot non cambia. Un timeframe che non
-    si scarica resta `available: false` con il motivo; parametri non validi → 422 con lo stesso
-    testo del sito senza server (`web/rating.py`).
+    fuori dal blocco degli studi, ma al massimo 2 richieste insieme (oltre: 503 con Retry-After). I dati
+    vengono da un fetcher a parte (`engine.rating_fetcher`, cache di 5 minuti), così la fonte
+    dell'ultimo download del bot non cambia. Un timeframe che non si scarica resta `available: false`
+    con il motivo; parametri non validi → 422 con lo stesso testo del sito senza server (`web/rating.py`).
     """
     from strategy.rating import TIMEFRAME_PERIODS
     from web.rating import download_reason, parse_rating_query, rating_response
 
     def _job() -> dict:
         sym, wanted = parse_rating_query(symbol, timeframes, settings.symbol)
+        if not _RATING_GATE.acquire(blocking=False):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=RATING_BUSY_DETAIL,
+                                headers={"Retry-After": "5"})
+        try:
+            return _rate(sym, wanted)
+        finally:
+            _RATING_GATE.release()
+
+    def _rate(sym: str, wanted: list) -> dict:
         now = engine._now()
         frames: dict = {}
         for tf in wanted:

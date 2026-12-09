@@ -493,3 +493,41 @@ def test_pivots_follow_the_download_time():
     assert out["pivots"]["based_on"] == "2026-12-08" and out["pivots"]["high"] == 110.0
     out = rating_response("SPY", {"1d": (daily, "yahoo", "2y", pd.Timestamp("2026-12-10 00:05"))}, now)
     assert out["pivots"]["based_on"] == "2026-12-09"
+
+
+# ------------------------------------- Correzione: al massimo 2 richieste insieme (503 con Retry-After)
+def test_third_concurrent_request_gets_503_and_the_bot_goes_on(monkeypatch):
+    import threading
+
+    import main
+    from web.rating import RATING_BUSY_DETAIL, RATING_MAX_CONCURRENT
+
+    assert RATING_MAX_CONCURRENT == 2
+    inside, release = threading.Semaphore(0), threading.Event()
+    real = main.engine.rating_fetcher
+
+    class Slow:
+        def get_ohlcv_with_info(self, symbol, period, interval):
+            inside.release()
+            release.wait(10)
+            return real.get_ohlcv_with_info(symbol, period, interval)
+
+    monkeypatch.setattr(main.engine, "_rating_fetcher", Slow())
+    results = []
+    with TestClient(main.app) as client:
+        workers = [threading.Thread(target=lambda: results.append(_api(client, {"symbol": "SPY", "timeframes": "1d"})))
+                   for _ in range(2)]
+        for w in workers:
+            w.start()
+        assert inside.acquire(timeout=10) and inside.acquire(timeout=10)      # due richieste in corso
+        try:
+            third = _api(client, {"symbol": "SPY", "timeframes": "1d"})
+            assert third.status_code == 503 and third.headers["Retry-After"] == "5"
+            assert third.json()["detail"] == RATING_BUSY_DETAIL
+            assert main.engine.run_cycle()["evaluated_at"]                    # il bot non aspetta
+        finally:
+            release.set()
+            for w in workers:
+                w.join(10)
+        assert [r.status_code for r in results] == [200, 200]
+        assert _api(client, {"symbol": "SPY", "timeframes": "1d"}).status_code == 200   # posti liberati
