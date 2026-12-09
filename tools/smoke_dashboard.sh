@@ -36,6 +36,10 @@
 # alterata viene rifiutata dal browser) e un backtest con il motore a eventi uguale a /api/backtest?engine=events.
 # Giro 6: storico dei backtest nel browser (voce 21), per finestra: due backtest con SMA diverse, confronto di due
 # prove con tabella e grafico, storico ancora presente alla seconda finestra, pagina che non scorre di lato.
+# Giro 7: studi come calcoli in background (voce 22: una POST /api/jobs per studio, con l'esito di ognuno; «Annulla» vero su
+# uno studio lungo a 390 e 1280 px, con /api/status che risponde e «Esegui un ciclo» che passa durante il calcolo; la POST da
+# un'altra origine senza preflight), «Rifai con gli stessi dati» e «Rifai» dallo storico con dataset=… e le stesse metriche,
+# un'impronta inventata con il testo 404 dell'API (voce 24), il calendario NYSE/Nasdaq nella qualità delle candele (voce 25).
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
@@ -148,6 +152,9 @@ if [[ "$REMOTE" == 0 ]]; then
   fi
 fi
 
+# Calcoli in background (giro 7, I16): accesi sul server? (404 da un server di prima, enabled false con JOBS_ENABLED=false)
+jobs_on="$(curl -fs --max-time 15 "$API_URL/api/jobs/stats" 2>/dev/null | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("enabled") is True))' 2>/dev/null || echo 0)"
+
 # --------------------------------------------------------------- CORS
 if [[ "$CROSS_ORIGIN" == 1 ]]; then
   header() {  # valore di un header della risposta (minuscole), vuoto se assente
@@ -164,6 +171,20 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   got="$(header access-control-allow-origin -H "Origin: https://example.com" "$API_URL/api/status")"
   [[ -z "$got" ]] || fail "CORS: anche un'origine estranea è autorizzata ('$got')"
   ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key), https://example.com no"
+  if [[ "$jobs_on" == 1 ]]; then
+    # La POST dei lavori dalla pagina è una «simple request» (nessun header proprio, nessun corpo): niente preflight, e la
+    # risposta 202 ha l'header CORS; con X-API-Key il preflight è autorizzato. Il lavoro di prova si annulla subito.
+    jbody="$(curl -s --max-time 15 -D "$OUT_DIR/jobs-cors.txt" -X POST -H "Origin: $PAGE_ORIGIN" "$API_URL/api/jobs?kind=holdout&symbol=SPY&interval=1d&period=2y")"
+    jcode="$(tr -d '\r' <"$OUT_DIR/jobs-cors.txt" | awk 'NR==1 {print $2}')"
+    jallow="$(tr -d '\r' <"$OUT_DIR/jobs-cors.txt" | awk 'tolower($1)=="access-control-allow-origin:" {print $2}')"
+    [[ "$jcode" == 202 && "$jallow" == "$PAGE_ORIGIN" ]] || fail "CORS: POST /api/jobs dalla pagina: $jcode, allow-origin '$jallow'"
+    jid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$jbody")"
+    curl -s -o /dev/null --max-time 15 -X POST -H "Origin: $PAGE_ORIGIN" "$API_URL/api/jobs/$jid/cancel"
+    got="$(header access-control-allow-headers -X OPTIONS -H "Origin: $PAGE_ORIGIN" -H "Access-Control-Request-Method: POST" \
+      -H "Access-Control-Request-Headers: x-api-key" "$API_URL/api/jobs?kind=holdout")"
+    [[ "${got,,}" == *x-api-key* ]] || fail "CORS: il preflight di POST /api/jobs con X-API-Key non è autorizzato ('$got')"
+    ok "CORS: POST /api/jobs senza preflight (202 con allow-origin $PAGE_ORIGIN), preflight con X-API-Key autorizzato"
+  fi
 fi
 
 # Scheda del backtest (punti 2, 4, 6, 7, 20, 33, 35, 51 e 57 del Piano): cosa mostra la pagina, come JSON.
@@ -486,7 +507,7 @@ STUDY_LOOK='(() => { const look = (id) => { const b = document.getElementById(id
     return { table: !!b.querySelector("table"), busy: document.getElementById(id).getAttribute("aria-busy") === "true", text: b.textContent,
              rows: b.querySelectorAll("tbody tr").length }; };
   return { q: studyQuery ? studyQuery.toString() : "", ho: look("study-holdout"), mc: look("study-mc"), sig: look("study-signal"),
-           s503: window.__s503 || 0, method: document.getElementById("mc-method").value,
+           jobs: window.__jobs || null, method: document.getElementById("mc-method").value,
            horizons: document.getElementById("sig-horizons").value }; })()'
 # Carica le copie locali delle librerie che il CDN non ha dato, con l'integrity del tag della pagina, e rifà il backtest.
 load_local_libs() {
@@ -563,6 +584,60 @@ print("%d prove nel browser, confronto di 2 con %d linee nel grafico, la pagina 
 EOF
   ok "$label storico dei backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("%d prove salvate, 2 confrontate, %d linee, larghezza %d su %d px" % (g["after"], g["lines"], g["scrollWidth"], g["innerWidth"]))' "$got")"
 }
+# Dati ripetibili (giro 7, voce 24, contratto I17): «Rifai con gli stessi dati» dalle ipotesi del backtest e «Rifai» sulla
+# prova più recente dello storico rifanno il backtest con dataset=<impronta> (in lastBq) e danno le stesse metriche; un'impronta
+# inventata dà il 404 del server (o di Python nel browser) con «Rifai con i dati di oggi», che rifà il backtest senza impronta.
+# Nelle ipotesi la qualità delle candele di SPY usa il calendario NYSE/Nasdaq (voce 25, contratto I18). Il testo del 404 resta
+# in SAME_DATA_GOT per chi lo confronta con l'API. Questo blocco, fino alla fine di check_same_data, è uguale in
+# tools/smoke_dashboard.sh e in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
+SAME_DATA_LOOK='(async () => {
+  const until = async (f) => { for (let i = 0; i < 1200 && !f(); i++) await new Promise(r => setTimeout(r, 100)); return f(); };
+  const metrics = () => [...document.querySelectorAll("#metrics .metric")].map(e => e.textContent).join("|");
+  const asked = () => (lastBq ? lastBq.get("dataset") : null);
+  const quality = () => { const q = document.querySelector("#bt-assumptions-body [data-field=candle_quality]"); return q ? q.textContent : ""; };
+  await backtest(true);
+  const first = { metrics: metrics(), sha: lastMetricsBody && lastMetricsBody.assumptions ? lastMetricsBody.assumptions.dataset_sha256 : null, quality: quality() };
+  const box = document.getElementById("bt-assumptions"), same = document.getElementById("bt-same");
+  box.open = true;
+  const sameShown = !same.hidden && same.getBoundingClientRect().width > 0;
+  same.click(); await until(() => !btBusy);
+  const viaSame = { metrics: metrics(), dataset: asked(), params: document.getElementById("bt-params").textContent };
+  box.open = false;
+  const hist = document.getElementById("history-box"); hist.open = true;
+  const redo = document.querySelector("#history-table button[data-redo]");
+  if (redo) { redo.click(); await until(() => !btBusy); }
+  const viaHistory = { found: !!redo, metrics: metrics(), dataset: asked() };
+  hist.open = false;
+  nextDataset = "0".repeat(64); await backtest(true);
+  const today = document.getElementById("bt-today");
+  const gone = { text: document.getElementById("bt-params").textContent, today: !today.hidden };
+  today.click(); await until(() => !btBusy);
+  return { first, sameShown, viaSame, viaHistory, gone, after: { metrics: metrics(), dataset: asked() },
+           scrollWidth: document.documentElement.scrollWidth, innerWidth };
+})()'
+SAME_DATA_GOT=""
+check_same_data() {   # check_same_data <etichetta>
+  local label="$1" got
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$SAME_DATA_LOOK")" || fail "$label dati ripetibili: prova non eseguita"
+  SAME_DATA_GOT="$got"
+  python3 - "$got" <<'EOF' || fail "$label dati ripetibili: $got"
+import json, re, sys
+g = json.loads(sys.argv[1])
+f = g["first"]
+assert re.fullmatch(r"[0-9a-f]{64}", f["sha"] or ""), f
+assert "calendario NYSE/Nasdaq" in f["quality"], "qualità delle candele senza il calendario: %r" % f["quality"]
+assert g["sameShown"], "«Rifai con gli stessi dati» non si vede nelle ipotesi aperte"
+assert g["viaSame"]["dataset"] == f["sha"] and g["viaSame"]["metrics"] == f["metrics"], g["viaSame"]
+assert ("Stessi dati della prova scelta (impronta %s)." % f["sha"][:8]) in g["viaSame"]["params"], g["viaSame"]["params"]
+assert g["viaHistory"]["found"] and g["viaHistory"]["dataset"] == f["sha"] and g["viaHistory"]["metrics"] == f["metrics"], g["viaHistory"]
+t = g["gone"]["text"]
+assert t.startswith("Errore: Dati con impronta 000000000000… non disponibili per SPY 1d 2y: "), t
+assert t.endswith("Rifai il backtest senza dataset per usare i dati di oggi.") and g["gone"]["today"], g["gone"]
+assert g["after"]["dataset"] is None and g["after"]["metrics"] == f["metrics"], g["after"]
+assert g["scrollWidth"] <= g["innerWidth"], "la pagina scorre di lato: %s" % g
+EOF
+  ok "$label dati ripetibili: «Rifai con gli stessi dati» e «Rifai» dallo storico (dataset=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["first"]["sha"][:12])' "$got")…) danno le stesse metriche; impronta inventata: 404 e «Rifai con i dati di oggi»; calendario NYSE/Nasdaq"
+}
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -629,6 +704,22 @@ for vp in "1280 800" "390 844"; do
   ok "[$W×$H] backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "Tabella dei trade: %d px oltre il suo riquadro; la pagina non scorre di lato." % g["tradesOverflow"])' "$card")"
 
   check_history "[$W×$H]" "$W" "$([[ "$W" -lt 600 ]] && echo 1 || echo 0)"
+  # Errori in console prima dei dati ripetibili: dopo, l'impronta inventata lascia di proposito un 404 in console.
+  console_err="$(ab --json console | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["data"]["messages"]
+print(len([m for m in msgs if m.get("type") == "error" and "401" not in m.get("text", "")]))')"
+  [[ "$console_err" == 0 ]] || { ab console; fail "[$W×$H] errori in console: $console_err"; }
+  check_same_data "[$W×$H]"
+  ab console --clear >/dev/null 2>&1 || true
+  # Il 404 di un'impronta inventata è quello dell'API, parola per parola.
+  zeros="$(printf '0%.0s' $(seq 1 64))"
+  gone_code="$(curl -s --max-time 60 -o "$OUT_DIR/dataset-gone.json" -w '%{http_code}' "$API_URL/api/backtest?$query&dataset=$zeros")"
+  python3 - "$SAME_DATA_GOT" "$OUT_DIR/dataset-gone.json" "$gone_code" <<'PYEOF' || fail "[$W×$H] 404 dell'impronta inventata diverso dall'API ($gone_code)"
+import json, sys
+g, api, code = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
+assert code == "404" and g["gone"]["text"] == "Errore: " + api["detail"], (code, g["gone"]["text"], api)
+PYEOF
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
   # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.
@@ -730,28 +821,31 @@ ab fill "#bt-stop" "" >/dev/null
 ab fill "#bt-target" "" >/dev/null
 js '(() => { document.getElementById("bt-advanced").open = false; return backtest().then(() => true); })()' >/dev/null
 
-# ------------------------------------------- Studi via API (Piano 16, 17 e 34), con il 503 vero
-# Uno studio pesante chiesto direttamente all'API tiene occupato il server; intanto si aprono i tre riquadri e si
-# lancia un nuovo backtest: il primo studio della pagina riceve 503 («Server occupato…») e riprova da solo dopo 5 s,
-# gli altri seguono uno alla volta. Alla fine ogni riquadro ha la sua tabella, uguale all'API agli stessi parametri.
-js '(() => { window.__s503 = 0; const real = window.fetch;
-  window.fetch = async (u, o) => { const r = await real(u, o); if (/\/api\/backtest\/(holdout|monte-carlo|signal-study)/.test(String(u)) && r.status === 503) window.__s503++; return r; };
+# ------------------------------------------- Studi via i calcoli in background (Piano 16, 17 e 34; giro 7, voce 22, I16)
+# Uno studio pesante chiesto direttamente all'API (GET) tiene occupato il posto degli studi; intanto si aprono i tre riquadri e
+# si lancia un nuovo backtest. Con i lavori accesi (/api/jobs/stats) la pagina manda un lavoro per studio (POST /api/jobs),
+# uno alla volta: il primo aspetta il posto («In attesa che finisca un altro studio…», fase waiting) e intanto le GET pesanti
+# ricevono 503 (equità con chi aspetta). Si contano le POST e l'esito di ogni lavoro. Senza lavori (server di prima o
+# JOBS_ENABLED=false) la pagina usa le GET e nessuna POST parte. Alla fine ogni riquadro ha la sua tabella, uguale all'API GET
+# agli stessi parametri.
+js '(() => { window.__jobs = { posts: 0, accepted: 0, final: [], phases: [] }; const real = window.fetch;
+  window.fetch = async (u, o) => { const r = await real(u, o), url = String(u);
+    if (/\/api\/jobs\?/.test(url) && o && o.method === "POST") { window.__jobs.posts++; if (r.status === 202) window.__jobs.accepted++; }
+    else if (/\/api\/jobs\/[A-Za-z0-9_-]+$/.test(url) && r.ok) r.clone().json().then(b => { window.__jobs.phases.push(b.phase);
+      if (["done", "failed", "cancelled"].includes(b.status)) window.__jobs.final.push(b.status); }).catch(() => {});
+    return r; };
   return true; })()' >/dev/null
-# Due cicli sfalsati di studi pesanti (Monte Carlo con 2000 scenari su ~3000 trade) tengono il server sempre occupato
-# finché la pagina non ha ricevuto almeno un 503 (window.__s503), al più 30 s: una finestra fissa di pochi secondi
-# poteva chiudersi prima che la pagina chiedesse il primo studio. Il nuovo tentativo della pagina, 5 s dopo, trova
-# il server libero.
 HEAVY="$API_URL/api/backtest/monte-carlo?symbol=BTC-USD&interval=5m&period=60d&n=2000&method=bootstrap&short_window=2&long_window=3"
 BUSY_STOP="$OUT_DIR/busy.stop"
 rm -f "$BUSY_STOP"
-busy_loop() { local end=$((SECONDS + 30)); while (( SECONDS < end )) && [[ ! -e "$BUSY_STOP" ]]; do curl -s -o /dev/null --max-time 60 "$HEAVY"; done; }
+busy_loop() { local end=$((SECONDS + 30)); while (( SECONDS < end )) && [[ ! -e "$BUSY_STOP" ]]; do curl -s -o /dev/null --max-time 60 "$HEAVY"; sleep 0.2; done; }
 busy_loop & HEAVY_PID=$!
 sleep 0.1; busy_loop & HEAVY_PID2=$!
 sleep 0.4
 js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = true; backtest(); return true; })()' >/dev/null
 busy_end=$((SECONDS + 30))
 while (( SECONDS < busy_end )); do
-  [[ "$(js 'window.__s503')" -ge 1 ]] 2>/dev/null && break
+  [[ "$(js '(window.__jobs.phases.includes("waiting") || (window.__jobs.posts === 0 && document.getElementById("study-holdout-body").querySelector("table"))) ? 1 : 0')" == 1 ]] && break
   sleep 0.25
 done
 touch "$BUSY_STOP"
@@ -777,12 +871,92 @@ print("holdout: scelto SMA %d/%d su %d candidati; Monte Carlo: %d scenari su %d 
     ho["chosen"]["short_window"], ho["chosen"]["long_window"], ho["candidates_count"], mc["simulations"], mc["trades"], total, len(sig["horizons"])))
 PYEOF
 )" || fail "studi diversi dall'API: $study"
-s503="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["s503"])' "$study")"
-[[ "$s503" -ge 1 ]] || fail "studi: il server occupato doveva rispondere 503 almeno una volta (ricevuti $s503)"
+jobs_seen="$(python3 - "$study" "$jobs_on" <<'PYEOF'
+import json, sys
+j, on = json.loads(sys.argv[1])["jobs"], sys.argv[2] == "1"
+if on:
+    assert j["posts"] >= 3 and j["accepted"] == j["posts"], "una POST /api/jobs accettata (202) per studio: %s" % j
+    assert j["final"].count("done") >= 3 and "failed" not in j["final"], "ogni lavoro finito bene: %s" % j
+    print("%d lavori (POST /api/jobs), tutti finiti; attesa del posto %s" % (j["posts"], "vista" if "waiting" in j["phases"] else "non vista (studio GET già finito)"))
+else:
+    assert j["posts"] == 0, "lavori spenti: la pagina doveva usare le GET: %s" % j
+    print("lavori spenti sul server: studi con le GET")
+PYEOF
+)" || fail "studi: lavori in background inattesi: $study"
 ab scrollintoview "#study-holdout" >/dev/null
 ab screenshot --full "$OUT_DIR/studi-1280x800-full.png" >/dev/null
-ok "studi via API: $s503 risposte 503 con nuovo tentativo automatico, poi $summary"
+ok "studi: $jobs_seen; $summary"
 js '(() => { for (const id of ["study-holdout", "study-mc", "study-signal"]) document.getElementById(id).open = false; return true; })()' >/dev/null
+
+# ------------------------------------------- «Annulla» di un calcolo lungo, bot che continua (giro 7, voce 22, I16)
+# Griglia lenta (quota 50%: ogni cella è un backtest; 40 celle) su BTC-USD 5m 60 giorni come lavoro in background; se finisce
+# prima di poterlo annullare, holdout con la ricerca genetica. Mentre calcola, a 390 e a 1280 px: la pagina non scorre di lato,
+# «Annulla» si vede (a tutta larghezza sul telefono), /api/status risponde in meno di 2 s e, sul server locale con la chiave,
+# «Esegui un ciclo» (POST /api/bot/run-once) dà 200: il bot continua. Poi il clic vero su «Annulla»: «Calcolo annullato.» e
+# /api/jobs/stats senza calcoli in corso entro 5 s (il processo figlio è fermato davvero).
+if [[ "$jobs_on" == 1 ]]; then
+  js '(async () => { const set = (id, v) => { document.getElementById(id).value = v; };
+    set("bt-symbol", "BTC-USD"); set("bt-interval", "5m"); syncPeriods(); set("bt-period", "60d"); set("bt-size", "50");
+    await backtest(true); return true; })()' >/dev/null || fail "annulla: backtest BTC-USD 5m non eseguito"
+  for vp in "390 844" "1280 800"; do
+    read -r W H <<<"$vp"
+    ab set viewport "$W" "$H" >/dev/null
+    cancelled=""
+    for study in grid holdout; do
+      box="study-$study"
+      js "(() => { if ('$study' === 'grid') { document.getElementById('grid-short').value = '2,3,4,5,6,7,8,9';
+          document.getElementById('grid-long').value = '10,20,30,40,50'; }
+        else { document.getElementById('ho-method').value = 'genetic'; syncHoldoutSeed(); }
+        const b = document.getElementById('$box'); b.open = false; b.open = true; queueStudy('$study'); return true; })()" >/dev/null
+      AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn "!!document.querySelector('#$box-body .job-cancel') || !!document.querySelector('#$box-body table') || /Errore/.test(document.getElementById('$box-body').textContent)" >/dev/null \
+        || fail "[$W×$H] annulla: il lavoro dello studio $study non parte"
+      during="$(js "(() => { const c = document.querySelector('#$box-body .job-cancel'); if (!c) return null; c.scrollIntoView({ block: 'center' });
+        const r = c.getBoundingClientRect(), body = document.getElementById('$box-body').getBoundingClientRect();
+        return { width: Math.round(r.width), body: Math.round(body.width), visible: r.width > 0 && r.height > 0,
+                 text: document.getElementById('$box-body').textContent, scrollWidth: document.documentElement.scrollWidth, innerWidth }; })()")"
+      [[ "$during" == null ]] && { echo "! [$W×$H] lo studio $study è finito prima di poterlo annullare: provo il successivo"; continue; }
+      status_time="$(curl -s -o /dev/null --max-time 10 -w '%{time_total}' "$API_URL/api/status")"
+      run_once=""
+      if [[ -n "$API_KEY" && ( "$REMOTE" == 0 || "${ALLOW_CONTROL:-0}" == 1 ) ]]; then
+        run_once="$(curl -s -o /dev/null --max-time 30 -w '%{http_code}' -X POST -H "X-API-Key: $API_KEY" "$API_URL/api/bot/run-once")"
+      fi
+      ab screenshot "$OUT_DIR/annulla-${W}x${H}.png" >/dev/null
+      ab click "#$box-body .job-cancel" >/dev/null
+      AGENT_BROWSER_DEFAULT_TIMEOUT=30000 ab wait --fn "document.getElementById('$box-body').textContent.includes('Calcolo annullato.') || !!document.querySelector('#$box-body table')" >/dev/null \
+        || fail "[$W×$H] annulla: lo studio $study non finisce: $(js "document.getElementById('$box-body').textContent")"
+      after="$(js "document.getElementById('$box-body').textContent")"
+      if [[ "$after" != *"Calcolo annullato."* ]]; then echo "! [$W×$H] lo studio $study è finito prima dell'annullamento: provo il successivo"; continue; fi
+      idle=0
+      for _ in $(seq 1 20); do
+        [[ "$(curl -fs --max-time 5 "$API_URL/api/jobs/stats" | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["running"] is False))')" == 1 ]] && { idle=1; break; }
+        sleep 0.25
+      done
+      [[ "$idle" == 1 ]] || fail "[$W×$H] annulla: /api/jobs/stats dice ancora un calcolo in corso dopo 5 s"
+      python3 - "$during" "$status_time" "$run_once" "$W" <<'PYEOF' || fail "[$W×$H] annulla: $during, /api/status ${status_time}s, run-once $run_once"
+import json, sys
+d, t, run_once, w = json.loads(sys.argv[1]), float(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+assert d["visible"] and d["scrollWidth"] <= d["innerWidth"], "«Annulla» visibile e pagina senza scorrimento laterale: %s" % d
+assert w > 480 or d["width"] >= d["body"] - 2, "sul telefono «Annulla» a tutta larghezza: %s" % d
+assert t < 2, "/api/status durante il calcolo: %.2f s" % t
+assert run_once in ("", "200"), "«Esegui un ciclo» durante il calcolo: %s" % run_once
+PYEOF
+      cancelled="$study"
+      ok "[$W×$H] «Annulla» sullo studio $study: «Calcolo annullato.», nessun calcolo in corso; durante il calcolo /api/status in ${status_time}s$([[ -n "$run_once" ]] && echo ", «Esegui un ciclo» $run_once"); pagina senza scorrimento laterale"
+      break
+    done
+    [[ -n "$cancelled" ]] || fail "[$W×$H] annulla: nessuno studio è durato abbastanza da poterlo annullare"
+    js '(() => { for (const id of ["study-grid", "study-holdout"]) document.getElementById(id).open = false;
+      document.getElementById("ho-method").value = "grid"; syncHoldoutSeed(); return true; })()' >/dev/null
+  done
+  js '(async () => { const set = (id, v) => { document.getElementById(id).value = v; };
+    set("bt-symbol", "SPY"); set("bt-interval", "1d"); syncPeriods(); set("bt-period", "2y"); set("bt-size", "100");
+    document.getElementById("grid-short").value = document.getElementById("grid-short").defaultValue;
+    document.getElementById("grid-long").value = document.getElementById("grid-long").defaultValue;
+    await backtest(); return true; })()' >/dev/null
+  ab set viewport 1280 800 >/dev/null
+else
+  echo "! lavori in background spenti sul server: «Annulla» non provato"
+fi
 
 # ------------------------------------------- Backtest: risposte fuori ordine
 # Due backtest uno dopo l'altro, con la risposta del primo (periodo 2y) trattenuta 4 secondi:

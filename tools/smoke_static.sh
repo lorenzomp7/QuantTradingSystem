@@ -35,6 +35,9 @@
 # Giro 6: holdout con la ricerca genetica in Pyodide uguale al Python locale, con il tempo stampato (voce 16);
 # storico dei backtest nel browser (voce 21), per finestra: due backtest con SMA diverse, confronto di due
 # prove con tabella e grafico, storico ancora presente alla seconda finestra, pagina che non scorre di lato.
+# Giro 7: per finestra «Rifai con gli stessi dati» e «Rifai» dallo storico (voce 24, dataset=…) con le stesse metriche, un'impronta
+# inventata che dà il testo 404 dell'API con «Rifai con i dati di oggi», la qualità delle candele di SPY con il calendario
+# NYSE/Nasdaq (voce 25; utils/market_calendar.py nel manifesto) e nessuna richiesta a /api/jobs (voce 22: solo con il server).
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
 # e si caricano con l'integrity dei tag della pagina).
@@ -405,6 +408,9 @@ load_local_libs() {
     return loaded;
   })()"
 }
+# Calendari delle borse (giro 7, voce 25, I18): il modulo è nel sito, così la qualità delle candele li usa anche nel browser.
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert "utils/market_calendar.py" in m["files"], m["files"]' "$SITE/py/manifest.json" \
+  || fail "py/manifest.json senza utils/market_calendar.py (calendari delle borse)"
 ok "sito statico in $SITE (Pyodide: $PYODIDE_URL)"
 
 # Numeri attesi: lo stesso modulo eseguito dal Python locale sullo stesso snapshot.
@@ -486,6 +492,60 @@ print("%d prove nel browser, confronto di 2 con %d linee nel grafico, la pagina 
 EOF
   ok "$label storico dei backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("%d prove salvate, 2 confrontate, %d linee, larghezza %d su %d px" % (g["after"], g["lines"], g["scrollWidth"], g["innerWidth"]))' "$got")"
 }
+# Dati ripetibili (giro 7, voce 24, contratto I17): «Rifai con gli stessi dati» dalle ipotesi del backtest e «Rifai» sulla
+# prova più recente dello storico rifanno il backtest con dataset=<impronta> (in lastBq) e danno le stesse metriche; un'impronta
+# inventata dà il 404 del server (o di Python nel browser) con «Rifai con i dati di oggi», che rifà il backtest senza impronta.
+# Nelle ipotesi la qualità delle candele di SPY usa il calendario NYSE/Nasdaq (voce 25, contratto I18). Il testo del 404 resta
+# in SAME_DATA_GOT per chi lo confronta con l'API. Questo blocco, fino alla fine di check_same_data, è uguale in
+# tools/smoke_dashboard.sh e in tools/smoke_static.sh: tests/test_dashboard_page.py controlla che le due copie coincidano.
+SAME_DATA_LOOK='(async () => {
+  const until = async (f) => { for (let i = 0; i < 1200 && !f(); i++) await new Promise(r => setTimeout(r, 100)); return f(); };
+  const metrics = () => [...document.querySelectorAll("#metrics .metric")].map(e => e.textContent).join("|");
+  const asked = () => (lastBq ? lastBq.get("dataset") : null);
+  const quality = () => { const q = document.querySelector("#bt-assumptions-body [data-field=candle_quality]"); return q ? q.textContent : ""; };
+  await backtest(true);
+  const first = { metrics: metrics(), sha: lastMetricsBody && lastMetricsBody.assumptions ? lastMetricsBody.assumptions.dataset_sha256 : null, quality: quality() };
+  const box = document.getElementById("bt-assumptions"), same = document.getElementById("bt-same");
+  box.open = true;
+  const sameShown = !same.hidden && same.getBoundingClientRect().width > 0;
+  same.click(); await until(() => !btBusy);
+  const viaSame = { metrics: metrics(), dataset: asked(), params: document.getElementById("bt-params").textContent };
+  box.open = false;
+  const hist = document.getElementById("history-box"); hist.open = true;
+  const redo = document.querySelector("#history-table button[data-redo]");
+  if (redo) { redo.click(); await until(() => !btBusy); }
+  const viaHistory = { found: !!redo, metrics: metrics(), dataset: asked() };
+  hist.open = false;
+  nextDataset = "0".repeat(64); await backtest(true);
+  const today = document.getElementById("bt-today");
+  const gone = { text: document.getElementById("bt-params").textContent, today: !today.hidden };
+  today.click(); await until(() => !btBusy);
+  return { first, sameShown, viaSame, viaHistory, gone, after: { metrics: metrics(), dataset: asked() },
+           scrollWidth: document.documentElement.scrollWidth, innerWidth };
+})()'
+SAME_DATA_GOT=""
+check_same_data() {   # check_same_data <etichetta>
+  local label="$1" got
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$SAME_DATA_LOOK")" || fail "$label dati ripetibili: prova non eseguita"
+  SAME_DATA_GOT="$got"
+  python3 - "$got" <<'EOF' || fail "$label dati ripetibili: $got"
+import json, re, sys
+g = json.loads(sys.argv[1])
+f = g["first"]
+assert re.fullmatch(r"[0-9a-f]{64}", f["sha"] or ""), f
+assert "calendario NYSE/Nasdaq" in f["quality"], "qualità delle candele senza il calendario: %r" % f["quality"]
+assert g["sameShown"], "«Rifai con gli stessi dati» non si vede nelle ipotesi aperte"
+assert g["viaSame"]["dataset"] == f["sha"] and g["viaSame"]["metrics"] == f["metrics"], g["viaSame"]
+assert ("Stessi dati della prova scelta (impronta %s)." % f["sha"][:8]) in g["viaSame"]["params"], g["viaSame"]["params"]
+assert g["viaHistory"]["found"] and g["viaHistory"]["dataset"] == f["sha"] and g["viaHistory"]["metrics"] == f["metrics"], g["viaHistory"]
+t = g["gone"]["text"]
+assert t.startswith("Errore: Dati con impronta 000000000000… non disponibili per SPY 1d 2y: "), t
+assert t.endswith("Rifai il backtest senza dataset per usare i dati di oggi.") and g["gone"]["today"], g["gone"]
+assert g["after"]["dataset"] is None and g["after"]["metrics"] == f["metrics"], g["after"]
+assert g["scrollWidth"] <= g["innerWidth"], "la pagina scorre di lato: %s" % g
+EOF
+  ok "$label dati ripetibili: «Rifai con gli stessi dati» e «Rifai» dallo storico (dataset=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["first"]["sha"][:12])' "$got")…) danno le stesse metriche; impronta inventata: 404 e «Rifai con i dati di oggi»; calendario NYSE/Nasdaq"
+}
 
 # ------------------------------------------------------------- Browser
 for vp in "1280 800" "390 844"; do
@@ -561,6 +621,10 @@ EOF
     || fail "[$W×$H] «Opzioni avanzate» deve essere chiusa all'apertura della pagina"
   ok "[$W×$H] scheda del backtest: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(g["period"], g["execution"], g["summary"], "«campione piccolo»." if g["sample"] else "", "La pagina non scorre di lato.")' "$card")"
   check_history "[$W×$H]" "$W" "$([[ "$W" -lt 600 ]] && echo 1 || echo 0)"
+  check_same_data "[$W×$H]"
+  # Calcoli in background (giro 7, I16): solo con il server; il sito senza server non li chiede mai.
+  jobs_req="$(js 'performance.getEntriesByType("resource").filter(e => e.name.includes("/api/jobs")).length')"
+  [[ "$jobs_req" == 0 ]] || fail "[$W×$H] il sito senza server ha chiesto /api/jobs ($jobs_req volte)"
   # Costi e log (Piano 57): aperti su schermi larghi, chiusi sotto i 600 px.
   folds="$(js '[document.getElementById("costs-box").open, document.getElementById("logs-box").open]')"
   if [[ "$W" -ge 600 ]]; then want="[true,true]"; else want="[false,false]"; fi

@@ -6333,3 +6333,29 @@ def test_new_buttons_are_in_the_page_once():
     assert re.search(r'<button id="bt-same" type="button" class="secondary"[^>]*hidden>Rifai con gli stessi dati</button>', HTML)
     assert re.search(r'<button id="bt-today" type="button" class="secondary"[^>]*hidden>Rifai con i dati di oggi</button>', HTML)
 
+
+def test_the_two_smoke_scripts_share_the_same_data_check():
+    blocks = []
+    for name in ("smoke_dashboard.sh", "smoke_static.sh"):
+        text = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        m = re.search(r"^# Dati ripetibili \(giro 7, voce 24, contratto I17\).*?^check_same_data\(\) \{.*?^\}\n", text, re.S | re.M)
+        assert m, f"blocco dei dati ripetibili non trovato in {name}"
+        blocks.append(m.group(0))
+        assert re.search(r'^  check_same_data "\[\$W×\$H\]"', text, re.M), f"{name}: check_same_data non chiamato per finestra"
+    assert blocks[0] == blocks[1]
+    js_text = re.search(r"SAME_DATA_LOOK='(.*?)'\n", blocks[0], re.S).group(1)
+    assert "'" not in js_text, "il JavaScript sta tra apici singoli in bash"
+    for needle in ('"bt-same"', "button[data-redo]", "nextDataset", '"bt-today"', 'lastBq.get("dataset")', "candle_quality"):
+        assert needle in js_text, needle
+
+
+def test_smoke_scripts_cover_jobs_datasets_and_calendars():
+    d = (ROOT / "tools" / "smoke_dashboard.sh").read_text(encoding="utf-8")
+    s = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
+    # Server: conteggio delle POST /api/jobs (non più dei 503 delle GET), «Annulla» vero, bot che continua, CORS della POST.
+    assert "window.__jobs" in d and "__s503" not in d
+    assert 'ab click "#$box-body .job-cancel"' in d and "Calcolo annullato." in d and "/api/jobs/stats" in d
+    assert "/api/bot/run-once" in d and "time_total" in d
+    assert "Access-Control-Request-Headers: x-api-key" in d and "/api/jobs?kind=holdout" in d
+    # Sito senza server: nessuna richiesta ai lavori e il calendario nel manifesto.
+    assert 'getEntriesByType("resource")' in s and "/api/jobs" in s and "utils/market_calendar.py" in s
