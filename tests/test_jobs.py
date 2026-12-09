@@ -642,6 +642,68 @@ def test_process_runner_holdout_is_identical_to_the_get(api_jobs):
     assert st["result"] == get.json()
 
 
+class _Ctx:
+    def __init__(self):
+        self.seen = []
+
+    def progress(self, done, total):
+        self.seen.append((done, total))
+
+    def check(self):
+        return None
+
+    def stopped(self):
+        return False
+
+
+@pytest.mark.parametrize(("kind", "extra"), PARITY)
+def test_every_kind_survives_the_trip_to_the_child(kind, extra, monkeypatch):
+    """Quello che il runner process manda al figlio (pickle degli argomenti) dà il risultato della GET."""
+    import main
+
+    captured = {}
+
+    def fake_submit(kind_, spec_):
+        captured["spec"] = spec_
+        return {k: None for k in jobs_mod.SUBMIT_KEYS}
+
+    monkeypatch.setattr(main.jobs, "submit", fake_submit)
+    q = {**BASE, **extra}
+    with TestClient(main.app) as client:
+        assert post_job(client, kind, q).status_code == 202
+        get = _get(client, kind, q)
+    spec_ = captured["spec"]
+    assert spec_.func in job_worker.ALLOWED_FUNCS
+    args, kwargs = spec_.load(_Ctx())
+    payload = pickle.loads(pickle.dumps({"func": spec_.func, "args": tuple(args), "kwargs": dict(kwargs),
+                                         "what": spec_.what}, protocol=pickle.HIGHEST_PROTOCOL))
+    reply = job_worker.execute(payload)
+    assert reply["ok"], reply
+    reply = pickle.loads(pickle.dumps(reply, protocol=pickle.HIGHEST_PROTOCOL))
+    result = spec_.finish(reply["result"]) if spec_.finish else reply["result"]
+    assert json.loads(main._encode_result(result)) == get.json()
+
+
+def test_process_runner_multi_is_identical_to_the_get(api_jobs, monkeypatch):
+    import main
+
+    api_jobs(runner="process")
+    real = main.engine.fetcher.get_ohlcv_with_info
+
+    def flaky(symbol, *args, **kwargs):
+        if symbol.upper() == "QQQ":
+            raise RuntimeError("Yahoo non risponde")
+        return real(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(main.engine.fetcher, "get_ohlcv_with_info", flaky)
+    q = {**BASE, "symbols": "SPY,QQQ,AAPL"}
+    with TestClient(main.app) as client:
+        st = poll_done(client, post_job(client, "multi", q).json()["id"], timeout=120)
+        get = _get(client, "multi", q)
+    assert st["status"] == "done", st
+    assert st["result"] == get.json() and st["result"]["failed_count"] == 1
+
+
 BAD = [
     ("backtest", {"short_window": "60", "long_window": "30"}),
     ("backtest", {"engine": "rocket"}),
