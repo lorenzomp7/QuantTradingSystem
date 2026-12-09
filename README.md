@@ -1506,13 +1506,26 @@ parametri è identica byte per byte alla prima.
   tipo) e non ferma mai la richiesta.
 - **Limiti**: al massimo `DATASET_MAX_FILES` file e `DATASET_MAX_MB` MB; oltre si tolgono quelli usati
   meno di recente. Il nome del file nasce solo dall'impronta validata (64 caratteri 0-9 a-f), quindi
-  il parametro non può indicare altri percorsi.
+  il parametro non può indicare altri percorsi. L'archivio legge, conta e cancella solo i suoi file
+  (`<impronta>.npz` e i temporanei `<impronta>.<16 esadecimali>.tmp`): ogni altro file nella cartella resta.
+- **Cartella**: se non c'è la crea l'archivio con permessi 0700 (anche se sparisce mentre il server gira).
+  Una cartella che esiste già si usa solo se è dell'utente del server e senza permessi per gruppo e altri
+  (0700 o più stretti); altrimenti l'archivio si spegne, il motivo è nel log all'avvio («Archivio dei dati
+  dei backtest spento: … servono 0700 …») e i permessi non si toccano: si correggono a mano
+  (`chmod 700`) o si sceglie un'altra `DATASET_DIR`. I backtest continuano a funzionare, senza `dataset=`
+  dall'archivio.
+- **Stessa impronta, metadati diversi**: un file salvato si usa solo con lo stesso simbolo, intervallo e
+  periodo; per esempio una prova fatta con `period=max` non si rifà con `period=10y` anche se i dati
+  fossero gli stessi.
 - **Non persistente**: sulla VM la cartella è `/tmp/qts-datasets` nel container e si svuota a ogni deploy
   (un volume richiederebbe di cambiare `deploy/compose.yml`, decisione dell'utente, come per
   `STATE_DB_PATH`). Il sito senza server non ha l'archivio: `dataset=` vale finché lo snapshot (o il
   mock) del giorno ha la stessa impronta, poi dà lo stesso testo del 404.
 - **Errori 422**: un'impronta malformata («dataset deve essere un'impronta SHA-256 di 64 caratteri
   esadecimali …») e `dataset` con più simboli (`/api/backtest/multi`: «dataset non vale con più simboli …»).
+  In `/api/backtest/multi` il controllo di `dataset` viene prima di quello di `symbols`. Un `dataset`
+  ripetuto nella query segue la regola degli altri parametri: negli studi (e in multi) valori diversi sono
+  un 422 «ripetuto con valori diversi», in `/api/backtest` e `/costs` vale l'ultimo.
 
 ### Note operative
 

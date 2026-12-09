@@ -472,9 +472,11 @@ DATASET_GONE = ("Dati con impronta {short}… non disponibili per {symbol} {inte
 
 class DatasetUnavailableError(LookupError):
     """
-    I dati con l'impronta chiesta non ci sono più (regola I17, passo 3): 404 con il testo DATASET_GONE.
-    Non è un ValueError, così chi traduce i ValueError in 422 (`main.run_job`) non lo confonde; il sito
-    senza server lo riconosce dal nome della classe e lo mostra come un 404 dell'API.
+    I dati con l'impronta chiesta non ci sono più (regola I17, passo 3). L'API risponde 404 con il testo
+    DATASET_GONE; il sito senza server solleva questa eccezione con lo stesso testo. Non è un ValueError,
+    così chi traduce i ValueError in 422 (`main.run_job`) non lo confonde. Lo stato 404 nella pagina del
+    sito dipende dalla mappa in `staticGet` di templates/dashboard.html (Lotto C), che riconosce il nome
+    della classe; `status_code` è solo un'indicazione per chi la gestisce in Python.
     """
 
     status_code = 404
