@@ -1174,8 +1174,9 @@ invece non si interrompe: un annullamento chiesto in quel momento risponde subit
 deve quindi continuare a interrogare `/api/jobs/<id>` finché lo stato non è finale. Limiti: gli stessi delle GET
 per i parametri, al massimo 3 lavori in attesa (503 oltre), scadenza di 120 s (504; si conta
 dall'inizio del download ma ferma solo il calcolo: un download lento finisce comunque, poi 504), un lavoro che
-nessuno interroga per 120 s si annulla (410), i risultati restano 10 minuti (al massimo 5 lavori
-finiti) e si perdono a ogni riavvio. L'id (22 caratteri) vale da chiave del lavoro: non esiste un
+nessuno interroga per 120 s si annulla (410). Un risultato resta disponibile fino a 10 minuti, ma solo
+finché è fra gli ultimi 5 lavori finiti (`KEEP_FINISHED`): con molti lavori uno più vecchio sparisce
+prima (404), quindi conviene leggerlo appena è `done`. Tutto si perde a ogni riavvio. L'id (22 caratteri) vale da chiave del lavoro: non esiste un
 elenco dei lavori e nei log, che sono pubblici, c'è solo il suo prefisso di 6 caratteri. Con il
 runner `thread` (sviluppo) l'annullamento durante il calcolo scarta il risultato ma non ferma la CPU.
 

@@ -62,7 +62,8 @@ GET /api/jobs (elenco) non esiste: 405.
     410 abbandono (`abandoned_detail`, status "cancelled").
 Un annullamento a mano dà status "cancelled" ed error null.
 
-Ritenzione: i lavori finiti restano `RESULT_TTL_SECONDS` (10 minuti), al massimo `KEEP_FINISHED`;
+Ritenzione: un lavoro finito resta fino a `RESULT_TTL_SECONDS` (10 minuti), ma solo finché è fra gli
+ultimi `KEEP_FINISHED` (5) lavori finiti: i più vecchi escono prima (404);
 tutto vive nella memoria del processo e si perde a ogni riavvio. Nei log solo i primi 6 caratteri
 dell'id (`/api/logs` è pubblico): l'id intero darebbe a chi legge i log il controllo dei calcoli.
 """
