@@ -222,7 +222,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   aver visto il test». Sopra il riquadro si sceglie il metodo (giro 6, voce 16): «Griglia delle coppie» (la
   richiesta di sempre, senza `method` né `seed`) o «Ricerca genetica (seme fisso)», che manda `method=genetic` e il
   seme (intero tra 0 e 4294967295, 12345 all'apertura; con la griglia il campo è spento e cambiarlo non rifà lo
-  studio; una scelta uguale a quella già calcolata non manda una seconda richiesta). Nel sito senza server la pagina
+  studio; una scelta uguale a quella già calcolata non manda una seconda richiesta; se dopo il seme si passa al menu
+  del metodo decide il menu, con una richiesta sola). Nel sito senza server la pagina
   resta ferma qualche secondo durante la ricerca genetica, e la nota sotto il menu lo dice. Il seme si controlla nel
   browser e un valore sbagliato segna il campo senza mandare la richiesta; un 422 del server sul seme segna lo
   stesso campo. Con la ricerca genetica il riquadro dice «Ricerca genetica solo sul training: 16 individui × 10

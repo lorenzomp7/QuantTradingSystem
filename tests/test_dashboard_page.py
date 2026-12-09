@@ -5472,12 +5472,12 @@ def test_page_genetic_holdout_sends_method_and_seed_and_grid_sends_neither(page)
       const seedOn = p.el("ho-seed").disabled;
       await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
       const html = p.el("study-holdout-body").innerHTML;
-      p.change("ho-seed", " 7 "); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", " 7 "); await p.settle();
       const seven = p.query("/api/backtest/holdout");
       await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
       // Seme sbagliato: campo segnato, nessuna richiesta.
       const before = p.sentTo("/api/backtest/holdout");
-      p.change("ho-seed", "12,5"); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", "12,5"); await p.settle();
       const bad = {{ sent: p.sentTo("/api/backtest/holdout") - before, invalid: p.el("ho-seed").getAttribute("aria-invalid"),
                     text: p.el("study-holdout-body").textContent }};
       p.change("ho-method", "grid"); await p.settle();
@@ -5685,15 +5685,15 @@ def test_page_holdout_method_labels_seed_changes_and_static_note(page):
       await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
       const n = () => p.sentTo("/api/backtest/holdout");
       // Con la griglia il seme non conta: cambiarlo non manda nulla; poi «genetica» manda una richiesta sola.
-      p.change("ho-seed", "7"); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", "7"); await p.settle();
       const gridSeed = n();
       p.change("ho-method", "genetic"); await p.settle();
       const gen = [n(), p.query("/api/backtest/holdout").seed];
       await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
       // Stesso seme di nuovo: nessuna richiesta in più; un seme nuovo: una.
-      p.change("ho-seed", " 7 "); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", " 7 "); await p.settle();
       const same = n();
-      p.change("ho-seed", "8"); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", "8"); await p.settle();
       return {{ labels, gridSeed, gen, same, eight: n() }};
     """)
     assert u["labels"] == ["Griglia delle coppie", "Ricerca genetica (seme fisso)"]
@@ -5712,7 +5712,7 @@ def test_page_genetic_space_history_and_no_valid_combination(page):
       p.el("study-holdout").open = true; p.el("study-holdout").listeners.toggle.forEach(f => f({{}})); await p.settle();
       await p.respond("/api/backtest/holdout", 200, {json.dumps(narrow)});
       const html = p.el("study-holdout-body").innerHTML;
-      p.change("ho-seed", "9"); await p.settle();
+      p.el("ho-seed").focus(); p.change("ho-seed", "9"); await p.settle();
       await p.respond("/api/backtest/holdout", 422, {{ detail: "Nessuna combinazione valida trovata dalla ricerca genetica: allarga gli intervalli di short_windows e long_windows (serve corta < lunga) o cambia seed." }});
       return {{ html, text: p.el("study-holdout-body").textContent, invalid: p.el("ho-seed").getAttribute("aria-invalid") }};
     """)
@@ -5767,3 +5767,49 @@ def test_page_dropped_count_is_replaced_not_added(page):
       return [first, second, p.el("history-note").textContent];
     """)
     assert u == ["1 voce illeggibile scartata.", "2 voci illeggibili scartate.", "Storico illeggibile: ricominciato da zero."]
+
+
+def test_page_seed_then_grid_sends_one_request_and_seed_then_elsewhere_sends_one(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const doc = p.ctx.document, seed = p.el("ho-seed"), menu = p.el("ho-method");
+      const n = () => p.sentTo("/api/backtest/holdout");
+      const fire = (el, type, ev = {{}}) => (el.listeners[type] || []).forEach(f => f(ev));
+      // Uscita dal campo come nel browser: change con il fuoco già altrove, poi focusout con relatedTarget.
+      const leave = async (value, to) => {{ seed.value = value; doc.activeElement = null; fire(seed, "change");
+        fire(seed, "focusout", {{ relatedTarget: to }}); if (to) to.focus(); await p.settle(); }};
+      p.change("ho-method", "genetic");
+      p.el("study-holdout").open = true; fire(p.el("study-holdout"), "toggle"); await p.settle();
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      const start = n();
+      // 1) seme cambiato, poi il menu: nessuna richiesta finché il menu non cambia; con la griglia una sola.
+      await leave("8", menu);
+      const waiting = n() - start;
+      p.change("ho-method", "grid"); await p.settle();
+      const grid = [n() - start, p.query("/api/backtest/holdout")];
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      // 2) seme cambiato e uscita altrove (Tab su un altro campo): una richiesta genetica col seme nuovo.
+      p.change("ho-method", "genetic"); await p.settle();
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      const mid = n();
+      await leave("9", p.el("bt-run"));
+      const elsewhere = [n() - mid, p.query("/api/backtest/holdout").seed];
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      // 3) seme cambiato, fuoco sul menu, il menu resta com'è: all'uscita dal menu lo studio usa il seme nuovo.
+      const mid2 = n();
+      await leave("10", menu);
+      const kept = n() - mid2;
+      doc.activeElement = null; fire(menu, "focusout", {{ relatedTarget: null }}); await p.settle();
+      const menuLeft = [n() - mid2, p.query("/api/backtest/holdout").seed];
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(GENETIC)});
+      // 4) Invio nel campo (il fuoco resta lì): subito una richiesta.
+      const mid3 = n();
+      seed.focus(); p.change("ho-seed", "11"); await p.settle();
+      return {{ waiting, grid, elsewhere, kept, menuLeft, enter: [n() - mid3, p.query("/api/backtest/holdout").seed] }};
+    """)
+    assert u["waiting"] == 0
+    assert u["grid"] == [1, FIRST_QUERY], "seme poi griglia: una sola richiesta, la griglia"
+    assert u["elsewhere"] == [1, "9"]
+    assert u["kept"] == 0 and u["menuLeft"] == [1, "10"]
+    assert u["enter"] == [1, "11"]

@@ -2888,8 +2888,20 @@ function holdoutChanged(fromSeed) {
       (studyDone.holdout === btSeq || studyQueued.holdout === btSeq)) return;
   queueStudy("holdout");
 }
-$("ho-method").addEventListener("change", () => { syncHoldoutSeed(); holdoutChanged(false); });
-$("ho-seed").addEventListener("change", () => holdoutChanged(true));
+// Seme cambiato e fuoco che va sul menu del metodo: decide il menu (una richiesta sola, con il metodo scelto); se il
+// menu resta com'è, lo studio si aggiorna quando il fuoco lo lascia. Nel browser «change» del campo arriva quando il
+// fuoco è già altrove (poi «focusout» dice dove: relatedTarget); con Invio il fuoco resta sul campo e si parte subito.
+let seedLeaving = false, seedForMenu = false;
+$("ho-method").addEventListener("change", () => { seedForMenu = false; syncHoldoutSeed(); holdoutChanged(false); });
+$("ho-method").addEventListener("focusout", () => { if (seedForMenu) { seedForMenu = false; holdoutChanged(true); } });
+$("ho-seed").addEventListener("change", () => {
+  if (document.activeElement === $("ho-seed")) { seedLeaving = false; holdoutChanged(true); } else seedLeaving = true;
+});
+$("ho-seed").addEventListener("focusout", (e) => {
+  if (!seedLeaving) return;
+  seedLeaving = false;
+  if (e && e.relatedTarget === $("ho-method")) seedForMenu = true; else holdoutChanged(true);
+});
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
