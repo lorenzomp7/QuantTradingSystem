@@ -23,7 +23,7 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
     POST /api/jobs?kind=…     -> calcolo in background (stessi parametri della GET), 202 con l'id (contratto I16)
     GET  /api/jobs/{id}       -> stato, avanzamento, errore o risultato (JSON identico alla GET)
-    POST /api/jobs/{id}/cancel -> annulla il calcolo (processo figlio fermato davvero)
+    POST /api/jobs/{id}/cancel -> annulla il calcolo (ferma il processo figlio; il download dei dati finisce prima)
     GET  /api/jobs/stats      -> lavori accesi, runner, in corso e in coda (nessun id)
     GET  /api/logs            -> ultimi log applicativi
     GET  /api/data-health     -> provenienza ed età dei dati (503 se mock di ripiego o vecchi)
@@ -792,7 +792,11 @@ async def job_status(job_id: str) -> dict:
 
 @app.post("/api/jobs/{job_id}/cancel", tags=["jobs"], dependencies=[Depends(_jobs_key)])
 async def job_cancel(job_id: str) -> dict:
-    """Annulla il calcolo (idempotente): il processo figlio si ferma davvero; su un lavoro finito cancelled=false."""
+    """
+    Annulla il calcolo (idempotente). Durante il calcolo ferma il processo figlio; durante il download dei
+    dati risponde subito con status "running" e il lavoro diventa "cancelled" appena il download finisce:
+    il client continua a interrogare GET /api/jobs/{id}. Su un lavoro finito cancelled=false.
+    """
     out = await asyncio.to_thread(jobs.cancel, job_id)
     if out is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)

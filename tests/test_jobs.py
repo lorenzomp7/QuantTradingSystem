@@ -303,6 +303,39 @@ def test_cancel_is_idempotent_and_a_queued_job_never_starts(mgr_factory):
     assert st["status"] == "cancelled" and st["error"] is None and st["started_at"] is None and ran == []
 
 
+@pytest.mark.parametrize("runner", ["thread", "process"])
+def test_cancel_during_loading_answers_at_once_and_never_starts_the_child(mgr_factory, runner):
+    mgr = mgr_factory(runner=runner)
+    release, started = threading.Event(), threading.Event()
+    view = mgr.submit("holdout", spec("tests.job_helpers:sleep", load=blocking_load(release, started,
+                                                                                     result=((30,), {}))))
+    assert started.wait(10)
+    t0 = time.monotonic()
+    out = mgr.cancel(view["id"])
+    assert time.monotonic() - t0 < 0.5                      # nessuna attesa di 3 s durante il download
+    assert out == {"id": view["id"], "status": "running", "cancelled": True}
+    assert mgr.status(view["id"])["phase"] == "loading"     # il client continua a interrogare
+    release.set()                                           # il download finisce: subito annullato
+    st = done(mgr, view["id"])
+    assert st["status"] == "cancelled" and st["error"] is None
+    assert mgr._jobs[view["id"]].proc is None and not worker_children()
+
+
+def test_timeout_during_loading_ends_with_504_without_starting_the_child(mgr_factory):
+    clock = FakeClock()
+    mgr = mgr_factory(runner="process", clock=clock, timeout_seconds=5)
+    release, started = threading.Event(), threading.Event()
+    view = mgr.submit("grid", spec("tests.job_helpers:sleep", load=blocking_load(release, started,
+                                                                                  result=((30,), {}))))
+    assert started.wait(10)
+    clock.advance(6)                                        # download più lungo della scadenza
+    assert mgr.status(view["id"])["status"] == "running"    # il download non si interrompe
+    release.set()
+    st = done(mgr, view["id"])
+    assert st["error"] == {"status_code": 504, "detail": jobs_mod.timeout_detail(5)}
+    assert mgr._jobs[view["id"]].proc is None and not worker_children()
+
+
 def test_cancel_while_waiting_for_the_gate(mgr_factory):
     gate = threading.Lock()
     mgr = mgr_factory(gate=gate)

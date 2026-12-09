@@ -5,9 +5,11 @@ Calcoli in background con stato e annullamento (voce 22, contratto I16 del giro 
 
 Solo server: NON è in `PY_FILES` (tools/build_static_site.py) e importa solo la libreria
 standard (niente FastAPI, niente `config`). Il calcolo vero gira in un processo figlio
-(`python -m web.job_worker`), uno alla volta, con una coda corta: l'annullamento e la scadenza
-fermano davvero il calcolo (SIGTERM, poi SIGKILL dopo 2 s) e il bot asincrono, nello stesso
-processo dell'API, non contende il GIL con il calcolo. Il figlio gira con `nice 10` e un solo
+(`python -m web.job_worker`), uno alla volta, con una coda corta: durante il calcolo l'annullamento
+e la scadenza fermano il processo figlio (SIGTERM, poi SIGKILL dopo 2 s), anche dentro una lunga
+chiamata numpy, e il bot asincrono, nello stesso processo dell'API, non contende il GIL con il calcolo.
+Il caricamento dei dati (download da Yahoo, cache) gira invece nel thread del manager e non si
+interrompe: annullamento e scadenza valgono appena il download finisce, prima di avviare il figlio. Il figlio gira con `nice 10` e un solo
 thread BLAS. Gli endpoint GET degli studi restano sincroni e identici e condividono lo stesso
 «posto» (`main._STUDY_GATE`).
 
@@ -38,7 +40,9 @@ GET /api/jobs/{id}
 
 POST /api/jobs/{id}/cancel
     -> 200 {"id", "status", "cancelled": bool}; idempotente: su un lavoro finito cancelled=false con lo
-    status finale. 404 come sopra. Protetto come la POST con JOBS_REQUIRE_API_KEY=true.
+    status finale. Durante il caricamento dei dati risponde subito con cancelled=true e status "running"
+    (anche "running" durante il calcolo, se il figlio non si ferma entro 3 s): il client continua a
+    interrogare GET /api/jobs/{id} finché status è "cancelled" (o un altro stato finale). 404 come sopra. Protetto come la POST con JOBS_REQUIRE_API_KEY=true.
 
 GET /api/jobs/stats
     -> 200 {"enabled", "runner", "running": bool, "queued": int, "max_queued", "timeout_seconds",
@@ -49,7 +53,8 @@ GET /api/jobs (elenco) non esiste: 405.
 `error` di un lavoro (stesso codice e testo della GET corrispondente):
     422 ValueError (testo della GET); 404 HTTPException di `req.load` (dataset assente, voce 24);
     502 errore inatteso: "<what> non riuscito: <Tipo>: <testo, 200 caratteri>" (come `main.run_job`);
-    504 scadenza (`timeout_detail`); 502 figlio chiuso senza risposta (`crash_detail`);
+    504 scadenza (`timeout_detail`): si conta dall'inizio del caricamento, ma ferma solo il calcolo
+        (il figlio); un download più lungo non si interrompe e il lavoro finisce 504 subito dopo; 502 figlio chiuso senza risposta (`crash_detail`);
     410 abbandono (`abandoned_detail`, status "cancelled").
 Un annullamento a mano dà status "cancelled" ed error null.
 
@@ -314,8 +319,10 @@ class JobManager:
 
     def cancel(self, job_id: str, wait: float = 3.0) -> dict | None:
         """
-        Annulla il lavoro (`CANCEL_KEYS`); idempotente. In coda o in attesa del posto finisce subito;
-        in corso si aspetta fino a `wait` secondi che il figlio sia fermato. None se sconosciuto.
+        Annulla il lavoro (`CANCEL_KEYS`); idempotente. In coda o in attesa del posto finisce subito.
+        Nel calcolo (runner process) si aspetta fino a `wait` secondi che il figlio sia fermato. Nel
+        caricamento dei dati si segna e si risponde subito con status "running": il download non si
+        interrompe e il lavoro diventa "cancelled" appena finisce, senza avviare il figlio. None se sconosciuto.
         """
         if not isinstance(job_id, str) or not _ID.fullmatch(job_id):
             return None
@@ -331,7 +338,8 @@ class JobManager:
             self._request_cancel(job, "manual", now)
             if self.runner == "thread" and job.phase == "computing" and job.finished_at is None:
                 self._finish(job, "cancelled", now=now)     # il calcolo in-process non si ferma: si scarta
-        if job.finished_at is None:
+            stopping_child = job.finished_at is None and job.phase == "computing"
+        if stopping_child:                                  # SIGTERM e, dopo 2 s, SIGKILL: di solito subito
             job.done_event.wait(wait)
         with self._cond:
             return {"id": job.id, "status": job.status, "cancelled": True}

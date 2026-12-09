@@ -1167,9 +1167,13 @@ curl localhost:10000/api/jobs/stats           # acceso?, runner, in corso, in co
 `kind` = `backtest`, `costs`, `holdout`, `monte-carlo`, `signal-study`, `grid`, `multi`. Il calcolo
 gira in un processo figlio (`python -m web.job_worker`, con `nice 10` e un solo thread BLAS), uno alla
 volta, sullo stesso «posto» degli studi GET: mentre un lavoro è in corso o aspetta il posto, le GET
-degli studi rispondono 503 come prima. L'annullamento ferma davvero il figlio (SIGTERM, poi SIGKILL
-dopo 2 s) e il bot, nello stesso processo dell'API, continua a girare. Limiti: gli stessi delle GET
-per i parametri, al massimo 3 lavori in attesa (503 oltre), scadenza di 120 s (504), un lavoro che
+degli studi rispondono 503 come prima. Durante il calcolo l'annullamento ferma il figlio (SIGTERM, poi
+SIGKILL dopo 2 s) e il bot, nello stesso processo dell'API, continua a girare. Il download dei dati
+invece non si interrompe: un annullamento chiesto in quel momento risponde subito con
+`status: "running"` e il lavoro diventa `cancelled` appena il download finisce, senza calcolo; il client
+deve quindi continuare a interrogare `/api/jobs/<id>` finché lo stato non è finale. Limiti: gli stessi delle GET
+per i parametri, al massimo 3 lavori in attesa (503 oltre), scadenza di 120 s (504; si conta
+dall'inizio del download ma ferma solo il calcolo: un download lento finisce comunque, poi 504), un lavoro che
 nessuno interroga per 120 s si annulla (410), i risultati restano 10 minuti (al massimo 5 lavori
 finiti) e si perdono a ogni riavvio. L'id (22 caratteri) vale da chiave del lavoro: non esiste un
 elenco dei lavori e nei log, che sono pubblici, c'è solo il suo prefisso di 6 caratteri. Con il
@@ -1446,7 +1450,7 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
 | `JOBS_ENABLED` | no | `true` | Calcoli in background (voce 22, `POST /api/jobs`): con `false` la POST risponde 404 e restano le GET |
-| `JOBS_RUNNER` | no | `process` | `process`: ogni calcolo in un processo figlio, che l'annullamento e la scadenza fermano davvero; `thread` solo per sviluppo (il calcolo non si interrompe, il risultato si scarta) |
+| `JOBS_RUNNER` | no | `process` | `process`: ogni calcolo in un processo figlio, che l'annullamento e la scadenza fermano durante il calcolo (il download dei dati non si interrompe); `thread` solo per sviluppo (il calcolo non si interrompe, il risultato si scarta) |
 | `JOB_TIMEOUT_SECONDS` | no | `120` | Scadenza di un calcolo in background, dall'inizio del caricamento dei dati; intero tra 5 e 600 |
 | `JOBS_MAX_QUEUED` | no | `3` | Calcoli in attesa oltre a quello in corso; intero tra 0 e 10. Oltre, la POST risponde 503 con `Retry-After: 5` |
 | `JOBS_REQUIRE_API_KEY` | no | `false` | Con `true` creare e annullare un calcolo chiede `X-API-Key` (`CONTROL_API_KEY`); per predefinito sono pubblici come gli studi GET, che fanno lo stesso calcolo |
