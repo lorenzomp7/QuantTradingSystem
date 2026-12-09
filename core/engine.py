@@ -785,11 +785,14 @@ class TradingEngine:
             self._quality_alerted_at = now.isoformat()
             logger.error("Qualità delle candele di %s: %s", self.symbol, self.quality_alert)
 
-    def restore_quality_block(self, blocked_since, alerted_at=None) -> str | None:
+    def restore_quality_block(self, blocked_since, alerted_at=None, reasons=None) -> str | None:
         """
-        Riprende `blocked_since` e l'ultimo avviso salvati (bot senza VM, status.json). Valori non leggibili si
-        ignorano: si riparte da zero e il motivo torna (None se tutto a posto).
+        Riprende `blocked_since`, l'ultimo avviso e gli ultimi motivi (per il livello del log) salvati dal bot
+        senza VM in status.json. Valori non leggibili si ignorano: si riparte da zero e il motivo torna (None se
+        tutto a posto).
         """
+        if isinstance(reasons, list) and all(r in QUALITY_BLOCK_REASONS for r in reasons):
+            self._quality_reasons = tuple(reasons)
         problems = []
         for name, value in (("quality_blocked_since", blocked_since), ("quality_alerted_at", alerted_at)):
             if value is not None and _naive_or_none(value) is None:
