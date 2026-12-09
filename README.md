@@ -259,8 +259,10 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   lavoro resta sul server su cui è nato, anche se intanto la pagina passa a quello di riserva. La POST non ha header propri
   (niente preflight CORS da GitHub Pages) tranne `X-API-Key` se la casella è compilata. Si torna alle GET di prima con un
   server senza lavori (404 o 405: server di prima o `JOBS_ENABLED=false`), con una POST che chiede la chiave (401, 403:
-  `JOBS_REQUIRE_API_KEY=true`) o che non arriva al server; nel sito senza server i lavori non si chiedono mai. Il backtest
-  principale resta una GET (è veloce).
+  `JOBS_REQUIRE_API_KEY=true`; il rifiuto si ricorda per server e chiave, e una chiave nuova nella casella si riprova) o
+  che non arriva al server; nel sito senza server i lavori non si chiedono mai. «Calcolo annullato.» e gli errori degli
+  studi si annunciano anche da una regione fuori schermo che resta nella pagina. Il backtest principale resta una GET
+  (è veloce).
 - **Dati ripetibili** (giro 7, voce 24, contratto I17): nelle «Ipotesi del backtest», accanto all'impronta, «Rifai con gli
   stessi dati» rimette nel modulo i parametri della prova mostrata e la rifà con `dataset=<impronta>`: stessi dati anche se
   intanto ne sono arrivati di nuovi (sul server dall'archivio dei dati, senza scaricarli; nel sito senza server finché lo
@@ -269,7 +271,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   (non per «Più simboli», dove l'API la rifiuta); il backtest dopo non la porta più. La riga «Risultati per…» aggiunge
   «Stessi dati della prova scelta (impronta 1a2b3c4d).» e la prova rifatta sostituisce la sua voce nello storico (stessa
   chiave). Se quei dati non ci sono più compare il testo del 404 del server così com'è («Dati con impronta … non
-  disponibili per SPY 1d 2y: …») con «Rifai con i dati di oggi», che rifà lo stesso backtest senza impronta. Nel sito senza
+  disponibili per SPY 1d 2y: …») con «Rifai con i dati di oggi», che rifà lo stesso backtest senza impronta. Dopo
+  «Rifai» il fuoco va su «Esegui backtest»; dopo il 404 di un «Rifai» va su «Rifai con i dati di oggi». Nel sito senza
   server `DatasetUnavailableError` di Python diventa lo stesso 404, con lo stesso testo e senza il nome della classe.
 - **Griglia delle SMA** (giro 5, voce 15; riquadro tra gli studi, `/api/backtest/grid` o `web/studies.py`
   nel browser): SMA brevi e lunghe (virgole; controllate nel browser con i limiti dell'API: al massimo 400
@@ -1214,6 +1217,10 @@ finché è fra gli ultimi 5 lavori finiti (`KEEP_FINISHED`): con molti lavori un
 prima (404), quindi conviene leggerlo appena è `done`. Tutto si perde a ogni riavvio. L'id (22 caratteri) vale da chiave del lavoro: non esiste un
 elenco dei lavori e nei log, che sono pubblici, c'è solo il suo prefisso di 6 caratteri. Con il
 runner `thread` (sviluppo) l'annullamento durante il calcolo scarta il risultato ma non ferma la CPU.
+Una griglia troppo lenta (quota diversa da 100 o stop, oltre 40 celle) si scopre solo con i dati caricati: la GET
+risponde subito 422, il lavoro invece è accettato (202) e finisce `failed` con lo stesso 422 e lo stesso testo.
+Il log d'accesso di uvicorn (stdout del container, non `/api/logs`) riporta i percorsi interi, quindi anche gli id
+completi in `/api/jobs/<id>`: chi legge quei log può leggere o annullare i lavori finché esistono.
 
 ### App di riferimento analizzate con REA
 
