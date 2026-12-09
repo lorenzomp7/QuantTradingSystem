@@ -116,6 +116,9 @@ async def lifespan(app: FastAPI):
     )
     if not settings.control_api_key:
         logger.warning("CONTROL_API_KEY non impostata: gli endpoint di controllo sono pubblici!")
+        if settings.jobs_require_api_key:
+            logger.error("JOBS_REQUIRE_API_KEY=true senza CONTROL_API_KEY: i calcoli in background restano "
+                         "chiusi (503) finché la chiave non è impostata")
     if settings.auto_start_bot:
         await engine.start()
     gated = relay
@@ -746,8 +749,13 @@ JOB_KINDS = {
 
 
 def _jobs_key(x_api_key: str | None = Header(default=None)) -> None:
-    """X-API-Key per creare e annullare i lavori solo con JOBS_REQUIRE_API_KEY=true (predefinito: pubblici)."""
+    """
+    X-API-Key per creare e annullare i lavori solo con JOBS_REQUIRE_API_KEY=true (predefinito: pubblici).
+    Con la chiave richiesta ma CONTROL_API_KEY vuota i lavori restano chiusi (503), non aperti a tutti.
+    """
     if settings.jobs_require_api_key:
+        if not settings.control_api_key:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=jobs_api.KEY_MISSING_DETAIL)
         require_api_key(x_api_key)
 
 

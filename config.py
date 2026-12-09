@@ -63,6 +63,23 @@ def _env_strict_int(name: str, default: int) -> int:
         raise ValueError(f"{name} deve essere un numero intero, ricevuto {raw!r}") from exc
 
 
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+_FALSE_WORDS = {"0", "false", "no", "off"}
+
+
+def _env_strict_bool(name: str, default: bool) -> bool:
+    """Interruttore rigido: 1/true/yes/on, 0/false/no/off (maiuscole e spazi ai bordi non contano) o vuoto =
+    predefinito; ogni altro testo è un errore all'avvio, non un «false» silenzioso."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_WORDS:
+        return True
+    if raw in _FALSE_WORDS:
+        return False
+    raise ValueError(f"{name} deve essere 1/true/yes/on o 0/false/no/off (o vuota), ricevuto {os.getenv(name)!r}")
+
+
 def _env_risk_float(name: str) -> float:
     """
     Soglia di una protezione (in %): vuota o assente = 0 (spenta). Un testo non numerico è un
@@ -176,12 +193,14 @@ class Settings:
     # accesi e pubblici come gli studi GET, runner `process` (`thread` solo per sviluppo: l'annullamento
     # non ferma il calcolo), scadenza di 120 s (5-600), al massimo 3 lavori in attesa oltre a quello in
     # corso (0-10). JOBS_REQUIRE_API_KEY=true chiede X-API-Key (CONTROL_API_KEY) per creare e annullare.
-    jobs_enabled: bool = field(default_factory=lambda: _env_bool("JOBS_ENABLED", True)
-                               if (os.getenv("JOBS_ENABLED") or "").strip() else True)   # vuota = predefinito
-    jobs_runner: str = field(default_factory=lambda: (os.getenv("JOBS_RUNNER", "") or "process").strip().lower())
+    # Gli interruttori JOBS_* sono rigidi (`_env_strict_bool`). Con JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY
+    # vuota il server parte lo stesso (il bot non si ferma per un'impostazione dei lavori), ma POST e cancel
+    # dei lavori rispondono 503 e l'avvio scrive un ERROR: chiusi, mai aperti per sbaglio.
+    jobs_enabled: bool = field(default_factory=lambda: _env_strict_bool("JOBS_ENABLED", True))
+    jobs_runner: str = field(default_factory=lambda: (os.getenv("JOBS_RUNNER") or "").strip().lower() or "process")
     job_timeout_seconds: int = field(default_factory=lambda: _env_strict_int("JOB_TIMEOUT_SECONDS", 120))
     jobs_max_queued: int = field(default_factory=lambda: _env_strict_int("JOBS_MAX_QUEUED", 3))
-    jobs_require_api_key: bool = field(default_factory=lambda: _env_bool("JOBS_REQUIRE_API_KEY", False))
+    jobs_require_api_key: bool = field(default_factory=lambda: _env_strict_bool("JOBS_REQUIRE_API_KEY", False))
 
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),

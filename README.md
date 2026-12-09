@@ -1449,11 +1449,11 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `AUTO_START_BOT` | no | `true` | Avvia il bot all'avvio del server e dopo ogni riavvio |
 | `DATA_QUALITY_BLOCK` | no | `false` | Qualità delle candele (voce 25, `utils/candle_checks.py`): vedi «Qualità delle candele» sotto la tabella |
 | `ENTRY_AFTER_NEW_CROSS` | no | `false` | Con `true`, dopo un avvio del bot (o la presa della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si entra a metà di un trend; il BUY saltato è in `skipped`. Lo 0 conta solo su dati veri e con gli ordini non sospesi. Nel bot senza VM (`tools/bot_once.py`) l'attesa passa da una run all'altra in `status.json` (`entry_await_cross`; in uno stato di prima si deduce dall'ultimo segnale salvato) |
-| `JOBS_ENABLED` | no | `true` | Calcoli in background (voce 22, `POST /api/jobs`): con `false` la POST risponde 404 e restano le GET |
+| `JOBS_ENABLED` | no | `true` | Calcoli in background (voce 22, `POST /api/jobs`): con `false` la POST risponde 404 e restano le GET. Valori ammessi: `1/true/yes/on`, `0/false/no/off` o vuota (predefinito); altro = errore all'avvio |
 | `JOBS_RUNNER` | no | `process` | `process`: ogni calcolo in un processo figlio, che l'annullamento e la scadenza fermano durante il calcolo (il download dei dati non si interrompe); `thread` solo per sviluppo (il calcolo non si interrompe, il risultato si scarta) |
 | `JOB_TIMEOUT_SECONDS` | no | `120` | Scadenza di un calcolo in background, dall'inizio del caricamento dei dati; intero tra 5 e 600 |
 | `JOBS_MAX_QUEUED` | no | `3` | Calcoli in attesa oltre a quello in corso; intero tra 0 e 10. Oltre, la POST risponde 503 con `Retry-After: 5` |
-| `JOBS_REQUIRE_API_KEY` | no | `false` | Con `true` creare e annullare un calcolo chiede `X-API-Key` (`CONTROL_API_KEY`); per predefinito sono pubblici come gli studi GET, che fanno lo stesso calcolo |
+| `JOBS_REQUIRE_API_KEY` | no | `false` | Con `true` creare e annullare un calcolo chiede `X-API-Key` (`CONTROL_API_KEY`); per predefinito sono pubblici come gli studi GET, che fanno lo stesso calcolo. Con `true` e `CONTROL_API_KEY` vuota il server parte, ma POST e cancel dei lavori rispondono 503 (chiusi, mai aperti per sbaglio) e l'avvio scrive un ERROR. Stessi valori ammessi di `JOBS_ENABLED` |
 | `BROKER` | no | `paper` | `paper`, `alpaca`, `ccxt` (sulla VM è fissato a `paper` in `deploy/compose.yml`) |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | se `BROKER=alpaca` | — | 🔐 **Segreti**: solo come secret, mai nel repo |
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |

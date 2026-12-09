@@ -1025,7 +1025,8 @@ def test_settings_defaults_are_the_production_values(monkeypatch):
 
 
 @pytest.mark.parametrize(("name", "value"), [
-    ("JOBS_RUNNER", "fork"), ("JOB_TIMEOUT_SECONDS", "4"), ("JOB_TIMEOUT_SECONDS", "601"),
+    ("JOBS_ENABLED", "si"), ("JOBS_ENABLED", "2"), ("JOBS_REQUIRE_API_KEY", "ture"),
+    ("JOBS_REQUIRE_API_KEY", "enabled"), ("JOBS_RUNNER", "fork"), ("JOB_TIMEOUT_SECONDS", "4"), ("JOB_TIMEOUT_SECONDS", "601"),
     ("JOB_TIMEOUT_SECONDS", "dieci"), ("JOBS_MAX_QUEUED", "11"), ("JOBS_MAX_QUEUED", "-1"),
     ("JOBS_MAX_QUEUED", "1.5"),
 ])
@@ -1057,3 +1058,41 @@ def test_jobs_modules_are_server_only():
     imported = set(re.findall(r"^\s*(?:from|import)\s+([A-Za-z_][\w.]*)", src, re.M))
     assert imported <= {"__future__", "json", "logging", "os", "pickle", "re", "secrets", "subprocess", "sys", "threading",
                         "time", "dataclasses", "datetime", "collections", "pathlib", "web.job_worker"}, imported
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("1", True), ("TRUE", True), (" yes ", True), ("On", True),
+    ("0", False), ("false", False), ("No", False), (" off", False), ("", None), ("   ", None),
+])
+def test_jobs_booleans_accept_only_known_words(monkeypatch, value, expected):
+    import config
+
+    monkeypatch.setenv("JOBS_ENABLED", value)
+    monkeypatch.setenv("JOBS_REQUIRE_API_KEY", value)
+    s = config.Settings()
+    assert s.jobs_enabled is (True if expected is None else expected)
+    assert s.jobs_require_api_key is (False if expected is None else expected)
+
+
+def test_blank_runner_is_the_default(monkeypatch):
+    import config
+
+    monkeypatch.setenv("JOBS_RUNNER", "   ")
+    assert config.Settings().jobs_runner == "process"
+
+
+def test_key_required_without_control_key_closes_jobs_with_503(api_jobs, monkeypatch, caplog):
+    import main
+
+    api_jobs()
+    monkeypatch.setattr(main, "settings", dataclasses.replace(main.settings, jobs_require_api_key=True,
+                                                              control_api_key=""))
+    with caplog.at_level(logging.ERROR), TestClient(main.app) as client:
+        r = post_job(client, "backtest", BASE, headers=AUTH)
+        assert r.status_code == 503 and r.json()["detail"] == jobs_mod.KEY_MISSING_DETAIL
+        c = client.post(f"/api/jobs/{'a' * 22}/cancel", headers=AUTH)
+        assert c.status_code == 503 and c.json()["detail"] == jobs_mod.KEY_MISSING_DETAIL
+        assert client.get("/api/jobs/stats").status_code == 200
+        assert client.get("/api/status").status_code == 200          # il bot e il resto dell'API restano su
+    assert any("JOBS_REQUIRE_API_KEY" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+

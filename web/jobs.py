@@ -27,7 +27,8 @@ POST /api/jobs?kind=<kind>&<parametri della GET corrispondente>
     legge e annulla il calcolo. queue_position: 0 = il prossimo. created_at: ISO UTC.
     Errori: 422 kind sbagliato (`KIND_DETAIL`) o parametri (testo identico alla GET);
             503 + Retry-After: 5 coda piena (`full_detail`); 404 `JOBS_OFF_DETAIL` con JOBS_ENABLED=false;
-            401 solo con JOBS_REQUIRE_API_KEY=true (X-API-Key, come gli endpoint di controllo).
+            401 solo con JOBS_REQUIRE_API_KEY=true (X-API-Key, come gli endpoint di controllo);
+            503 `KEY_MISSING_DETAIL` con JOBS_REQUIRE_API_KEY=true e CONTROL_API_KEY vuota (chiusi, mai aperti).
 
 GET /api/jobs/{id}
     -> 200 {"id", "kind", "status": "queued"|"running"|"done"|"failed"|"cancelled",
@@ -107,6 +108,8 @@ STATS_KEYS = ("enabled", "runner", "running", "queued", "max_queued", "timeout_s
 
 KIND_DETAIL = "kind deve essere uno di " + ", ".join(KINDS) + ", ricevuto {received}"
 JOBS_OFF_DETAIL = "Calcoli in background spenti su questo server: usa gli endpoint GET."
+KEY_MISSING_DETAIL = ("Calcoli in background protetti da chiave (JOBS_REQUIRE_API_KEY=true), ma CONTROL_API_KEY "
+                      "non è impostata sul server: lavori non disponibili, usa gli endpoint GET.")
 JOB_UNKNOWN_DETAIL = ("Calcolo sconosciuto o scaduto: i risultati restano 10 minuti e si perdono a ogni "
                       "riavvio del server.")
 
