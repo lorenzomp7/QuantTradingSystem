@@ -681,7 +681,9 @@ import json, sys
 u, api, label = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
 c = api["pivots"]["classic"]
 assert u["choice"] == "classic", u["choice"]
-assert u["prices"] == [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")], (u["prices"], c)
+# Lightweight Charts può cambiare l'ultima cifra del prezzo della linea: si confronta entro 1e-12 relativo.
+want = [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")]
+assert len(u["prices"]) == 7 and all(abs(a - b) <= 1e-12 * max(1.0, abs(b)) for a, b in zip(u["prices"], want)), (u["prices"], c)
 assert set(u["styles"]) == {2}, "linee tratteggiate (LineStyle.Dashed)"
 narrow = "390" in label
 assert u["titles"] == ([""] * 7 if narrow else ["R3", "R2", "R1", "P", "S1", "S2", "S3"]), u["titles"]
@@ -873,7 +875,8 @@ ab click "#bt-run" >/dev/null
 ab wait --fn '!document.getElementById("bt-engine-used").hidden && !!document.querySelector("#costs table")' >/dev/null \
   || fail "motore a eventi: la scheda non arriva: $(ab get text '#bt-params' 2>/dev/null)"
 query="$(js 'readForm().bq.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
-[[ "$query" == *"engine=events&trade_quantity=3" ]] || fail "motore a eventi: richiesta $query"
+# Giro 9 (I19): col motore a eventi la pagina manda sempre il dimensionamento (fixed con la quantità fissa).
+[[ "$query" == *"engine=events&trade_quantity=3&sizer=fixed" ]] || fail "motore a eventi: richiesta $query"
 costs_q="$(js 'readForm().q.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
 [[ "$costs_q" != *engine* ]] || fail "i costi non devono ricevere il motore: $costs_q"
 curl -fs --max-time 60 "$API_URL/api/backtest?$query" -o "$OUT_DIR/backtest-events.json" || fail "$API_URL/api/backtest?$query non risponde"

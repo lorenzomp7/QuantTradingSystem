@@ -580,7 +580,9 @@ assert u["load"] is True, "il pulsante «Calcola il consenso giornaliero» resta
 assert u["overflow"] <= 0, u["overflow"]
 if u["pivots"] is not None:
     c = local["pivots"]["classic"]
-    assert u["pivots"] == [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")], (u["pivots"], c)
+    # Lightweight Charts può cambiare l'ultima cifra del prezzo della linea: si confronta entro 1e-12 relativo.
+    want = [c[k] for k in ("R3", "R2", "R1", "P", "S1", "S2", "S3")]
+    assert len(u["pivots"]) == 7 and all(abs(a - b) <= 1e-12 * max(1.0, abs(b)) for a, b in zip(u["pivots"], want)), (u["pivots"], c)
     assert u["choice"] == "classic" and u["legend"].startswith("Pivot classici dalla candela giornaliera del "), u
 elif not allow:
     sys.exit("pivot non disegnati (Lightweight Charts mancante?)")
@@ -913,7 +915,8 @@ ab click '#bt-run' >/dev/null
 wait_backtest "Risultati per SPY · candele 1d · periodo 2y"
 AGENT_BROWSER_DEFAULT_TIMEOUT=60000 ab wait --fn '!document.getElementById("bt-engine-used").hidden' >/dev/null || fail "motore a eventi: nessuna nota del motore"
 query="$(js 'readForm().bq.toString()' | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
-[[ "$query" == *"engine=events&trade_quantity=3" ]] || fail "motore a eventi: richiesta $query"
+# Giro 9 (I19): col motore a eventi la pagina manda sempre il dimensionamento (fixed con la quantità fissa).
+[[ "$query" == *"engine=events&trade_quantity=3&sizer=fixed" ]] || fail "motore a eventi: richiesta $query"
 EVENTS_JSON="$OUT_DIR/backtest-events.json"
 python - "$query" "$OUT_DIR/state/data/SPY.csv" "$EVENTS_JSON" <<'PYEOF'
 import json, sys, urllib.parse as up
