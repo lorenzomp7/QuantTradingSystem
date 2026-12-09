@@ -3103,9 +3103,10 @@ const HISTORY_TRIMMED_NOTE = "Spazio del browser pieno: tolte le prove più vecc
 const HISTORY_CHART_NONE = "Confronto delle equity: nessun grafico disegnato";
 // Note che valgono finché lo storico nel browser non è stato riscritto pulito (salvataggio riuscito).
 const historyDroppedNote = (n) => (n === 1 ? "1 voce illeggibile scartata." : `${n} voci illeggibili scartate.`);
+const isDroppedNote = (n) => /illeggibil[ei] scartat[ae]\.$/.test(n);
 function clearHistoryNotes() {
   historyNotes.delete(HISTORY_BROKEN_NOTE); historyNotes.delete(HISTORY_TRIMMED_NOTE);
-  for (const n of [...historyNotes]) if (/illeggibil[ei] scartat[ae]\.$/.test(n)) historyNotes.delete(n);
+  for (const n of [...historyNotes]) if (isDroppedNote(n)) historyNotes.delete(n);
 }
 let historyList = [], historyMemory = false, historyPicked = [], historyChart = null;
 const historyNotes = new Set();
@@ -3125,6 +3126,8 @@ function loadHistory() {
   let clean = null;
   try { clean = historySanitize(JSON.parse(raw)); } catch (e) { clean = null; }
   if (clean) {
+    // Il conteggio sostituisce quello di prima: le letture non si sommano.
+    for (const n of [...historyNotes]) if (isDroppedNote(n)) historyNotes.delete(n);
     if (clean.dropped > 0) historyNotes.add(historyDroppedNote(clean.dropped));
     return clean.entries;
   }
@@ -3274,6 +3277,7 @@ $("history-box").addEventListener("toggle", () => { try { if ($("history-box").o
 window.addEventListener("storage", (e) => {
   try {
     if (historyMemory || (e && e.key !== HISTORY_KEY && e.key !== null)) return;
+    clearHistoryNotes();
     historyList = loadHistory();
     historyPicked = historyPicked.filter(id => historyList.some(x => x.id === id));
     drawHistory();

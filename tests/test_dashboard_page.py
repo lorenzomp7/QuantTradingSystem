@@ -5751,3 +5751,19 @@ def test_page_clear_all_with_storage_denied_stays_in_memory(page):
                status: p.el("history-status").textContent }};
     """)
     assert u == {"note": "Storico non salvato in questo browser: resta solo finché la pagina è aperta.", "rows": 0, "status": "Storico cancellato."}
+
+
+def test_page_dropped_count_is_replaced_not_added(page):
+    one = json.dumps([hist_entry(1), hist_entry(2, v=9)])
+    two = json.dumps([hist_entry(1), hist_entry(2, v=9), "x"])
+    u = page(f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(one)} }} }});
+      const first = p.el("history-note").textContent;
+      p.localMap.set("{HKEY}", {json.dumps(two)});
+      await p.emit("storage", {{ key: "{HKEY}" }});
+      const second = p.el("history-note").textContent;
+      p.localMap.set("{HKEY}", "rotto");
+      await p.emit("storage", {{ key: "{HKEY}" }});
+      return [first, second, p.el("history-note").textContent];
+    """)
+    assert u == ["1 voce illeggibile scartata.", "2 voci illeggibili scartate.", "Storico illeggibile: ricominciato da zero."]
