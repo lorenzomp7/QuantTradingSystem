@@ -223,10 +223,13 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   modulo. Con il filtro del consenso del bot acceso una riga dice che il backtest non lo simula.
 - **Consenso tecnico** (giro 9, voce 42), riquadro accanto allo stato del bot: tre badge con il testo
   («15m · acquisto forte», non solo il colore) da `GET /api/rating`, e per timeframe una riga «12 compra · 5 vende ·
-  4 neutri · saldo +0,33 · candela chiusa 09/12 14:30 UTC». Si aggiorna ogni 5 minuti; un errore si dice nella riga
-  annunciata (`role=status`) con «Riprova» e i badge di prima restano. Senza server 15m e 1h sono «solo con il
-  server» e il giornaliero si calcola con Python nel browser quando c'è già (dopo un backtest) o con «Calcola il
-  consenso giornaliero (carica Python)». Lo stato del bot ha la riga «Filtro del consenso» (`status.rating_filter`:
+  4 neutri · saldo +0,333 · candela chiusa 09/12 14:30 UTC» (saldo con 3 decimali, come la nota del filtro del bot).
+  Si aggiorna ogni 5 minuti; un errore si dice nella riga annunciata (`role=status`) con «Riprova» e i badge di prima
+  restano; il 503 «occupato» dell'API (già 2 richieste in corso) mostra il testo del server e si riprova da solo una
+  volta dopo 5 secondi (anche per i pivot). Senza server 15m e 1h sono «solo con il server» e il giornaliero si calcola
+  con Python nel browser quando c'è già (dopo un backtest) o con «Calcola il consenso giornaliero (carica Python)»,
+  passando a `static_api.rating` l'ora dello snapshot (`data/index.json` → `updated_at`) come ora del download: senza,
+  l'ultima candela giornaliera resta aperta. Lo stato del bot ha la riga «Filtro del consenso» (`status.rating_filter`:
   spento, oppure la regola con l'ultimo consenso e l'errore).
 - **Pivot sul grafico dei prezzi** (giro 9): dopo ogni backtest la pagina chiede `/api/rating?symbol=…&timeframes=1d` e
   disegna sulle candele 7 linee tratteggiate (R3…S3) dei pivot dell'ultima candela giornaliera chiusa; «Pivot sul
