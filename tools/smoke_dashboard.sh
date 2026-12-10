@@ -19,8 +19,8 @@
 # valori sbagliati fermati nel browser con l'errore in italiano, «5,5» letto come 5.5), un backtest
 # con quota investita 50% e stop (Piano 13 e 37: motivo d'uscita nella tabella, nota «solo nel
 # backtest», BUY e SELL sulla stessa barra con un marcatore combinato, «Opzioni avanzate» aperte a
-# 390 px senza scorrimento laterale; il server locale gira con POSITION_SIZE_PCT=50, così «Usa la
-# configurazione del bot» porta nel modulo una quota diversa da 100 e svuota gli stop),
+# 390 px senza scorrimento laterale; il server locale gira con POSITION_SIZE_PCT=50, STOP_LOSS_PCT=5 e TAKE_PROFIT_PCT=10,
+# così «Usa la configurazione del bot» porta nel modulo una quota diversa da 100 e gli stop del bot),
 # poi prova Avvia/Ferma senza chiave (deve dare 401) e con la chiave («Ferma» chiede conferma con le
 # posizioni aperte: Annulla non ferma nulla) e il doppio tocco su «Esegui un ciclo» (Piano 54: doppio
 # clic e due tocchi a 150 e 300 ms, una sola richiesta, con Idempotency-Key; Avvia e Ferma restano attivi). Per finestra controlla anche ipotesi del backtest, confronto con il
@@ -42,6 +42,10 @@
 # un'impronta inventata con il testo 404 dell'API (voce 24), il calendario NYSE/Nasdaq nella qualità delle candele (voce 25).
 # Giro 9: riquadro «Consenso tecnico» (tre badge col testo uguali a /api/rating, niente scorrimento laterale a 390 px), 7 linee
 # dei pivot classici sul grafico dei prezzi e un backtest col rischio fisso per trade (sizer=volatility) uguale all'API.
+# Giro 10: menu «Strategia» uguale a /api/strategies (anche il CORS di quella GET), backtest RSI/MACD uguale a
+# /api/backtest?strategy=rsi_macd_fuzzy…, training/test e griglia bloccati con RSI e Monte Carlo che risponde, lente 5m
+# (sul server mock: riga «Lente» col motivo dell'API), riga «Uscite della strategia» da /api/status, storico con una prova
+# RSI e una con le medie mobili confrontate, 1280 e 390 px senza scorrimento laterale.
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
@@ -129,8 +133,9 @@ if [[ "$REMOTE" == 0 ]]; then
     ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/" \
       || fail "la porta $port è già in uso: chiudi l'altro server o usa PORT=…"
   done
-  # POSITION_SIZE_PCT=50: «Usa la configurazione del bot» deve portare nel modulo una quota diversa da 100.
-  DATA_SOURCE=mock CONTROL_API_KEY="$API_KEY" AUTO_START_BOT=false LOG_LEVEL=WARNING POSITION_SIZE_PCT=50 \
+  # POSITION_SIZE_PCT=50: «Usa la configurazione del bot» deve portare nel modulo una quota diversa da 100; STOP_LOSS_PCT e
+  # TAKE_PROFIT_PCT (giro 10, I23): gli stop del bot, che il pulsante porta nel modulo e /api/status dice in strategy_exits.
+  DATA_SOURCE=mock CONTROL_API_KEY="$API_KEY" AUTO_START_BOT=false LOG_LEVEL=WARNING POSITION_SIZE_PCT=50 STOP_LOSS_PCT=5 TAKE_PROFIT_PCT=10 \
     CORS_ORIGINS="$PAGE_ORIGIN" \
     python -m uvicorn main:app --host 127.0.0.1 --port "$PORT" >"$OUT_DIR/uvicorn.log" 2>&1 &
   SERVER_PID=$!
@@ -172,7 +177,10 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   [[ "${got,,}" == *idempotency-key* ]] || fail "CORS: il preflight di «Esegui un ciclo» con Idempotency-Key non è autorizzato ('$got')"
   got="$(header access-control-allow-origin -H "Origin: https://example.com" "$API_URL/api/status")"
   [[ -z "$got" ]] || fail "CORS: anche un'origine estranea è autorizzata ('$got')"
-  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key), https://example.com no"
+  # Giro 10 (I21): il catalogo delle strategie si legge da un'altra origine come lo stato.
+  got="$(header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies")"
+  [[ "$got" == "$PAGE_ORIGIN" ]] || fail "CORS: /api/strategies non autorizza $PAGE_ORIGIN (ricevuto: '$got')"
+  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key e GET /api/strategies), https://example.com no"
   if [[ "$jobs_on" == 1 ]]; then
     # La POST dei lavori dalla pagina è una «simple request» (nessun header proprio, nessun corpo): niente preflight, e la
     # risposta 202 ha l'header CORS; con X-API-Key il preflight è autorizzato. Il lavoro di prova si annulla subito.
@@ -299,7 +307,7 @@ assert (costs.group(4) is None) == (size == 100 or fixed) and (costs.group(4) is
 active = [(k, label) for k, label in (("stop_loss_pct", "stop loss"), ("take_profit_pct", "take profit"), ("trailing_pct", "trailing stop")) if p.get(k) is not None]
 assert bool(g["stops"]) == bool(active), (g["stops"], active)
 if active:
-    assert "Gli stop valgono solo nel backtest: il bot non li applica." in g["stops"], g["stops"]
+    assert "Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto." in g["stops"], g["stops"]
     for k, label in active:
         assert re.search(r"%s ([\d.,]+)%%" % label, g["stops"]) and it(re.search(r"%s ([\d.,]+)%%" % label, g["stops"]).group(1)) == p[k], (k, g["stops"])
 # Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
@@ -721,6 +729,122 @@ PYEOF
   ok "$label rischio fisso per trade: motore a eventi, ipotesi «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sizing"])' "$vol")», rendimento uguale a /api/backtest"
 }
 
+# Giro 10 (voci 72 e 37, contratti I21, I22, I23). Menu «Strategia» uguale a GET /api/strategies; scelta RSI/MACD: campi del
+# catalogo (5 in vista, gli altri in «Altri parametri della strategia»), le SMA nascoste, richiesta con strategy e senza SMA, e
+# metriche uguali a /api/backtest con la stessa richiesta; training/test e griglia bloccati (nessuna richiesta), Monte Carlo
+# che risponde; lente 5m con take profit e stop: sul server mock la riga «Lente» delle ipotesi dice il motivo dell'API; riga
+# «Uscite della strategia» dello stato uguale a exitsText(/api/status); storico con una prova RSI e una con le medie mobili
+# confrontate; nessuno scorrimento laterale. Alla fine il modulo torna alle medie mobili, senza stop né lente.
+R10_LOOK="$(cat <<'EOF'
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const set = (id, v, ev = "change") => { const e = $(id); e.value = v; e.dispatchEvent(new Event(ev, { bubbles: true })); };
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const sent = [], realFetch = window.fetch;
+  window.fetch = (u, o) => { sent.push(String(u)); return realFetch(u, o); };
+  const out = {};
+  try {
+    for (let i = 0; i < 100 && strategyState === "loading"; i++) await sleep(100);
+    out.state = strategyState;
+    out.menu = [...$("bt-strategy").options].map(o => [o.value, o.textContent]);
+    set("bt-strategy", "rsi_macd_fuzzy");
+    $("bt-strategy-more").open = true;
+    out.fields = { main: $("bt-strategy-main").querySelectorAll("input").length, more: $("bt-strategy-more-fields").querySelectorAll("input").length,
+      labels: [...$("bt-strategy-main").querySelectorAll("label")].map(l => [l.htmlFor, l.textContent.trim()]),
+      sma: $("bt-short-box").hidden && $("bt-long-box").hidden, overflow: document.documentElement.scrollWidth - innerWidth };
+    await backtest(true);
+    const m = lastMetricsBody ? lastMetricsBody.metrics : {};
+    out.rsi = { q: lastBq ? lastBq.toString() : "", params: $("bt-params").textContent, ret: m.total_return_pct, sharpe: m.sharpe_ratio,
+      trades: m.num_trades, strategy: m.strategy };
+    out.locks = Object.fromEntries(["holdout", "grid", "mc"].map(s => [s, { disabled: $(`study-${s}-summary`).getAttribute("aria-disabled"),
+      lock: $(`study-${s}-lock`).hidden ? "" : $(`study-${s}-lock`).textContent }]));
+    $("study-holdout").open = true; $("study-grid").open = true; $("study-mc").open = true;
+    await sleep(300);
+    for (let i = 0; i < 900 && !($("study-mc").getAttribute("aria-busy") !== "true" && ($("study-mc-body").querySelector("table") || /Errore/.test($("study-mc-body").textContent))); i++) await sleep(200);
+    out.mc = { table: !!$("study-mc-body").querySelector("table"), text: $("study-mc-body").textContent.slice(0, 200),
+               holdout: $("study-holdout-body").textContent, grid: $("study-grid-body").textContent };
+    for (const id of ["study-holdout", "study-grid", "study-mc"]) $(id).open = false;
+    $("bt-advanced").open = true;
+    set("bt-target", "10", "input"); set("bt-stop", "5", "input");
+    set("bt-lens", "5m");
+    out.lensOn = !$("bt-lens").disabled;
+    await backtest(true);
+    out.lens = { q: lastBq ? lastBq.toString() : "", row: ($("bt-assumptions-body").querySelector("[data-field=lens]") || {}).textContent || null,
+                 more: ($("more-stats-body").querySelector("[data-field=lens]") || {}).textContent || null };
+    const rows = [...$("status").querySelectorAll("span")], kv = {};
+    for (let i = 0; i + 1 < rows.length; i += 2) kv[rows[i].textContent] = rows[i + 1].textContent;
+    out.status = { strategy: kv["Strategia"] ?? null, exits: kv["Uscite della strategia"] ?? null,
+                   want: lastStatus && "strategy_exits" in lastStatus ? exitsText(lastStatus.strategy_exits) : null };
+    const rsiE = historyList.find(e => e.strategy === "rsi_macd_fuzzy"), maE = historyList.find(e => !e.strategy);
+    if (rsiE && maE) {
+      $("history-box").open = true; historyPicked = [rsiE.id, maE.id]; drawHistory();
+      await sleep(200);
+      out.history = { text: $("history-cmp").textContent, overflow: document.documentElement.scrollWidth - innerWidth };
+      historyPicked = []; drawHistory(); $("history-box").open = false;
+    } else out.history = null;
+    out.overflow = Math.max(out.fields.overflow, document.documentElement.scrollWidth - innerWidth);
+    out.sent = sent.filter(u => /\/api\/(backtest\/holdout|backtest\/grid)|kind=(holdout|grid)/.test(u));
+  } finally {
+    window.fetch = realFetch;
+    set("bt-strategy", "moving_average_crossover"); $("bt-strategy-more").open = false;
+    set("bt-target", "", "input"); set("bt-stop", "", "input"); set("bt-lens", "off"); $("bt-advanced").open = false;
+    await backtest();
+  }
+  return out;
+})()
+EOF
+)"
+check_round10() {   # check_round10 <etichetta>
+  local label="$1" got rq lq
+  curl -fs --max-time 30 "$API_URL/api/strategies" -o "$OUT_DIR/strategies.json" || fail "$label $API_URL/api/strategies non risponde"
+  curl -fs --max-time 30 "$API_URL/api/status" -o "$OUT_DIR/status-r10.json" || fail "$label $API_URL/api/status non risponde"
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$R10_LOOK")" || fail "$label giro 10: prova non eseguita"
+  rq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["rsi"]["q"])' "$got")"
+  lq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["lens"]["q"])' "$got")"
+  curl -fs --max-time 120 "$API_URL/api/backtest?$rq" -o "$OUT_DIR/backtest-rsi.json" || fail "$label /api/backtest?$rq non risponde"
+  curl -fs --max-time 120 "$API_URL/api/backtest?$lq" -o "$OUT_DIR/backtest-lens.json" || fail "$label /api/backtest?$lq non risponde"
+  python3 - "$got" "$OUT_DIR/strategies.json" "$OUT_DIR/backtest-rsi.json" "$OUT_DIR/backtest-lens.json" "$OUT_DIR/status-r10.json" "$REMOTE" <<'PYEOF' \
+    || fail "$label giro 10: $got"
+import json, sys, urllib.parse as up
+g, cat, rsi, lens, st, remote = (json.loads(sys.argv[1]), *(json.load(open(f)) for f in sys.argv[2:6]), sys.argv[6] == "1")
+assert g["state"] == "ok" and g["menu"] == [[s["name"], s["label"]] for s in cat["strategies"]], (g["menu"], cat)
+spec = next(s for s in cat["strategies"] if s["name"] == "rsi_macd_fuzzy")
+n = len(spec["params"])
+assert g["fields"]["main"] == min(5, n) and g["fields"]["more"] == max(0, n - 5) and g["fields"]["sma"], g["fields"]
+assert [l[1] for l in g["fields"]["labels"]] == [p["label"] for p in spec["params"][:5]], g["fields"]["labels"]
+q = dict(up.parse_qsl(g["rsi"]["q"]))
+assert q["strategy"] == "rsi_macd_fuzzy" and "short_window" not in q and "long_window" not in q, q
+assert set(q) >= {p["name"] for p in spec["params"]}, q
+m = rsi["metrics"]
+assert m["strategy"] == g["rsi"]["strategy"] == "rsi_macd_fuzzy", (m["strategy"], g["rsi"]["strategy"])
+assert (g["rsi"]["ret"], g["rsi"]["sharpe"], g["rsi"]["trades"]) == (m["total_return_pct"], m["sharpe_ratio"], m["num_trades"]), (g["rsi"], m)
+assert ("strategia " + spec["label"] + " (RSI ") in g["rsi"]["params"], g["rsi"]["params"]
+lock = "Solo per «Incrocio di medie mobili»: cerca coppie di medie."
+assert g["locks"]["holdout"] == g["locks"]["grid"] == {"disabled": "true", "lock": lock}, g["locks"]
+assert g["locks"]["mc"] == {"disabled": None, "lock": ""}, g["locks"]
+assert g["sent"] == [], "studi bloccati che hanno mandato richieste: %s" % g["sent"]
+assert g["mc"]["table"] and "Errore" not in g["mc"]["text"], g["mc"]
+assert g["mc"]["holdout"] == lock and g["mc"]["grid"] == lock, g["mc"]
+assert g["lensOn"] and "lens=5m" in g["lens"]["q"].split("&"), g["lens"]
+api_lens = lens["assumptions"]["lens"]
+if api_lens["used"]:
+    assert g["lens"]["row"].startswith("5 minuti, ") and g["lens"]["more"], g["lens"]
+else:
+    assert g["lens"]["row"] == api_lens["reason"], (g["lens"]["row"], api_lens)
+if not remote:
+    assert not api_lens["used"] and api_lens["reason"].startswith("Lente non usata: le candele 5m non sono di mercato"), api_lens
+if "strategy_exits" in st:
+    assert g["status"]["exits"] == g["status"]["want"] and g["status"]["exits"], g["status"]
+if not remote:
+    assert g["status"]["exits"].startswith("stop 5% · target 10% · trailing spento"), g["status"]
+    assert g["status"]["strategy"] == "Incrocio di medie mobili (SMA) · SMA %s / %s" % (st["params"]["short_window"], st["params"]["long_window"]), g["status"]
+h = g["history"]
+assert h and spec["label"] in h["text"] and "Incrocio di medie mobili (SMA)" in h["text"] and "Parametri della strategia" in h["text"], h
+assert g["overflow"] <= 0 and h["overflow"] <= 0, "la pagina scorre di lato: %s" % g
+PYEOF
+  ok "$label giro 10: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("strategie", len(g["menu"]), "· RSI", g["rsi"]["ret"], "% · lente «%s» · uscite «%s»" % (g["lens"]["row"], g["status"]["exits"]))' "$got"); studi MA bloccati con RSI, Monte Carlo risponde, storico RSI e SMA confrontati"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -804,6 +928,7 @@ g, api, code = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3
 assert code == "404" and g["gone"]["text"] == "Errore: " + api["detail"], (code, g["gone"]["text"], api)
 PYEOF
   check_round9 "[$W×$H]"
+  check_round10 "[$W×$H]"
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
   # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.
@@ -1224,7 +1349,8 @@ g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 m = body["metrics"]
 assert m["params"]["position_size_pct"] == 50 and m["params"]["stop_loss_pct"] == 1 and m["params"]["take_profit_pct"] == 5, m["params"]
 assert g["advancedOpen"] and g["pageOverflow"] <= 0, "con «Opzioni avanzate» aperte la pagina scorre di lato di %s px" % g["pageOverflow"]
-assert g["stops"] == "Stop attivi: stop loss 1% · take profit 5%. Gli stop valgono solo nel backtest: il bot non li applica.", g["stops"]
+assert g["stops"] == ("Stop attivi: stop loss 1% · take profit 5%. Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, "
+                      "TRAILING_PCT), dalla candela dopo quella dell'acquisto."), g["stops"]
 reasons = [r["cells"][7] for r in g["rows"]]
 assert "stop loss" in reasons, reasons
 dates = [t["date"] for t in body["trades"]]
@@ -1270,7 +1396,7 @@ bot_symbol="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["s
 wait_backtest "Risultati per $bot_symbol · candele "
 bot="$(js "(() => { const f = $FORM; window.fetch = window.__btFetch;
   return { form: f, sent: window.__btSent, note: document.getElementById('bt-bot-note').textContent, row: document.getElementById('bt-params').textContent }; })()")"
-python3 - "$bot" "$OUT_DIR/status.json" <<'EOF' || fail "«Usa la configurazione del bot»: $bot (stato in $OUT_DIR/status.json)"
+python3 - "$bot" "$OUT_DIR/status.json" $([[ "$REMOTE" == 1 ]] && echo REMOTE) <<'EOF' || fail "«Usa la configurazione del bot»: $bot (stato in $OUT_DIR/status.json)"
 import json, sys, urllib.parse as up
 u, s = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 p, f = s["params"], u["form"]
@@ -1278,19 +1404,30 @@ assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["peri
 for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "position_size_pct"):
     assert float(f[name].replace(",", ".")) == p[name], (name, f[name], p[name])   # nel modulo i decimali hanno la virgola
 assert f["execution"] == "next_open", f
-# Gli stop non sono del bot: il clic li svuota (erano 2, 4 e 3), e non partono.
-assert [f["stop_loss_pct"], f["take_profit_pct"], f["trailing_pct"]] == ["", "", ""], f
+# Stop del bot (giro 10, I23: strategy_exits, o da uno stato di prima i campi della strategia): il clic porta quelli accesi
+# e svuota gli altri (erano 2, 4 e 3); il server locale li ha a 5 e 10.
+ex = s.get("strategy_exits") if isinstance(s.get("strategy_exits"), dict) else (s.get("strategy_params") or {})
+bot_stops = {k: ex.get(k) for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct") if isinstance(ex.get(k), (int, float)) and ex.get(k) > 0}
+fmt = lambda v: ("%g" % v).replace(".", ",")
+assert [f[k] for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")] == [fmt(bot_stops[k]) if k in bot_stops else ""
+                                                                                for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")], (f, bot_stops)
+if "REMOTE" not in sys.argv[3:]:
+    assert bot_stops == {"stop_loss_pct": 5, "take_profit_pct": 10}, bot_stops
 # Le due richieste partite dal clic (backtest e costi) portano i valori del modulo, quota del bot compresa.
 assert len(u["sent"]) == 2 and "/api/backtest/costs?" in u["sent"][1], u["sent"]
 # Nel modulo i decimali hanno la virgola (12,5), nella richiesta il punto (12.5).
 want = {k: f[k] if k in ("symbol", "interval", "period", "execution") else str(float(f[k].replace(",", "."))).removesuffix(".0")
         for k in ("symbol", "interval", "period", "short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps",
                   "execution", "position_size_pct")}
+want.update({k: str(v).removesuffix(".0") for k, v in bot_stops.items()})
 for url in u["sent"]:
     assert dict(up.parse_qsl(up.urlsplit(url).query, keep_blank_values=True)) == want, (url, want)
 size = ", quota investita %s%%" % ("%g" % p["position_size_pct"]).replace(".", ",") if p["position_size_pct"] != 100 else ""
 assert "Configurazione del bot caricata: %s, candele %s, periodo %s%s." % (s["symbol"], p["interval"], p["period"], size) in u["note"], u["note"]
-assert "Stop svuotati: il bot non li usa." in u["note"] and "il backtest il 100%" not in u["note"], u["note"]
+names = {"stop_loss_pct": "stop loss", "take_profit_pct": "take profit", "trailing_pct": "trailing stop"}
+stops_said = " · ".join("%s %s%%" % (names[k], fmt(v)) for k, v in bot_stops.items())
+assert (" Stop del bot caricati: %s." % stops_said if bot_stops else " Stop svuotati: stop spenti nel bot.") in u["note"], u["note"]
+assert "il backtest il 100%" not in u["note"], u["note"]
 assert ("Il bot compra una quantità fissa" in u["note"]) == (p.get("trade_quantity", 0) > 0), u["note"]
 if p["position_size_pct"] != 100:
     assert u["row"].endswith(" · quota investita %s%%." % ("%g" % p["position_size_pct"]).replace(".", ",")), u["row"]

@@ -7539,3 +7539,16 @@ def test_page_static_site_reads_the_catalog_from_python(page):
     # Senza server il catalogo si chiede quando Python c'è (dopo il primo backtest), mai all'apertura.
     assert 'if (STATIC && pyLoaded && strategyState === "idle") loadStrategies();' in function_body("backtest")
     assert re.search(r"\nif \(!STATIC\) loadStrategies\(\);", SCRIPT)
+
+
+def test_smoke_scripts_cover_round10():
+    dash = (ROOT / "tools" / "smoke_dashboard.sh").read_text(encoding="utf-8")
+    static = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
+    for text in (dash, static):
+        for needle in ('set("bt-strategy", "rsi_macd_fuzzy")', 'set("bt-lens", "5m")', "Uscite della strategia", "exitsText(",
+                       "STOP_LOSS_PCT=5 TAKE_PROFIT_PCT=10", "Stop del bot caricati", "study-${s}-summary", "scrollWidth"):
+            assert needle in text, needle
+        assert "il bot non li applica" not in text and "Stop svuotati: il bot non li usa." not in text
+    assert "$API_URL/api/strategies" in dash and "check_round10 \"[$W×$H]\"" in dash
+    assert "static_api.strategies()" in static and "check_round10_static \"[$W×$H]\"" in static
+    assert 'header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies"' in dash, "CORS della GET con PAGES=1"

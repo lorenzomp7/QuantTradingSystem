@@ -22,7 +22,7 @@
 # investita 50% e stop (Piano 13 e 37) uguale al Python locale, con i motivi d'uscita e BUY e SELL
 # sulla stessa barra; «Usa la configurazione
 # del bot» che porta nel modulo i valori di state/status.json (quota 50: il bot gira con
-# POSITION_SIZE_PCT=50), svuota gli stop e lancia il backtest. Poi (punto 53 del Piano): state/logs.json che non
+# POSITION_SIZE_PCT=50), porta gli stop del bot (giro 10) e lancia il backtest. Poi (punto 53 del Piano): state/logs.json che non
 # arriva lascia in errore solo i Log e «Riprova» li ricarica dal clic; uno stato scritto 3 ore fa
 # dà «aggiornato 3 ore fa» e il badge IN RITARDO. Salva gli screenshot. Esce con 1 al primo
 # controllo fallito.
@@ -40,6 +40,10 @@
 # NYSE/Nasdaq (voce 25; utils/market_calendar.py nel manifesto) e nessuna richiesta a /api/jobs (voce 22: solo con il server).
 # Giro 9: consenso tecnico senza server (15m e 1h «solo con il server», giornaliero calcolato in Pyodide uguale al Python
 # locale, pulsante #rating-load che sparisce) e pivot classici sul grafico dei prezzi dopo il backtest.
+# Giro 10: catalogo delle strategie da Python nel browser uguale a static_api.strategies(), backtest RSI/MACD (pandas 3) uguale
+# al Python locale (pandas 2), lente → stesso motivo del Python locale (dati non di mercato), training/test e griglia bloccati
+# con RSI, riga «Uscite della strategia» da state/status.json (il bot gira con STOP_LOSS_PCT=5 e TAKE_PROFIT_PCT=10, che
+# «Usa la configurazione del bot» porta nel modulo).
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
 # e si caricano con l'integrity dei tag della pagina).
@@ -178,7 +182,7 @@ assert (costs.group(4) is None) == (size == 100 or fixed) and (costs.group(4) is
 active = [(k, label) for k, label in (("stop_loss_pct", "stop loss"), ("take_profit_pct", "take profit"), ("trailing_pct", "trailing stop")) if p.get(k) is not None]
 assert bool(g["stops"]) == bool(active), (g["stops"], active)
 if active:
-    assert "Gli stop valgono solo nel backtest: il bot non li applica." in g["stops"], g["stops"]
+    assert "Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto." in g["stops"], g["stops"]
     for k, label in active:
         assert re.search(r"%s ([\d.,]+)%%" % label, g["stops"]) and it(re.search(r"%s ([\d.,]+)%%" % label, g["stops"]).group(1)) == p[k], (k, g["stops"])
 # Si annuncia la riga breve, non le metriche; finito il calcolo la scheda non è più «occupata».
@@ -355,9 +359,10 @@ EOF
 # ------------------------------------------------------------------ Sito
 rm -rf "$OUT_DIR/state"
 mkdir -p "$OUT_DIR/state"
-# POSITION_SIZE_PCT=50: «Usa la configurazione del bot» deve portare nel modulo una quota diversa da 100.
+# POSITION_SIZE_PCT=50: «Usa la configurazione del bot» deve portare nel modulo una quota diversa da 100; STOP_LOSS_PCT e
+# TAKE_PROFIT_PCT (giro 10, I23): status.json ha strategy_exits, la riga dello stato e il pulsante li portano.
 for _ in 1 2; do
-  DATA_SOURCE=mock LOG_LEVEL=INFO POSITION_SIZE_PCT=50 python -m tools.bot_once --state-dir "$OUT_DIR/state" >/dev/null
+  DATA_SOURCE=mock LOG_LEVEL=INFO POSITION_SIZE_PCT=50 STOP_LOSS_PCT=5 TAKE_PROFIT_PCT=10 python -m tools.bot_once --state-dir "$OUT_DIR/state" >/dev/null
 done
 python - "$OUT_DIR/state/data" <<'EOF'
 import sys
@@ -590,6 +595,84 @@ PYEOF
   ok "$label consenso tecnico senza server: $(python3 -c 'import json,sys; print(" | ".join(json.loads(sys.argv[1])["badges"]))' "$rating"); pivot uguali al Python locale"
 }
 
+# Giro 10 (voci 72 e 37, contratti I21, I22, I23) senza server. Il catalogo delle strategie arriva da Python nel browser dopo
+# il backtest dell'apertura ed è uguale a web/static_api.strategies() del Python locale; backtest RSI/MACD nel browser (pandas 3)
+# uguale al Python locale (pandas 2) entro 1e-9 relativo; training/test e griglia bloccati con RSI; lente 5m con take profit e
+# stop: il motivo della riga «Lente» è quello del Python locale (dati non di mercato, come l'API mock); riga «Uscite della
+# strategia» da state/status.json; nessuno scorrimento laterale. Alla fine il modulo torna alle medie mobili.
+R10_STATIC_LOOK="$(cat <<'EOF'
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const set = (id, v, ev = "change") => { const e = $(id); e.value = v; e.dispatchEvent(new Event(ev, { bubbles: true })); };
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const out = {};
+  try {
+    for (let i = 0; i < 600 && strategyState !== "ok" && strategyState !== "missing" && strategyState !== "error"; i++) await sleep(200);
+    out.state = strategyState;
+    const raw = await staticGet("/api/strategies", new URLSearchParams());
+    out.catalog = raw.body;
+    out.menu = [...$("bt-strategy").options].map(o => [o.value, o.textContent]);
+    set("bt-strategy", "rsi_macd_fuzzy");
+    $("bt-strategy-more").open = true;
+    out.overflowFields = document.documentElement.scrollWidth - innerWidth;
+    await backtest(true);
+    const m = lastMetricsBody ? lastMetricsBody.metrics : {};
+    out.rsi = { q: lastBq ? lastBq.toString() : "", ret: m.total_return_pct, sharpe: m.sharpe_ratio, cagr: m.cagr_pct, dd: m.max_drawdown_pct,
+                trades: m.num_trades, strategy: m.strategy, error: $("bt-params").className.includes("error") ? $("bt-params").textContent : "" };
+    out.locks = ["holdout", "grid", "mc"].map(s => $(`study-${s}-summary`).getAttribute("aria-disabled"));
+    $("bt-advanced").open = true;
+    set("bt-target", "10", "input"); set("bt-stop", "5", "input"); set("bt-lens", "5m");
+    await backtest(true);
+    out.lens = { q: lastBq ? lastBq.toString() : "", row: ($("bt-assumptions-body").querySelector("[data-field=lens]") || {}).textContent || null };
+    const rows = [...$("status").querySelectorAll("span")], kv = {};
+    for (let i = 0; i + 1 < rows.length; i += 2) kv[rows[i].textContent] = rows[i + 1].textContent;
+    out.status = { strategy: kv["Strategia"] ?? null, exits: kv["Uscite della strategia"] ?? null,
+                   want: lastStatus && "strategy_exits" in lastStatus ? exitsText(lastStatus.strategy_exits) : null };
+    out.overflow = Math.max(out.overflowFields, document.documentElement.scrollWidth - innerWidth);
+  } finally {
+    set("bt-strategy", "moving_average_crossover"); $("bt-strategy-more").open = false;
+    set("bt-target", "", "input"); set("bt-stop", "", "input"); set("bt-lens", "off"); $("bt-advanced").open = false;
+    await backtest();
+  }
+  return out;
+})()
+EOF
+)"
+check_round10_static() {   # check_round10_static <etichetta>
+  local label="$1" got
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$R10_STATIC_LOOK")" || fail "$label giro 10 senza server: prova non eseguita"
+  python - "$got" "$OUT_DIR/state/data/SPY.csv" "$SITE/state/status.json" <<'PYEOF' || fail "$label giro 10 senza server diverso dal Python locale: $got"
+import json, sys, urllib.parse as up
+from pathlib import Path
+from web import static_api
+g, csv, st = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8"), json.load(open(sys.argv[3]))
+local = static_api.strategies()
+assert g["state"] == "ok" and g["catalog"] == json.loads(json.dumps(local)), (g["state"], g["catalog"], local)
+assert g["menu"] == [[s["name"], s["label"]] for s in local["strategies"]], g["menu"]
+assert not g["rsi"]["error"], g["rsi"]["error"]
+q = dict(up.parse_qsl(g["rsi"]["q"], keep_blank_values=True))
+assert q["strategy"] == "rsi_macd_fuzzy" and "short_window" not in q, q
+m = static_api.backtest(q, csv)["metrics"]
+close = lambda a, b: a == b or (a is not None and b is not None and abs(a - b) <= 1e-9 * max(1.0, abs(b)))
+for k, key in (("ret", "total_return_pct"), ("sharpe", "sharpe_ratio"), ("cagr", "cagr_pct"), ("dd", "max_drawdown_pct")):
+    assert close(g["rsi"][k], m[key]), (k, g["rsi"][k], m[key])
+assert g["rsi"]["trades"] == m["num_trades"] and g["rsi"]["strategy"] == m["strategy"] == "rsi_macd_fuzzy", (g["rsi"], m["num_trades"])
+assert g["locks"] == ["true", "true", None], g["locks"]
+lq = dict(up.parse_qsl(g["lens"]["q"], keep_blank_values=True))
+assert lq.get("lens") == "5m" and lq.get("take_profit_pct") == "10" and lq.get("stop_loss_pct") == "5", lq
+lens = static_api.backtest(lq, csv)["assumptions"]["lens"]
+assert not lens["used"] and g["lens"]["row"] == lens["reason"], (g["lens"], lens)
+assert lens["reason"].startswith("Lente non usata: le candele 5m non sono di mercato"), lens
+if "strategy_exits" in st:
+    assert g["status"]["exits"] and g["status"]["exits"] == g["status"]["want"], g["status"]
+    if st["strategy_exits"] is not None:
+        assert g["status"]["exits"].startswith("stop 5% · target 10% · trailing spento"), g["status"]
+assert g["status"]["strategy"].startswith("Incrocio di medie mobili (SMA) · SMA "), g["status"]
+assert g["overflow"] <= 0, "la pagina scorre di lato: %s" % g["overflow"]
+PYEOF
+  ok "$label giro 10 senza server: catalogo da Python uguale al locale, RSI rendimento $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["rsi"]["ret"])' "$got")% come pandas 2, lente «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["lens"]["row"])' "$got")», studi MA bloccati, uscite «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["status"]["exits"])' "$got")»"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -665,6 +748,7 @@ EOF
   check_history "[$W×$H]" "$W" "$([[ "$W" -lt 600 ]] && echo 1 || echo 0)"
   check_same_data "[$W×$H]"
   check_round9_static "[$W×$H]"
+  check_round10_static "[$W×$H]"
   # Calcoli in background (giro 7, I16): solo con il server; il sito senza server non li chiede mai.
   jobs_req="$(js 'performance.getEntriesByType("resource").filter(e => e.name.includes("/api/jobs")).length')"
   [[ "$jobs_req" == 0 ]] || fail "[$W×$H] il sito senza server ha chiesto /api/jobs ($jobs_req volte)"
@@ -866,7 +950,8 @@ g, body = json.loads(sys.argv[1]), json.load(open(sys.argv[2]))
 m = body["metrics"]
 assert m["params"]["position_size_pct"] == 50 and m["params"]["stop_loss_pct"] == 1 and m["params"]["take_profit_pct"] == 5, m["params"]
 assert g["advancedOpen"] and g["pageOverflow"] <= 0, "con «Opzioni avanzate» aperte la pagina scorre di lato di %s px" % g["pageOverflow"]
-assert g["stops"] == "Stop attivi: stop loss 1% · take profit 5%. Gli stop valgono solo nel backtest: il bot non li applica.", g["stops"]
+assert g["stops"] == ("Stop attivi: stop loss 1% · take profit 5%. Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, "
+                      "TRAILING_PCT), dalla candela dopo quella dell'acquisto."), g["stops"]
 reasons = [r["cells"][7] for r in g["rows"]]
 assert "stop loss" in reasons, reasons
 dates = [t["date"] for t in body["trades"]]
@@ -1042,11 +1127,20 @@ p, f = s["params"], u["form"]
 assert f["symbol"] == s["symbol"] and f["interval"] == p["interval"] and f["period"] == p["period"], f
 for name in ("short_window", "long_window", "initial_capital", "fee_bps", "slippage_bps", "position_size_pct"):
     assert float(f[name].replace(",", ".")) == p[name], (name, f[name], p[name])   # nel modulo i decimali hanno la virgola
-assert f["execution"] == "next_open" and f["stops"] == ["", "", ""], f
+# Stop del bot (giro 10, I23): strategy_exits (o, da uno stato di prima, i campi della strategia); accesi nel modulo, gli
+# altri vuoti (erano 2, 4 e 3).
+ex = s.get("strategy_exits") if isinstance(s.get("strategy_exits"), dict) else (s.get("strategy_params") or {})
+keys = ("stop_loss_pct", "take_profit_pct", "trailing_pct")
+bot_stops = {k: ex.get(k) for k in keys if isinstance(ex.get(k), (int, float)) and ex.get(k) > 0}
+fmt = lambda v: ("%g" % v).replace(".", ",")
+assert f["execution"] == "next_open" and f["stops"] == [fmt(bot_stops[k]) if k in bot_stops else "" for k in keys], (f, bot_stops)
 assert ("Risultati per %s · candele %s · periodo %s · SMA %d/%d" % (s["symbol"].upper(), p["interval"], p["period"], p["short_window"], p["long_window"])) in u["row"], u["row"]
 size = ", quota investita %s%%" % ("%g" % p["position_size_pct"]).replace(".", ",") if p["position_size_pct"] != 100 else ""
 assert "Configurazione del bot caricata: %s, candele %s, periodo %s%s." % (s["symbol"], p["interval"], p["period"], size) in u["note"], u["note"]
-assert "Stop svuotati: il bot non li usa." in u["note"] and "il backtest il 100%" not in u["note"], u["note"]
+names = {"stop_loss_pct": "stop loss", "take_profit_pct": "take profit", "trailing_pct": "trailing stop"}
+said = " · ".join("%s %s%%" % (names[k], fmt(v)) for k, v in bot_stops.items())
+assert (" Stop del bot caricati: %s." % said if bot_stops else " Stop svuotati: stop spenti nel bot.") in u["note"], u["note"]
+assert "il backtest il 100%" not in u["note"], u["note"]
 if p["position_size_pct"] != 100:
     assert u["row"].endswith(" · quota investita %s%%." % ("%g" % p["position_size_pct"]).replace(".", ",")), u["row"]
 if p["interval"] != "1d":
