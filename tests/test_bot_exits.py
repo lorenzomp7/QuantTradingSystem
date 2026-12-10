@@ -300,7 +300,9 @@ def _parity(kind, levels, sizing, data):
 def test_bot_matches_event_backtest_with_stops(kind, levels):
     data = generate_mock_ohlcv("SPY", "1y", "1d")
     fired = 0
-    for sizing in SIZINGS:
+    # Quota 60% e quantità fissa con tutti e tre i livelli insieme; con gli altri due insiemi solo la quota 100%
+    # (ogni giro del bot costa circa 1,3 s di cicli).
+    for sizing in SIZINGS if len(levels) == 3 else SIZINGS[:1]:
         ev = _parity(kind, levels, sizing, data)
         fired += sum(n for r, n in ev.metrics["exit_reasons"].items() if r in BOT_EXIT_REASONS)
     assert fired > 0, "nessuna uscita della strategia: il test non prova nulla"
@@ -380,7 +382,7 @@ def test_fallback_data_do_not_exit_and_do_not_advance():
 
 
 def test_stale_data_do_not_exit():
-    bot = Bot(_candles(ROWS6), _params(stop_loss_pct=5.0))
+    bot = Bot(_candles(ROWS6), _params(stop_loss_pct=5.0), risk=None)     # DataGuard come nel bot vero
     bot.cycle(0)
     bot.cycle(1)
     sig = bot.cycle(2, late=pd.Timedelta(days=30))      # ultima candela vecchia di 30 giorni

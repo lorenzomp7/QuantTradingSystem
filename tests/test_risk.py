@@ -346,10 +346,10 @@ def test_default_settings_keep_the_bot_identical(monkeypatch):
         for key in ("cash", "positions", "orders", "rejected_count", "data_orders_blocked", "signal_keys",
                     "last_signal_keys"):
             _same(new[key], old[key], f"{name}/{key}")
-        # In /api/status le uniche aggiunte: risk e state_db (null: spenti), strategy_params (residuo 3) e
-        # rating_filter (null: filtro del consenso spento, giro 9).
+        # In /api/status le uniche aggiunte: risk e state_db (null: spenti), strategy_params (residuo 3),
+        # rating_filter (null: filtro del consenso spento, giro 9) e strategy_exits (null: stop del bot spenti, giro 10).
         assert set(new["status_keys"]) - set(old["status_keys"]) == {"risk", "state_db", "strategy_params",
-                                                                     "rating_filter"}
+                                                                     "rating_filter", "strategy_exits"}
         assert set(old["status_keys"]) <= set(new["status_keys"])
 
 
