@@ -102,7 +102,12 @@ usano sempre tutti gli eventi).
 Griglia: al massimo 400 celle, calcolate a blocchi di al massimo 1 000 000 di elementi
 (coppie × barre); con quota < 100% o con stop, take profit o trailing ogni cella è un backtest a
 sé, quindi al massimo 40 celle e 800 000 celle × barre. Più simboli: al massimo 6.
-Tutti gli studi usano il motore vettorizzato (`MovingAverageCrossover`).
+Tutti gli studi usano il motore vettorizzato.
+
+Contratto I21 (giro 10, voce 72), parametro `strategy`: Monte Carlo, studio del segnale e più simboli usano la
+strategia scelta (`strategy_from_params`); training/test e griglia cercano coppie di medie mobili e valgono solo
+per `moving_average_crossover` (`check_study_strategy`, 422 «… vale solo per strategy=moving_average_crossover …»,
+prima delle opzioni dello studio). Le risposte non hanno chiavi nuove.
 """
 
 from __future__ import annotations
@@ -115,7 +120,7 @@ import numpy as np
 import pandas as pd
 
 from strategy import research
-from strategy.quant_model import MovingAverageCrossover, StrategyParams
+from strategy.quant_model import MovingAverageCrossover, StrategyParams, all_strategy_fields, strategy_from_params
 
 # ------------------------------------------------------------- Limiti e predefiniti
 TRAIN_FRAC_DEFAULT, TRAIN_FRAC_MIN, TRAIN_FRAC_MAX = 0.7, 0.5, 0.9
@@ -150,10 +155,19 @@ MAX_EVENTS = 500                      # eventi del segnale nella risposta: gli u
 # Parametri di BacktestRequest (main.py; un test controlla che coincidano) e opzioni degli studi.
 BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval", "initial_capital", "fee_bps",
                    "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
-                   "position_size_pct", "dataset")
+                   "position_size_pct", "dataset", "strategy")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
                  "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols")
-_KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS
+# Anche i campi delle strategie (contratto I21): `rsi_windw` → «forse 'rsi_window'?».
+_KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS + tuple(sorted(all_strategy_fields()))
+# Studi che cercano coppie di medie mobili (= web.report.MA_ONLY_STUDIES) e il loro nome nei messaggi.
+STUDY_MA_ONLY_TEXT = ("{label} vale solo per strategy=moving_average_crossover (prova coppie di medie mobili), "
+                      "ricevuto strategy={strategy}: con questa strategia usa il backtest, il Monte Carlo, lo studio "
+                      "del segnale o più simboli")
+_MA_ONLY_LABELS = {"holdout": "Lo studio training/test", "grid": "La griglia"}
+# Parametri del solo backtest (GET /api/backtest e POST /api/jobs kind=backtest): gli studi li ignorano, come
+# prima. Esclusi dal suggerimento perché `atr_window` somiglia a `rsi_window`, un campo della strategia.
+_BACKTEST_ONLY = ("engine", "trade_quantity", "costs_breakdown", "sizer", "risk_pct", "atr_mult", "atr_window")
 MAX_TEXT = 300                        # caratteri di un valore: oltre, errore prima di int() e float()
 _ECHO = 40                            # caratteri del valore ricevuto ripetuti nei messaggi
 
@@ -215,13 +229,25 @@ def check_query(raw: dict) -> dict:
             raise ValueError(f"Parametro {_echo(str(key))} ripetuto con valori diversi ({shown}): indicane uno solo.")
         flat[key] = values[-1] if values else None
     for key in flat:
-        if key in _KNOWN:
+        if key in _KNOWN or key in _BACKTEST_ONLY:
             continue
         name = str(key).strip().lower().replace("-", "_")
         hint = name if name in _KNOWN else next(iter(difflib.get_close_matches(name, _KNOWN, n=1, cutoff=0.8)), None)
         if hint is not None:
             raise ValueError(f"Parametro sconosciuto {_echo(str(key))}: forse {hint!r}?")
     return flat
+
+
+def check_study_strategy(study: str, params) -> None:
+    """
+    Training/test (`holdout`) e griglia (`grid`) provano coppie di medie mobili: con parametri di un'altra
+    strategia ValueError STUDY_MA_ONLY_TEXT (422 nell'API, prima delle opzioni dello studio). Gli altri studi
+    accettano ogni strategia.
+    """
+    label = _MA_ONLY_LABELS.get(study)
+    if label is not None and type(params) is not StrategyParams:
+        name = strategy_from_params(params).name
+        raise ValueError(STUDY_MA_ONLY_TEXT.format(label=label, strategy=name))
 
 
 def query_items(items) -> dict:
@@ -489,7 +515,7 @@ def run_holdout(params: StrategyParams, data: pd.DataFrame, bars_per_year: int |
 
 def run_monte_carlo(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | None, options: dict) -> dict:
     """Backtest con `params`, poi `research.monte_carlo` sui suoi trade chiusi (exposure = quota investita)."""
-    result = MovingAverageCrossover(params).backtest(data, bars_per_year=bars_per_year)
+    result = strategy_from_params(params).backtest(data, bars_per_year=bars_per_year)
     out = research.monte_carlo(result.round_trips, n=options["n"], seed=options["seed"], method=options["method"],
                                exposure=params.position_size_pct / 100, bands=options["bands"])
     return plain(out)
@@ -502,7 +528,7 @@ def run_signal_study(params: StrategyParams, data: pd.DataFrame, bars_per_year: 
     `events_truncated` dice se è tagliata. Le statistiche per orizzonte usano sempre tutti gli eventi.
     """
     entry = options["entry"] or params.execution
-    out = research.signal_study(MovingAverageCrossover(params), data, horizons=options["horizons"], entry=entry)
+    out = research.signal_study(strategy_from_params(params), data, horizons=options["horizons"], entry=entry)
     total = len(out["events"])
     out["events"] = out["events"][max(total - MAX_EVENTS, 0):]   # gli ultimi MAX_EVENTS, in ordine di data
     out["events_total"] = total
@@ -628,7 +654,7 @@ def run_multi(params: StrategyParams, options: dict, load, on_error=None) -> dic
     for symbol in options["symbols"]:
         try:
             data, bpy, source = load(symbol)
-            result = MovingAverageCrossover(params).backtest(data, bars_per_year=bpy)
+            result = strategy_from_params(params).backtest(data, bars_per_year=bpy)
             m, bh = result.metrics, benchmark_metrics(result)
             row = {"symbol": symbol.upper(), "data_source": source, "data_warning": source == "mock", "error": None,
                    **{k: m[k] for k in MULTI_ROW_METRICS}, "buy_and_hold": bh,
@@ -657,7 +683,7 @@ def run_multi(params: StrategyParams, options: dict, load, on_error=None) -> dic
 
 
 # ------------------------------------------------------------ Sito senza server
-def _static(params: dict, csv_text: str | None, parse, study) -> dict:
+def _static(params: dict, csv_text: str | None, parse, study, kind: str | None = None) -> dict:
     """Come gli endpoint: parametri del backtest, poi opzioni dello studio, poi dati (stesso ordine degli errori)."""
     from utils.data_fetcher import backtest_bars_per_year, check_bar_count
     from web.report import check_dataset, parse_dataset
@@ -667,6 +693,8 @@ def _static(params: dict, csv_text: str | None, parse, study) -> dict:
     last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
     symbol, period, interval, strat = parse_params(last)
     dataset = parse_dataset(last.get("dataset"))           # contratto I17: dopo i parametri, come l'API
+    if kind is not None:
+        check_study_strategy(kind, strat)                  # contratto I21: prima delle opzioni, come l'API
     options = parse(check_query(params))
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)
@@ -679,7 +707,7 @@ def _static(params: dict, csv_text: str | None, parse, study) -> dict:
 
 def holdout(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest/holdout."""
-    return _static(params, csv_text, parse_holdout_options, run_holdout)
+    return _static(params, csv_text, parse_holdout_options, run_holdout, "holdout")
 
 
 def monte_carlo(params: dict, csv_text: str | None) -> dict:
@@ -694,7 +722,7 @@ def signal_study(params: dict, csv_text: str | None) -> dict:
 
 def grid(params: dict, csv_text: str | None) -> dict:
     """Come GET /api/backtest/grid."""
-    return _static(params, csv_text, parse_grid_options, run_grid)
+    return _static(params, csv_text, parse_grid_options, run_grid, "grid")
 
 
 def multi_symbols(params: dict) -> list[str]:

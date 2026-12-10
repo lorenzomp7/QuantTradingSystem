@@ -52,7 +52,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -61,9 +61,9 @@ from config import settings
 from core.engine import CycleBusy, TradingEngine
 from core.standby import StandbyOptions, StandbyRelay
 from strategy.quant_model import (
-    MovingAverageCrossover,
-    StrategyParams,
+    DEFAULT_STRATEGY,
     resolve_position_size,
+    strategy_from_params,
 )
 from utils.data_fetcher import (
     BACKTEST_INTERVALS,
@@ -75,7 +75,15 @@ from utils.data_fetcher import (
 from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
 from web.jobs import error_for
-from web.report import DatasetUnavailableError, backtest_response, check_dataset, dataset_sha256, parse_dataset
+from web.report import (
+    DatasetUnavailableError,
+    backtest_response,
+    check_dataset,
+    dataset_sha256,
+    parse_dataset,
+    parse_strategy_query,
+    strategies_response,
+)
 
 __version__ = "1.0.0"
 
@@ -377,6 +385,17 @@ async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
     return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
 
 
+def _strategy_defaults() -> dict:
+    """
+    Predefiniti dei campi delle strategie nell'API (contratto I21, decisione 9): finestre SHORT_WINDOW e
+    LONG_WINDOW per le medie mobili, STRATEGY_PARAMS per la strategia del bot se è un'altra.
+    """
+    out = {DEFAULT_STRATEGY: {"short_window": settings.short_window, "long_window": settings.long_window}}
+    if settings.strategy != DEFAULT_STRATEGY:
+        out[settings.strategy] = dict(settings.strategy_params)
+    return out
+
+
 class BacktestRequest:
     """
     Parametri comuni a /api/backtest e /api/backtest/costs.
@@ -387,7 +406,10 @@ class BacktestRequest:
     è la quota della cassa investita a ogni BUY: senza, vale `POSITION_SIZE_PCT`
     del bot limitata a [0, 100]; se il bot non investe (0) va indicata (422).
     `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti)
-    valgono solo per il backtest: il bot non li applica. Periodo e
+    valgono solo per il backtest: il bot non li applica. `strategy` (contratto I21) sceglie la
+    strategia per nome, con i suoi campi nella query (elenco in /api/strategies); senza è
+    `moving_average_crossover` anche se il bot usa un'altra strategia, e i campi di un'altra strategia
+    sono un 422. Periodo e
     intervallo seguono `resolve_backtest_range`: senza nessuno dei due valgono
     quelli del bot; con il solo periodo le candele sono giornaliere (come prima
     che esistesse `interval`); con il solo intervallo il periodo è quello del
@@ -422,6 +444,10 @@ class BacktestRequest:
         # Niente pattern/max_length: il 422 deve avere lo stesso testo del sito senza server (parse_dataset).
         dataset: str | None = Query(None, description="Impronta assumptions.dataset_sha256 di una prova: rifà il"
                                                       " calcolo sugli stessi dati (404 se non più disponibili)"),
+        strategy: str | None = Query(None, max_length=40,
+                                     description="moving_average_crossover (predefinita) o rsi_macd_fuzzy: elenco e"
+                                                 " parametri in /api/strategies"),
+        request: Request = None,
     ) -> None:
         cfg = settings
         # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
@@ -430,18 +456,23 @@ class BacktestRequest:
             if not self.symbol:
                 raise ValueError("Il simbolo deve avere da 1 a 20 caratteri.")
             self.period, self.interval = resolve_backtest_range(period, interval, cfg.data_period, cfg.data_interval)
-            self.params = StrategyParams(
-                short_window=cfg.short_window if short_window is None else short_window,
-                long_window=cfg.long_window if long_window is None else long_window,
-                initial_capital=cfg.initial_capital if initial_capital is None else initial_capital,
-                fee_bps=cfg.fee_bps if fee_bps is None else fee_bps,
-                execution=execution,
-                slippage_bps=cfg.slippage_bps if slippage_bps is None else slippage_bps,
-                position_size_pct=resolve_position_size(position_size_pct, cfg.position_size_pct),
-                stop_loss_pct=stop_loss_pct,
-                take_profit_pct=take_profit_pct,
-                trailing_pct=trailing_pct,
-            )
+            common = {
+                "initial_capital": cfg.initial_capital if initial_capital is None else initial_capital,
+                "fee_bps": cfg.fee_bps if fee_bps is None else fee_bps,
+                "execution": execution,
+                "slippage_bps": cfg.slippage_bps if slippage_bps is None else slippage_bps,
+                "position_size_pct": resolve_position_size(position_size_pct, cfg.position_size_pct),
+                "stop_loss_pct": stop_loss_pct,
+                "take_profit_pct": take_profit_pct,
+                "trailing_pct": trailing_pct,
+            }
+            # Strategia scelta (contratto I21) e suoi campi, letti dalla query con la funzione del sito; le
+            # finestre SMA arrivano già convertite dai Query. Senza `strategy`: le medie mobili di sempre.
+            raw = dict(request.query_params) if request is not None else {"strategy": strategy}
+            self.strategy_name = DEFAULT_STRATEGY if strategy is None else strategy
+            self.params = parse_strategy_query(raw, common,
+                                               mapped={"short_window": short_window, "long_window": long_window},
+                                               defaults=_strategy_defaults())
             # Dopo i parametri del backtest, come static_api._run (stesso ordine degli errori).
             self.dataset = parse_dataset(dataset)
         except ValueError as exc:
@@ -579,7 +610,7 @@ async def run_backtest(
     def _job() -> dict:
         data, bpy, tail = req.load()
         # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
-        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity,
+        return backtest_response(strategy_from_params(req.params), data, bpy, tail, engine, trade_quantity,
                                  costs_breakdown, sizing)
 
     return await run_job(_job, "Backtest")
@@ -592,7 +623,7 @@ async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
 
     def _job() -> dict:
         data, bpy, tail = req.load()
-        out = cost_sensitivity(MovingAverageCrossover(req.params), data, bars_per_year=bpy)
+        out = cost_sensitivity(strategy_from_params(req.params), data, bars_per_year=bpy)
         out.update(tail)
         return out
 
@@ -629,7 +660,16 @@ def _study_options(request: Request, parse) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+def _check_study_strategy(kind: str, req: BacktestRequest) -> None:
+    """Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio."""
+    try:
+        studies.check_study_strategy(kind, req.params)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str, kind: str) -> dict:
+    _check_study_strategy(kind, req)
     options = _study_options(request, parse)
 
     def _work() -> dict:
@@ -666,7 +706,8 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
     visto il test equivale a scegliere sul test.
     """
-    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout")
+    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout",
+                            "holdout")
 
 
 @app.get("/api/backtest/monte-carlo", tags=["strategy"])
@@ -675,7 +716,8 @@ async def backtest_monte_carlo(request: Request, req: BacktestRequest = Depends(
     Monte Carlo sui trade chiusi del backtest (punto 17): n (1–2000; 1000), seed (12345), method
     (shuffle|bootstrap), bands (true): percentili dell'equity dopo ogni trade, al massimo 200 punti.
     """
-    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo")
+    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo",
+                            "monte-carlo")
 
 
 @app.get("/api/backtest/signal-study", tags=["strategy"])
@@ -685,7 +727,7 @@ async def backtest_signal_study(request: Request, req: BacktestRequest = Depends
     1,5,20), entry (close|next_open; predefinito: execution). Qualità del segnale, non un rendimento.
     """
     return await _run_study(req, request, studies.parse_signal_options, studies.run_signal_study,
-                            "Studio del segnale")
+                            "Studio del segnale", "signal-study")
 
 
 @app.get("/api/backtest/grid", tags=["strategy"])
@@ -696,7 +738,7 @@ async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> d
     celle sullo stesso periodo, con il Buy & Hold di quel periodo; la migliore è una scelta in campione,
     da verificare in «Training e test» (/api/backtest/holdout).
     """
-    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
+    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia", "grid")
 
 
 def _multi_load(req: BacktestRequest, symbol: str):
@@ -718,6 +760,7 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
     parametri del backtest (`symbol` non conta). Una riga per simbolo con le metriche di /api/backtest, il
     suo Buy & Hold e lo scarto, più la media semplice; un simbolo che fallisce ha `error` e non ferma gli altri.
     """
+    _check_study_strategy("multi", req)
     options = _study_options(request, studies.parse_multi_options)
 
     def _work() -> dict:
@@ -777,7 +820,7 @@ def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSp
 
     def load(ctx):
         data, bpy, tail = req.load()
-        return (MovingAverageCrossover(req.params), data, bpy, tail, bt["engine"], quantity,
+        return (strategy_from_params(req.params), data, bpy, tail, bt["engine"], quantity,
                 bt["costs_breakdown"]), {"sizing": sizing}
 
     return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
@@ -788,14 +831,15 @@ def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 
     def load(ctx):
         data, bpy, state["tail"] = req.load()
-        return (MovingAverageCrossover(req.params), data), {"bars_per_year": bpy}
+        return (strategy_from_params(req.params), data), {"bars_per_year": bpy}
 
     return JobSpec(what="Backtest dei costi", func="strategy.research:cost_sensitivity", load=load,
                    finish=_with_tail(state))
 
 
-def _study_kind(parse, func: str, what: str):
+def _study_kind(parse, func: str, what: str, kind: str):
     def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+        _check_study_strategy(kind, req)          # 422 sincrono, niente lavoro in coda
         options = _study_options(request, parse)
         state: dict = {}
 
@@ -810,6 +854,7 @@ def _study_kind(parse, func: str, what: str):
 def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
     from web.job_worker import preloaded_error
 
+    _check_study_strategy("multi", req)
     options = _study_options(request, studies.parse_multi_options)
 
     def load(ctx):
@@ -838,10 +883,12 @@ def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 JOB_KINDS = {
     "backtest": _prepare_backtest,
     "costs": _prepare_costs,
-    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout"),
-    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo"),
-    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale"),
-    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia"),
+    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout", "holdout"),
+    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo",
+                               "monte-carlo"),
+    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale",
+                                "signal-study"),
+    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia", "grid"),
     "multi": _prepare_multi,
 }
 
@@ -1024,6 +1071,16 @@ async def technical_rating(
         return rating_response(sym, frames, now)
 
     return await run_job(_job, "Consenso tecnico")
+
+
+@app.get("/api/strategies", tags=["strategy"])
+async def list_strategies() -> dict:
+    """
+    Strategie che il backtest, gli studi e il bot sanno usare (contratto I21): nome per il parametro
+    `strategy`, etichetta, descrizione, studi che la accettano e parametri con tipo, limiti e predefinito
+    (quelli del bot: SHORT_WINDOW e LONG_WINDOW, STRATEGY_PARAMS per la strategia del bot). Nessun calcolo.
+    """
+    return strategies_response(_strategy_defaults())
 
 
 @app.get("/api/data-health", tags=["system"])

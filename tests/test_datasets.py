@@ -587,7 +587,8 @@ def test_reloaded_data_give_the_same_positions(tmp_path):
 def test_dataset_is_a_backtest_parameter():
     import inspect
     assert "dataset" in studies.BACKTEST_PARAMS
-    assert set(studies.BACKTEST_PARAMS) == set(inspect.signature(main.BacktestRequest.__init__).parameters) - {"self"}
+    # «request»: la richiesta serve a leggere i campi della strategia scelta (contratto I21).
+    assert set(studies.BACKTEST_PARAMS) == set(inspect.signature(main.BacktestRequest.__init__).parameters) - {"self", "request"}
 
 
 def test_dataset_store_is_server_only():
