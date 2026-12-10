@@ -10,6 +10,7 @@ stesso codice gira identico in locale (file `.env`) e sulla VM Oracle
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -161,6 +162,14 @@ class Settings:
     # --- Strategia ----------------------------------------------------------
     short_window: int = field(default_factory=lambda: _env_int("SHORT_WINDOW", 20))
     long_window: int = field(default_factory=lambda: _env_int("LONG_WINDOW", 50))
+    # Strategia del bot per nome (giro 10, voce 72, contratto I21): vuota = moving_average_crossover (le medie
+    # mobili di SHORT_WINDOW e LONG_WINDOW, il bot di sempre); rsi_macd_fuzzy = RSI + MACD + stocastico.
+    # STRATEGY_PARAMS = oggetto JSON con i soli campi specifici della strategia scelta (es. {"rsi_window": 7});
+    # vuota = predefiniti. Capitale, costi e quota restano le variabili di sempre. Lette grezze e normalizzate
+    # in __post_init__ (strategy in minuscolo, strategy_params come dict); un valore sbagliato è un errore
+    # all'avvio. Con i predefiniti config.py non importa strategy/.
+    strategy: str = field(default_factory=lambda: os.getenv("STRATEGY") or "")
+    strategy_params: dict = field(default_factory=lambda: os.getenv("STRATEGY_PARAMS") or "")
     initial_capital: float = field(default_factory=lambda: _env_float("INITIAL_CAPITAL", 10_000.0))
     fee_bps: float = field(default_factory=lambda: _env_bps("FEE_BPS", 5.0))
     # Slippage sul prezzo eseguito, a sfavore: acquisti a prezzo × (1 + s), vendite a
@@ -305,6 +314,10 @@ class Settings:
         ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
         if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
             raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
+        # Strategia del bot (contratto I21): validata qui, così un refuso ferma l'avvio invece di ogni ciclo.
+        name, params = _strategy_setting(self.strategy, self.strategy_params)
+        object.__setattr__(self, "strategy", name)
+        object.__setattr__(self, "strategy_params", params)
         # Dimensionamento (contratto I19): validato sempre, anche con un altro SIZER, così un refuso si vede
         # all'avvio e non il giorno in cui si accende il rischio fisso.
         if self.sizer not in _SIZERS:
@@ -349,5 +362,75 @@ class Settings:
         if mode not in ("off", "not_sell", "buy"):
             raise ValueError(f"RATING_FILTER deve essere off, not_sell o buy (vuota = off), ricevuto {raw!r}")
         object.__setattr__(self, "rating_filter", mode)
+
+_DEFAULT_STRATEGY = "moving_average_crossover"     # = strategy.quant_model.DEFAULT_STRATEGY (un test lo controlla)
+_STRATEGY_PARAMS_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto {raw}"
+
+
+def _short_repr(value) -> str:
+    text = value if isinstance(value, str) else str(value)
+    return repr(text if len(text) <= 80 else text[:80] + "…")
+
+
+def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
+    """
+    STRATEGY e STRATEGY_PARAMS normalizzati: (nome, campi specifici convertiti). Spazi e maiuscole del nome
+    tollerati, vuota = moving_average_crossover; STRATEGY_PARAMS vuota = {} (accetta anche un dict). Con i
+    predefiniti non importa nulla; altrimenti `strategy.quant_model` (dentro la funzione: nessun ciclo
+    d'import, strategy/ non importa config). Valori JSON: interi per i campi interi (7.0 vale 7), numeri per
+    gli altri, booleani e testi rifiutati; limiti di `param_specs` e vincoli di `__post_init__`.
+    """
+    name = (raw_name.strip().lower() or _DEFAULT_STRATEGY) if isinstance(raw_name, str) else raw_name
+    if isinstance(raw_params, dict):
+        parsed = dict(raw_params)
+    elif isinstance(raw_params, str):
+        text = raw_params.strip()
+        try:
+            parsed = json.loads(text) if text else {}
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise ValueError(_STRATEGY_PARAMS_TEXT.format(raw=_short_repr(raw_params)))
+    else:
+        raise ValueError(_STRATEGY_PARAMS_TEXT.format(raw=_short_repr(raw_params)))
+    if name == _DEFAULT_STRATEGY and not parsed:
+        return name, {}
+    from strategy.quant_model import STRATEGY_FIELDS_TEXT, make_strategy, strategy_class, strategy_names
+
+    names = strategy_names()
+    if not isinstance(name, str) or name not in names:
+        raise ValueError(f"STRATEGY deve essere uno di {list(names)} (vuota = {_DEFAULT_STRATEGY}), "
+                         f"ricevuto {_short_repr(raw_name) if isinstance(raw_name, str) else repr(raw_name)}")
+    if name == _DEFAULT_STRATEGY:
+        raise ValueError("STRATEGY_PARAMS: per moving_average_crossover le finestre si impostano con SHORT_WINDOW "
+                         "e LONG_WINDOW")
+    specs = strategy_class(name).param_specs
+    allowed = [s.name for s in specs]
+    unknown = sorted(str(k) for k in parsed if k not in allowed)
+    if unknown:
+        raise ValueError("STRATEGY_PARAMS: " + STRATEGY_FIELDS_TEXT.format(strategy=name, unknown=unknown,
+                                                                         allowed=sorted(allowed)))
+    values = {}
+    try:
+        for spec in specs:
+            if spec.name not in parsed:
+                continue
+            value = parsed[spec.name]
+            if spec.kind == "int":
+                integral = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)
+                                                      and value.is_integer())
+                if isinstance(value, bool) or not integral:
+                    raise ValueError(f"{spec.name} deve essere un intero, ricevuto {value!r}")
+                value = int(value)
+            else:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{spec.name} deve essere un numero")
+                value = float(value)
+            values[spec.name] = spec.check(value)
+        make_strategy(name, values)                     # vincoli tra campi (__post_init__)
+    except ValueError as exc:
+        raise ValueError(f"STRATEGY_PARAMS: {exc}") from exc
+    return name, values
+
 
 settings = Settings()
