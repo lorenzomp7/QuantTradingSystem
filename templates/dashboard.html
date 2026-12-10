@@ -210,14 +210,23 @@
   </section>
 
   <section class="card wide">
-    <h2>Backtest — Moving Average Crossover</h2>
+    <h2>Backtest</h2>
     <div class="row">
       <label>Simbolo<input id="bt-symbol" value="SPY" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
       <label>Candele<select id="bt-interval"></select></label>
       <label>Periodo<select id="bt-period"></select></label>
-      <label>SMA breve<input id="bt-short" type="number" min="1" max="400" step="1" value="20"></label>
-      <label>SMA lunga<input id="bt-long" type="number" min="2" max="500" step="1" value="50"></label>
+      <label id="bt-strategy-box" for="bt-strategy">Strategia<select id="bt-strategy" aria-describedby="bt-strategy-note"></select></label>
     </div>
+    <div class="row" id="bt-strategy-fields">
+      <label id="bt-short-box">SMA breve<input id="bt-short" type="number" min="1" max="400" step="1" value="20"></label>
+      <label id="bt-long-box">SMA lunga<input id="bt-long" type="number" min="2" max="500" step="1" value="50"></label>
+    </div>
+    <div class="row" id="bt-strategy-main" hidden></div>
+    <details id="bt-strategy-more" class="more" hidden>
+      <summary>Altri parametri della strategia</summary>
+      <div class="row" id="bt-strategy-more-fields"></div>
+    </details>
+    <div class="note" id="bt-strategy-note" hidden></div>
     <div class="bt-note" id="bt-period-auto" hidden></div>
     <details id="bt-advanced" class="more" style="margin:8px 0 0;">
       <summary>Opzioni avanzate</summary>
@@ -232,7 +241,10 @@
         <label>Stop loss (%)<input id="bt-stop" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
         <label>Take profit (%)<input id="bt-target" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
         <label>Trailing stop (%)<input id="bt-trailing" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-stops-help" placeholder="spento" value=""></label>
+        <label for="bt-lens">Lente sulle candele ambigue<select id="bt-lens" aria-describedby="bt-lens-note bt-lens-off"></select></label>
       </div>
+      <div class="bt-note" id="bt-lens-note">Lente: quando una candela tocca stop e target, guarda le candele più fini per sapere quale è arrivato prima; senza, vale lo stop.</div>
+      <div class="bt-note" id="bt-lens-off" hidden></div>
       <div class="row">
         <label>Motore del backtest<select id="bt-engine" aria-describedby="bt-engine-help"></select></label>
         <label>Quantità fissa<input id="bt-qty" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bt-decimal-note bt-engine-help" value="0"></label>
@@ -245,7 +257,7 @@
       </div>
       <div class="bt-note" id="bt-sizer-help">Dimensionamento: «Quota della cassa» compra la quota investita (o la quantità fissa); «Rischio fisso per trade (ATR)» compra quanto basta a perdere il rischio scelto se il prezzo scende dello stop teorico: quantità = cassa × rischio % / (stop × ATR di Wilder della candela del segnale), al massimo la quota investita, come SIZER=volatility del bot. Solo con il motore a eventi: la pagina lo sceglie da sola.</div>
       <div class="bt-note" id="bt-engine-help">Motore a eventi: ordini veri del PaperBroker, barra per barra come il bot, stop compresi. Quantità fissa: unità comprate a ogni acquisto, come TRADE_QUANTITY del bot; solo con il motore a eventi, 0 = quota investita. Sensibilità ai costi e studi usano sempre il motore vettorizzato.</div>
-      <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Gli stop valgono solo nel backtest: il bot non li applica.</div>
+      <div class="bt-note" id="bt-stops-help">Quota investita: parte della cassa usata a ogni acquisto, come POSITION_SIZE_PCT del bot. Stop loss e take profit in % dal prezzo d'ingresso, trailing stop in % dal massimo raggiunto; vuoti = spenti. Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto.</div>
       <div class="bt-note" id="bt-decimal-note">Decimali con la virgola o con il punto (5,5); niente separatore delle migliaia: 10000, non 10.000.</div>
       <div class="bt-note" id="bt-exec-note">«Al close del segnale» compra e vende al prezzo che ha generato il segnale: nella realtà non si può, serve solo per confronto con i risultati di prima.</div>
     </details>
@@ -328,7 +340,7 @@
     <div id="studies-live" class="sr-only" role="status" aria-live="polite"></div>
     <div class="bt-note" id="studies-note">Studi sui parametri del backtest qui sopra, sempre con il motore vettorizzato: si calcolano quando apri il riquadro.</div>
     <details id="study-holdout" class="fold study">
-      <summary><h2>Training e test (holdout)</h2></summary>
+      <summary id="study-holdout-summary"><h2>Training e test (holdout)</h2></summary>
       <div class="row study-controls">
         <label>Scelta dei parametri sul training<select id="ho-method" aria-describedby="ho-method-note"></select></label>
         <label>Seme (solo ricerca genetica)<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" value="12345"></label>
@@ -336,18 +348,21 @@
       <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica.</div>
       <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
     </details>
+    <div class="bt-note study-lock" id="study-holdout-lock" hidden></div>
     <details id="study-mc" class="fold study">
-      <summary><h2>Monte Carlo sui trade</h2></summary>
+      <summary id="study-mc-summary"><h2>Monte Carlo sui trade</h2></summary>
       <div class="row study-controls"><label>Scenari<select id="mc-method"></select></label></div>
       <div id="study-mc-body" class="scroll" tabindex="0" role="region" aria-label="Monte Carlo sui trade"><small>—</small></div>
     </details>
+    <div class="bt-note study-lock" id="study-mc-lock" hidden></div>
     <details id="study-signal" class="fold study">
-      <summary><h2>Studio del segnale</h2></summary>
+      <summary id="study-signal-summary"><h2>Studio del segnale</h2></summary>
       <div class="row study-controls"><label>Orizzonti (barre, separati da virgole)<input id="sig-horizons" type="text" inputmode="numeric" autocomplete="off" value="1,5,20"></label></div>
       <div id="study-signal-body" class="scroll" tabindex="0" role="region" aria-label="Studio del segnale"><small>—</small></div>
     </details>
+    <div class="bt-note study-lock" id="study-signal-lock" hidden></div>
     <details id="study-grid" class="fold study">
-      <summary><h2>Griglia delle SMA (in campione)</h2></summary>
+      <summary id="study-grid-summary"><h2>Griglia delle SMA (in campione)</h2></summary>
       <div class="row study-controls">
         <label>Criterio<select id="grid-metric"><option value="sharpe">Sharpe</option><option value="total_return">Rendimento %</option><option value="cagr">CAGR %</option><option value="max_drawdown">Max drawdown % (meno profondo)</option></select></label>
         <label>SMA brevi (separate da virgole)<input id="grid-short" type="text" inputmode="numeric" autocomplete="off" value="5,10,20,30,50"></label>
@@ -355,11 +370,13 @@
       </div>
       <div id="study-grid-body" class="scroll" tabindex="0" role="region" aria-label="Griglia delle SMA"><small>—</small></div>
     </details>
+    <div class="bt-note study-lock" id="study-grid-lock" hidden></div>
     <details id="study-multi" class="fold study">
-      <summary><h2>Più simboli</h2></summary>
+      <summary id="study-multi-summary"><h2>Più simboli</h2></summary>
       <div class="row study-controls"><label>Simboli (da 1 a 6, separati da virgole)<input id="multi-symbols" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value="SPY,QQQ,BTC-USD"></label></div>
       <div id="study-multi-body" class="scroll" tabindex="0" role="region" aria-label="Più simboli"><small>—</small></div>
     </details>
+    <div class="bt-note study-lock" id="study-multi-lock" hidden></div>
   </section>
 
   <section class="card wide">
@@ -613,15 +630,20 @@ function volParts(v) {
 function withinLimits(n, min, max, minOut = false, maxOut = false) {
   return Number.isFinite(n) && (minOut ? n > min : n >= min) && (maxOut ? n < max : n <= max);
 }
-function checkValues(raw) {
+// `spec`: la strategia scelta dal catalogo se non è quella delle medie mobili (giro 10): allora le due SMA non contano
+// (né si controllano né si mandano) e si controllano i campi della strategia, in `raw.strategy_fields`.
+function checkValues(raw, spec = null) {
   const text = (k) => (raw && typeof raw[k] === "string" ? raw[k].trim() : "");
   const values = {}, errors = [], parsed = {};
+  const other = !!(spec && spec.name !== DEFAULT_STRATEGY);
+  if (other) values.strategy = spec.name;   // solo per un'altra strategia: con le medie mobili i valori restano quelli di sempre
   values.symbol = text("symbol");
   if (!values.symbol) errors.push({ field: "symbol", text: "Simbolo: scrivi un simbolo, per esempio SPY o BTC-USD." });
   else if (values.symbol.length > 20) errors.push({ field: "symbol", text: "Simbolo: al massimo 20 caratteri." });
   for (const [field, label, min, max, whole, minOut = false, maxOut = false, off = ""] of FORM_NUMBERS) {
     const t = text(field);
     values[field] = t;
+    if (other && (field === "short_window" || field === "long_window")) continue;   // le SMA sono solo delle medie mobili
     if (off && t === "") continue;   // stop spento
     // «10.000» è ambiguo solo se diecimila sta nel campo: per quota, stop e trailing (al massimo 100)
     // «12.125» può essere solo dodici virgola qualcosa.
@@ -642,6 +664,11 @@ function checkValues(raw) {
   }
   if ("short_window" in parsed && "long_window" in parsed && parsed.short_window >= parsed.long_window)
     errors.push({ field: "short_window", text: `SMA breve deve essere minore di SMA lunga (ora ${parsed.short_window} e ${parsed.long_window}).` });
+  if (other) {
+    const fields = checkStrategyFields(spec, raw && raw.strategy_fields);
+    values.strategy_fields = fields.values;
+    errors.push(...fields.errors);
+  }
   // Stop col motore a eventi: non ancora modellati (l'API risponde 422 senza dire il campo). Quando lo saranno
   // basta EVENTS_MODEL_STOPS = true: il controllo sparisce.
   const stop = raw && raw.engine === "events" && !EVENTS_MODEL_STOPS
@@ -669,7 +696,8 @@ function checkValues(raw) {
     if (raw.engine !== "events")
       errors.push({ field: "sizer", text: "Rischio fisso per trade: vale solo con il motore a eventi. Scegli «A eventi» in Motore del backtest, oppure «Quota della cassa» in Dimensionamento." });
   }
-  const order = ["symbol", ...FORM_NUMBERS.map(f => f[0]), "sizer", ...VOL_NUMBERS.map(f => f[0])];
+  const order = ["symbol", ...FORM_NUMBERS.slice(0, 2).map(f => f[0]), ...(other ? spec.params.map(p => p.name) : []),
+                 ...FORM_NUMBERS.slice(2).map(f => f[0]), "sizer", ...VOL_NUMBERS.map(f => f[0])];
   errors.sort((a, b) => order.indexOf(a.field) - order.indexOf(b.field));
   return { values, errors };
 }
@@ -712,6 +740,178 @@ function botConfig(s) {
   if (typeof interval === "string" && interval) out.interval = interval;
   if (typeof period === "string" && period) out.period = period;
   return Object.keys(out).length ? out : null;
+}
+
+// Strategie per nome (giro 10, voce 72, contratto I21). Il catalogo arriva da GET /api/strategies (senza server da
+// web/static_api.strategies(), stessa forma): nome, etichetta, studi ammessi e campi con limiti e predefiniti. Finché
+// non arriva (o se l'API è di prima) il menu ha le sole medie mobili, con i campi #bt-short e #bt-long di sempre.
+// Tutto ciò che il catalogo dice si ricostruisce campo per campo e si mostra solo come testo.
+const DEFAULT_STRATEGY = "moving_average_crossover";
+const STRATEGY_NAME_RE = /^[a-z][a-z0-9_]{1,39}$/;
+const STRATEGY_LABELS = { moving_average_crossover: "Incrocio di medie mobili (SMA)", rsi_macd_fuzzy: "RSI + MACD + stocastico (regole fuzzy)" };
+const ALL_STUDIES = ["holdout", "monte-carlo", "signal-study", "grid", "multi"];
+const MA_ONLY_STUDIES = ["holdout", "grid"];   // web/report.MA_ONLY_STUDIES: cercano coppie di medie
+// Parametri comuni a tutte le strategie (strategy/quant_model.COMMON_PARAM_FIELDS): hanno i loro campi nel modulo.
+const STRATEGY_COMMON = ["initial_capital", "fee_bps", "risk_free_rate", "execution", "slippage_bps", "position_size_pct",
+  "stop_loss_pct", "take_profit_pct", "trailing_pct"];
+const STRATEGY_MAIN_FIELDS = 5;   // decisione 12: i primi 5 campi in vista, gli altri in «Altri parametri della strategia»
+const STRATEGY_LOCK_TEXT = "Solo per «Incrocio di medie mobili»: cerca coppie di medie.";
+const MA_SPEC = { name: DEFAULT_STRATEGY, label: STRATEGY_LABELS[DEFAULT_STRATEGY], description: "", studies: ALL_STUDIES.slice(),
+  params: [{ name: "short_window", label: "SMA breve", type: "int", min: 1, max: 400, min_open: false, max_open: false, default: null },
+           { name: "long_window", label: "SMA lunga", type: "int", min: 2, max: 500, min_open: false, max_open: false, default: null }] };
+const STRATEGY_FALLBACK = { default: DEFAULT_STRATEGY, strategies: [MA_SPEC] };
+// Il catalogo ricostruito (null se non è un catalogo). Una strategia con un campo illeggibile non si offre: la pagina
+// non saprebbe costruirne il modulo.
+function cleanCatalog(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.strategies)) return null;
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const text = (v, max, alt) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : alt);
+  const out = [], seen = new Set();
+  for (const s of body.strategies) {
+    if (!s || typeof s !== "object" || typeof s.name !== "string" || !STRATEGY_NAME_RE.test(s.name) || seen.has(s.name)) continue;
+    if (!Array.isArray(s.params) || s.params.length > 40) continue;
+    const params = [];
+    for (const p of s.params) {
+      if (!p || typeof p !== "object" || typeof p.name !== "string" || !STRATEGY_NAME_RE.test(p.name)) break;
+      if ((p.type !== "int" && p.type !== "float") || !isNum(p.min) || !isNum(p.max) || p.min > p.max) break;
+      params.push({ name: p.name, label: text(p.label, 60, p.name), type: p.type, min: p.min, max: p.max,
+        min_open: p.min_open === true, max_open: p.max_open === true, default: isNum(p.default) ? p.default : null });
+    }
+    if (params.length !== s.params.length || new Set(params.map(p => p.name)).size !== params.length) continue;
+    const studies = Array.isArray(s.studies) ? ALL_STUDIES.filter(x => s.studies.includes(x))
+      : s.name === DEFAULT_STRATEGY ? ALL_STUDIES.slice() : ALL_STUDIES.filter(x => !MA_ONLY_STUDIES.includes(x));
+    seen.add(s.name);
+    out.push({ name: s.name, label: text(s.label, 80, STRATEGY_LABELS[s.name] || s.name), description: text(s.description, 300, ""), studies, params });
+  }
+  if (!out.length) return null;
+  const def = typeof body.default === "string" && seen.has(body.default) ? body.default : seen.has(DEFAULT_STRATEGY) ? DEFAULT_STRATEGY : out[0].name;
+  return { default: def, strategies: out };
+}
+function strategyEntry(catalog, name) {
+  return catalog && Array.isArray(catalog.strategies) ? catalog.strategies.find(s => s.name === name) || null : null;
+}
+function strategyLabel(name, catalog = null) {
+  const e = strategyEntry(catalog, name);
+  return e ? e.label : has(STRATEGY_LABELS, name) ? STRATEGY_LABELS[name] : txt(name);
+}
+// Studi che la strategia ammette (nomi di /api/jobs: holdout, monte-carlo, …); senza catalogo la regola dell'API.
+function strategyStudies(name, catalog = null) {
+  const e = strategyEntry(catalog, name);
+  if (e) return e.studies;
+  return name === DEFAULT_STRATEGY ? ALL_STUDIES.slice() : ALL_STUDIES.filter(x => !MA_ONLY_STUDIES.includes(x));
+}
+// I parametri di una strategia in breve: «SMA 20/50», «RSI 14 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1»; per le
+// altre le etichette del catalogo. `sep` separa le due SMA («20 / 50» nello stato del bot).
+function strategyParamsText(name, p, catalog = null, sep = "/") {
+  p = p && typeof p === "object" ? p : {};
+  const v = (k) => (typeof p[k] === "number" && Number.isFinite(p[k]) ? plain(p[k]) : "—");
+  if (name === DEFAULT_STRATEGY || name === null || name === undefined) return `SMA ${num(p.short_window)}${sep}${num(p.long_window)}`;
+  if (name === "rsi_macd_fuzzy")
+    return `RSI ${v("rsi_window")} · MACD ${v("macd_fast")}/${v("macd_slow")}/${v("macd_signal")} · stocastico ${v("sto_k")}/${v("sto_smooth")} · soglia ${v("threshold")}`;
+  const e = strategyEntry(catalog, name);
+  const keys = e ? e.params.map(x => [x.name, x.label]) : Object.keys(p).filter(k => !STRATEGY_COMMON.includes(k)).sort().map(k => [k, k]);
+  return keys.filter(([k]) => typeof p[k] === "number" && Number.isFinite(p[k])).map(([k, label]) => `${label} ${plain(p[k])}`).join(" · ") || "—";
+}
+// Campi della strategia scelta (non le medie mobili, che hanno i loro campi in FORM_NUMBERS): stessi controlli dell'API
+// (web/report.parse_strategy_query) con i nomi del catalogo. `raw` = testi del modulo per campo. I vincoli tra campi
+// (MACD veloce < lenta, soglie in ordine) li controlla il server, che risponde con il suo testo.
+function checkStrategyFields(spec, raw) {
+  const values = {}, errors = [];
+  if (!spec || !Array.isArray(spec.params)) return { values, errors };
+  for (const p of spec.params) {
+    const t = raw && typeof raw[p.name] === "string" ? raw[p.name].trim() : "";
+    const whole = p.type === "int";
+    const n = (whole ? /^[+-]?\d+$/ : /^[+-]?\d+(?:[.,]\d+)?$/).test(t) ? Number(t.replace(",", ".")) : NaN;
+    if (!withinLimits(n, p.min, p.max, p.min_open, p.max_open)) {
+      const range = p.min_open || p.max_open
+        ? `${p.min_open ? "maggiore di" : "almeno"} ${plain(p.min)} e ${p.max_open ? "minore di" : "al massimo"} ${plain(p.max)}`
+        : `tra ${plain(p.min)} e ${plain(p.max)}`;
+      errors.push({ field: p.name, text: `${p.label}: scrivi un numero ${whole ? "intero " : ""}${range}.` });
+      continue;
+    }
+    values[p.name] = String(n === 0 ? 0 : n);
+  }
+  return { values, errors };
+}
+// Strategia, parametri e stop del bot dallo stato: `strategy` e `strategy_params` (tutti i campi della dataclass) e
+// gli stop da `strategy_exits` (I23, null con gli stop spenti) o, da uno stato senza quella chiave, dai campi degli stop
+// in strategy_params (spenti = null). null se lo stato non è un oggetto.
+function botStrategy(s) {
+  if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const name = typeof s.strategy === "string" && STRATEGY_NAME_RE.test(s.strategy) ? s.strategy : null;
+  const sp = s.strategy_params && typeof s.strategy_params === "object" && !Array.isArray(s.strategy_params) ? s.strategy_params : {};
+  const params = {};
+  for (const [k, v] of Object.entries(sp)) if (STRATEGY_NAME_RE.test(k) && isNum(v)) params[k] = v;
+  const ex = s.strategy_exits && typeof s.strategy_exits === "object" && !Array.isArray(s.strategy_exits) ? s.strategy_exits : sp;
+  const stops = Object.fromEntries(["stop_loss_pct", "take_profit_pct", "trailing_pct"].map(k => [k, isNum(ex[k]) && ex[k] > 0 ? ex[k] : null]));
+  return { name, params, stops };
+}
+// Un prezzo del bot (livelli e prezzi d'ingresso): 2 decimali da 1 in su, 6 sotto.
+function priceText(v) {
+  return typeof v === "number" && Number.isFinite(v) ? num(v, Math.abs(v) >= 1 ? 2 : 6) : "—";
+}
+// Uscite della strategia nel bot (I23, status.strategy_exits): «spente» con null, altrimenti livelli in %, la posizione
+// con i livelli in prezzo, le candele decise con la regola prudente e il blocco del rientro. null se non è leggibile.
+function exitsText(ex) {
+  if (ex === null) return "spente";
+  if (!ex || typeof ex !== "object" || Array.isArray(ex)) return null;
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const pct = (k, label) => (isNum(ex[k]) && ex[k] > 0 ? `${label} ${plain(ex[k])}%` : `${label} spento`);
+  let t = [pct("stop_loss_pct", "stop"), pct("take_profit_pct", "target"), pct("trailing_pct", "trailing")].join(" · ");
+  const tr = ex.trade && typeof ex.trade === "object" && !Array.isArray(ex.trade) ? ex.trade : null;
+  if (tr) {
+    const levels = [["stop_level", "stop"], ["target_level", "target"], ["trailing_level", "trailing"]]
+      .filter(([k]) => isNum(tr[k])).map(([k, label]) => `${label} ${priceText(tr[k])}`);
+    t += `; in posizione da ${priceText(tr.entry_price)} (candela ${when(tr.entry_bar)})` + (levels.length ? `: ${levels.join(", ")}` : "") +
+      (typeof tr.checked_through === "string" && tr.checked_through ? `; candele controllate fino al ${when(tr.checked_through)}` : "") +
+      (tr.rebuilt === true ? "; stato ricostruito dopo un riavvio (si controlla dalla candela chiusa successiva)" : "");
+  }
+  if (isNum(ex.prudent_bars) && ex.prudent_bars > 0)
+    t += `; ${ex.prudent_bars === 1 ? "1 candela" : `${num(ex.prudent_bars)} candele`} con stop e target insieme: vale lo stop`;
+  if (ex.stopped === true) t += "; niente rientro finché il segnale non torna a 0";
+  if (typeof ex.note === "string" && ex.note) t += `; ${ex.note}`;
+  return t;
+}
+// Un'uscita della strategia (`fired` del segnale o `last_exit` dello stato): motivo, candela, livello e prezzo eseguito.
+function exitFiredText(f) {
+  if (!f || typeof f !== "object" || Array.isArray(f)) return null;
+  return `${reasonText(f.reason)} sulla candela ${when(f.bar)}: livello ${priceText(f.level_price)}, eseguita a ${priceText(f.fill_price)}`;
+}
+
+// Lente (giro 10, voce 37, contratto I22): candele più fini per le barre che toccano stop e target. Scelte di
+// web/report.LENS_CHOICES; la pagina offre solo quelle più fini delle candele del backtest e solo con take profit e
+// stop loss (o trailing stop): senza, nessuna candela tocca due livelli.
+const LENS_LABELS = { off: "Nessuna (regola prudente)", "1m": "1 minuto", "5m": "5 minuti", "15m": "15 minuti", "30m": "30 minuti", "1h": "1 ora" };
+const LENS_MINUTES = { "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60 };
+const INTERVAL_MINUTES = { "1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1h": 60, "1d": 1440, "1wk": 10080, "1mo": 43200 };
+function lensOptions(interval) {
+  if (!has(INTERVAL_MINUTES, interval)) return [];
+  return Object.keys(LENS_MINUTES).filter(k => LENS_MINUTES[k] < INTERVAL_MINUTES[interval]);
+}
+// Perché la lente non si può scegliere ("" se si può). `stops`: i testi dei tre campi degli stop ("" = spento).
+function lensWhy(interval, stops) {
+  const on = (k) => !!(stops && typeof stops[k] === "string" && stops[k].trim());
+  if (!lensOptions(interval).length) return `Lente non disponibile: non ci sono candele più fini di ${has(BT_INTERVALS, interval) ? BT_INTERVALS[interval] : txt(interval)}.`;
+  if (!on("take_profit_pct") || !(on("stop_loss_pct") || on("trailing_pct")))
+    return "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli.";
+  return "";
+}
+// La riga «Lente» delle ipotesi (`assumptions.lens`, solo se la lente è chiesta): usata, con candele e date; non usata,
+// il motivo del server. null se manca.
+function lensText(l) {
+  if (!l || typeof l !== "object" || Array.isArray(l)) return null;
+  const code = typeof l.interval === "string" && l.interval ? l.interval : l.requested;
+  const name = has(LENS_LABELS, code) && code !== "off" ? LENS_LABELS[code] : txt(code);
+  if (l.used !== true) return typeof l.reason === "string" && l.reason ? l.reason : `Lente ${name}: non usata.`;
+  const utc = timeKind(l.end) === "utc" ? " (ora UTC)" : "";
+  return `${name}, ${num(l.rows)} candele dal ${when(l.start)} al ${when(l.end)}${utc}` +
+    (typeof l.period === "string" && l.period ? ` (periodo ${l.period})` : "");
+}
+// «Barre ambigue N · decise dalla lente R · regola prudente U» (`metrics.lens`); null se manca.
+function lensBarsText(m) {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+  return `Barre ambigue ${num(m.ambiguous_bars)} · decise dalla lente ${num(m.resolved)} · regola prudente ${num(m.unresolved)}`;
 }
 // Confronto di una metrica della strategia con la stessa del Buy & Hold (Piano 51), sui numeri come
 // vengono mostrati con `digits` decimali: due valori che si leggono uguali sono «pari». `mode`:
@@ -762,7 +962,9 @@ function assumptionRows(a, asOf, warm = null) {
       : fixedQty ? `quantità fissa ${plain(sizing.trade_quantity)} a ogni acquisto (TRADE_QUANTITY)`
       : `${shareText(sizing.position_size_pct)}% della cassa a ogni acquisto` +
         (sizing.trade_quantity_modeled === false ? "; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest" : "")],
-    ["stops", "Stop", stops.length ? `${stops.join(" · ")} (solo nel backtest: il bot non li applica)` : "spenti"],
+    ["stops", "Stop", stops.length ? `${stops.join(" · ")} (nel bot solo se impostati: STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT)` : "spenti"],
+    // Giro 10 (I22): la riga c'è solo se la lente è stata chiesta.
+    ...(lensText(a.lens) ? [["lens", "Lente", lensText(a.lens)]] : []),
     ["annualization", "Annualizzazione", `${num(ann.bars_per_year)} barre l'anno` +
       (ann.method === "market" ? " (dal mercato e dalle candele)" : ann.method === "measured" ? " (misurate dalle date dei dati)" : "")],
     ["initial_capital", "Capitale iniziale", num(a.initial_capital)],
@@ -1343,9 +1545,18 @@ function cleanHistoryEntry(e) {
   const pick = (src, keys) => Object.fromEntries(keys.map(k => [k, finiteOr(src[k])]));
   const curve = Array.isArray(e.curve) ? e.curve.filter(q => Array.isArray(q) && typeof q[0] === "string")
     .map(q => [q[0].slice(0, 32), finiteOr(q[1]), finiteOr(q[2])]) : [];
-  return { v: 1, id: e.id, saved_at: new Date(t).toISOString(), symbol: textOr(e.symbol, 20), interval: textOr(e.interval, 8),
+  const out = { v: 1, id: e.id, saved_at: new Date(t).toISOString(), symbol: textOr(e.symbol, 20), interval: textOr(e.interval, 8),
     period: textOr(e.period, 8), data_source: textOr(e.data_source, 20), engine: textOr(e.engine, 20), params, assumptions,
     metrics: pick(m, HISTORY_METRICS), benchmark: pick(b, HISTORY_BENCH), curve: reduceCurve(curve) };
+  // Giro 10: strategia diversa dalle medie mobili e lente, solo se la prova le ha (una voce senza strategia è delle medie
+  // mobili, come tutte quelle salvate prima). Nomi controllati, solo numeri finiti, al massimo 40 campi.
+  if (typeof e.strategy === "string" && STRATEGY_NAME_RE.test(e.strategy) && e.strategy !== DEFAULT_STRATEGY) {
+    out.strategy = e.strategy;
+    out.strategy_params = Object.fromEntries(Object.entries(plainObj(e.strategy_params))
+      .filter(([k, v]) => STRATEGY_NAME_RE.test(k) && !STRATEGY_COMMON.includes(k) && finiteOr(v) !== null).slice(0, 40));
+  }
+  if (typeof e.lens === "string" && has(LENS_MINUTES, e.lens)) out.lens = e.lens;
+  return out;
 }
 // Identificativo di una voce: ora e un pezzo casuale, solo [a-z0-9-].
 function historyId(now, rnd = Math.random) {
@@ -1363,8 +1574,14 @@ function historyEntry(body, now = Date.now(), id = null) {
   if (sizing.trade_quantity_modeled === true) params.trade_quantity = sizing.trade_quantity;
   if (sizing.sizer === "volatility")
     Object.assign(params, { sizer: "volatility", risk_pct: sizing.risk_pct, atr_mult: sizing.atr_mult, atr_window: sizing.atr_window });
+  // Strategia (giro 10): i campi propri da metrics.params, senza i comuni; lente: quella chiesta (assumptions.lens).
+  const strategy = typeof m.strategy === "string" ? m.strategy : null;
+  const strategyParams = strategy && strategy !== DEFAULT_STRATEGY
+    ? Object.fromEntries(Object.entries(p).filter(([k]) => !STRATEGY_COMMON.includes(k))) : undefined;
+  const lens = plainObj(a.lens).requested;
   return cleanHistoryEntry({ v: 1, id: id || historyId(now), saved_at: new Date(now).toISOString(),
     symbol: body.symbol, interval: body.interval, period: body.period, data_source: body.data_source ?? a.data_source, engine: a.engine ?? m.engine,
+    strategy, strategy_params: strategyParams, lens,
     params,
     assumptions: { period_start: a.period_start ?? m.start, period_end: a.period_end ?? m.end, bars: a.bars ?? m.bars,
       warmup_bars: a.warmup_bars ?? m.warmup_bars, data_warning: a.data_warning, bars_per_year: ann.bars_per_year ?? m.bars_per_year,
@@ -1373,9 +1590,12 @@ function historyEntry(body, now = Date.now(), id = null) {
     curve: reduceCurve(pts.map(q => [q.date, pct(q.equity), pct(q.benchmark)])) });
 }
 // La stessa prova: parametri, motore, simbolo, candele, periodo e impronta dei dati uguali.
+// Strategia e lente (giro 10) contano solo se la voce le ha: le voci delle medie mobili hanno la chiave di prima.
 function historyKey(e) {
+  const extra = e.strategy || e.lens
+    ? [[e.strategy || DEFAULT_STRATEGY, Object.entries(e.strategy_params || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)), e.lens || null]] : [];
   return JSON.stringify([HISTORY_PARAMS.map(k => e.params[k] ?? null), e.engine, e.symbol, e.interval, e.period, e.assumptions.dataset_sha256,
-    HISTORY_SIZING.map(k => e.params[k] ?? null)]);
+    HISTORY_SIZING.map(k => e.params[k] ?? null), ...extra]);
 }
 // La voce nuova in cima; una prova ripetuta sostituisce la vecchia; al massimo `max` voci e `bytes` byte di JSON
 // (si tolgono le più vecchie, in fondo).
@@ -1405,6 +1625,8 @@ function savedText(iso) {
   return Number.isFinite(d.getTime()) ? `${two(d.getDate())}/${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}` : "—";
 }
 const smaText = (p) => `SMA ${num(p.short_window)}/${num(p.long_window)}`;
+// La strategia di una voce in breve: «SMA 20/50» (medie mobili, anche le voci di prima) o i parametri dell'altra.
+const entryText = (e) => (e.strategy ? strategyParamsText(e.strategy, e.strategy_params) : smaText(e.params));
 // Impronta dei dati per il confronto: lo SHA-256 o, da un'API che non lo dà, simbolo, candele, periodo, fonte e date.
 const historyPrint = (e) => e.assumptions.dataset_sha256 ||
   [e.symbol, e.interval, e.period, e.data_source, e.assumptions.period_start, e.assumptions.period_end].map(txt).join("|");
@@ -1429,13 +1651,16 @@ function historyCompare(entries) {
     { title: "Buy & Hold", rows: [row("Buy & Hold rendimento %", e => toned(e.benchmark.total_return_pct, 2)),
       row("Scarto dal Buy & Hold (punti)", gap), row("Buy & Hold CAGR %", e => toned(e.benchmark.cagr_pct, 2)),
       row("Buy & Hold Sharpe", e => cell(num(e.benchmark.sharpe_ratio, 3))), row("Buy & Hold max drawdown %", e => cell(num(e.benchmark.max_drawdown_pct, 2)))] },
-    { title: "Parametri", rows: [row("SMA breve / lunga", e => cell(`${num(e.params.short_window)} / ${num(e.params.long_window)}`)),
+    { title: "Parametri", rows: [row("Strategia", e => cell(strategyLabel(e.strategy || DEFAULT_STRATEGY))),
+      row("Parametri della strategia", e => cell(e.strategy ? strategyParamsText(e.strategy, e.strategy_params) : "—")),
+      row("SMA breve / lunga", e => cell(e.strategy ? "—" : `${num(e.params.short_window)} / ${num(e.params.long_window)}`)),
       row("Capitale iniziale", e => cell(num(e.params.initial_capital))), row("Commissione (bps)", e => cell(num(e.params.fee_bps))),
       row("Slippage (bps)", e => cell(num(e.params.slippage_bps))), row("Esecuzione", e => cell(txt(e.params.execution))),
       row("Quota investita %", e => cell(e.params.trade_quantity ? "—" : shareText(e.params.position_size_pct))),
       row("Quantità fissa", e => cell(e.params.trade_quantity ? plain(e.params.trade_quantity) : "—")),
       row("Stop loss %", e => cell(pct(e, "stop_loss_pct"))), row("Take profit %", e => cell(pct(e, "take_profit_pct"))),
-      row("Trailing stop %", e => cell(pct(e, "trailing_pct"))), row("Motore", e => cell(e.engine === "events" ? "a eventi" : e.engine === "vectorized" ? "vettorizzato" : txt(e.engine)))] },
+      row("Trailing stop %", e => cell(pct(e, "trailing_pct"))),
+      row("Lente", e => cell(e.lens && has(LENS_LABELS, e.lens) ? LENS_LABELS[e.lens] : "nessuna")), row("Motore", e => cell(e.engine === "events" ? "a eventi" : e.engine === "vectorized" ? "vettorizzato" : txt(e.engine)))] },
     { title: "Ipotesi", rows: [row("Simbolo, candele, periodo", e => cell(`${txt(e.symbol)} · ${txt(e.interval)} · ${txt(e.period)}`)),
       row("Fonte dei dati", e => cell(txt(e.data_source) + (e.assumptions.data_warning === true ? " (simulati)" : ""))),
       row("Periodo valutato", e => cell(`${when(e.assumptions.period_start)} → ${when(e.assumptions.period_end)}`)),
@@ -1455,7 +1680,7 @@ function historyCompare(entries) {
     for (const c of curves) for (const q of c) if (!at.has(q[0]) && q[col] !== null) at.set(q[0], q[col]);
     return labels.map(d => (at.has(d) ? at.get(d) : null)); };
   const last = (data) => { for (let i = data.length - 1; i >= 0; i--) if (data[i] !== null) return data[i]; return null; };
-  const lines = entries.map((e, i) => ({ label: `Prova ${i + 1}: ${txt(e.symbol)} ${smaText(e.params)}`, data: series([e.curve], 1),
+  const lines = entries.map((e, i) => ({ label: `Prova ${i + 1}: ${txt(e.symbol)} ${entryText(e)}`, data: series([e.curve], 1),
     color: HISTORY_COLORS[i % HISTORY_COLORS.length], dash: HISTORY_DASHES[i % HISTORY_DASHES.length], bench: false }));
   // Un Buy & Hold per dati e periodo valutato: con riscaldamenti diversi (SMA lunghe diverse) le curve partono da
   // date diverse e sono in % da capitali investiti in giorni diversi; mescolarle darebbe una linea a zig-zag.
@@ -1471,7 +1696,7 @@ function historyCompare(entries) {
   const aria = "Confronto delle equity in % dal capitale iniziale: " +
     lines.map(l => `${l.label} ${last(l.data) === null ? "—" : signed(last(l.data), 2) + "%"}`).join("; ") +
     (labels.length ? `, dal ${when(labels[0])} al ${when(labels[labels.length - 1])}.` : ".");
-  return { heads: entries.map((e, i) => ({ title: `Prova ${i + 1}`, sub: `${txt(e.symbol)} ${txt(e.interval)} · ${smaText(e.params)}`, when: savedText(e.saved_at) })),
+  return { heads: entries.map((e, i) => ({ title: `Prova ${i + 1}`, sub: `${txt(e.symbol)} ${txt(e.interval)} · ${entryText(e)}`, when: savedText(e.saved_at) })),
     groups, warnings, chart: { labels, lines, aria } };
 }
 
@@ -1819,6 +2044,13 @@ async function staticGet(path, q, ms = 0) {
     return { ok: true, status: 200, body: { symbol: lastStatus && lastStatus.symbol || null, initial_capital: null, source: "equity.csv",
                                             rows: rows.slice(-Number(q.get("limit") || 1000)) } };
   }, ms);
+  // Catalogo delle strategie (giro 10, I21): web/static_api.strategies(), uguale a GET /api/strategies.
+  if (path === "/api/strategies") {
+    const ctx = await loadPython();
+    if (typeof ctx.api.strategies !== "function")
+      return { ok: false, status: 404, body: { detail: "/api/strategies non disponibile senza server: questa versione del sito non lo ha" } };
+    return { ok: true, status: 200, body: JSON.parse(ctx.json.dumps(ctx.api.strategies())) };
+  }
   const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs", "/api/rating": "rating" }[path];
   const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study",
                   "/api/backtest/grid": "grid", "/api/backtest/multi": "multi" }[path];
@@ -2032,9 +2264,19 @@ function drawStatus(s) {
   const quality = s.data && s.data.quality && typeof s.data.quality === "object" ? s.data.quality : {};
   const actions = s.mode === "github-actions";
   // Prima il markup (se manca un campo si ferma qui, senza toccare la pagina), poi il badge.
+  // Strategia (giro 10): etichetta e parametri in breve; per le medie mobili «SMA 20 / 50» come prima. s.params si legge
+  // comunque: uno stato senza params non è valido (la sezione lo dice).
+  const base = s.params, bs = botStrategy(s) || { name: null, params: {} };
+  const smaParams = { short_window: base.short_window, long_window: base.long_window, ...bs.params };
+  const ex = "strategy_exits" in s ? exitsText(s.strategy_exits) : null;
+  const fired = exitFiredText(sig.strategy_exit && typeof sig.strategy_exit === "object" ? sig.strategy_exit.fired : null)
+    || exitFiredText(s.strategy_exits && s.strategy_exits.last_exit);
   const html = kv({
-    Simbolo: s.symbol, Strategia: s.strategy,
-    "SMA": `${s.params.short_window} / ${s.params.long_window}`,
+    Simbolo: s.symbol,
+    Strategia: `${strategyLabel(bs.name ?? s.strategy, strategyCatalog)} · ${strategyParamsText(bs.name ?? DEFAULT_STRATEGY, smaParams, strategyCatalog, " / ")}`,
+    // Giro 10 (I23): uscite della strategia nel bot; la riga c'è se lo stato ha la chiave (null = spente).
+    ...(ex !== null ? { "Uscite della strategia": ex } : {}),
+    ...(fired ? { "Ultima uscita della strategia": fired } : {}),
     "Sorgente dati": `${s.data_source} (ultima: ${s.last_data_source_used || "—"})`,
     Candele: `${s.data_interval} (storico ${s.data_period})`,
     ...(actions
@@ -2425,6 +2667,135 @@ syncPeriods();
 // stop solo se compilati, perché vuoti sono spenti. Motore e quantità fissa (giro 4) solo nella
 // richiesta di /api/backtest e solo col motore a eventi: `q` (costi e studi) resta vettorizzata, e
 // col motore predefinito la richiesta del backtest è quella di sempre.
+// Strategia (giro 10, voce 72, I21). Il menu #bt-strategy ha le strategie del catalogo (finché non arriva, e con un'API
+// che non ha /api/strategies, le sole medie mobili); per le medie mobili restano #bt-short e #bt-long, per le altre i
+// campi si costruiscono dal catalogo (#bt-sp-<campo>, i primi 5 in vista e gli altri in «Altri parametri della
+// strategia»). I testi scritti in una strategia restano se si passa a un'altra e si torna indietro.
+let strategyCatalog = null;          // catalogo ricostruito (cleanCatalog), dal server o da Python nel browser
+let strategyState = "idle";          // idle | loading | ok | missing (API di prima: 404) | error
+let strategySeq = 0, strategyNoteKey = "";
+const spInputs = {};                 // campo → <input> della strategia mostrata (gli elementi generati non si cercano per id)
+const spSaved = {};                  // strategia → { campo: testo } scritti nel modulo
+let spShown = DEFAULT_STRATEGY;      // strategia di cui sono costruiti i campi
+const currentCatalog = () => strategyCatalog || STRATEGY_FALLBACK;
+const chosenSpec = () => strategyEntry(currentCatalog(), $("bt-strategy").value) || MA_SPEC;
+// Il modulo è stato toccato dopo «Usa la configurazione del bot»: la riga torna a dire cosa fa il pulsante.
+function formTouched() {
+  if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
+}
+function strategySay(text, retry = false) {
+  const note = $("bt-strategy-note"), key = text + "|" + retry;
+  if (key === strategyNoteKey) return;
+  strategyNoteKey = key;
+  note.textContent = ""; note.hidden = !text; note.className = "note" + (retry ? " error" : "");
+  if (!text) return;
+  const span = document.createElement("span");
+  span.textContent = text; note.append(span);
+  if (!retry) return;
+  const button = document.createElement("button");
+  button.type = "button"; button.className = "secondary"; button.textContent = "Riprova";
+  button.setAttribute("aria-label", "Riprova: catalogo delle strategie");
+  button.addEventListener("click", () => { if (strategyState === "error") { strategyState = "idle"; loadStrategies(); } });
+  note.append(button);
+}
+// Le opzioni del menu dal catalogo; resta scelta `keep` (o quella di adesso) se c'è ancora, altrimenti le medie mobili.
+function fillStrategyMenu(keep = null) {
+  const select = $("bt-strategy"), cat = currentCatalog(), want = keep || select.value || DEFAULT_STRATEGY;
+  select.textContent = "";
+  for (const st of cat.strategies) {
+    const option = document.createElement("option");
+    option.value = st.name; option.textContent = st.label;
+    select.append(option);
+  }
+  select.value = strategyEntry(cat, want) ? want : strategyEntry(cat, DEFAULT_STRATEGY) ? DEFAULT_STRATEGY : cat.default;
+  showStrategyFields();
+}
+// Mostra i campi della strategia scelta: le due SMA per le medie mobili, altrimenti quelli del catalogo.
+function showStrategyFields() {
+  const spec = chosenSpec(), ma = spec.name === DEFAULT_STRATEGY;
+  if (spShown !== DEFAULT_STRATEGY)
+    spSaved[spShown] = { ...(spSaved[spShown] || {}), ...Object.fromEntries(Object.entries(spInputs).map(([k, el]) => [k, el.value])) };
+  for (const k of Object.keys(spInputs)) delete spInputs[k];
+  $("bt-short-box").hidden = !ma; $("bt-long-box").hidden = !ma;
+  const main = $("bt-strategy-main"), more = $("bt-strategy-more-fields");
+  main.textContent = ""; more.textContent = "";
+  if (!ma) spec.params.forEach((p, i) => {
+    const label = document.createElement("label"), span = document.createElement("span"), input = document.createElement("input");
+    const id = "bt-sp-" + p.name, saved = (spSaved[spec.name] || {})[p.name];
+    label.setAttribute("for", id); span.textContent = p.label;
+    input.id = id; input.dataset.field = p.name; input.setAttribute("autocomplete", "off");
+    if (p.type === "int") {
+      input.type = "number"; input.setAttribute("step", "1"); input.setAttribute("inputmode", "numeric");
+      input.setAttribute("min", String(p.min_open ? p.min + 1 : p.min)); input.setAttribute("max", String(p.max_open ? p.max - 1 : p.max));
+    } else {
+      input.type = "text"; input.setAttribute("inputmode", "decimal");
+    }
+    input.setAttribute("aria-describedby", p.type === "int" ? "bt-strategy-note" : "bt-strategy-note bt-decimal-note");
+    input.value = typeof saved === "string" ? saved : p.default !== null ? plain(p.default) : "";
+    for (const type of ["input", "change"]) input.addEventListener(type, formTouched);
+    label.append(span, input);
+    (i < STRATEGY_MAIN_FIELDS ? main : more).append(label);
+    spInputs[p.name] = input;
+  });
+  main.hidden = ma;
+  $("bt-strategy-more").hidden = ma || spec.params.length <= STRATEGY_MAIN_FIELDS;
+  spShown = spec.name;
+  syncStudyLocks();
+}
+$("bt-strategy").addEventListener("change", () => { showStrategyFields(); formTouched(); });
+// Catalogo delle strategie: con il server all'apertura della pagina, senza server quando Python è pronto (lo carica il
+// primo backtest). 404 = API (o sito) di prima: niente menu e una riga che lo dice; altri errori: riga con «Riprova».
+async function loadStrategies() {
+  if (strategyState === "loading" || strategyState === "ok" || strategyState === "missing") return strategyState;
+  const seq = ++strategySeq;
+  strategyState = "loading";
+  let r = null, why = null;
+  try {
+    const sent = apiGet("/api/strategies", new URLSearchParams(), STATIC && !pyLoaded ? PYTHON_LOAD_TIMEOUT_MS : SECTION_TIMEOUT_MS);
+    sent.catch(() => {});
+    r = await sent;
+  } catch (e) { why = errorText(e, navigator.onLine !== false); }
+  if (seq !== strategySeq) return "superseded";
+  if (why === null && r.ok) {
+    const cat = cleanCatalog(r.body);
+    if (cat) {
+      strategyCatalog = cat; strategyState = "ok";
+      $("bt-strategy-box").hidden = false; strategySay("");
+      fillStrategyMenu();
+      return "ok";
+    }
+    why = "risposta non valida";
+  }
+  if (why === null && r.status === 404) {
+    strategyState = "missing";
+    $("bt-strategy-box").hidden = true;
+    strategySay(STATIC ? "Strategie: solo medie mobili (questa versione del sito non ha il catalogo delle strategie)."
+                       : "Strategie: solo medie mobili (questa API non ha /api/strategies).");
+    return "missing";
+  }
+  if (why === null) { const d = r.body && r.body.detail; why = `errore ${r.status}` + (typeof d === "string" && d ? `: ${d}` : ""); }
+  strategyState = "error";
+  strategySay(`Strategie: catalogo non caricato (${why}); per ora solo le medie mobili.`, true);
+  return "error";
+}
+
+// Lente (giro 10, voce 37, I22): solo con take profit e stop (o trailing) e solo le candele più fini di quelle scelte;
+// va soltanto nella richiesta di /api/backtest (costi e studi non la usano, come il motore).
+fillSelect("bt-lens", LENS_LABELS, "off", false);
+const lensStops = () => ({ stop_loss_pct: $("bt-stop").value, take_profit_pct: $("bt-target").value, trailing_pct: $("bt-trailing").value });
+function syncLens() {
+  const interval = $("bt-interval").value, select = $("bt-lens"), allowed = lensOptions(interval), note = $("bt-lens-off");
+  for (const option of [...select.options]) option.disabled = option.value !== "off" && !allowed.includes(option.value);
+  if (select.value !== "off" && !allowed.includes(select.value)) select.value = "off";
+  const why = lensWhy(interval, lensStops());
+  select.disabled = !!why;
+  if (note.textContent !== why) note.textContent = why;
+  note.hidden = !why;
+}
+for (const id of ["bt-stop", "bt-target", "bt-trailing"]) for (const type of ["input", "change"]) $(id).addEventListener(type, syncLens);
+$("bt-interval").addEventListener("change", syncLens);
+syncLens();
+
 const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "bt-long", initial_capital: "bt-capital",
                    fee_bps: "bt-fee", slippage_bps: "bt-slippage", position_size_pct: "bt-size", stop_loss_pct: "bt-stop",
                    take_profit_pct: "bt-target", trailing_pct: "bt-trailing", trade_quantity: "bt-qty",
@@ -2432,16 +2803,24 @@ const FORM_IDS = { symbol: "bt-symbol", short_window: "bt-short", long_window: "
 const ADVANCED_FIELDS = ["initial_capital", "fee_bps", "slippage_bps", "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct", "trade_quantity",
                          "sizer", "risk_pct", "atr_mult", "atr_window"];
 const STOP_FIELDS = ["stop_loss_pct", "take_profit_pct", "trailing_pct"];
+// Strategia (giro 10): con le medie mobili la richiesta è quella di sempre (nessun `strategy`); con un'altra strategia
+// `strategy` e i soli suoi campi, mai le due SMA. Lente solo nella richiesta del backtest, solo se si può usare.
 function readForm() {
   syncPeriods();
-  const engine = $("bt-engine").value;
-  const { values, errors } = checkValues({ ...Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])), engine });
-  const q = new URLSearchParams({ symbol: values.symbol, interval: $("bt-interval").value, period: $("bt-period").value,
-    short_window: values.short_window, long_window: values.long_window, initial_capital: values.initial_capital,
-    fee_bps: values.fee_bps, slippage_bps: values.slippage_bps, execution: $("bt-exec").value,
-    position_size_pct: values.position_size_pct });
+  syncLens();
+  const engine = $("bt-engine").value, spec = chosenSpec(), other = spec.name !== DEFAULT_STRATEGY;
+  const { values, errors } = checkValues({ ...Object.fromEntries(Object.entries(FORM_IDS).map(([k, id]) => [k, $(id).value])), engine,
+    strategy_fields: Object.fromEntries(Object.entries(spInputs).map(([k, el]) => [k, el.value])) }, other ? spec : null);
+  const interval = $("bt-interval").value;
+  const q = new URLSearchParams([["symbol", values.symbol], ["interval", interval], ["period", $("bt-period").value],
+    ...(other ? [["strategy", spec.name], ...spec.params.filter(p => p.name in values.strategy_fields).map(p => [p.name, values.strategy_fields[p.name]])]
+              : [["short_window", values.short_window], ["long_window", values.long_window]]),
+    ["initial_capital", values.initial_capital], ["fee_bps", values.fee_bps], ["slippage_bps", values.slippage_bps],
+    ["execution", $("bt-exec").value], ["position_size_pct", values.position_size_pct]]);
   for (const k of STOP_FIELDS) if (values[k]) q.set(k, values[k]);
   const bq = new URLSearchParams(q);
+  const lens = $("bt-lens").value;
+  if (lens !== "off" && lensOptions(interval).includes(lens) && !lensWhy(interval, values)) bq.set("lens", lens);
   // Col motore a eventi il dimensionamento va sempre esplicito (I19): senza, l'API userebbe quello del bot (SIZER), non
   // quello del modulo. Rischio fisso: i suoi tre numeri; altrimenti quantità fissa (> 0) o quota della cassa.
   if (values.sizer === "volatility") {
@@ -2460,7 +2839,12 @@ function markInvalid(errors) {
   for (const [field, id] of Object.entries(FORM_IDS)) {
     if (bad.has(field)) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid");
   }
+  for (const [field, el] of Object.entries(spInputs)) {
+    if (bad.has(field)) el.setAttribute("aria-invalid", "true"); else el.removeAttribute("aria-invalid");
+  }
 }
+// Il campo del modulo di un errore: quelli fissi per id, quelli della strategia dagli elementi generati.
+const fieldEl = (field) => (has(FORM_IDS, field) ? $(FORM_IDS[field]) : spInputs[field] || null);
 
 // Pezzi della scheda del backtest che dipendono dall'ultimo risultato: si svuotano a ogni
 // nuovo calcolo (grafico e costi compresi), così durante l'attesa e dopo un errore non
@@ -2507,7 +2891,7 @@ $("bt-run").addEventListener("click", runBacktest);
 // «Usa la configurazione del bot»: attivo quando lo stato del bot è arrivato e dice almeno un
 // parametro; altrimenti disattivato (aria-disabled), con il motivo scritto sotto.
 let botKnown = false;   // lo stato del bot è stato chiesto almeno una volta (bene o male)
-const BOT_READY = "Carica nel modulo simbolo, candele, periodo, SMA, capitale, costi, quota investita, quantità fissa e dimensionamento del bot (stop spenti) ed esegue il backtest; con una quantità fissa o il rischio fisso per trade usa il motore a eventi.";
+const BOT_READY = "Carica nel modulo simbolo, candele, periodo, strategia e suoi parametri, capitale, costi, quota investita, quantità fissa, dimensionamento e stop del bot ed esegue il backtest; con una quantità fissa o il rischio fisso per trade usa il motore a eventi.";
 function syncBotButton() {
   const button = $("bt-bot"), note = $("bt-bot-note"), cfg = botConfig(lastStatus);
   const why = cfg ? "" : !botKnown ? "Configurazione del bot: in caricamento…"
@@ -2526,16 +2910,33 @@ function syncBotButton() {
 // Modulo toccato dopo «Usa la configurazione del bot»: non è più la configurazione del bot,
 // e la riga torna a dire cosa fa il pulsante.
 for (const id of ["bt-symbol", "bt-interval", "bt-period", "bt-short", "bt-long", "bt-capital", "bt-fee", "bt-slippage", "bt-exec",
-                  "bt-size", "bt-stop", "bt-target", "bt-trailing", "bt-engine", "bt-qty", "bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window"]) {
-  for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
-    if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
-  });
+                  "bt-size", "bt-stop", "bt-target", "bt-trailing", "bt-engine", "bt-qty", "bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window",
+                  "bt-lens"]) {
+  for (const type of ["input", "change"]) $(id).addEventListener(type, formTouched);
 }
 const BOT_FIELDS = { symbol: "simbolo", interval: "candele", period: "periodo", short_window: "SMA breve", long_window: "SMA lunga",
                      initial_capital: "capitale", fee_bps: "commissione", slippage_bps: "slippage", position_size_pct: "quota investita" };
+// Giro 10: anche strategia e suoi campi (status.strategy e strategy_params) e gli stop del bot (status.strategy_exits,
+// I23): il bot li applica dalla candela dopo quella dell'acquisto. La lente si spegne (il bot non ne ha). Una strategia
+// che il menu non ha (catalogo non arrivato, API di prima): il resto si carica, il backtest non parte.
 function useBotConfig() {
   const cfg = botConfig(lastStatus), note = $("bt-bot-note");
   if (!cfg || btBusy) return;
+  const bs = botStrategy(lastStatus) || { name: null, params: {}, stops: {} };
+  const botName = bs.name || DEFAULT_STRATEGY, spec = strategyEntry(currentCatalog(), botName);
+  if (spec) {
+    $("bt-strategy").value = botName;
+    showStrategyFields();
+    for (const p of botName === DEFAULT_STRATEGY ? [] : spec.params) {
+      const el = spInputs[p.name], v = bs.params[p.name];
+      if (!el) continue;
+      if (typeof v === "number" && Number.isFinite(v)) el.value = plain(v); else if (p.default !== null) el.value = plain(p.default);
+      el.removeAttribute("aria-invalid");
+    }
+  }
+  const unknown = spec ? "" : `Il bot usa la strategia «${strategyLabel(botName)}», che il modulo non ha (` +
+    (strategyState === "missing" ? "questa API non ha /api/strategies" : strategyState === "error" ? "catalogo delle strategie non caricato"
+      : "catalogo delle strategie in caricamento") + ")";
   // Numeri con la virgola e tutte le cifre (12,5; 0,0000001), come li scrive chi usa il modulo.
   const set = (id, v) => { if (v !== undefined) $(id).value = typeof v === "number" ? plain(v) : String(v); };
   set("bt-symbol", cfg.symbol); set("bt-short", cfg.short_window); set("bt-long", cfg.long_window);
@@ -2557,9 +2958,17 @@ function useBotConfig() {
   }
   for (const id of ["bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window"]) $(id).removeAttribute("aria-invalid");
   syncSizer();
-  // Gli stop sono solo del backtest (Piano 37): il bot non li ha, quindi si spengono.
-  const cleared = ["bt-stop", "bt-target", "bt-trailing"].some(id => $(id).value.trim() !== "");
-  for (const id of ["bt-stop", "bt-target", "bt-trailing"]) { $(id).value = ""; $(id).removeAttribute("aria-invalid"); }
+  // Stop del bot (giro 10, STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT): nel modulo quelli accesi, vuoti gli altri.
+  const STOP_IDS = { stop_loss_pct: "bt-stop", take_profit_pct: "bt-target", trailing_pct: "bt-trailing" };
+  const cleared = Object.values(STOP_IDS).some(id => $(id).value.trim() !== "");
+  const botStops = [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
+    .filter(([k]) => typeof bs.stops[k] === "number").map(([k, label]) => `${label} ${plain(bs.stops[k])}%`);
+  for (const [k, id] of Object.entries(STOP_IDS)) {
+    $(id).value = typeof bs.stops[k] === "number" ? plain(bs.stops[k]) : ""; $(id).removeAttribute("aria-invalid");
+  }
+  const lensOff = $("bt-lens").value !== "off";
+  $("bt-lens").value = "off";
+  syncLens();
   note.dataset.kind = "loaded";
   // Come il bot compra. Quota del bot (> 0) senza quantità fissa: è la sua configurazione, detta se non è
   // 100. Con la quantità fissa (che il backtest non modella) la quota è solo quella che usa il backtest.
@@ -2574,13 +2983,15 @@ function useBotConfig() {
   const sizing = (fixed ? ` Il bot compra una quantità fissa (${plain(cfg.trade_quantity)}): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker.`
                         : vol ? ` Il bot usa il rischio fisso per trade (${volText}): il backtest usa il motore a eventi.`
                         : size === 0 ? ` Il bot non investe (quota 0%): il backtest usa ${formSize}.` : "")
-    + (cleared ? " Stop svuotati: il bot non li usa." : "");
+    + (botStops.length ? ` Stop del bot caricati: ${botStops.join(" · ")}.` : cleared ? " Stop svuotati: stop spenti nel bot." : "")
+    + (lensOff ? " Lente tolta: il bot non la usa." : "");
   // Candele o periodo che il backtest non ha (2m, 90m; 3y): il resto è caricato, ma il
   // backtest non parte da solo, perché non sarebbe quello della configurazione del bot.
   const odd = cfg.interval !== undefined && !has(BT_INTERVALS, cfg.interval) ? `candele da ${cfg.interval}`
             : cfg.period !== undefined && !has(BT_PERIODS, cfg.period) ? `il periodo ${cfg.period}` : "";
+  const what = botName === DEFAULT_STRATEGY ? "SMA" : "strategia";
   if (odd) {
-    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, SMA, capitale${loadedSize ? ", costi e quota" : " e costi"} sono caricati; ` +
+    note.textContent = `Il bot usa ${odd}, che il backtest non ha: simbolo, ${spec ? what + ", " : ""}capitale${loadedSize ? ", costi e quota" : " e costi"} sono caricati; ` +
       "scegli candele e periodo ed esegui il backtest." + sizing;
     return;
   }
@@ -2595,11 +3006,19 @@ function useBotConfig() {
     }
   }
   syncPeriods(true);
-  // Con quota 0 la quota del bot non è scritta nel modulo: non si conta tra le cose caricate (e non manca).
-  const fields = Object.keys(BOT_FIELDS).filter(k => k !== "position_size_pct" || cfg.position_size_pct !== 0);
-  const got = fields.filter(k => cfg[k] !== undefined).map(k => BOT_FIELDS[k]);
+  syncLens();
+  if (unknown) {
+    note.textContent = `${unknown}: simbolo, candele, periodo, capitale e costi sono caricati; scegli la strategia ed esegui il backtest.` + sizing;
+    return;
+  }
+  // Con quota 0 la quota del bot non è scritta nel modulo: non si conta tra le cose caricate (e non manca). Con una
+  // strategia diversa dalle medie mobili le due SMA non ci sono: conta la strategia.
+  const fields = Object.keys(BOT_FIELDS).filter(k => k !== "position_size_pct" || cfg.position_size_pct !== 0)
+    .flatMap(k => botName === DEFAULT_STRATEGY || (k !== "short_window" && k !== "long_window") ? [k] : k === "short_window" ? ["strategy"] : []);
+  const got = fields.filter(k => k === "strategy" || cfg[k] !== undefined).map(k => k === "strategy" ? "strategia" : BOT_FIELDS[k]);
+  const stratText = botName === DEFAULT_STRATEGY ? "" : `, strategia ${spec.label}`;
   note.textContent = (got.length === fields.length
-    ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${sizeText}${reduced}.`
+    ? `Configurazione del bot caricata: ${$("bt-symbol").value}, candele ${$("bt-interval").value}, periodo ${$("bt-period").value}${stratText}${sizeText}${reduced}.`
     : `Configurazione del bot caricata in parte: solo ${listText(got)} (lo stato del bot non dice altro)${reduced}. Il resto del modulo è rimasto com'era.`) + sizing;
   backtest(false, true);
 }
@@ -2666,7 +3085,11 @@ async function backtest(byUser = false, save = byUser === true) {
     fail("Errore: " + errors.map(e => e.text).join(" "));
     // Un campo sbagliato dentro «Opzioni avanzate» chiuse non si vedrebbe: il blocco si apre.
     if (errors.some(e => ADVANCED_FIELDS.includes(e.field))) $("bt-advanced").open = true;
-    if (byUser === true) $(FORM_IDS[errors[0].field]).focus();
+    // Un campo della strategia tra gli «Altri parametri» chiusi: il blocco si apre.
+    const more = chosenSpec().params.slice(STRATEGY_MAIN_FIELDS).map(p => p.name);
+    if (errors.some(e => more.includes(e.field))) $("bt-strategy-more").open = true;
+    const first = fieldEl(errors[0].field);
+    if (byUser === true && first) first.focus();
     return;
   }
   clearBacktest();
@@ -2681,6 +3104,8 @@ async function backtest(byUser = false, save = byUser === true) {
   await waitLibs();            // i grafici servono le librerie (defer): di solito già pronte, al massimo 10 s
   if (seq !== btSeq) return;   // nel frattempo è partito un altro backtest: questa risposta non conta più
   setBusy(false);
+  // Senza server, Python ora c'è (anche se il backtest è stato rifiutato): il catalogo delle strategie (giro 10).
+  if (STATIC && pyLoaded && strategyState === "idle") loadStrategies();
   if (why !== null) return fail(why);
   const body = r.body;
   if (!r.ok) return fail(`Errore: ${detailText(body && body.detail, r.status)}`, !!dataset && r.status === 404);
@@ -2704,6 +3129,7 @@ async function backtest(byUser = false, save = byUser === true) {
   if (STATIC && !ratingBody && pyLoaded) loadRating(true);   // Python ora c'è: il consenso giornaliero si può calcolare
   costs(q, seq);
   studyQuery = q; studyBody = body;   // gli studi usano i parametri del backtest, senza motore né quantità
+  syncStudyLocks();
   runOpenStudies();
 }
 
@@ -2830,9 +3256,17 @@ function drawAssumptions(body) {
 // e i dati di oggi sono diversi, 404 con il testo del server e «Rifai con i dati di oggi»). Una voce senza impronta
 // (API di prima) si rifà con i dati di oggi. `e` è una voce dello storico (historyEntry).
 let nextDataset = null;
+// Giro 10: strategia, suoi campi e lente della prova; una voce senza strategia è delle medie mobili. Restituisce false
+// (senza toccare il modulo) se la strategia della prova non è nel menu.
 function fillForm(e) {
   const set = (id, v) => { $(id).value = v === null || v === undefined ? "" : typeof v === "number" ? plain(v) : String(v); $(id).removeAttribute("aria-invalid"); };
-  const p = e.params || {};
+  const p = e.params || {}, name = e.strategy || DEFAULT_STRATEGY;
+  if (!strategyEntry(currentCatalog(), name)) return false;
+  $("bt-strategy").value = name;
+  showStrategyFields();
+  const sp = e.strategy_params || {};
+  for (const [k, el] of Object.entries(spInputs)) { if (typeof sp[k] === "number") el.value = plain(sp[k]); el.removeAttribute("aria-invalid"); }
+  $("bt-lens").value = typeof e.lens === "string" && has(LENS_MINUTES, e.lens) ? e.lens : "off";
   set("bt-symbol", e.symbol);
   if (has(BT_INTERVALS, e.interval)) $("bt-interval").value = e.interval;
   if (has(BT_PERIODS, e.period)) $("bt-period").value = e.period;
@@ -2850,11 +3284,17 @@ function fillForm(e) {
   set("bt-qty", fixed ? p.trade_quantity : 0);
   syncSizer();
   syncPeriods(true);
-  if ($("bt-bot-note").dataset.kind === "loaded") { $("bt-bot-note").dataset.kind = ""; syncBotButton(); }
+  syncLens();
+  formTouched();
+  return true;
 }
 function redo(e) {
   if (!e || btBusy) return;
-  fillForm(e);
+  if (!fillForm(e)) {
+    $("bt-params").textContent = `Errore: la prova usa la strategia «${strategyLabel(e.strategy)}», che il modulo non ha ` +
+      "(catalogo delle strategie non disponibile): non si può rifare da qui."; $("bt-params").className = "bt-note error";
+    return;
+  }
   const sha = e.assumptions && e.assumptions.dataset_sha256;
   nextDataset = typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) ? sha : null;
   // Il pulsante premuto sparisce (ipotesi e storico si ridisegnano): il fuoco va su «Esegui backtest», non su body.
@@ -2874,6 +3314,7 @@ function hashMarkup(value) {
 // risposta (ciò che l'API ha usato davvero, non ciò che c'è adesso nel modulo), con SMA,
 // capitale e costi (Piano 7). Poi: avviso se i dati sono simulati, periodo valutato (Piano 4),
 // regola d'esecuzione e ordine in attesa (Piano 2), campione piccolo (Piano 35).
+const STOPS_BOT_TEXT = "Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto.";
 function drawNotes(body) {
   const m = body.metrics, params = m.params || {};
   const sma = typeof params.short_window === "number" && typeof params.long_window === "number"
@@ -2884,12 +3325,15 @@ function drawNotes(body) {
   const fixedQty = m.engine === "events" && typeof m.trade_quantity === "number" && m.trade_quantity > 0;
   const size = !fixedQty && typeof params.position_size_pct === "number" && Number.isFinite(params.position_size_pct) && params.position_size_pct !== 100
     ? ` · quota investita ${shareText(params.position_size_pct)}%` : "";
-  $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · candele ${txt(body.interval)} · periodo ${txt(body.period)} · SMA ${sma}` +
+  // Strategia diversa dalle medie mobili (giro 10): etichetta e parametri al posto delle SMA.
+  const other = typeof m.strategy === "string" && m.strategy !== DEFAULT_STRATEGY;
+  const what = other ? `strategia ${strategyLabel(m.strategy, strategyCatalog)} (${strategyParamsText(m.strategy, params, strategyCatalog)})` : `SMA ${sma}`;
+  $("bt-params").textContent = `Risultati per ${txt(body.symbol)} · candele ${txt(body.interval)} · periodo ${txt(body.period)} · ${what}` +
     ` · capitale ${num(params.initial_capital)} · commissione ${num(params.fee_bps)} bps · slippage ${num(params.slippage_bps)} bps${size}.`;
-  // Stop attivi in questo backtest (Piano 37), dalla risposta: valgono solo qui, il bot non li applica.
+  // Stop attivi in questo backtest (Piano 37), dalla risposta; nel bot valgono solo se impostati (giro 10, I23).
   const stops = [["stop_loss_pct", "stop loss"], ["take_profit_pct", "take profit"], ["trailing_pct", "trailing stop"]]
     .filter(([k]) => typeof params[k] === "number" && Number.isFinite(params[k])).map(([k, label]) => `${label} ${plain(params[k])}%`);
-  $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. Gli stop valgono solo nel backtest: il bot non li applica.` : "";
+  $("bt-stops").textContent = stops.length ? `Stop attivi: ${stops.join(" · ")}. ${STOPS_BOT_TEXT}` : "";
   $("bt-stops").hidden = !stops.length;
   // Motore a eventi (giro 4): come compra, e gli ordini che il PaperBroker ha rifiutato o che non sono partiti.
   const events = m.engine === "events" || (body.assumptions && body.assumptions.engine === "events");
@@ -2969,6 +3413,8 @@ function drawMoreStats(m) {
       "Uscite per motivo (trade chiusi)", Object.entries(m.exit_reasons)
         .filter(([, n]) => typeof n === "number" && Number.isFinite(n) && n > 0)
         .map(([r, n]) => `${reasonText(r)} ${num(n)}`).join(" · ") || "nessuna")] : []),
+    // Lente (giro 10, I22): barre che toccano stop e target, quante decise dalla lente e quante con la regola prudente.
+    ...(lensBarsText(m.lens) ? [box("lens", "Lente sulle barre ambigue", lensBarsText(m.lens))] : []),
   ].join("");
 }
 
@@ -3176,7 +3622,27 @@ function resetStudies() {
     $(st.body).textContent = "—"; $(st.box).setAttribute("aria-busy", "false");
     for (const id of studyFields(st)) $(id).removeAttribute("aria-invalid");
   }
+  syncStudyLocks();
 }
+// Studi che la strategia dell'ultimo backtest (o, prima del primo, quella del modulo) non ammette (giro 10: training e
+// test e griglia cercano coppie di medie, solo per le medie mobili): titolo con aria-disabled, che non si apre, e una
+// riga sotto che dice perché. Nessuna richiesta parte.
+const studyStrategy = () => (studyQuery ? studyQuery.get("strategy") || DEFAULT_STRATEGY : $("bt-strategy").value || DEFAULT_STRATEGY);
+const studyLocked = (name) => !strategyStudies(studyStrategy(), strategyCatalog).includes(JOB_KINDS[name]);
+function syncStudyLocks() {
+  for (const [name, st] of Object.entries(STUDIES)) {
+    const locked = studyLocked(name), summary = $(st.box + "-summary"), lock = $(st.box + "-lock");
+    if (locked) {
+      summary.setAttribute("aria-disabled", "true"); summary.setAttribute("aria-describedby", st.box + "-lock");
+      if ($(st.box).open) $(st.box).open = false;
+    } else { summary.removeAttribute("aria-disabled"); summary.removeAttribute("aria-describedby"); }
+    if (lock.textContent !== (locked ? STRATEGY_LOCK_TEXT : "")) lock.textContent = locked ? STRATEGY_LOCK_TEXT : "";
+    lock.hidden = !locked;
+  }
+}
+for (const st of Object.values(STUDIES)) $(st.box + "-summary").addEventListener("click", (e) => {
+  if ($(st.box + "-summary").getAttribute("aria-disabled") === "true" && e && typeof e.preventDefault === "function") e.preventDefault();
+});
 // Errore nel riquadro, come testo, con «Riprova».
 // `retry` false (un 422, cioè parametri rifiutati): niente «Riprova», che rimanderebbe la stessa richiesta.
 function studyError(name, text, retry = true) {
@@ -3196,6 +3662,13 @@ function studyError(name, text, retry = true) {
 function queueStudy(name, retried = false) {
   const st = STUDIES[name], body = $(st.body);
   if (!studyQuery) { body.textContent = "Esegui prima un backtest: lo studio usa i suoi parametri."; return Promise.resolve(); }
+  if (studyLocked(name)) {   // giro 10: studio che la strategia del backtest non ammette, nessuna richiesta
+    studySeq[name] = (studySeq[name] || 0) + 1; studyQueued[name] = null; studyDone[name] = null;
+    wakeJob(name);
+    $(st.box).setAttribute("aria-busy", "false");
+    body.textContent = STRATEGY_LOCK_TEXT;
+    return Promise.resolve();
+  }
   const res = st.check ? st.check() : null, bad = res ? res.error : null, wrong = bad ? (res.field || st.field || studyFields(st)[0]) : null;
   for (const id of studyFields(st)) { if (id === wrong) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid"); }
   if (bad) {
@@ -3278,7 +3751,7 @@ function runOpenStudies() { for (const [name, st] of Object.entries(STUDIES)) if
 // studio) annulla da solo il suo lavoro. La POST non ha header propri (resta una «simple request» CORS, senza
 // preflight) tranne X-API-Key quando la casella è compilata.
 const JOB_KINDS = { holdout: "holdout", mc: "monte-carlo", signal: "signal-study", grid: "grid", multi: "multi" };
-const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown", "sizer", "risk_pct", "atr_mult", "atr_window"];   // solo kind=backtest: mai negli studi
+const JOB_BACKTEST_ONLY = ["engine", "trade_quantity", "costs_breakdown", "sizer", "risk_pct", "atr_mult", "atr_window", "lens"];   // solo kind=backtest: mai negli studi
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const JOB_SLOW_AFTER_MS = 10000, JOB_SLOW_POLL_S = 2, JOB_POLL_MISSES = 3;
 const JOB_CANCELLED = "Calcolo annullato.";
@@ -3772,24 +4245,24 @@ function drawHistory() {
     : "Spunta da 2 a 4 prove per confrontarle (al massimo 4).";
   $("history-limit").hidden = n < 2;
   if (!n) { $("history-table").innerHTML = "<small>—</small>"; drawHistoryCompare(); return; }
-  const head = ["Scegli", "Quando", "Simbolo", "SMA", "Costi (bps)", "Periodo", "Rendimento %", "Buy & Hold %", "Sharpe", "Max DD %", "Dati", "Rifai"];
+  const head = ["Scegli", "Quando", "Simbolo", "Strategia", "Costi (bps)", "Periodo", "Rendimento %", "Buy & Hold %", "Sharpe", "Max DD %", "Dati", "Rifai"];
   const rows = historyList.map(e => {
     const at = historyPicked.indexOf(e.id), on = at >= 0, a = e.assumptions, m = e.metrics;
     const r = shown(m.total_return_pct, 2), b = shown(e.benchmark.total_return_pct, 2);
     const cls = (v) => (!v ? "" : v > 0 ? ' class="pos"' : ' class="neg"');
-    const label = `Confronta la prova delle ${savedText(e.saved_at)}: ${txt(e.symbol)} ${txt(e.interval)} ${smaText(e.params)}`;
+    const label = `Confronta la prova delle ${savedText(e.saved_at)}: ${txt(e.symbol)} ${txt(e.interval)} ${entryText(e)}`;
     const data = (a.data_warning === true ? '<span class="badge danger">dati simulati</span> ' : "") +
       (a.dataset_sha256 ? `<code title="${esc(a.dataset_sha256)}">${esc(a.dataset_sha256.slice(0, 8))}</code>` : "—");
     return `<tr><td class="pick"><input type="checkbox" id="hist-pick-${esc(e.id)}" data-hid="${esc(e.id)}"${on ? " checked" : ""}` +
       `${!on && full ? " disabled" : ""} aria-describedby="history-limit" aria-label="${esc(label)}">${on ? `<span class="pick-n">${at + 1}</span>` : ""}</td>` +
       `<td title="${esc(fullDate(e.saved_at))}">${esc(savedText(e.saved_at))}</td><td>${esc(txt(e.symbol))} ${esc(txt(e.interval))} ${esc(txt(e.period))}</td>` +
-      `<td>${esc(smaText(e.params))}</td><td>${esc(num(e.params.fee_bps))} + ${esc(num(e.params.slippage_bps))}</td>` +
+      `<td>${esc(entryText(e))}</td><td>${esc(num(e.params.fee_bps))} + ${esc(num(e.params.slippage_bps))}</td>` +
       `<td>${esc(when(a.period_start))} → ${esc(when(a.period_end))}</td><td${cls(r)}>${esc(signed(m.total_return_pct, 2))}</td>` +
       `<td${cls(b)}>${esc(signed(e.benchmark.total_return_pct, 2))}</td><td>${esc(num(m.sharpe_ratio, 3))}</td>` +
       `<td>${esc(num(m.max_drawdown_pct, 2))}</td><td>${data}</td>` +
       // Giro 7 (I17): la stessa prova, con i suoi parametri e, se c'è l'impronta, sugli stessi dati.
       `<td><button type="button" class="secondary" data-redo="${esc(e.id)}" aria-label="${esc(`Rifai la prova delle ${savedText(e.saved_at)}: ` +
-        `${txt(e.symbol)} ${txt(e.interval)} ${smaText(e.params)}` + (a.dataset_sha256 ? " sugli stessi dati" : " con i dati di oggi"))}">Rifai</button></td></tr>`;
+        `${txt(e.symbol)} ${txt(e.interval)} ${entryText(e)}` + (a.dataset_sha256 ? " sugli stessi dati" : " con i dati di oggi"))}">Rifai</button></td></tr>`;
   });
   $("history-table").innerHTML = SCROLL_HINT + `<table class="study hist"><thead><tr>${head.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>` +
     `<tbody>${rows.join("")}</tbody></table>`;
@@ -3901,7 +4374,11 @@ function setupFold({ box, summary }) {
 FOLDS.forEach(setupFold);
 
 // Senza server lo stato cambia al massimo a ogni esecuzione pianificata: basta un controllo al minuto.
+// Menu delle strategie (giro 10): all'apertura le sole medie mobili; il catalogo con il server arriva subito, senza
+// server quando Python è pronto (vedi backtest()).
+fillStrategyMenu(DEFAULT_STRATEGY);
 showOffline(); if (!STATIC) showServer(); refresh(); backtest(); setInterval(refresh, STATIC ? 60000 : 10000);
+if (!STATIC) loadStrategies();   // dopo stato, log e backtest: con più server non passa davanti alle sezioni
 </script>
 </body>
 </html>

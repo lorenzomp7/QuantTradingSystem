@@ -502,8 +502,27 @@ const BT = (metrics = {}, extra = {}) => ({
 const BARS = (curve, base = 100) => curve.map((p, i) => ({ date: p.date, open: base + i, high: base + i + 2, low: base + i - 2,
   close: base + i + 1, sma_short: base + i, sma_long: base + i - 1 }));
 
+// Catalogo delle strategie (giro 10, I21) nella forma di GET /api/strategies (web/report.strategies_response).
+const SPEC = (name, label, type, min, max, def, extra = {}) => ({ name, label, type, min, max, min_open: false, max_open: false, default: def, ...extra });
+const CATALOG = () => ({ default: "moving_average_crossover", strategies: [
+  { name: "moving_average_crossover", label: "Incrocio di medie mobili (SMA)", description: "Compra quando la SMA breve supera la lunga.",
+    studies: ["holdout", "monte-carlo", "signal-study", "grid", "multi"],
+    params: [SPEC("short_window", "SMA breve", "int", 1, 400, 20), SPEC("long_window", "SMA lunga", "int", 2, 500, 50)] },
+  { name: "rsi_macd_fuzzy", label: "RSI + MACD + stocastico (regole fuzzy)", description: "Regole fuzzy su RSI, MACD e stocastico.",
+    studies: ["monte-carlo", "signal-study", "multi"],
+    params: [SPEC("rsi_window", "RSI (candele)", "int", 2, 200, 14), SPEC("macd_fast", "MACD veloce", "int", 2, 200, 12),
+             SPEC("macd_slow", "MACD lenta", "int", 2, 400, 26), SPEC("macd_signal", "Segnale MACD", "int", 2, 200, 9),
+             SPEC("sto_k", "Stocastico %K (candele)", "int", 2, 200, 14), SPEC("sto_smooth", "Smussatura dello stocastico", "int", 1, 50, 3),
+             SPEC("norm_window", "Normalizzazione MACD (candele)", "int", 2, 500, 100),
+             SPEC("rsi_low", "RSI basso", "float", 0, 100, 30), SPEC("rsi_med", "RSI medio", "float", 0, 100, 50),
+             SPEC("rsi_high", "RSI alto", "float", 0, 100, 70), SPEC("sto_low", "Stocastico basso", "float", 0, 100, 20),
+             SPEC("sto_med", "Stocastico medio", "float", 0, 100, 50), SPEC("sto_high", "Stocastico alto", "float", 0, 100, 80),
+             SPEC("sigma", "Ampiezza delle gaussiane (σ)", "float", 0, 10, 0.5, { min_open: true }),
+             SPEC("threshold", "Soglia tra Buy e Sell", "float", 0, 1, 0.1, { max_open: true })] }] });
+
 // Pagina aperta con il primo caricamento già riuscito. Il riquadro del consenso tecnico (giro 9) chiede /api/rating
-// all'apertura: gli si risponde con un consenso vuoto, salvo `{ rating: "manual" }` (la risposta la dà la prova).
+// all'apertura: gli si risponde con un consenso vuoto, salvo `{ rating: "manual" }` (la risposta la dà la prova). Il
+// catalogo delle strategie (giro 10) arriva con CATALOG(), salvo `{ strategies: "manual" }`.
 async function loaded(options, status = STATUS(), logs = LOGS()) {
   const page = makePage(options);
   await page.settle();
@@ -511,12 +530,14 @@ async function loaded(options, status = STATUS(), logs = LOGS()) {
   await page.respond("/api/logs", 200, logs);
   if (!(options && options.rating === "manual") && page.open("/api/rating").length)
     await page.respond("/api/rating", 200, { symbol: "SPY", evaluated_at: "2026-12-09T14:35:12", method: "", timeframes: {}, pivots: null });
+  if (!(options && options.strategies === "manual") && page.open("/api/strategies").length)
+    await page.respond("/api/strategies", 200, CATALOG());
   return page;
 }
 
 (async () => {
-  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", "BARS", `return (async () => { ${process.argv[3]} })();`);
-  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP, BARS)));
+  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", "BARS", "CATALOG", `return (async () => { ${process.argv[3]} })();`);
+  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP, BARS, CATALOG)));
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
@@ -1904,7 +1925,9 @@ def test_position_size_and_stop_fields_are_in_the_advanced_block():
         assert 'type="text"' in tag and 'inputmode="decimal"' in tag and f'value="{value}"' in tag, tag
         assert "bt-decimal-note" in tag and "bt-stops-help" in tag, tag
     help_text = re.search(r'<div[^>]*id="bt-stops-help"[^>]*>(.*?)</div>', block, re.S).group(1)
-    assert "vuoti" in help_text and "solo nel backtest" in help_text, help_text
+    # Giro 10 (I23): il bot applica gli stop se impostati, dalla candela dopo quella dell'acquisto.
+    assert "vuoti" in help_text and "STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT" in help_text and "dopo quella dell'acquisto" in help_text, help_text
+    assert "il bot non li applica" not in HTML
     # La nota del risultato con gli stop attivi è nella scheda, nascosta all'apertura, e non è una regione viva.
     tag = re.search(r'<div[^>]*id="bt-stops"[^>]*>', HTML).group(0)
     assert "hidden" in tag and "aria-live" not in tag and "role=" not in tag, tag
@@ -2405,7 +2428,7 @@ def test_daily_backtest_does_not_talk_about_utc(page):
 
 def test_bot_note_says_how_the_bot_sizes_positions(page):
     # La quota investita del bot va nel modulo e nella richiesta (Piano 13); con una quantità fissa
-    # (TRADE_QUANTITY) la riga lo dice; gli stop non sono del bot: «Usa la configurazione» li svuota.
+    # (TRADE_QUANTITY) la riga lo dice; un bot senza stop (giro 10: STOP_LOSS_PCT… spenti) li svuota nel modulo.
     half, full, odd, fixed, none, old = page("""
       const out = [];
       const base = { short_window: 12, long_window: 26, fee_bps: 5, slippage_bps: 0, initial_capital: 10000, interval: "5m", period: "5d" };
@@ -2421,13 +2444,13 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
       return out;
     """)
     assert half["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 50%. "
-                                           "Stop svuotati: il bot non li usa.")
+                                           "Stop svuotati: stop spenti nel bot.")
     assert half["query"]["position_size_pct"] == "50" and half["form"]["position_size_pct"] == "50"
     for view in (half, full, odd, fixed, none, old):
         assert view["sent"] == 1
         assert not {"stop_loss_pct", "take_profit_pct", "trailing_pct"} & set(view["query"]), view["query"]
         assert [view["form"][k] for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")] == ["", "", ""]
-    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. Stop svuotati: il bot non li usa."
+    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. Stop svuotati: stop spenti nel bot."
     assert full["query"]["position_size_pct"] == "100"
     # Quota illeggibile: il resto è caricato, la quota del modulo resta com'era (75) e la riga lo dice.
     assert odd["query"]["position_size_pct"] == "75"
@@ -2439,7 +2462,7 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
     assert (fixed["form"]["engine"], fixed["form"]["trade_quantity"]) == ("events", "2,5")
     assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
         "Il bot compra una quantità fissa (2,5): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker. "
-        "Stop svuotati: il bot non li usa.")
+        "Stop svuotati: stop spenti nel bot.")
     # Senza quantità fissa il motore torna vettorizzato e la quantità a 0: la richiesta è quella di sempre.
     for view in (half, full, odd, none, old):
         assert "engine" not in view["query"] and "trade_quantity" not in view["query"], view["query"]
@@ -2447,7 +2470,7 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
     # Il bot non investe (quota 0): il backtest non può usare 0, resta la quota del modulo.
     assert none["query"]["position_size_pct"] == "75"
     assert none["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
-        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%. Stop svuotati: il bot non li usa.")
+        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%. Stop svuotati: stop spenti nel bot.")
     # Uno stato scritto prima che /api/status limitasse la quota (150): il bot investiva il 100%.
     assert old["query"]["position_size_pct"] == "100"
 
@@ -2836,8 +2859,8 @@ def test_stops_and_position_size_are_said_next_to_the_results(page):
     assert stops["bt-params"]["text"] == ("Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 · capitale 10.000 · "
                                           "commissione 5 bps · slippage 0 bps · quota investita 50%.")
     assert not stops["bt-stops"]["hidden"]
-    assert stops["bt-stops"]["text"] == ("Stop attivi: stop loss 1% · trailing stop 2,5%. "
-                                         "Gli stop valgono solo nel backtest: il bot non li applica.")
+    assert stops["bt-stops"]["text"] == ("Stop attivi: stop loss 1% · trailing stop 2,5%. Nel bot valgono solo se impostati "
+                                         "(STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto.")
     # Quota 100 e stop spenti: la riga resta quella di sempre e la nota sugli stop non c'è.
     assert plain["bt-params"]["text"].endswith("slippage 0 bps.") and plain["bt-stops"]["hidden"]
     assert "Gli stop" not in plain["bt-stops"]["text"]
@@ -7062,3 +7085,457 @@ def test_page_pivots_503_retries_once_after_five_seconds(page):
     assert u["busy"]["note"] == "Pivot: server occupato, nuovo tentativo tra 5 secondi…" and u["busy"]["lines"] == 0
     assert 5000 in u["busy"]["timers"]
     assert u["q"] == {"symbol": "SPY", "timeframes": "1d"} and u["lines"] == 7 and u["note"].startswith("Pivot classici")
+
+
+# ---------------------------------------------- Giro 10: strategia per nome (voce 72, I21), lente (37, I22), uscite del bot (I23)
+RSI_DEFAULTS = {"rsi_window": "14", "macd_fast": "12", "macd_slow": "26", "macd_signal": "9", "sto_k": "14", "sto_smooth": "3",
+                "norm_window": "100", "rsi_low": "30", "rsi_med": "50", "rsi_high": "70", "sto_low": "20", "sto_med": "50",
+                "sto_high": "80", "sigma": "0.5", "threshold": "0.1"}
+RSI_QUERY = {k: v for k, v in FIRST_QUERY.items() if k not in ("short_window", "long_window")} | {"strategy": "rsi_macd_fuzzy", **RSI_DEFAULTS}
+# Metriche di una risposta RSI: tutti i campi della dataclass (RsiMacdParams), comuni compresi.
+RSI_PARAMS = {"rsi_window": 7, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9, "sto_k": 14, "sto_smooth": 3, "norm_window": 100,
+              "rsi_low": 30.0, "rsi_med": 50.0, "rsi_high": 70.0, "sto_low": 20.0, "sto_med": 50.0, "sto_high": 80.0, "sigma": 0.5,
+              "threshold": 0.1, "initial_capital": 10000.0, "fee_bps": 5.0, "risk_free_rate": 0.0, "execution": "next_open",
+              "slippage_bps": 0.0, "position_size_pct": 100.0, "stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}
+# Sceglie RSI nel modulo; `sp` legge i campi generati (non si cercano per id: vedi spInputs nella pagina).
+RSI_PICK = 'p.change("bt-strategy", "rsi_macd_fuzzy");'
+SP = "const sp = (k) => p.run(`spInputs[${JSON.stringify(k)}]`);"
+
+
+def test_round10_places_are_in_the_page_once_with_labels():
+    for element_id in ("bt-strategy", "bt-strategy-box", "bt-strategy-fields", "bt-strategy-main", "bt-strategy-more",
+                       "bt-strategy-more-fields", "bt-strategy-note", "bt-short-box", "bt-long-box", "bt-lens", "bt-lens-note",
+                       "bt-lens-off", *[f"study-{s}-{x}" for s in ("holdout", "mc", "signal", "grid", "multi") for x in ("summary", "lock")]):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    assert re.search(r'<label id="bt-strategy-box" for="bt-strategy">Strategia<select id="bt-strategy" aria-describedby="bt-strategy-note">', HTML)
+    # Le due SMA restano con i loro id (test e smoke), dentro il contenitore dei campi della strategia.
+    fields = re.search(r'<div class="row" id="bt-strategy-fields">(.*?)</div>', HTML, re.S).group(1)
+    assert 'id="bt-short"' in fields and 'id="bt-long"' in fields
+    assert re.search(r'<details id="bt-strategy-more" class="more" hidden>\s*<summary>Altri parametri della strategia</summary>', HTML)
+    # Lente: nelle opzioni avanzate, accanto agli stop, con etichetta e le due note.
+    block = re.search(r'<details id="bt-advanced"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label for="bt-lens">Lente sulle candele ambigue<select id="bt-lens" aria-describedby="bt-lens-note bt-lens-off">', block)
+    assert block.index('id="bt-trailing"') < block.index('id="bt-lens"')
+    assert "guarda le candele più fini per sapere quale è arrivato prima; senza, vale lo stop" in block
+    assert "Backtest — Moving Average Crossover" not in HTML
+    for name in ("cleanCatalog", "showStrategyFields", "strategySay", "useBotConfig", "drawStatus", "exitsText"):
+        assert "innerHTML" not in function_body(name), name
+
+
+@needs_node
+def test_clean_catalog_keeps_only_what_the_page_can_draw():
+    good = run_js("cleanCatalog(%s)" % json.dumps({"default": "moving_average_crossover", "strategies": [
+        {"name": "moving_average_crossover", "label": "Incrocio di medie mobili (SMA)", "studies": ["holdout", "grid", "x"],
+         "params": [{"name": "short_window", "label": "SMA breve", "type": "int", "min": 1, "max": 400, "default": 20}]},
+        {"name": "rsi_macd_fuzzy", "label": "<b>RSI</b>", "params": [{"name": "sigma", "label": "σ", "type": "float", "min": 0, "max": 10,
+                                                                     "min_open": True, "default": "x"}]},
+        {"name": "Bad Name", "params": []}, {"name": "dup_name", "params": [{"name": "a1", "type": "bool", "min": 0, "max": 1}]},
+        {"name": "rsi_macd_fuzzy", "label": "doppio", "params": []}, None, "x"]}))
+    assert [s["name"] for s in good["strategies"]] == ["moving_average_crossover", "rsi_macd_fuzzy"]
+    assert good["strategies"][0]["studies"] == ["holdout", "grid"], "solo studi conosciuti"
+    rsi = good["strategies"][1]
+    assert rsi["label"] == "<b>RSI</b>", "testo com'è: lo mostra textContent"
+    assert rsi["studies"] == ["monte-carlo", "signal-study", "multi"], "senza studi: la regola dell'API (niente holdout e griglia)"
+    assert rsi["params"] == [{"name": "sigma", "label": "σ", "type": "float", "min": 0, "max": 10, "min_open": True, "max_open": False, "default": None}]
+    assert run_js("[cleanCatalog(null), cleanCatalog({}), cleanCatalog({ strategies: [] }), cleanCatalog({ strategies: 'x' })]") == [None] * 4
+
+
+@needs_node
+def test_strategy_fields_are_checked_like_the_api_and_the_sma_are_left_out():
+    spec = run_js("cleanCatalog(%s).strategies[0]" % json.dumps({"strategies": [{"name": "rsi_macd_fuzzy", "params": [
+        {"name": "rsi_window", "label": "RSI (candele)", "type": "int", "min": 2, "max": 200, "default": 14},
+        {"name": "sigma", "label": "Ampiezza delle gaussiane (σ)", "type": "float", "min": 0, "max": 10, "min_open": True, "default": 0.5},
+        {"name": "threshold", "label": "Soglia tra Buy e Sell", "type": "float", "min": 0, "max": 1, "max_open": True, "default": 0.1}]}]}))
+    check = lambda **f: run_js("checkValues(%s, %s)" % (json.dumps({**VALID, "short_window": "abc", "long_window": "", "strategy_fields": f}),
+                                                       json.dumps(spec)))
+    ok = check(rsi_window=" 7 ", sigma="0,25", threshold="0")
+    assert ok["errors"] == [] and ok["values"]["strategy"] == "rsi_macd_fuzzy"
+    assert ok["values"]["strategy_fields"] == {"rsi_window": "7", "sigma": "0.25", "threshold": "0"}
+    bad = check(rsi_window="1", sigma="0", threshold="1")
+    assert [(e["field"], e["text"]) for e in bad["errors"]] == [
+        ("rsi_window", "RSI (candele): scrivi un numero intero tra 2 e 200."),
+        ("sigma", "Ampiezza delle gaussiane (σ): scrivi un numero maggiore di 0 e al massimo 10."),
+        ("threshold", "Soglia tra Buy e Sell: scrivi un numero almeno 0 e minore di 1.")]
+    assert [e["field"] for e in check(rsi_window="2,5", sigma="", threshold="x")["errors"]] == ["rsi_window", "sigma", "threshold"]
+    # Le due SMA (qui sbagliate) non contano con un'altra strategia; con le medie mobili i valori restano quelli di sempre.
+    assert "strategy" not in check_form() and "strategy_fields" not in check_form()["values"]
+
+
+@needs_node
+def test_strategy_texts_bot_strategy_and_exits():
+    assert run_js("""[strategyParamsText("moving_average_crossover", { short_window: 20, long_window: 50 }),
+      strategyParamsText("moving_average_crossover", { short_window: 20, long_window: 50 }, null, " / "),
+      strategyParamsText("rsi_macd_fuzzy", %s), strategyParamsText("altra", { b_x: 2, a_y: 1.5, fee_bps: 5 }),
+      strategyLabel("rsi_macd_fuzzy"), strategyLabel("ignota"), strategyStudies("rsi_macd_fuzzy"), strategyStudies("moving_average_crossover")]"""
+                  % json.dumps(RSI_PARAMS)) == [
+        "SMA 20/50", "SMA 20 / 50", "RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1", "a_y 1,5 · b_x 2",
+        "RSI + MACD + stocastico (regole fuzzy)", "ignota", ["monte-carlo", "signal-study", "multi"],
+        ["holdout", "monte-carlo", "signal-study", "grid", "multi"]]
+    bs = run_js("botStrategy(%s)" % json.dumps({"strategy": "rsi_macd_fuzzy", "strategy_params": {**RSI_PARAMS, "evil key": 1, "x1": "2"},
+                                                 "strategy_exits": {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None}}))
+    assert bs["name"] == "rsi_macd_fuzzy" and bs["params"]["rsi_window"] == 7 and "evil key" not in bs["params"] and "x1" not in bs["params"]
+    assert bs["stops"] == {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None}
+    # Stato di prima del giro 10 (nessuno strategy_exits): gli stop dai campi della strategia, spenti.
+    assert run_js("botStrategy({ strategy: 'moving_average_crossover', strategy_params: { stop_loss_pct: null } }).stops") == \
+        {"stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}
+    assert run_js("[botStrategy(null), botStrategy([]), botStrategy({ strategy: '<b>' }).name]") == [None, None, None]
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "…",
+          "trade": {"entry_order_id": "o1", "entry_bar": "2026-12-01", "entry_price": 101.23, "stop_level": 96.1685, "target_level": 111.353,
+                    "trailing_level": None, "peak": 104, "checked_through": "2026-12-04", "rebuilt": False},
+          "stopped": False, "last_exit": None, "prudent_bars": 0, "note": None}
+    assert run_js("exitsText(%s)" % json.dumps(ex)) == ("stop 5% · target 10% · trailing spento; in posizione da 101,23 (candela 2026-12-01): "
+                                                        "stop 96,17, target 111,35; candele controllate fino al 2026-12-04")
+    flat = {**ex, "trade": None, "stopped": True, "prudent_bars": 2, "note": "uscita in attesa della staffetta"}
+    assert run_js("exitsText(%s)" % json.dumps(flat)) == ("stop 5% · target 10% · trailing spento; 2 candele con stop e target insieme: "
+        "vale lo stop; niente rientro finché il segnale non torna a 0; uscita in attesa della staffetta")
+    assert run_js("[exitsText(null), exitsText(undefined), exitsText([])]") == ["spente", None, None]
+    fired = {"bar": "2026-12-05", "reason": "stop_loss", "level_price": 96.1685, "fill_price": 96.12, "order_id": "o2", "at": "x"}
+    assert run_js("exitFiredText(%s)" % json.dumps(fired)) == "stop loss sulla candela 2026-12-05: livello 96,17, eseguita a 96,12"
+
+
+@needs_node
+def test_lens_choices_reasons_and_texts():
+    assert run_js("""[lensOptions("1d"), lensOptions("1h"), lensOptions("5m"), lensOptions("1m"), lensOptions("boh"),
+      lensWhy("1d", { take_profit_pct: "10", stop_loss_pct: "5", trailing_pct: "" }), lensWhy("1d", { take_profit_pct: "10", trailing_pct: "3" }),
+      lensWhy("1d", { take_profit_pct: "", stop_loss_pct: "5" }), lensWhy("1d", { take_profit_pct: "10" }), lensWhy("1m", { take_profit_pct: "1", stop_loss_pct: "1" })]""") == [
+        ["1m", "5m", "15m", "30m", "1h"], ["1m", "5m", "15m", "30m"], ["1m"], [], [], "", "",
+        "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli.",
+        "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli.",
+        "Lente non disponibile: non ci sono candele più fini di 1 minuto."]
+    used = {"requested": "5m", "used": True, "reason": None, "interval": "5m", "period": "60d", "data_source": "yfinance", "rows": 17280,
+            "start": "2026-10-01T13:30:00", "end": "2026-11-27T20:55:00", "sha256": "c" * 64}
+    unused = {**used, "used": False, "reason": "Lente non usata: le candele 5m non sono di mercato (serie simulata)", "rows": 0}
+    assert run_js("[lensText(%s), lensText(%s), lensText(null), lensBarsText({ used: true, ambiguous_bars: 3, resolved: 2, unresolved: 1 }), lensBarsText(null)]"
+                  % (json.dumps(used), json.dumps(unused))) == [
+        "5 minuti, 17.280 candele dal 2026-10-01 13:30 al 2026-11-27 20:55 (ora UTC) (periodo 60d)", unused["reason"], None,
+        "Barre ambigue 3 · decise dalla lente 2 · regola prudente 1", None]
+    rows = dict((r[0], r[2]) for r in run_js("assumptionRows(%s)" % json.dumps({"lens": unused, "stops": {"stop_loss_pct": 5}})))
+    assert rows["lens"] == unused["reason"]
+    assert rows["stops"] == "stop loss 5% (nel bot solo se impostati: STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT)"
+    assert "lens" not in dict((r[0], r[2]) for r in run_js("assumptionRows({})")), "senza lente chiesta nessuna riga"
+
+
+def test_page_strategy_menu_comes_from_the_catalog_and_ma_request_is_unchanged(page):
+    u = page("""
+      const p = await loaded({ strategies: "manual" });
+      const before = p.el("bt-strategy").options.map(o => [o.value, o.textContent]);
+      await p.backtested(BT());
+      const first = p.query("/api/backtest?");
+      await p.respond("/api/strategies", 200, CATALOG());
+      const after = p.el("bt-strategy").options.map(o => [o.value, o.textContent]);
+      p.el("bt-run").click(); await p.settle();
+      const ma = p.query("/api/backtest?");
+      await p.backtested(BT());
+      return { before, after, first, ma, costs: p.query("/api/backtest/costs"), sent: p.sentTo("/api/strategies"),
+               value: p.el("bt-strategy").value, note: p.el("bt-strategy-note").hidden, box: p.el("bt-strategy-box").hidden };
+    """)
+    assert u["before"] == [["moving_average_crossover", "Incrocio di medie mobili (SMA)"]], "prima del catalogo solo le medie mobili"
+    assert u["after"] == [["moving_average_crossover", "Incrocio di medie mobili (SMA)"], ["rsi_macd_fuzzy", "RSI + MACD + stocastico (regole fuzzy)"]]
+    assert u["first"] == FIRST_QUERY and u["ma"] == FIRST_QUERY and u["costs"] == FIRST_QUERY, "medie mobili: la richiesta di sempre"
+    assert u["sent"] == 1 and u["value"] == "moving_average_crossover" and u["note"] is True and u["box"] is False
+
+
+def test_page_old_api_without_strategies_hides_the_menu_and_other_errors_can_be_retried(page):
+    u = page("""
+      const out = {};
+      let p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 404, { detail: "Not Found" });
+      out.old = { box: p.el("bt-strategy-box").hidden, note: p.el("bt-strategy-note").textContent, button: !!p.el("bt-strategy-note").querySelector("button") };
+      p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 500, { detail: "<b>guasto</b>" });
+      const note = p.el("bt-strategy-note");
+      out.err = { text: note.textContent, html: note.innerHTML, button: note.querySelector("button").textContent, cls: note.className,
+                  options: p.el("bt-strategy").options.length };
+      note.querySelector("button").click(); await p.settle();
+      await p.respond("/api/strategies", 200, CATALOG());
+      out.retried = { note: note.hidden, options: p.el("bt-strategy").options.length, sent: p.sentTo("/api/strategies") };
+      p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 200, { strategies: "boh" });
+      out.shape = p.el("bt-strategy-note").textContent;
+      return out;
+    """)
+    assert u["old"] == {"box": True, "note": "Strategie: solo medie mobili (questa API non ha /api/strategies).", "button": False}
+    assert u["err"]["text"] == "Strategie: catalogo non caricato (errore 500: <b>guasto</b>); per ora solo le medie mobili.Riprova"
+    assert u["err"]["html"] == "" and u["err"]["button"] == "Riprova" and "error" in u["err"]["cls"] and u["err"]["options"] == 1
+    assert u["retried"] == {"note": True, "options": 2, "sent": 2}
+    assert u["shape"].startswith("Strategie: catalogo non caricato (risposta non valida)")
+
+
+def test_page_rsi_fields_come_from_the_catalog_and_the_request_has_no_sma(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      """ + RSI_PICK + """
+      const main = p.el("bt-strategy-main").children, more = p.el("bt-strategy-more-fields").children;
+      const shape = { main: main.map(l => [l.attrs.for, l.children[0].textContent, l.children[1].id, l.children[1].type,
+                                           l.children[1].attrs.min, l.children[1].attrs.max]),
+                      more: more.map(l => l.attrs.for), moreHidden: p.el("bt-strategy-more").hidden, mainHidden: p.el("bt-strategy-main").hidden,
+                      sma: [p.el("bt-short-box").hidden, p.el("bt-long-box").hidden], sigma: [sp("sigma").type, sp("sigma").attrs.inputmode] };
+      p.el("bt-run").click(); await p.settle();
+      const q = p.query("/api/backtest?");
+      await p.backtested(BT({ strategy: "rsi_macd_fuzzy", params: %s }));
+      const costs = p.query("/api/backtest/costs"), params = p.el("bt-params").textContent;
+      // Torna alle medie mobili: i campi RSI spariscono, le SMA tornano, la richiesta è quella di sempre.
+      p.change("bt-strategy", "moving_average_crossover");
+      const back = { main: p.el("bt-strategy-main").children.length, hidden: p.el("bt-strategy-main").hidden, more: p.el("bt-strategy-more").hidden };
+      p.el("bt-run").click(); await p.settle();
+      return { shape, q, costs, back, ma: p.query("/api/backtest?"), params };
+    """ % json.dumps(RSI_PARAMS))
+    s = u["shape"]
+    assert s["main"] == [["bt-sp-rsi_window", "RSI (candele)", "bt-sp-rsi_window", "number", "2", "200"],
+                         ["bt-sp-macd_fast", "MACD veloce", "bt-sp-macd_fast", "number", "2", "200"],
+                         ["bt-sp-macd_slow", "MACD lenta", "bt-sp-macd_slow", "number", "2", "400"],
+                         ["bt-sp-macd_signal", "Segnale MACD", "bt-sp-macd_signal", "number", "2", "200"],
+                         ["bt-sp-sto_k", "Stocastico %K (candele)", "bt-sp-sto_k", "number", "2", "200"]]
+    assert len(s["more"]) == 10 and s["more"][0] == "bt-sp-sto_smooth" and s["moreHidden"] is False and s["mainHidden"] is False
+    assert s["sma"] == [True, True] and s["sigma"] == ["text", "decimal"]
+    assert u["q"] == RSI_QUERY and u["costs"] == RSI_QUERY, "strategia e soli suoi campi, mai le SMA"
+    assert u["back"] == {"main": 0, "hidden": True, "more": True} and u["ma"] == FIRST_QUERY
+    assert "strategia RSI + MACD + stocastico (regole fuzzy) (RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1)" in u["params"]
+
+
+def test_page_wrong_strategy_field_is_not_sent_and_opens_the_other_parameters(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      """ + RSI_PICK + """
+      sp("rsi_window").value = "1"; sp("sigma").value = "0";
+      const before = p.sentTo("/api/backtest");
+      p.el("bt-run").click(); await p.settle();
+      const out = { sent: p.sentTo("/api/backtest") - before, text: p.el("bt-params").textContent, focus: p.look().focus,
+                    invalid: [sp("rsi_window").attrs["aria-invalid"], sp("sigma").attrs["aria-invalid"], sp("macd_fast").attrs["aria-invalid"]] };
+      sp("rsi_window").value = "7";
+      p.el("bt-strategy-more").open = false;
+      p.el("bt-run").click(); await p.settle();
+      out.more = { open: p.el("bt-strategy-more").open, focus: p.look().focus, sent: p.sentTo("/api/backtest") - before };
+      // Valori scritti in RSI restano tornando a RSI dopo le medie mobili.
+      p.change("bt-strategy", "moving_average_crossover"); """ + RSI_PICK + """
+      out.kept = [sp("rsi_window").value, sp("sigma").value];
+      return out;
+    """)
+    assert u["sent"] == 0 and u["focus"] == "bt-sp-rsi_window"
+    assert u["text"] == ("Errore: RSI (candele): scrivi un numero intero tra 2 e 200. "
+                         "Ampiezza delle gaussiane (σ): scrivi un numero maggiore di 0 e al massimo 10.")
+    assert u["invalid"] == ["true", "true", None]
+    assert u["more"] == {"open": True, "focus": "bt-sp-sigma", "sent": 0}
+    assert u["kept"] == ["7", "0"]
+
+
+def test_page_ma_only_studies_are_locked_for_rsi_and_the_others_send_the_strategy(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => { p.el(id).open = true; (p.el(id).listeners.toggle || []).forEach(f => f({})); };
+      """ + RSI_PICK + """
+      p.el("bt-run").click(); await p.settle();
+      await p.backtested(BT({ strategy: "rsi_macd_fuzzy", params: %s }));
+      const sum = (s) => ({ disabled: p.el(`study-${s}-summary`).attrs["aria-disabled"] || null,
+                            described: p.el(`study-${s}-summary`).attrs["aria-describedby"] || null,
+                            lock: p.el(`study-${s}-lock`).hidden ? "" : p.el(`study-${s}-lock`).textContent });
+      const locks = Object.fromEntries(["holdout", "mc", "signal", "grid", "multi"].map(s => [s, sum(s)]));
+      // Clic sul titolo bloccato: non si apre; aperto lo stesso (da codice), nessuna richiesta e il motivo nel riquadro.
+      let prevented = false;
+      p.el("study-holdout-summary").listeners.click.forEach(f => f({ preventDefault: () => { prevented = true; } }));
+      open("study-holdout"); open("study-grid"); open("study-mc"); await p.settle();
+      const out = { locks, prevented, holdout: p.sentTo("/api/backtest/holdout"), grid: p.sentTo("/api/backtest/grid"),
+                    body: p.el("study-grid-body").textContent, mc: p.query("/api/backtest/monte-carlo") };
+      // Di nuovo le medie mobili: dopo il backtest gli studi si sbloccano.
+      p.change("bt-strategy", "moving_average_crossover");
+      p.el("bt-run").click(); await p.settle(); await p.backtested(BT());
+      out.after = sum("holdout");
+      return out;
+    """ % json.dumps(RSI_PARAMS))
+    lock = {"disabled": "true", "described": None, "lock": "Solo per «Incrocio di medie mobili»: cerca coppie di medie."}
+    assert u["locks"]["holdout"] == {**lock, "described": "study-holdout-lock"} and u["locks"]["grid"] == {**lock, "described": "study-grid-lock"}
+    for s in ("mc", "signal", "multi"):
+        assert u["locks"][s] == {"disabled": None, "described": None, "lock": ""}, s
+    assert u["prevented"] is True and u["holdout"] == 0 and u["grid"] == 0
+    assert u["body"] == "Solo per «Incrocio di medie mobili»: cerca coppie di medie."
+    assert u["mc"] == {**RSI_QUERY, "method": "shuffle"}, "gli altri studi mandano strategia e campi"
+    assert u["after"] == {"disabled": None, "described": None, "lock": ""}
+
+
+def test_page_lens_only_with_target_and_stop_only_finer_candles_and_only_in_the_backtest_request(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const lens = () => ({ disabled: p.el("bt-lens").disabled, value: p.el("bt-lens").value,
+        off: p.el("bt-lens-off").hidden ? "" : p.el("bt-lens-off").textContent,
+        on: p.el("bt-lens").options.filter(o => !o.disabled).map(o => o.value) });
+      const out = { start: lens(), labels: p.el("bt-lens").options.map(o => o.textContent) };
+      p.input("bt-target", "10"); out.target = lens();
+      p.input("bt-stop", "5"); out.both = lens();
+      p.change("bt-lens", "5m");
+      p.el("bt-run").click(); await p.settle();
+      out.q = p.query("/api/backtest?");
+      await p.backtested(BT());
+      out.costs = p.query("/api/backtest/costs");
+      // Candele da 1 ora: 1h non è più fine e non si sceglie; da 1 minuto nessuna lente.
+      p.change("bt-interval", "1h"); out.hour = lens();
+      p.change("bt-lens", "1h"); p.change("bt-interval", "1d"); p.change("bt-interval", "1h"); out.reset = lens();
+      p.change("bt-interval", "1m"); out.minute = lens();
+      // Stop svuotato dopo aver scelto la lente: la lente non parte.
+      p.change("bt-interval", "1d"); p.change("bt-lens", "15m"); p.input("bt-stop", "");
+      p.el("bt-run").click(); await p.settle();
+      out.noStop = p.query("/api/backtest?");
+      return out;
+    """)
+    assert u["labels"] == ["Nessuna (regola prudente)", "1 minuto", "5 minuti", "15 minuti", "30 minuti", "1 ora"]
+    spenta = "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli."
+    assert u["start"] == {"disabled": True, "value": "off", "off": spenta, "on": ["off", "1m", "5m", "15m", "30m", "1h"]}
+    assert u["target"]["disabled"] is True and u["both"]["disabled"] is False and u["both"]["off"] == ""
+    assert u["q"] == {**FIRST_QUERY, "stop_loss_pct": "5", "take_profit_pct": "10", "lens": "5m"}
+    assert u["costs"] == {**FIRST_QUERY, "stop_loss_pct": "5", "take_profit_pct": "10"}, "i costi non usano la lente"
+    assert u["hour"]["on"] == ["off", "1m", "5m", "15m", "30m"] and u["reset"]["value"] == "off"
+    assert u["minute"] == {"disabled": True, "value": "off", "off": "Lente non disponibile: non ci sono candele più fini di 1 minuto.", "on": ["off"]}
+    assert "lens" not in u["noStop"]
+    assert '"lens"' in SCRIPT[SCRIPT.index("const JOB_BACKTEST_ONLY"):SCRIPT.index("const JOB_ID_RE")], "mai negli studi come lavoro"
+
+
+def test_page_lens_answer_shows_the_assumption_and_the_ambiguous_bars(page):
+    u = page("""
+      const p = await loaded();
+      const used = { requested: "5m", used: true, reason: null, interval: "5m", period: "60d", data_source: "yfinance", rows: 17280,
+                     start: "2026-10-01T13:30:00", end: "2026-11-27T20:55:00", sha256: "c".repeat(64) };
+      const v = await p.backtested(BT({ lens: { used: true, ambiguous_bars: 3, resolved: 2, unresolved: 1 } }, { assumptions: { lens: used } }));
+      return { assume: v["bt-assumptions-body"].html, more: v["more-stats-body"].html };
+    """)
+    assert '<span>Lente</span><span data-field="lens">5 minuti, 17.280 candele dal 2026-10-01 13:30 al 2026-11-27 20:55 (ora UTC) (periodo 60d)</span>' in u["assume"]
+    assert "Lente sulle barre ambigue" in u["more"] and "Barre ambigue 3 · decise dalla lente 2 · regola prudente 1" in u["more"]
+
+
+def test_page_status_shows_the_strategy_and_its_exits_in_the_bot(page):
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "regola",
+          "trade": {"entry_order_id": "o1", "entry_bar": "2026-12-01", "entry_price": 101.23, "stop_level": 96.1685, "target_level": 111.353,
+                    "trailing_level": None, "peak": 104, "checked_through": "2026-12-04", "rebuilt": False},
+          "stopped": True, "last_exit": None, "prudent_bars": 0, "note": None}
+    fired = {"bar": "2026-12-05", "reason": "take_profit", "level_price": 111.353, "fill_price": 111.3, "order_id": "o2", "at": "x"}
+    u = page("""
+      const rows = (p) => [...p.el("status").innerHTML.matchAll(/<span>(.*?)<\\/span><span>(.*?)<\\/span>/g)].map(m => [m[1], m[2]]);
+      const out = {};
+      let p = await loaded();
+      out.ma = rows(p);
+      p = await loaded({}, STATUS({ strategy: "rsi_macd_fuzzy", params: { short_window: null, long_window: null, fee_bps: 5 },
+        strategy_params: %s, strategy_exits: %s, last_signal: { action: "SELL", close: 111.3, strategy_exit: { state: {}, fired: %s } } }));
+      out.rsi = rows(p);
+      p = await loaded({}, STATUS({ strategy_exits: null }));
+      out.off = rows(p);
+      const evil = "<img src=x onerror=a()>";
+      p = await loaded({}, STATUS({ strategy_exits: { stop_loss_pct: 5, note: evil, trade: { entry_bar: evil, entry_price: 1 } } }));
+      out.evil = p.el("status").innerHTML;
+      return out;
+    """ % (json.dumps(RSI_PARAMS), json.dumps(ex), json.dumps(fired)))
+    ma = dict(u["ma"])
+    assert ma["Strategia"] == "Incrocio di medie mobili (SMA) · SMA 20 / 50" and "SMA" not in ma
+    assert "Uscite della strategia" not in ma, "stato senza la chiave (server di prima): nessuna riga"
+    rsi = dict(u["rsi"])
+    assert rsi["Strategia"] == "RSI + MACD + stocastico (regole fuzzy) · RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"
+    assert rsi["Uscite della strategia"] == ("stop 5% · target 10% · trailing spento; in posizione da 101,23 (candela 2026-12-01): "
+        "stop 96,17, target 111,35; candele controllate fino al 2026-12-04; niente rientro finché il segnale non torna a 0")
+    assert rsi["Ultima uscita della strategia"] == "take profit sulla candela 2026-12-05: livello 111,35, eseguita a 111,30"
+    assert dict(u["off"])["Uscite della strategia"] == "spente"
+    assert "<img" not in u["evil"] and "&lt;img" in u["evil"]
+
+
+def test_page_use_bot_config_brings_the_strategy_its_fields_and_the_stops(page):
+    status = {"symbol": "BTC-USD", "strategy": "rsi_macd_fuzzy",
+              "params": {"short_window": None, "long_window": None, "fee_bps": 5, "slippage_bps": 0, "initial_capital": 10000,
+                         "position_size_pct": 100, "trade_quantity": 0, "sizer": "percent", "interval": "1d", "period": "2y"},
+              "strategy_params": {**RSI_PARAMS, "stop_loss_pct": 5.0, "take_profit_pct": 10.0},
+              "strategy_exits": {"stop_loss_pct": 5.0, "take_profit_pct": 10.0, "trailing_pct": None, "trade": None, "stopped": False,
+                                 "last_exit": None, "prudent_bars": 0, "note": None}}
+    u = page(SP + """
+      const p = await loaded({}, STATUS(%s));
+      await p.backtested(BT());
+      p.change("bt-target", "3"); p.input("bt-stop", "2"); p.change("bt-lens", "5m");
+      p.el("bt-bot").click(); await p.settle();
+      const out = { q: p.query("/api/backtest?"), note: p.el("bt-bot-note").textContent, strategy: p.el("bt-strategy").value,
+                    rsi: sp("rsi_window").value, lens: p.el("bt-lens").value, form: p.form() };
+      // Strategia che il menu non ha (catalogo non arrivato): il resto è caricato, il backtest non parte.
+      const q = await loaded({ strategies: "manual" }, STATUS(%s));
+      await q.backtested(BT());
+      const before = q.sentTo("/api/backtest?");
+      q.el("bt-bot").click(); await q.settle();
+      out.unknown = { note: q.el("bt-bot-note").textContent, sent: q.sentTo("/api/backtest?") - before, strategy: q.el("bt-strategy").value,
+                      symbol: q.el("bt-symbol").value };
+      return out;
+    """ % (json.dumps(status), json.dumps(status)))
+    assert u["strategy"] == "rsi_macd_fuzzy" and u["rsi"] == "7" and u["lens"] == "off"
+    assert u["q"] == {**RSI_QUERY, "symbol": "BTC-USD", "rsi_window": "7", "stop_loss_pct": "5", "take_profit_pct": "10"}
+    assert (u["form"]["stop_loss_pct"], u["form"]["take_profit_pct"], u["form"]["trailing_pct"]) == ("5", "10", "")
+    assert u["note"] == ("Configurazione del bot caricata: BTC-USD, candele 1d, periodo 2y, strategia RSI + MACD + stocastico (regole fuzzy). "
+                         "Stop del bot caricati: stop loss 5% · take profit 10%. Lente tolta: il bot non la usa.")
+    assert u["unknown"]["sent"] == 0 and u["unknown"]["strategy"] == "moving_average_crossover" and u["unknown"]["symbol"] == "BTC-USD"
+    assert u["unknown"]["note"] == ("Il bot usa la strategia «RSI + MACD + stocastico (regole fuzzy)», che il modulo non ha (catalogo delle "
+        "strategie in caricamento): simbolo, candele, periodo, capitale e costi sono caricati; scegli la strategia ed esegui il backtest. "
+        "Stop del bot caricati: stop loss 5% · take profit 10%.")
+
+
+@needs_node
+def test_history_keeps_strategy_and_lens_and_reads_old_entries_as_moving_averages():
+    body = {**HBODY, "metrics": {**HBODY["metrics"], "strategy": "rsi_macd_fuzzy", "params": RSI_PARAMS},
+            "assumptions": {**HASSUME, "lens": {"requested": "5m", "used": False, "reason": "x"}}}
+    e = run_js(f"historyEntry({json.dumps(body)}, 0, 'r1')")
+    assert e["strategy"] == "rsi_macd_fuzzy" and e["lens"] == "5m"
+    assert e["strategy_params"] == {k: v for k, v in RSI_PARAMS.items() if k not in
+                                    ("initial_capital", "fee_bps", "risk_free_rate", "execution", "slippage_bps", "position_size_pct",
+                                     "stop_loss_pct", "take_profit_pct", "trailing_pct")}
+    ma = run_js(f"historyEntry({json.dumps({**HBODY, 'metrics': {**HBODY['metrics'], 'strategy': 'moving_average_crossover'}})}, 0, 'm1')")
+    assert "strategy" not in ma and "lens" not in ma, "medie mobili: la voce di sempre"
+    hostile = {**hist_entry(1), "strategy": "rsi_macd_fuzzy", "strategy_params": {"rsi_window": 7, "<b>": 1, "fee_bps": 5, "sigma": "x"}, "lens": "2m"}
+    clean = run_js(f"historySanitize([{json.dumps(hostile)}]).entries[0]")
+    assert clean["strategy_params"] == {"rsi_window": 7} and "lens" not in clean
+    keys = run_js(f"""(() => {{ const a = historyEntry({json.dumps(body)}, 0, 'a'), b = historyEntry({json.dumps(HBODY)}, 0, 'b');
+      const c = {{ ...a, lens: undefined }}; return [historyKey(a) === historyKey(b), historyKey(a) === historyKey(c),
+      historyKey(b) === historyKey(historyEntry({json.dumps(HBODY)}, 5, 'z'))]; }})()""")
+    assert keys == [False, False, True]
+    cmp = run_js(f"historyCompare([{json.dumps(hist_entry(1))}, historyEntry({json.dumps(body)}, 0, 'r1')])")
+    rows = {r["label"]: [c["text"] for c in r["cells"]] for g in cmp["groups"] for r in g["rows"]}
+    assert rows["Strategia"] == ["Incrocio di medie mobili (SMA)", "RSI + MACD + stocastico (regole fuzzy)"]
+    assert rows["Parametri della strategia"] == ["—", "RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"]
+    assert rows["SMA breve / lunga"] == ["6 / 50", "—"] and rows["Lente"] == ["nessuna", "5 minuti"]
+    assert cmp["heads"][1]["sub"] == "SPY 1d · RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"
+
+
+def test_page_history_redo_puts_strategy_fields_and_lens_back(page):
+    rsi_entry = {**hist_entry(1, params={"stop_loss_pct": 5.0, "take_profit_pct": 10.0}), "strategy": "rsi_macd_fuzzy",
+                 "strategy_params": {"rsi_window": 7, "sigma": 0.25}, "lens": "15m"}
+    stored = json.dumps([rsi_entry, {**hist_entry(2), "strategy": "ignota_x", "strategy_params": {}}])
+    u = page(SP + f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      await p.backtested(BT());
+      {OPEN_HISTORY}
+      const redo = (id) => p.el("history-table").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
+        sel === "button[data-redo]" ? {{ dataset: {{ redo: id }} }} : null }} }}));
+      const table = p.el("history-table").innerHTML;
+      redo("k1-x"); await p.settle();
+      const out = {{ table, q: p.query("/api/backtest", -1), strategy: p.el("bt-strategy").value, sigma: sp("sigma").value, lens: p.el("bt-lens").value }};
+      await p.backtested(BT());
+      const before = p.sentTo("/api/backtest?");
+      redo("k2-x"); await p.settle();
+      out.unknown = {{ sent: p.sentTo("/api/backtest?") - before, text: p.el("bt-params").textContent }};
+      return out;
+    """)
+    assert u["strategy"] == "rsi_macd_fuzzy" and u["sigma"] == "0,25" and u["lens"] == "15m"
+    assert u["q"]["strategy"] == "rsi_macd_fuzzy" and u["q"]["rsi_window"] == "7" and u["q"]["sigma"] == "0.25" and u["q"]["lens"] == "15m"
+    assert "short_window" not in u["q"] and u["q"]["dataset"] == SHA_A
+    assert "<th scope=\"col\">Strategia</th>" in u["table"] and "RSI 7 · MACD —/—/— · stocastico —/— · soglia —" in u["table"]
+    assert u["unknown"]["sent"] == 0 and u["unknown"]["text"].startswith("Errore: la prova usa la strategia «ignota_x», che il modulo non ha")
+
+
+def test_page_static_site_reads_the_catalog_from_python(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { strategies: () => ({ default: "moving_average_crossover", strategies: [] }) }, index: { symbols: {} } })`);
+      const ok = await s.run('staticGet("/api/strategies", new URLSearchParams())');
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) }, api: {}, index: { symbols: {} } })`);
+      const old = await s.run('staticGet("/api/strategies", new URLSearchParams())');
+      return { ok, old, asked: s.sentTo("/api/") };
+    """)
+    assert u["ok"] == {"ok": True, "status": 200, "body": {"default": "moving_average_crossover", "strategies": []}}
+    assert u["old"]["status"] == 404 and "non disponibile senza server" in u["old"]["body"]["detail"]
+    assert u["asked"] == 0
+    # Senza server il catalogo si chiede quando Python c'è (dopo il primo backtest), mai all'apertura.
+    assert 'if (STATIC && pyLoaded && strategyState === "idle") loadStrategies();' in function_body("backtest")
+    assert re.search(r"\nif \(!STATIC\) loadStrategies\(\);", SCRIPT)
