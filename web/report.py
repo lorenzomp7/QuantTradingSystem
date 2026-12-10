@@ -31,6 +31,12 @@ parametri, i SIZER_* del bot). `auto` = quantità fissa con `trade_quantity` > 0
 ha sempre `sizer` (quello usato davvero: percent, fixed o volatility); con volatility anche `risk_pct`,
 `atr_mult`, `atr_window` e `rule` (VOLATILITY_RULE), e `position_size_pct` è il tetto della quota.
 
+Contratto I22 (giro 10, voce 37a): lente (`check_lens_request`, `LENS_CHOICES`, `LensSpec`). Parametro `lens` di GET
+/api/backtest, dei lavori `kind=backtest` e di `static_api.backtest`: off, 1m, 5m, 15m, 30m o 1h, candele più fini
+che decidono le sole barre ambigue (stop e target nella stessa candela). Assente o `off`: nessuna chiave nuova.
+Scelta sconosciuta o lente non più fine delle candele: 422 (stesso testo nei due). Altrimenti `assumptions["lens"]`
+dice se la lente è stata usata e, se no, perché (`LENS_*_REASON`: regola prudente, stop).
+
 Modulo puro (solo numpy e pandas): lo usano sia main.py sia web/static_api.py
 nel browser (Pyodide), così API e sito senza server danno la stessa risposta.
 Lavora sul risultato del backtest e sui dati, non sul JSON già arrotondato.
@@ -135,7 +141,7 @@ def candle_quality(data: pd.DataFrame, interval: str | None, symbol: str | None)
 
 
 def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame,
-                         engine: str = ENGINE) -> dict:
+                         engine: str = ENGINE, lens: dict | None = None) -> dict:
     """
     Le ipotesi del backtest, dalla risposta del calcolo (`result`), dai campi
     comuni della risposta (`tail`: almeno `data_source`), dal fattore di
@@ -151,6 +157,11 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
     `data_warning` è vero quando i dati sono la serie simulata (`mock`),
     chiesta o usata come ripiego perché Yahoo non risponde. `candle_quality` è il controllo
     delle candele di `data` (`candle_quality`, contratto I14; None se non si può fare).
+
+    `lens` (contratto I22): il `LensSpec` della lente chiesta; solo allora c'è `lens` = `{"requested", "used",
+    "reason", "interval", "period", "data_source", "rows", "start", "end", "sha256"}` (`sha256` =
+    `dataset_sha256` delle candele della lente). Con `used=false` il motivo è in `reason`, `period` è quello
+    calcolato, `data_source`, `start`, `end` e `sha256` sono null e `rows` 0.
     """
     m = result.metrics
     p = m.get("params", {})
@@ -175,6 +186,7 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
         "dataset_sha256": dataset_sha256(data),
         "dataset_rows": int(len(data)),
         "candle_quality": candle_quality(data, tail.get("interval"), tail.get("symbol")),
+        **({"lens": _lens_assumption(lens)} if lens else {}),
     }
 
 
@@ -403,6 +415,96 @@ def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLA
     return used, {"sizer": effective, "trade_quantity": quantity, "volatility": volatility}
 
 
+# Contratto I22 (giro 10, voce 37a): lente di GET /api/backtest, dei lavori kind=backtest e di static_api.backtest.
+LENS_CHOICES = ("off", "1m", "5m", "15m", "30m", "1h")
+LENS_CHOICE_TEXT = "lens deve essere uno di {choices}, ricevuto {received}"
+LENS_FINER_TEXT = "lens={lens} non è più fine delle candele del backtest ({interval}): scegli candele più brevi"
+LENS_NO_AMBIGUITY_REASON = ("Lente non usata: servono take profit e stop loss (o trailing stop), altrimenti nessuna "
+                            "candela tocca due livelli")
+LENS_MOCK_REASON = ("Lente non usata: le candele {lens} non sono di mercato (serie simulata: senza server o senza Yahoo "
+                    "non ci sono candele intraday vere); vale la regola prudente (stop)")
+LENS_FETCH_REASON = "Lente non usata: candele {lens} non scaricate ({error}); vale la regola prudente (stop)"
+LENS_EMPTY_REASON = "Lente non usata: nessuna candela {lens} nel periodo; vale la regola prudente (stop)"
+LENS_ERROR_CHARS = 120                 # errore del download riportato in LENS_FETCH_REASON
+_CALENDAR_MINUTES = {"1d": 1440, "1wk": 10080, "1mo": 43200}
+# `LensSpec` (contratto I22): dict {"requested", "frame", "reason", "period", "data_source"}, vedi `lens_spec`.
+LensSpec = dict
+
+
+def _interval_minutes(interval: str) -> int | None:
+    from utils.data_fetcher import _INTERVAL_MINUTES   # qui: il modulo resta puro a livello di import
+
+    return _CALENDAR_MINUTES.get(interval, _INTERVAL_MINUTES.get(interval))
+
+
+def check_lens_request(lens: str | None, interval: str, levels: dict) -> tuple[str | None, str | None]:
+    """
+    Lente chiesta (`lens`, testo grezzo; None = assente) per un backtest con candele `interval` e uscite `levels`
+    (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`; None = spente). Stessa funzione per API e sito.
+
+    Restituisce (intervallo della lente da scaricare o None, motivo per non usarla o None); `(None, None)` senza
+    lente o con `off`. `ValueError` (422, stesso testo nei due) se la scelta non è in `LENS_CHOICES` (nessuna pulizia
+    del testo) o se la lente non è più fine delle candele. Senza take profit, o senza stop loss e trailing, nessuna
+    candela può toccare due livelli: motivo `LENS_NO_AMBIGUITY_REASON` e niente da scaricare.
+    """
+    if lens is not None and lens not in LENS_CHOICES:
+        raise ValueError(LENS_CHOICE_TEXT.format(choices=list(LENS_CHOICES), received=lens))
+    if lens is None or lens == "off":
+        return None, None
+    bar = _interval_minutes(interval)
+    if bar is not None and _interval_minutes(lens) >= bar:
+        raise ValueError(LENS_FINER_TEXT.format(lens=lens, interval=interval))
+    levels = levels or {}
+    has_stop = levels.get("stop_loss_pct") is not None or levels.get("trailing_pct") is not None
+    if levels.get("take_profit_pct") is None or not has_stop:
+        return None, LENS_NO_AMBIGUITY_REASON
+    return lens, None
+
+
+def lens_levels(params) -> dict:
+    """Le uscite di parametri di strategia (`StrategyParams` o simili) per `check_lens_request`."""
+    return {k: getattr(params, k, None) for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")}
+
+
+def lens_spec(requested: str, period: str, frame: pd.DataFrame | None = None, reason: str | None = None,
+              data_source: str | None = None) -> dict:
+    """
+    `LensSpec` (contratto I22): `{"requested", "frame", "reason", "period", "data_source"}`. `frame` sono le
+    candele della lente (colonne `high` e `low`, indice UTC senza fuso come i dati del backtest) o None quando
+    non si usa, e allora `reason` dice perché. `period` è quello delle candele della lente (`max_period`).
+    """
+    return {"requested": requested, "frame": frame, "reason": reason, "period": period,
+            "data_source": data_source if frame is not None else None}
+
+
+def lens_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Le colonne `high` e `low` delle candele della lente, con l'indice in UTC senza fuso e in ordine."""
+    out = frame[["high", "low"]].astype(float)
+    index = out.index
+    if isinstance(index, pd.DatetimeIndex) and index.tz is not None:
+        out.index = index.tz_convert("UTC").tz_localize(None)
+    return out.sort_index()
+
+
+def _lens_args(lens: dict | None, tail: dict) -> tuple:
+    """(candele, durata delle barre) da passare ai motori per un `LensSpec`; (None, None) senza lente."""
+    frame = lens.get("frame") if lens else None
+    return (frame, tail.get("interval")) if frame is not None else (None, None)
+
+
+def _lens_assumption(lens: dict) -> dict:
+    """`assumptions["lens"]` (contratto I22) da un `LensSpec`."""
+    frame = lens.get("frame")
+    used = frame is not None
+    fmt = time_formatter(frame.index) if used and len(frame) else None
+    return {"requested": lens.get("requested"), "used": used, "reason": lens.get("reason"),
+            "interval": lens.get("requested"), "period": lens.get("period"),
+            "data_source": lens.get("data_source") if used else None,
+            "rows": int(len(frame)) if used else 0,
+            "start": fmt(frame.index[0]) if fmt else None, "end": fmt(frame.index[-1]) if fmt else None,
+            "sha256": dataset_sha256(frame) if used else None}
+
+
 COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commissioni né slippage; "
                 "commissioni = lordo − stesso backtest con le sole commissioni; slippage = il resto fino al netto. "
                 "Con stop o ordini rifiutati le parti dipendono dal percorso (i costi possono cambiare uscite e "
@@ -411,7 +513,7 @@ COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commis
 
 def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, result,
                     engine: str = ENGINE, trade_quantity: float = 0.0, symbol: str = "ASSET",
-                    volatility: dict | None = None) -> dict:
+                    volatility: dict | None = None, lens: pd.DataFrame | None = None, lens_interval=None) -> dict:
     """
     Quanto del risultato se ne va in commissioni e quanto in slippage (voce 50), in valuta e in %
     del capitale iniziale. `result` è il backtest con i costi veri (il netto); lo stesso backtest,
@@ -421,7 +523,8 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
     Senza slippage il backtest con le sole commissioni è `result` stesso, e senza costi anche il
     lordo: nessun backtest in più. I numeri non sono arrotondati, perché la somma torni. Le varianti usano lo
-    stesso dimensionamento (`trade_quantity`, `volatility` del contratto I19).
+    stesso dimensionamento (`trade_quantity`, `volatility` del contratto I19) e la stessa lente (`lens`,
+    `lens_interval`, contratto I22).
     """
     p = strategy.params
     capital = float(p.initial_capital)
@@ -432,7 +535,8 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
     def variant(fee_bps: float, slippage_bps: float) -> float:
         other = type(strategy)(replace(p, fee_bps=fee_bps, slippage_bps=slippage_bps))
-        return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol, volatility))
+        return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol, volatility, lens,
+                                lens_interval))
 
     net = final(result)
     fees_only = net if slip == 0 else variant(fee, 0.0)
@@ -445,26 +549,30 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
 
 def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, engine: str,
-               trade_quantity: float = 0.0, symbol: str = "ASSET", volatility: dict | None = None):
+               trade_quantity: float = 0.0, symbol: str = "ASSET", volatility: dict | None = None,
+               lens: pd.DataFrame | None = None, lens_interval=None):
     """
     Un backtest con il motore già controllato da `check_engine` / `check_sizing`: `vectorized`
     (`BaseStrategy.backtest`) o `events` (`run_event_backtest` con `strict=False`, la quantità fissa
     `trade_quantity` o il rischio fisso `volatility`, il simbolo `symbol` nei motivi degli ordini e senza log
-    degli ordini, `quiet_orders`).
+    degli ordini, `quiet_orders`). `lens` e `lens_interval` (contratto I22): candele più fini per le barre
+    ambigue e durata delle barre del backtest, passate così come sono ai due motori (None = senza lente: stesso
+    risultato di prima).
     """
+    lens_kw = {"lens": lens, "lens_interval": lens_interval} if lens is not None else {}
     if engine != "events":
-        return strategy.backtest(data, bars_per_year=bars_per_year)
+        return strategy.backtest(data, bars_per_year=bars_per_year, **lens_kw)
     from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
     from execution.broker import quiet_orders
 
     with quiet_orders():
         return run_event_backtest(strategy, data, symbol=symbol, trade_quantity=trade_quantity,
-                                  bars_per_year=bars_per_year, strict=False, volatility=volatility)
+                                  bars_per_year=bars_per_year, strict=False, volatility=volatility, **lens_kw)
 
 
 def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, tail: dict,
                       engine: str = "auto", trade_quantity: float = 0.0, costs: bool = False,
-                      sizing: dict | None = None) -> dict:
+                      sizing: dict | None = None, lens: dict | None = None) -> dict:
     """
     Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
     scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
@@ -475,33 +583,39 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     chiede il dettaglio dei costi, che costa fino a due backtest in più: senza, `costs_breakdown` è None.
     `sizing` (contratto I19): il dimensionamento chiesto, chiavi facoltative `sizer`, `risk_pct`, `atr_mult`,
     `atr_window` (mancanti = predefiniti di `check_sizing`), controllato con `check_sizing`.
+    `lens` (contratto I22): il `LensSpec` della lente chiesta (`lens_spec`) o None; con le sue candele (`frame`)
+    il backtest le usa per le barre ambigue, con durata delle barre `tail["interval"]`, e `assumptions["lens"]`
+    descrive la lente (anche quando non si usa, con il motivo). Senza, nessuna chiave nuova.
     """
     engine, spec = check_sizing(engine, trade_quantity, **(sizing or {}))
     symbol = str(tail.get("symbol") or "ASSET")
-    result = run_engine(strategy, data, bars_per_year, engine, spec["trade_quantity"], symbol, spec["volatility"])
+    result = run_engine(strategy, data, bars_per_year, engine, spec["trade_quantity"], symbol, spec["volatility"],
+                        *_lens_args(lens, tail))
     out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
     out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
-                      trade_quantity=spec["trade_quantity"], costs=costs, sizing=spec))
+                      trade_quantity=spec["trade_quantity"], costs=costs, sizing=spec, lens=lens))
     return out
 
 
 def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, engine: str = ENGINE,
            strategy: BaseStrategy | None = None, trade_quantity: float = 0.0, costs: bool = False,
-           sizing: dict | None = None) -> dict:
+           sizing: dict | None = None, lens: dict | None = None) -> dict:
     """
     I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server): ipotesi, metriche del
     Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e il dettaglio dei costi
     (`costs_breakdown`): solo se chiesto (`costs`) e con la strategia, perché rifà il backtest senza costi;
     altrimenti None. `sizing` è lo spec di `check_sizing`: le varianti dei costi usano lo stesso dimensionamento.
+    `lens` è il `LensSpec` (contratto I22) o None: le varianti dei costi usano la stessa lente.
     """
     capital = float(strategy.params.initial_capital) if strategy is not None else float(result.metrics["initial_capital"])
-    out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine),
+    out = {"assumptions": backtest_assumptions(result, tail, bars_per_year, data, engine, lens=lens),
            "benchmark_metrics": benchmark_metrics(result),
            "bars": price_bars(result, data, strategy),
            "monthly_returns": monthly_returns(result.equity_curve, capital, _benchmark_curve(result))}
     out["costs_breakdown"] = (costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
-                                              str(tail.get("symbol") or "ASSET"), (sizing or {}).get("volatility"))
+                                              str(tail.get("symbol") or "ASSET"), (sizing or {}).get("volatility"),
+                                              *_lens_args(lens, tail))
                               if costs and strategy is not None else None)
     return out
 
