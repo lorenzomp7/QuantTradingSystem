@@ -753,8 +753,16 @@ g, data = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8")
 assert g["ok"], g["keys"]
 q = dict(up.parse_qsl(g["q"], keep_blank_values=True))
 local = static_api.backtest(q, data)
+def same(a, b):   # uguali a 10 cifre significative: in Pyodide monthly_summary (come monthly_returns) può differire di ~1e-14
+    if isinstance(a, float) and isinstance(b, float):
+        return a == b or abs(a - b) <= 1e-10 * max(abs(a), abs(b))
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
 for k in ("relative_metrics", "risk_profile", "monthly_summary"):
-    assert norm(g["keys"][k]) == norm(json.loads(json.dumps(local[k]))), (k, g["keys"][k], local[k])
+    assert same(norm(g["keys"][k]), norm(json.loads(json.dumps(local[k])))), (k, g["keys"][k], local[k])
 rel, risk, summ = local["relative_metrics"], local["risk_profile"], local["monthly_summary"]
 assert g["tiles"] == {"beta": it(rel["beta"], 4), "alpha_annual_pct": it(rel["alpha_annual_pct"], 2, True),
                       "correlation": it(rel["correlation"], 4), "tracking_error_pct": it(rel["tracking_error_pct"], 2),
@@ -787,8 +795,15 @@ assert b["rows"] == [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_p
 s = want["summary"]
 assert b["sim"] == (s["simulated_months"] > 0) and s["simulated_months"] > 0 and any(m["gap_before"] for m in want["months"]), (b, s)
 assert "%d di %d" % (s["full_months"], s["months"]) in b["kv"], b["kv"]
-assert "bot %s%% · B&H %s%%" % (it(s["mean_full_pct"], 2, True), it(s["buy_hold_mean_full_pct"], 2, True)) in b["kv"], (b["kv"], s)
-assert "bot %s%% · B&H %s%%" % (it(s["compounded_pct"], 2, True), it(s["buy_hold_compounded_pct"], 2, True)) in b["kv"], (b["kv"], s)
+pc = lambda v: "—" if v is None else it(v, 2, True) + "%"   # come la pagina: «—» senza «%»
+full = [m for m in want["months"] if not m["partial"] and not m["simulated"]]
+used_s = sum(m["return_pct"] is not None for m in full)
+used_b = sum(m["buy_hold_pct"] is not None for m in full)
+mesi = lambda k: "%d %s" % (k, "mese" if k == 1 else "mesi")
+used = "" if used_s == used_b == len(full) else " (media su %s: gli altri mesi interi non hanno un rendimento)" % (
+    mesi(used_s) if used_s == used_b else "%s per il bot e %s per il B&H" % (mesi(used_s), mesi(used_b)))
+assert "bot %s · B&H %s%s" % (pc(s["mean_full_pct"]), pc(s["buy_hold_mean_full_pct"]), used) in b["kv"], (b["kv"], s)
+assert "bot %s · B&H %s" % (pc(s["compounded_pct"]), pc(s["buy_hold_compounded_pct"])) in b["kv"], (b["kv"], s)
 assert b["mean"] == ("media mesi interi " + it(s["mean_full_pct"], 2, True) + "%" if s["mean_full_pct"] is not None else None), b["mean"]
 assert g["overflow"] <= 0, "la pagina scorre di lato: %s" % g["overflow"]
 PYEOF
