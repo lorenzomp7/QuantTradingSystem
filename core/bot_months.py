@@ -24,7 +24,10 @@ Regola (una sola, uguale in Python, SQL e JavaScript):
 - medie = somma da sinistra a destra / conteggio sui mesi interi con un rendimento (non `None`); `compounded_pct`
   = (equity ultima riga / equity base − 1)·100, `None` se un mese ha rendimento `None` (catena interrotta da un
   conto a 0: il prodotto dei mesi non esiste); lo stesso per il Buy & Hold;
-- numeri non arrotondati, `-0.0` normalizzato a `0.0`.
+- numeri non arrotondati, `-0.0` normalizzato a `0.0`;
+- un rendimento, una media o un composto non finito (numeri validi ma estremi: equity 1e-320 poi 10 000, prezzo
+  1e-308 poi 1e308, somme oltre 1.8e308) diventa `None`, come un mese senza rendimento: il mese non entra nelle
+  medie e il composto è `None`. Così il JSON non ha mai `Infinity` né `NaN` (fixture: casi `extreme`).
 """
 
 from __future__ import annotations
@@ -86,10 +89,15 @@ def month_digests(rows) -> tuple[list[dict], int]:
     return [by_month[m] for m in sorted(by_month)], skipped
 
 
+def _finite(value: float) -> float | None:
+    """`value` se è finito, altrimenti None (niente Infinity né NaN nel JSON)."""
+    return value if math.isfinite(value) else None
+
+
 def _pct(start: float, end: float) -> float | None:
     if start == 0:
         return None
-    return (end / start - 1) * 100 + 0.0
+    return _finite((end / start - 1) * 100 + 0.0)
 
 
 def _month_before(month: str) -> str:
@@ -103,7 +111,7 @@ def _mean(values: list[float]) -> float | None:
     total = 0.0
     for v in values:
         total += v
-    return total / len(values) + 0.0
+    return _finite(total / len(values) + 0.0)
 
 
 def monthly_from_digests(digests: list[dict], skipped_rows: int = 0) -> dict:

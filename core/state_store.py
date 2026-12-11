@@ -57,6 +57,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -66,6 +67,7 @@ SCHEMA_VERSION = 1
 LOST_ARCHIVE_WARNING = "archivio mancante ma lock presente: possibile perdita dell'archivio"
 EQUITY_KEEP_DAYS = 365          # righe di equity_snapshots tenute (sulla VM ~525 000 righe l'anno)
 PRUNE_EVERY = 1_000             # pulizia di equity_snapshots ogni tante scritture (e alla prima)
+_monotonic = time.monotonic     # orologio dei tempi di lettura dei mesi (i test lo sostituiscono)
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -213,6 +215,8 @@ class StateStore:
         self.writes = 0
         self.broker_writes = 0
         self.failed_writes = 0
+        # (attesa del lock, lettura con il lock tenuto) in secondi dell'ultimo equity_month_digests riuscito
+        self.last_months_read: tuple[float, float] | None = None
         self.last_write_at: str | None = None
         self.last_error: str | None = None
         self.suspended: str | None = None
@@ -534,16 +538,21 @@ class StateStore:
         `core.bot_months.month_digests` su tutte le righe, ma con una query aggregata (sulla VM ~525 000 righe
         l'anno): una riga per mese con la prima e l'ultima riga valida (per id) più il conteggio totale, sotto il
         lock dell'archivio. Il GLOB non scarta le date impossibili (2026-02-30): il motore non le scrive.
-        StateStoreError se non si legge.
+        `last_months_read` = (attesa del lock, lettura con il lock tenuto) in secondi: solo la seconda blocca
+        il ciclo che scrive. StateStoreError se non si legge.
         """
         if self._con is None:
             raise StateStoreError("archivio non aperto")
         try:
+            asked = _monotonic()
             with self._lock:
+                started = _monotonic()
                 months = self._con.execute(_MONTHS_SQL).fetchall()
                 total = self._con.execute("SELECT COUNT(*) FROM equity_snapshots").fetchone()[0]
+                ended = _monotonic()
         except sqlite3.Error as exc:
             raise StateStoreError(f"archivio {self.name} illeggibile: {self.public(exc)}") from exc
+        self.last_months_read = (started - asked, ended - started)
         digests = [{"month": m, "cycles": int(n), "mock_cycles": int(mock),
                     "first": {"timestamp": t0, "equity": float(e0), "price": float(p0)},
                     "last": {"timestamp": t1, "equity": float(e1), "price": float(p1)}}

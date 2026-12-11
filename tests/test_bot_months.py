@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -34,7 +35,8 @@ from core.state_store import StateStoreError
 from tests.test_bot_equity import _cycles, _engine
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "bot_months.json"
-FIXTURE_CASES = ("base", "gap", "mock", "invalid", "same_month", "empty", "zero_equity", "formats")
+FIXTURE_CASES = ("base", "gap", "mock", "invalid", "same_month", "empty", "zero_equity", "formats", "extreme",
+                 "extreme_sums")
 MONTH_KEYS = {"month", "return_pct", "buy_hold_pct", "start", "end", "cycles", "mock_cycles", "partial", "gap_before",
               "simulated"}
 SUMMARY_KEYS = {"months", "full_months", "simulated_months", "mean_full_pct", "buy_hold_mean_full_pct",
@@ -181,6 +183,40 @@ def test_fixture_small_cases_checked_by_hand():
     assert {r["timestamp"][19:20] for r in fmt["rows"]} >= {"Z", "+", "", "."}
 
 
+def test_fixture_extreme_numbers_become_none_not_infinity():
+    """Numeri validi ma estremi: ogni rendimento, media o composto non finito è None, come un mese senza rendimento."""
+    cases = fixture_cases()
+    ext = cases["extreme"]["expected"]
+    assert [m["return_pct"] for m in ext["months"]] == [0.0, None, pct(10000, 1e308), 0.0, pct(1e308, 1)]
+    assert pct(1e-320, 10000) == math.inf                       # 10 000 / 1e-320: oltre il massimo dei double
+    assert [m["buy_hold_pct"] for m in ext["months"]] == [0.0, pct(100, 1e-308), 0.0, None, pct(1e308, 1)]
+    assert pct(1e-308, 1e308) == math.inf
+    s = ext["summary"]
+    assert s["full_months"] == 3 and s["mean_full_pct"] == (0.0 + pct(10000, 1e308) + 0.0) / 2
+    assert s["buy_hold_mean_full_pct"] == (0.0 + pct(100, 1e-308) + 0.0) / 2 and s["positive_full_months"] == 1
+    assert s["compounded_pct"] is None and s["buy_hold_compounded_pct"] is None     # catena interrotta
+
+    sums = cases["extreme_sums"]["expected"]
+    assert all(m["return_pct"] is not None and m["buy_hold_pct"] is not None for m in sums["months"])
+    s = sums["summary"]
+    assert pct(1e-300, 1e10) == math.inf and s["compounded_pct"] is None     # mesi finiti, composto no
+    assert s["buy_hold_compounded_pct"] == pct(1.0, 1e306)
+    bh = [m["buy_hold_pct"] for m in sums["months"] if not m["partial"]]
+    assert math.isinf(0.0 + bh[0] + bh[1] + bh[2]) and s["buy_hold_mean_full_pct"] is None   # somma oltre 1.8e308
+    eq = [m["return_pct"] for m in sums["months"] if not m["partial"]]
+    assert s["mean_full_pct"] == (0.0 + eq[0] + eq[1] + eq[2]) / 3
+
+    for name in ("extreme", "extreme_sums"):
+        text = json.dumps(cases[name]["expected"], allow_nan=False)        # nessun Infinity né NaN
+        assert "Infinity" not in text and "NaN" not in text
+
+
+def test_fixture_keeps_the_eight_cases_of_the_plan_first():
+    """I casi estremi si aggiungono in fondo: gli 8 del Piano restano gli stessi e nello stesso ordine."""
+    names = [c["name"] for c in json.loads(FIXTURE.read_text(encoding="utf-8"))]
+    assert names[:8] == ["base", "gap", "mock", "invalid", "same_month", "empty", "zero_equity", "formats"]
+
+
 # ------------------------------------------------------------------ forma degli istanti (uguale in SQL e in JS)
 VALID_STAMPS = ["2026-01-01T00:00:00", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00.1",
                 "2026-01-01T00:00:00.123456789", "2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.123456+00:00",
@@ -242,6 +278,23 @@ def test_store_digests_with_no_rows_and_on_a_closed_store(tmp_path):
     store.close()
     with pytest.raises(StateStoreError):
         store.equity_month_digests()
+
+
+@pytest.mark.parametrize("name", ["extreme", "extreme_sums"])
+def test_extreme_numbers_are_the_same_from_the_archive_and_from_memory(tmp_path, monkeypatch, name):
+    rows = fixture_cases()[name]["rows"]
+    db = tmp_path / "bot.db"
+    eng, _ = _engine(monkeypatch, db)
+    _insert(eng.state_store, rows)
+    assert eng.state_store.equity_month_digests() == month_digests(rows)        # 1e-320 e 1e308 intatti
+    from_db = eng.equity_months()
+    eng.equity_history.extend(rows)
+    monkeypatch.setattr(eng.state_store, "suspended", True)
+    from_memory = eng.equity_months()
+    assert (from_db["source"], from_memory["source"]) == ("state_db", "memory")
+    keys = ("first", "last", "cycles", "months", "summary")
+    assert {k: from_db[k] for k in keys} == {k: from_memory[k] for k in keys} == fixture_cases()[name]["expected"]
+    json.dumps(from_db, allow_nan=False)
 
 
 # ------------------------------------------------------------------ motore: archivio = funzione pura
@@ -368,6 +421,105 @@ def test_memory_months_follow_new_cycles(monkeypatch):
     assert eng.equity_months()["cycles"] == 2
 
 
+def test_concurrent_requests_with_an_expired_cache_read_the_archive_once(tmp_path, monkeypatch):
+    """8 richieste insieme a cache scaduta: una sola lettura dell'archivio, le altre ricevono la sua copia."""
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 2)
+    real, reads = eng.state_store.equity_month_digests, []
+
+    def slow_counted():
+        reads.append(threading.current_thread().name)
+        time.sleep(0.2)
+        return real()
+
+    monkeypatch.setattr(eng.state_store, "equity_month_digests", slow_counted)
+    barrier, results, errors = threading.Barrier(8), [], []
+
+    def request():
+        barrier.wait()
+        try:
+            results.append(eng.equity_months())
+        except Exception as exc:                                   # pragma: no cover - solo per il messaggio
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=request, name=f"richiesta-{i}") for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors and len(results) == 8
+    assert len(reads) == 1, reads
+    assert all(r == results[0] for r in results) and results[0]["source"] == "state_db" and results[0]["cycles"] == 2
+    results[0]["months"].clear()                                   # ognuna ha la sua copia
+    assert results[1]["months"]
+    _cycles(eng, fetcher, 1)                                       # un ciclo scritto: di nuovo una lettura
+    assert eng.equity_months()["cycles"] == 3 and len(reads) == 2
+
+
+def test_memory_fallback_stays_in_cache_with_the_archive_key(tmp_path, monkeypatch, caplog):
+    """Archivio illeggibile: il ripiego dalla memoria resta in cache (60 s o fino alla prossima scrittura)."""
+    db = tmp_path / "bot.db"
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 2)
+    now = [1000.0]
+    monkeypatch.setattr(engine_mod, "_monotonic", lambda: now[0])
+    calls = []
+
+    def broken():
+        calls.append(1)
+        raise StateStoreError("archivio bot.db illeggibile: disk I/O error")
+
+    monkeypatch.setattr(eng.state_store, "equity_month_digests", broken)
+    with caplog.at_level(logging.WARNING, logger="core.engine"):
+        first = eng.equity_months()
+        now[0] += BOT_MONTHS_CACHE_SECONDS - 1
+        second = eng.equity_months()
+    assert first["source"] == "memory" and second == first and first["cycles"] == 2
+    assert len(calls) == 1
+    assert len([r for r in caplog.records if "mesi del bot" in r.getMessage()]) == 1
+    _cycles(eng, fetcher, 1)                                       # una scrittura: si riprova l'archivio
+    assert eng.equity_months()["cycles"] == 3 and len(calls) == 2
+    now[0] += BOT_MONTHS_CACHE_SECONDS + 1                         # oltre 60 s: si riprova
+    eng.equity_months()
+    assert len(calls) == 3
+
+
+def _store_clock(monkeypatch, wait, read):
+    """Orologio finto dell'archivio: richiesta a 100, lock preso dopo `wait` s, lettura finita dopo altri `read` s."""
+    import core.state_store as store_mod
+
+    ticks = iter([100.0, 100.0 + wait, 100.0 + wait + read])
+    monkeypatch.setattr(store_mod, "_monotonic", lambda: next(ticks))
+
+
+def test_slow_read_warning_counts_only_the_read_with_the_lock_held(tmp_path, monkeypatch, caplog):
+    from core.engine import BOT_MONTHS_SLOW_SECONDS
+
+    db = tmp_path / "sub" / "bot.db"
+    db.parent.mkdir()
+    eng, fetcher = _engine(monkeypatch, db)
+    _cycles(eng, fetcher, 1)
+    slow = BOT_MONTHS_SLOW_SECONDS
+    # lunga attesa del lock (il ciclo scriveva), lettura breve: nessun WARNING (prima lo dava sul totale)
+    _store_clock(monkeypatch, wait=slow + 0.5, read=0.5)
+    with caplog.at_level(logging.WARNING, logger="core.engine"):
+        assert eng.equity_months()["source"] == "state_db"
+    assert not [r for r in caplog.records if "letti in" in r.getMessage()]
+    assert eng.state_store.last_months_read == (slow + 0.5, 0.5)
+    # lettura lunga con il lock tenuto: WARNING con la lettura e, a parte, l'attesa
+    _cycles(eng, fetcher, 1)
+    _store_clock(monkeypatch, wait=0.375, read=slow + 0.5)
+    with caplog.at_level(logging.WARNING, logger="core.engine"):
+        assert eng.equity_months()["source"] == "state_db"
+    warnings = [r.getMessage() for r in caplog.records if "letti in" in r.getMessage()]
+    assert len(warnings) == 1
+    text = warnings[0]
+    assert f"letti in {slow + 0.5:.1f} s con il lock dell'archivio tenuto" in text
+    assert "dopo 0.4 s di attesa del lock" in text
+    assert "Archivio bot.db:" in text and str(tmp_path) not in text and "sub" not in text   # nome, non percorso
+
+
 # ------------------------------------------------------------------ il bot non cambia
 def test_the_cycle_never_computes_the_months(tmp_path, monkeypatch):
     db = tmp_path / "bot.db"
@@ -448,11 +600,15 @@ def test_aggregate_reads_few_rows_and_is_fast(tmp_path, monkeypatch):
     _insert(eng.state_store, rows)
     fetched: list[int] = []
     store = eng.state_store
-    monkeypatch.setattr(store, "_con", _CountingConnection(store._con, fetched))
-    t0 = time.perf_counter()
-    out = eng.equity_months()
-    elapsed = time.perf_counter() - t0
-    monkeypatch.undo()
+    real_con = store._con
+    store._con = _CountingConnection(real_con, fetched)
+    try:
+        t0 = time.perf_counter()
+        out = eng.equity_months()
+        elapsed = time.perf_counter() - t0
+    finally:
+        store._con = real_con                    # solo la connessione: le sostituzioni di `_engine` restano
     assert out["source"] == "state_db" and out["cycles"] == 100_000 and len(out["months"]) == len(months)
     assert sum(fetched) <= 2 * len(months) + 2
     assert elapsed < 2.0, f"mesi del bot in {elapsed:.2f} s"
+    assert eng.strategy.latest_signal.__name__ == "latest"        # il segnale finto di `_engine` è ancora lì
