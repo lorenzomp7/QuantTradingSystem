@@ -70,10 +70,10 @@ _CONFIG_ERROR: Exception | None = None
 try:
     from config import Settings  # noqa: E402
 except ValueError as _exc:
-    Settings = TradingEngine = PaperBroker = None  # type: ignore[assignment,misc]
+    Settings = TradingEngine = PaperBroker = strategy_log_line = None  # type: ignore[assignment,misc]
     _CONFIG_ERROR = _exc
 if _CONFIG_ERROR is None:
-    from core.engine import TradingEngine  # noqa: E402
+    from core.engine import TradingEngine, strategy_log_line  # noqa: E402
     from execution.broker import PaperBroker  # noqa: E402
 
 logger = get_logger("bot_once")
@@ -290,6 +290,8 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         return _fail_before_cycle(
             state_dir, handler,
             f"Configurazione non valida, ciclo non eseguito: {type(exc).__name__}: {exc}")
+    # Come `_loop` del ciclo continuo: anche i log della modalità senza VM dicono quale strategia gira.
+    logger.info("%s", strategy_log_line(engine))
     warnings: list[str] = []      # annotazioni ::warning:: da scrivere alla fine (comandi riattivati)
     risk_prev = prev.get("risk_state")
     if engine.protection is not None and risk_prev is not None:

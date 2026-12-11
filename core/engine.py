@@ -371,6 +371,16 @@ class CycleBusy(RuntimeError):
     """Un ciclo è già in esecuzione: nessun effetto, si può riprovare (l'API risponde 409)."""
 
 
+def strategy_log_line(engine) -> str:
+    """
+    Riga INFO con la strategia del bot e i suoi parametri specifici (contratto I21), uguale nel ciclo continuo
+    (`TradingEngine._loop`) e nella modalità senza VM (`tools/bot_once.py`): «Strategia del bot: 'nome', parametri
+    k=v, …» (o «nessuno»).
+    """
+    name, params = engine.strategy_summary()
+    return f"Strategia del bot: {name!r}, parametri " + (", ".join(f"{k}={v!r}" for k, v in params.items()) or "nessuno")
+
+
 class TradingEngine:
     def __init__(
         self,
@@ -1427,9 +1437,7 @@ class TradingEngine:
     async def _loop(self) -> None:
         assert self._stop_event is not None
         logger.info("Bot avviato su %s (intervallo %ss).", self.symbol, self.cfg.loop_interval_seconds)
-        name, params = self.strategy_summary()
-        logger.info("Strategia del bot: %r, parametri %s", name,
-                    ", ".join(f"{k}={v!r}" for k, v in params.items()) or "nessuno")
+        logger.info("%s", strategy_log_line(self))
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.run_cycle)
