@@ -414,6 +414,22 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         "blocked_cycles": blocked_cycles,
         "written_at": datetime.now(timezone.utc).isoformat(),
     })
+    # Anche lo stato delle uscite della strategia (voce 37b) va con il conto: con broker.json riscritto è quello
+    # vero del motore, anche se il ciclo è fallito dopo un'uscita; senza, resta quello dell'ultimo segnale salvato.
+    sig = status.get("last_signal")
+    if getattr(engine, "exits", None) is not None and isinstance(sig, dict):
+        if broker_state is not None:
+            if engine.cycles == prev_cycles:
+                if not engine._exits_loaded:
+                    engine._load_exits()
+                status["last_signal"] = {**sig, "strategy_exit": {"state": engine.exits.to_state(), "fired": None}}
+        else:
+            old = prev.get("last_signal")
+            old = old.get("strategy_exit") if isinstance(old, dict) else None
+            sig = {k: v for k, v in sig.items() if k != "strategy_exit"}
+            if old is not None:
+                sig["strategy_exit"] = old
+            status["last_signal"] = sig
     status.pop("entry_await_cross", None)
     status.pop("quality_blocked_since", None)
     status.pop("quality_alerted_at", None)

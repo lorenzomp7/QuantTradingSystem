@@ -346,7 +346,8 @@ def test_entry_on_a_forming_candle_checks_from_the_next_one():
     bot = Bot(_candles(rows), _params(stop_loss_pct=5.0))
     bot.cycle(0, forming=True)
     sig = bot.cycle(1, forming=True)            # chiusa la 0 (segnale 1): BUY al prezzo della candela 1
-    assert sig["action"] == "BUY" and sig["strategy_exit"]["state"]["trade"]["entry_bar"] == bot.data.index[1].isoformat()
+    assert sig["action"] == "BUY"
+    assert sig["strategy_exit"]["state"]["trade"]["entry_bar"] == bot.data.index[1].isoformat()
     bot.cycle(1)
     bot.cycle(2)
     assert _sells(bot) == []
@@ -633,3 +634,157 @@ def test_strategy_exits_state_round_trip_and_validation():
         with pytest.raises(ValueError):
             again.load_state(bad)
     assert again.to_state() == ex.to_state()                 # uno stato non valido non cambia nulla
+
+
+# ------------------------------------------------- Correzioni dopo QA e revisione
+# 1. Mai uscite retroattive, nemmeno quando lo stato si ricostruisce senza candele chiuse.
+RETRO = [(100, 101, 99, 100, 0), (100, 101, 80, 100, 0), (100, 101, 80, 100, 0), (100, 101, 80, 100, 0),
+         (100, 101, 99, 100, 1), (100, 101, 99, 100, 1), (100, 101, 99, 100, 1)]
+
+
+def test_rebuild_without_closed_candles_never_exits_on_candles_before_the_buy():
+    # Posizione aperta (BUY alla candela 4) da un bot senza stop; le candele 1-3 hanno il minimo sotto lo stop.
+    old = Bot(_candles(RETRO), _params())
+    for t in range(5):
+        old.cycle(t)
+    assert old.broker.get_position("X") > 0
+    bot = Bot(_candles(RETRO), _params(stop_loss_pct=5.0), broker=old.broker)
+    # Primo ciclo con la sola candela 0 scaricata e ancora in formazione: nessuna candela chiusa.
+    sig = bot.cycle(0, forming=True)
+    assert sig["strategy_exit"]["state"]["trade"] is None
+    sig = bot.cycle(6)
+    assert _sells(bot) == [] and sig["strategy_exit"]["state"]["trade"]["checked_through"] == \
+        bot.data.index[6].isoformat()
+
+
+def test_scan_without_entry_bar_and_checked_through_checks_nothing():
+    ex = StrategyExits(stop_loss_pct=5.0)
+    bars = _candles(RETRO)
+    ex.rebuild(entry_price=P_IN, order_id="abc", bars=bars.iloc[:0])
+    assert ex.trade["entry_bar"] is None and ex.trade["checked_through"] is None
+    scan = ex.scan(bars)
+    assert scan.hit is None and scan.checked_through == bars.index[-1].isoformat()
+    ex.commit(scan)
+    assert ex.scan(_candles(RETRO + [(100, 101, 90, 95, 1)])).hit is not None      # poi controlla le nuove
+
+
+# 2. tools/bot_once.py: lo stato delle uscite va con il conto (come risk_state).
+EXIT_ROWS = BASE + [(100, 100.5, 94, 96, 1), (96, 97, 95, 96, 1), (96, 97, 95, 96, 1)]
+
+
+@pytest.fixture
+def once(monkeypatch, tmp_path):
+    from tools import bot_once
+
+    for name, value in {"DATA_SOURCE": "mock", "SYMBOL": "X", "DATA_INTERVAL": "1d", "DATA_PERIOD": "1y",
+                        "INITIAL_CAPITAL": "10000", "FEE_BPS": "0", "SLIPPAGE_BPS": "10",
+                        "BOT_ENABLED": "true"}.items():
+        monkeypatch.setenv(name, value)
+    data = _candles(EXIT_ROWS)
+    now = {"t": data.index[0]}
+    fetcher = _ReplayFetcher(data, clock=lambda: now["t"])
+
+    def engine(cfg, broker=None):
+        return TradingEngine(cfg, strategy=FixedSignal(_params(stop_loss_pct=5.0)), fetcher=fetcher, broker=broker,
+                             risk=NoRisk(), clock=lambda: now["t"])
+
+    monkeypatch.setattr(bot_once, "TradingEngine", engine)
+    state = tmp_path / "state"
+
+    def run(t):
+        fetcher.t = t
+        now["t"] = data.index[t] + pd.Timedelta(days=1, minutes=2)
+        return bot_once.main(["--state-dir", str(state)])
+
+    def orders():
+        return json.loads((state / "broker.json").read_text())["orders"]
+
+    return SimpleNamespace(run=run, orders=orders, state=state, data=data)
+
+
+def test_bot_once_failed_cycle_after_the_exit_keeps_the_exit_state(once, monkeypatch):
+    assert once.run(0) == 0 and once.run(1) == 0
+    with monkeypatch.context() as m:
+        m.setattr(TradingEngine, "_risk_context", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto")))
+        assert once.run(2) == 1                     # uscita eseguita, poi il ciclo fallisce
+    sells = [o for o in once.orders() if o["side"] == "SELL"]
+    assert len(sells) == 1 and sells[0]["reason"] == "stop_loss"
+    status = json.loads((once.state / "status.json").read_text())
+    st = status["last_signal"]["strategy_exit"]
+    assert st["state"]["stopped"] is True and st["state"]["trade"] is None and st["fired"] is None
+    assert once.run(3) == 0                         # segnale ancora a 1: nessun rientro
+    assert [o["side"] for o in once.orders()] == ["BUY", "SELL"]
+
+
+def test_bot_once_unsaved_broker_keeps_the_previous_exit_state(once, monkeypatch):
+    assert once.run(0) == 0 and once.run(1) == 0
+    real = PaperBroker.to_state
+    calls = {"n": 0}
+
+    def flaky(self):
+        calls["n"] += 1
+        if calls["n"] > 1:                          # il primo è lo stato caricato, prima del ciclo
+            raise ValueError("stato rotto")
+        return real(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(PaperBroker, "to_state", flaky)
+        assert once.run(2) == 1                     # uscita solo in memoria: broker.json resta quello di prima
+    assert [o["side"] for o in once.orders()] == ["BUY"]
+    assert once.run(3) == 0                         # l'uscita sulla candela 2 non si salta
+    sells = [o for o in once.orders() if o["side"] == "SELL"]
+    assert len(sells) == 1 and sells[0]["reason"] == "stop_loss"
+    assert sells[0]["reference_price"] == P_IN * 0.95
+
+
+# 3. /api/status prima del primo ciclo mostra lo stato salvato.
+def test_status_before_the_first_cycle_shows_the_saved_state():
+    bot, _ = _run(BASE, stop_loss_pct=5.0)
+    saved = json.loads(json.dumps(bot.engine.last_signal))
+    other = Bot(_candles(BASE), _params(stop_loss_pct=5.0), broker=bot.broker)
+    other.engine.last_signal = saved
+    st = other.engine.status()["strategy_exits"]
+    assert st["trade"] == bot.engine.status()["strategy_exits"]["trade"] and st["trade"] is not None
+    assert other.engine.status()["strategy_exits"] == st        # idempotente
+
+
+# 4. status() legge il trade una volta sola (il ciclo può chiuderlo nel frattempo).
+def test_status_reads_the_trade_once():
+    class Flaky(StrategyExits):
+        reads = 0
+
+        @property
+        def trade(self):
+            Flaky.reads += 1
+            return self._t if Flaky.reads == 1 else None
+
+        @trade.setter
+        def trade(self, value):
+            self._t = value
+
+    ex = Flaky(stop_loss_pct=5.0)
+    ex._t = {"entry_order_id": "a", "entry_bar": None, "entry_price": P_IN, "peak": P_IN,
+             "checked_through": None, "rebuilt": False}
+    Flaky.reads = 0
+    assert ex.status()["trade"]["stop_level"] == P_IN * 0.95
+
+
+# 5. conftest svuota anche le variabili degli stop del bot.
+def test_conftest_empties_the_bot_stop_variables():
+    import os
+
+    for name in STOP_VARS:
+        assert name in os.environ
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    code = ("import os, runpy, sys; sys.path.insert(0, sys.argv[1])\n"
+            "runpy.run_path(os.path.join(sys.argv[1], 'tests', 'conftest.py'))\n"
+            "print([os.environ.get(n) for n in sys.argv[2:]])\n")
+    env = {k: v for k, v in os.environ.items() if k not in STOP_VARS}
+    env.update({n: "5" for n in STOP_VARS})
+    out = subprocess.run([sys.executable, "-c", code, str(root), *STOP_VARS], capture_output=True, text=True,
+                         check=True, env=env).stdout.strip()
+    assert out == "['', '', '']"

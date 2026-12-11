@@ -1093,10 +1093,15 @@ class StrategyExits:
         if not len(bars):
             return ExitScan(None, peak, checked, 0)
         marks = [trade[k] for k in ("entry_bar", "checked_through") if trade.get(k) is not None]
-        after = max(_naive_ts(m) for m in marks) if marks else None
         index = _naive_index(bars.index)
         n = len(index)
-        first = int(index.searchsorted(after, side="right")) if after is not None else 0
+        if not marks:
+            # Né candela d'acquisto né candele già controllate (stato ricostruito senza candele chiuse): non si sa
+            # quali candele vengono dopo l'acquisto, quindi nessun controllo; si riparte dalla candela dopo l'ultima
+            # di `bars`. Mai uscite retroattive.
+            return ExitScan(None, peak, index[-1].isoformat(), 0)
+        after = max(_naive_ts(m) for m in marks)
+        first = int(index.searchsorted(after, side="right"))
 
         def column(name):
             return bars[name].to_numpy(dtype=float) if name in bars.columns else np.full(n, np.nan)
@@ -1113,8 +1118,8 @@ class StrategyExits:
                 prudent += 1
             checked = index[i].isoformat()
             if hit is not None:
-                return ExitScan(ExitHit(checked, float(hit[0]), str(hit[1])), peak, checked, prudent)
-            peak = max(peak, high[i])
+                return ExitScan(ExitHit(checked, float(hit[0]), str(hit[1])), float(peak), checked, prudent)
+            peak = max(peak, float(high[i]))
         return ExitScan(None, float(peak), checked, prudent)
 
     def commit(self, scan: ExitScan) -> None:
@@ -1213,16 +1218,18 @@ class StrategyExits:
 
     def status(self) -> dict:
         """Per `/api/status["strategy_exits"]` (contratto I23): configurazione, regola, trade e livelli."""
+        current = self.trade        # una lettura sola: il ciclo può chiudere il trade nel frattempo
+        last = self.last_exit
         trade = None
-        if self.trade is not None:
-            p_in = float(self.trade["entry_price"])
+        if current is not None:
+            p_in = float(current["entry_price"])
             stop, target = self._levels(p_in)
-            peak = float(self.trade["peak"])
-            trade = {"entry_order_id": self.trade["entry_order_id"], "entry_bar": self.trade["entry_bar"],
+            peak = float(current["peak"])
+            trade = {"entry_order_id": current["entry_order_id"], "entry_bar": current["entry_bar"],
                      "entry_price": p_in, "stop_level": stop, "target_level": target,
                      "trailing_level": peak * (1 - self._tr) if self._tr is not None else None, "peak": peak,
-                     "checked_through": self.trade["checked_through"], "rebuilt": self.trade["rebuilt"]}
+                     "checked_through": current["checked_through"], "rebuilt": current["rebuilt"]}
         return {"stop_loss_pct": self.stop_loss_pct, "take_profit_pct": self.take_profit_pct,
                 "trailing_pct": self.trailing_pct, "rule": EXIT_BOT_RULE, "trade": trade, "stopped": self._stopped,
-                "last_exit": dict(self.last_exit) if self.last_exit is not None else None,
+                "last_exit": dict(last) if last is not None else None,
                 "prudent_bars": self.prudent_bars, "note": self.note}

@@ -572,6 +572,8 @@ class TradingEngine:
                        "detail": f"conto non disponibile: {self.store_block}", "archive_suspended": True}
         params = self.strategy.params
         strategy_params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        if self.exits is not None and not self._exits_loaded:
+            self._load_exits()      # prima del primo ciclo (BOT_ENABLED=false, riavvio): lo stato salvato
         return {
             "running": self.is_running,
             "symbol": self.symbol,
@@ -739,7 +741,8 @@ class TradingEngine:
                 pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
             elif target is not None and target.weight > 0 and position <= 0 and self.exits is not None \
                     and self.exits.stopped:
-                skipped = self.exits.reentry_text()    # dopo un'uscita della strategia: niente rientro con il segnale a 1
+                # Dopo un'uscita della strategia: niente rientro con il segnale ancora a 1.
+                skipped = self.exits.reentry_text()
                 logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0 and self._await_cross:
                 skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
@@ -998,10 +1001,14 @@ class TradingEngine:
         if not position or position <= 0:
             exits.flat()
             return position, None, None, None
+        if not len(closed):
+            # Nessuna candela chiusa: niente da controllare e niente da cui ricostruire (lo stato non avanza).
+            return position, None, None, None
         entry = _entry_order(self.broker, self.symbol, position)
         entry_price = _real(getattr(entry, "price", None)) if entry is not None else None
         if entry is None or entry_price is None or entry_price <= 0:
-            note = "posizione aperta senza un BUY eseguito nel registro del broker: uscite della strategia non controllate"
+            note = ("posizione aperta senza un BUY eseguito nel registro del broker: uscite della strategia "
+                    "non controllate")
             if exits.note != note:
                 logger.warning("Uscite della strategia su %s: %s.", self.symbol, note)
             exits.note = note
