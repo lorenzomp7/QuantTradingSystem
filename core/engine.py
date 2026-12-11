@@ -39,11 +39,13 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     ChainedRisk,
     DataGuard,
     Executor,
+    OrderIntent,
     ProtectionRisk,
     RatingFilter,
     RiskContext,
     RiskManager,
     Sizer,
+    StrategyExits,
     Target,
     account_view,
     exit_intent,
@@ -200,7 +202,7 @@ def _code_fingerprint(cls: type) -> str:
 # questi (e rimessi `close` e `action` della strategia) da `last_signal` torna il segnale valutato.
 _ENGINE_SIGNAL_FIELDS = frozenset({
     "signal_bar_close", "close", "crossover", "action", "order", "skipped", "data_source",
-    "orders_blocked", "evaluated_at", "signal_key", "signal_reused", "order_saved",
+    "orders_blocked", "evaluated_at", "signal_key", "signal_reused", "order_saved", "strategy_exit",
 })
 
 
@@ -257,11 +259,11 @@ def _real(value) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _entry_price(broker, symbol: str, position: float | None) -> float | None:
+def _entry_order(broker, symbol: str, position: float | None):
     """
-    Prezzo eseguito del BUY che ha aperto la posizione aperta su `symbol` (None se piatto o se il
-    broker non tiene un registro degli ordini). Il bot è long-only e compra solo da piatto: è
-    l'ultimo BUY eseguito del simbolo.
+    BUY eseguito che ha aperto la posizione aperta su `symbol` (None se piatto o se il broker non
+    tiene un registro degli ordini). Il bot è long-only e compra solo da piatto: è l'ultimo BUY
+    eseguito del simbolo.
     """
     if not position or position <= 0:
         return None
@@ -271,8 +273,28 @@ def _entry_price(broker, symbol: str, position: float | None) -> float | None:
     for order in reversed(orders):
         if getattr(order, "symbol", None) == symbol and getattr(order, "side", None) == "BUY" \
                 and getattr(order, "status", None) == STATUS_FILLED:
-            return _real(getattr(order, "price", None))
+            return order
     return None
+
+
+def _entry_price(broker, symbol: str, position: float | None) -> float | None:
+    """Prezzo eseguito del BUY che ha aperto la posizione aperta su `symbol` (vedi `_entry_order`)."""
+    order = _entry_order(broker, symbol, position)
+    return _real(getattr(order, "price", None)) if order is not None else None
+
+
+def with_exit_levels(strategy: BaseStrategy, cfg) -> BaseStrategy:
+    """
+    La strategia con i livelli d'uscita della configurazione (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT,
+    voce 37b): con tutti spenti è lo stesso oggetto; altrimenti una strategia della stessa classe con i tre
+    campi dei parametri sostituiti (quelli spenti a None). Così bot e backtest leggono gli stop dalla stessa fonte.
+    """
+    from strategy.quant_model import EXIT_LIMITS     # locale: la riga d'import delle strategie resta com'è
+
+    levels = {name: getattr(cfg, name, None) for name in EXIT_LIMITS}
+    if all(v is None for v in levels.values()):
+        return strategy
+    return type(strategy)(dataclasses.replace(strategy.params, **levels))
 
 
 def _share_pct(value) -> float:
@@ -372,6 +394,20 @@ class TradingEngine:
         self.broker = broker or create_broker(cfg)
         # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
         self.sizer: Sizer = sizer or sizer_from_settings(cfg, fit=_fit)
+        # Uscite della strategia nel bot (voce 37b, contratto I23): i livelli della configurazione entrano nei
+        # parametri della strategia costruita qui (con i predefiniti è lo stesso oggetto); una strategia passata da
+        # fuori porta i suoi. None con gli stop spenti: nessuna riga nuova del ciclo viene eseguita.
+        if strategy is None:
+            self.strategy = with_exit_levels(self.strategy, cfg)
+        self.exits: StrategyExits | None = StrategyExits.from_params(self.strategy.params)
+        self._exits_loaded = False            # stato preso da last_signal al primo ciclo
+        # /api/status (event loop) e il ciclo (asyncio.to_thread) possono caricare insieme: un solo caricamento.
+        self._exits_load_lock = threading.Lock()
+        if self.exits is not None and self.exits.stop_loss_pct is not None \
+                and float(getattr(cfg, "risk_stop_loss_pct", 0) or 0) > 0:
+            logger.info("Stop della strategia (STOP_LOSS_PCT, dentro la candela al livello) e stop delle protezioni "
+                        "(RISK_STOP_LOSS_PCT, al prezzo del ciclo) accesi insieme: esce per primo quello che "
+                        "scatta prima")
         # Stesso orologio del motore anche per l'età dei dati. Con le protezioni della configurazione
         # (voce 23) DataGuard viene prima e, se sospende gli ordini, le protezioni non guardano.
         if risk is None:
@@ -560,6 +596,8 @@ class TradingEngine:
                        "detail": f"conto non disponibile: {self.store_block}", "archive_suspended": True}
         params = self.strategy.params
         strategy_params = dataclasses.asdict(params) if dataclasses.is_dataclass(params) else dict(vars(params))
+        if self.exits is not None and not self._exits_loaded:
+            self._load_exits()      # prima del primo ciclo (BOT_ENABLED=false, riavvio): lo stato salvato
         return {
             "running": self.is_running,
             "symbol": self.symbol,
@@ -609,6 +647,8 @@ class TradingEngine:
             "risk": self.protection.status() if self.protection is not None else None,
             # Filtro del consenso tecnico (voce 42, contratto I20): None se spento.
             "rating_filter": self.rating_filter.status() if self.rating_filter is not None else None,
+            # Uscite della strategia nel bot (voce 37b, contratto I23): None con gli stop spenti.
+            "strategy_exits": self.exits.status() if self.exits is not None else None,
             "state_db": (self.state_store.status() if self.state_store is not None else self._state_db_off),
         }
 
@@ -675,6 +715,11 @@ class TradingEngine:
                 self.broker.mark_price(self.symbol, price)
 
             position = self.broker.get_position(self.symbol)
+            exit_order, exit_fired, exit_skip = None, None, None
+            if self.exits is not None:
+                # Uscite della strategia sulle candele chiuse, prima del controllo del rischio (che poi vede la
+                # posizione già chiusa): solo con dati veri e ordini non sospesi; qualità e «dati insufficienti» no.
+                position, exit_order, exit_fired, exit_skip = self._strategy_exits(closed, info, position)
             target = target_from_signal(self.symbol, signal["signal"]) if signal["signal"] in (0, 1) else None
             # Dati di ripiego (mock al posto di Yahoo) o vecchi: si calcola il
             # segnale ma non si inviano ordini (punto 1 del Piano). Le protezioni (voce 23) vedono
@@ -691,6 +736,8 @@ class TradingEngine:
                 # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi (il blocco della
                 # qualità delle candele sospende solo i nuovi BUY: non conta qui).
                 self._await_cross = False
+                if self.exits is not None:
+                    self.exits.signal_flat()           # uscita della strategia: rientro di nuovo possibile
             # BUY dovuto e tolto dalle protezioni (pausa, niente rientro dopo lo stop): «saltato» con la nota,
             # come nel backtest a eventi (backtest/event_driven.py), non un blocco degli ordini.
             risk_skip = decision.note if (decision.target is None and decision.note and target is not None
@@ -706,8 +753,8 @@ class TradingEngine:
             self._short_data = short
             self._quality = quality
             self._track_quality_block(quality, hard_block)
-            order = None
-            skipped = None      # BUY dovuto ma non inviato: il motivo va nel segnale (e in /api/status)
+            order = exit_order  # uscita della strategia di questo ciclo (al massimo un ordine per ciclo)
+            skipped = exit_skip  # BUY dovuto ma non inviato (o uscita in attesa): il motivo va nel segnale
             rating_note = None  # BUY negato dal filtro del consenso (RATING_FILTER)
             if hard_block:
                 # Il blocco dei soli nuovi BUY per la qualità delle candele ha il suo log (_track_quality_block).
@@ -716,6 +763,11 @@ class TradingEngine:
                 pass
             elif target is not None and target.weight > 0 and position <= 0 and quality_block:
                 pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
+            elif target is not None and target.weight > 0 and position <= 0 and self.exits is not None \
+                    and self.exits.stopped:
+                # Dopo un'uscita della strategia: niente rientro con il segnale ancora a 1.
+                skipped = self.exits.reentry_text()
+                logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0 and self._await_cross:
                 skipped = ("BUY non inviato: dopo l'avvio si entra solo dopo un incrocio nuovo da 0 a 1 "
                            "(ENTRY_AFTER_NEW_CROSS)")
@@ -736,6 +788,9 @@ class TradingEngine:
                     if skipped is None:
                         # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
                         order = self.executor.execute(sizing.intent, key=key)
+                        if self.exits is not None and order.status == STATUS_FILLED:
+                            self.exits.open_trade(entry_bar=pd.Timestamp(data.index[-1]).isoformat(),
+                                                  entry_price=order.price, order_id=order.id)
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
@@ -743,6 +798,8 @@ class TradingEngine:
                 skipped = self._gate_reason()
                 if skipped is None:
                     order = self.executor.execute(exit_intent(target, position, price))
+                    if self.exits is not None and order.status == STATUS_FILLED:
+                        self.exits.flat()
 
             if skipped is None and not blocked and risk_skip:
                 skipped = risk_skip
@@ -763,6 +820,9 @@ class TradingEngine:
             if self.rating_filter is not None and self.rating_filter.last_check is not None:
                 # Il filtro ha valutato un BUY dovuto in questo ciclo: etichetta, saldo, candela e se è passato.
                 signal["rating_filter"] = dict(self.rating_filter.last_check)
+            if self.exits is not None:
+                # Stato delle uscite (sopravvive a status.json e all'archivio) e uscita di questo ciclo.
+                signal["strategy_exit"] = {"state": self.exits.to_state(), "fired": exit_fired}
 
             self.last_signal = signal
             self.signal_history.append(signal)
@@ -935,6 +995,86 @@ class TradingEngine:
         self._quality_blocked_since = _utc_iso(_naive_or_none(blocked_since)) if blocked_since else None
         self._quality_alerted_at = _utc_iso(_naive_or_none(alerted_at)) if alerted_at else None
         return None
+
+    # ------------------------------------------- Uscite della strategia (voce 37b)
+    def _load_exits(self) -> None:
+        """
+        Prima volta: stato delle uscite da `last_signal` (status.json o archivio); illeggibile = WARNING.
+
+        Atomico e una volta sola (lock e doppio controllo): una richiesta di stato che ha visto «non caricato» prima
+        che il primo ciclo caricasse e magari uscisse non ricarica il last_signal salvato, che riporterebbe lo stato
+        a prima dell'uscita. Una lettura di /api/status non riporta mai indietro lo stato.
+        """
+        with self._exits_load_lock:
+            if self._exits_loaded:
+                return
+            try:
+                self._load_exits_once()
+            finally:
+                self._exits_loaded = True
+
+    def _load_exits_once(self) -> None:
+        saved = self.last_signal.get("strategy_exit") if isinstance(self.last_signal, dict) else None
+        if not isinstance(saved, dict) or saved.get("state") is None:
+            return                              # nessuno stato salvato: con una posizione aperta si ricostruisce
+        try:
+            self.exits.load_state(saved["state"])
+        except ValueError as exc:
+            note = f"stato delle uscite della strategia illeggibile ({exc}): si ricostruisce"
+            self.exits.note = note
+            logger.warning("Uscite della strategia su %s: %s.", self.symbol, note)
+
+    def _strategy_exits(self, closed, info, position):
+        """
+        Passo delle uscite della strategia (`StrategyExits`, regola `EXIT_BOT_RULE`):
+        (posizione dopo, ordine d'uscita o None, `last_exit` se eseguita in questo ciclo, motivo della staffetta).
+        Con dati di ripiego o vecchi, o l'archivio sospeso, niente controllo e lo stato non avanza: le candele si
+        controllano al prossimo ciclo buono. Una staffetta che blocca lascia lo stato com'è.
+        """
+        exits = self.exits
+        if not self._exits_loaded:
+            self._load_exits()
+        if getattr(info, "fallback", False) or self._store_block or self._block_reason(info):
+            return position, None, None, None
+        if not position or position <= 0:
+            exits.flat()
+            return position, None, None, None
+        if not len(closed):
+            # Nessuna candela chiusa: niente da controllare e niente da cui ricostruire (lo stato non avanza).
+            return position, None, None, None
+        entry = _entry_order(self.broker, self.symbol, position)
+        entry_price = _real(getattr(entry, "price", None)) if entry is not None else None
+        if entry is None or entry_price is None or entry_price <= 0:
+            note = ("posizione aperta senza un BUY eseguito nel registro del broker: uscite della strategia "
+                    "non controllate")
+            if exits.note != note:
+                logger.warning("Uscite della strategia su %s: %s.", self.symbol, note)
+            exits.note = note
+            return position, None, None, None
+        trade = exits.trade
+        if trade is None or trade.get("entry_order_id") != str(entry.id):
+            exits.rebuild(entry_price=entry_price, order_id=str(entry.id), bars=closed,
+                          entry_time=getattr(entry, "timestamp", None))
+            logger.warning("Uscite della strategia su %s: %s.", self.symbol, exits.note)
+        scan = exits.scan(closed)
+        if scan.hit is None:
+            exits.commit(scan)
+            return position, None, None, None
+        hit = scan.hit
+        gate = self._gate_reason()
+        if gate is not None:
+            logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s, livello %.4f): %s",
+                        self.symbol, hit.reason, hit.bar, hit.price, gate)
+            return position, None, None, gate
+        order = self.executor.execute(OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason))
+        if order.status != STATUS_FILLED:
+            logger.error("Uscita della strategia su %s rifiutata dal broker (%s sulla candela %s): %s",
+                         self.symbol, hit.reason, hit.bar, order.reason)
+            return self.broker.get_position(self.symbol), order, None, None
+        exits.commit_exit(scan, order)
+        logger.warning("Uscita della strategia su %s: %s sulla candela %s, livello %.4f, eseguita a %.4f",
+                       self.symbol, hit.reason, hit.bar, hit.price, order.price)
+        return self.broker.get_position(self.symbol), order, dict(exits.last_exit), None
 
     def _gate_reason(self) -> str | None:
         """

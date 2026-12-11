@@ -55,8 +55,11 @@ inviato al broker (eseguito a X·(1 − s), con commissione, motivo `stop_loss`,
 come un ordine di stop già al broker). Dopo un'uscita protettiva nessun rientro
 finché il segnale non torna a 0. Livelli dal prezzo eseguito del BUY, picco del
 trailing dai massimi delle barre precedenti. Con `lens` le barre ambigue si
-decidono con le sottocandele, come nel vettorizzato. Il bot non applica gli stop
-della strategia (`stop_loss_pct` dei parametri); lo stop delle protezioni del bot
+decidono con le sottocandele, come nel vettorizzato. Il bot applica gli stop della
+strategia (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`, voce 37b) con la
+regola del percorso `close` (`core.pipeline.StrategyExits`, senza lente: le barre
+ambigue vanno sullo stop): con un ciclo per candela bot e backtest coincidono
+ordine per ordine (`tests/test_bot_exits.py`). Lo stop delle protezioni del bot
 (`RISK_STOP_LOSS_PCT`) è al ciclo, al prezzo di mercato: qui è un `RiskManager`
 che chiede la vendita, e il SELL porta il motivo del target (`risk_stop_loss`).
 """

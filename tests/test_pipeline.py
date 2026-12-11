@@ -294,7 +294,8 @@ SIGNAL_KEYS = {"action", "close", "crossover", "data_source", "evaluated_at", "o
 # `strategy_params` (tutti i parametri della strategia). Giro 9: `rating_filter` (filtro del consenso, None se spento).
 STATUS_KEYS = {"account", "cycles", "data", "data_interval", "data_period", "data_source", "last_data_source_used",
                "last_error", "last_run_at", "last_signal", "loop_interval_seconds", "params", "running",
-               "started_at", "strategy", "symbol", "risk", "state_db", "strategy_params", "rating_filter"}
+               "started_at", "strategy", "symbol", "risk", "state_db", "strategy_params", "rating_filter",
+               "strategy_exits"}
 
 
 def test_run_cycle_signal_dict_keys_unchanged():
@@ -1046,11 +1047,12 @@ def test_status_works_for_a_strategy_without_moving_average_windows():
 
 
 def test_executor_writes_only_the_bot_stop_reason_on_the_order():
-    # I7 senza cambiare il backtest a eventi di A: le sue uscite della strategia (stop_loss,
-    # take_profit, trailing_stop) passano dall'Executor ma registrano il motivo da sé.
+    # I7 e I23: lo stop delle protezioni e le uscite della strategia (stop_loss, take_profit, trailing_stop:
+    # bot e backtest a eventi) restano sull'ordine eseguito; gli ordini del segnale no.
     from core.pipeline import RISK_STOP_REASON
 
-    for reason, expected in ((RISK_STOP_REASON, RISK_STOP_REASON), ("stop_loss", None), ("take_profit", None),
+    for reason, expected in ((RISK_STOP_REASON, RISK_STOP_REASON), ("stop_loss", "stop_loss"),
+                             ("take_profit", "take_profit"), ("trailing_stop", "trailing_stop"),
                              ("signal", None)):
         broker = PaperBroker(initial_cash=1_000, fee_bps=0)
         broker.place_order("X", "BUY", 1.0, 100.0)

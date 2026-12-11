@@ -535,8 +535,8 @@ class ProtectionRisk:
       prezzo del ciclo è ≤ `entry_price`·(1 − stop_loss_pct/100) → target a peso 0 con reason
       "risk_stop_loss" (I7): l'uscita è un SELL normale, al prezzo di mercato del ciclo e con la
       commissione, e il motivo resta sull'ordine.
-      Poi nessun rientro finché il segnale non torna a 0. (Lo stop del backtest a eventi è
-      un'altra regola: dentro la candela, al livello.)
+      Poi nessun rientro finché il segnale non torna a 0. (Lo stop dentro la candela, al livello,
+      è lo stop della strategia, STOP_LOSS_PCT: `StrategyExits`, la regola del backtest.)
 
     Senza prezzo, equity o posizione (per esempio `/api/status`, che chiama `review(None, …)`)
     non cambia nulla. Lo stato va e viene da `to_state` / `load_state` (bot senza VM).
@@ -915,13 +915,321 @@ class Executor:
             key = None
         order = self.broker.place_order(intent.symbol, intent.side, intent.quantity, intent.reference_price,
                                         timestamp=timestamp)
-        if order.status != _REJECTED and intent.reason == RISK_STOP_REASON \
+        if order.status != _REJECTED and intent.reason in _ORDER_REASONS \
                 and getattr(order, "reason", None) is None:
-            # Stop delle protezioni del bot (I7): il motivo resta sull'ordine eseguito (broker.json,
-            # archivio, equity.csv). Solo questo: le uscite della strategia nel backtest a eventi
-            # (stop_loss, take_profit, trailing_stop) registrano il motivo da sé, e gli ordini del
-            # segnale restano come sempre, senza motivo; quello di un rifiuto non si tocca.
+            # Stop delle protezioni del bot (I7) e uscite della strategia (stop_loss, take_profit,
+            # trailing_stop: bot e backtest a eventi, I23): il motivo resta sull'ordine eseguito
+            # (broker.json, archivio, equity.csv). Gli ordini del segnale restano come sempre, senza
+            # motivo; quello di un rifiuto non si tocca.
             order.reason = intent.reason
         if key is not None:
             self.last_rejection = key if order.status == _REJECTED else None
         return order
+
+
+# ------------------------------------------------------- Uscite della strategia nel bot (voce 37b, I23)
+BOT_EXIT_REASONS = ("stop_loss", "take_profit", "trailing_stop")
+# Motivi che restano sull'ordine eseguito (`Executor.execute`): protezioni e uscite della strategia.
+_ORDER_REASONS = (RISK_STOP_REASON,) + BOT_EXIT_REASONS
+EXIT_BOT_RULE = ("Uscite della strategia nel bot: dalla candela chiusa dopo quella dell'acquisto, stessa regola del "
+                 "backtest (gap all'apertura → all'open; stop e target nella stessa candela → stop; trailing dal "
+                 "massimo delle candele precedenti); vendita al livello, come un ordine di stop già al broker.")
+EXIT_REENTRY_TEXT = "BUY non inviato: dopo l'uscita per {reason} si rientra solo quando il segnale torna a 0"
+_EXIT_STATE_VERSION = 1
+
+
+@dataclass(frozen=True)
+class ExitHit:
+    """Uscita trovata: candela (ISO), prezzo di riferimento X (livello o open) e motivo."""
+
+    bar: str
+    price: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class ExitScan:
+    """
+    Esito di `StrategyExits.scan`: uscita (o None), picco del trailing dopo le candele controllate senza uscita
+    (None senza trade), ultima candela controllata e barre ambigue decise con la regola prudente.
+    """
+
+    hit: ExitHit | None
+    peak: float | None
+    checked_through: str | None
+    prudent: int
+
+
+def _naive_ts(value):
+    """Istante pandas in UTC senza fuso (come l'indice dei dati del bot)."""
+    import pandas as pd
+
+    ts = pd.Timestamp(value)
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def _naive_index(index):
+    """Indice di date in UTC senza fuso (`ValueError` se non sono date)."""
+    import pandas as pd
+
+    idx = pd.DatetimeIndex(index)
+    return idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+
+
+def _exit_words(reason: str | None) -> str:
+    """Motivo in parole per i testi: stop loss, take profit, trailing stop."""
+    return str(reason or "stop_loss").replace("_", " ")
+
+
+class StrategyExits:
+    """
+    Stop loss, take profit e trailing stop della strategia nel bot (`EXIT_BOT_RULE`), con la stessa funzione per
+    barra del backtest (`strategy.quant_model._bar_exit`) e gli stessi open/massimi/minimi (`exit_bars`): è il
+    percorso `execution="close"` del backtest a eventi (`backtest/event_driven.py`).
+
+    * Si controllano solo le candele **chiuse** dopo quella dell'acquisto (`entry_bar`, la riga del prezzo del BUY,
+      che può essere in formazione) e dopo `checked_through`, in ordine, con il gap all'apertura e senza lente:
+      una candela che tocca stop e target va sullo stop e si conta in `prudent_bars`.
+    * Livelli dal prezzo eseguito del BUY; picco del trailing = massimo del prezzo d'ingresso e dei massimi delle
+      candele già controllate (il massimo di una candela conta dalla candela dopo).
+    * Dopo un'uscita `stopped` resta vero finché il segnale non torna a 0 su dati veri (`signal_flat`).
+
+    `scan` è puro; lo stato cambia solo con `commit` (nessuna uscita), `commit_exit` (uscita eseguita), `flat`,
+    `signal_flat`, `open_trade`, `rebuild` e `load_state`. Lo stato (`to_state`, versione 1) viaggia nel segnale
+    del bot (`last_signal["strategy_exit"]["state"]`): status.json di tools/bot_once.py e archivio SQLite.
+    """
+
+    def __init__(self, stop_loss_pct: float | None = None, take_profit_pct: float | None = None,
+                 trailing_pct: float | None = None) -> None:
+        from strategy.quant_model import check_exit_level
+
+        self.stop_loss_pct = check_exit_level("stop_loss_pct", stop_loss_pct)
+        self.take_profit_pct = check_exit_level("take_profit_pct", take_profit_pct)
+        self.trailing_pct = check_exit_level("trailing_pct", trailing_pct)
+        # Frazioni come nel backtest a eventi (pct / 100): stessi livelli al bit.
+        self._sl, self._tp, self._tr = (None if v is None else v / 100
+                                        for v in (self.stop_loss_pct, self.take_profit_pct, self.trailing_pct))
+        self.trade: dict | None = None
+        self._stopped = False
+        self.last_exit: dict | None = None
+        self.prudent_bars = 0
+        self.note: str | None = None
+
+    @classmethod
+    def from_params(cls, params) -> "StrategyExits | None":
+        """Uscite dei parametri della strategia, o None se sono tutte spente (`exit_levels` vuoto)."""
+        from strategy.quant_model import exit_levels
+
+        levels = exit_levels(params)
+        return cls(**levels) if levels else None
+
+    @property
+    def enabled(self) -> bool:
+        return any(v is not None for v in (self._sl, self._tp, self._tr))
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    # ------------------------------------------------------------ Trade
+    def _levels(self, entry_price: float) -> tuple:
+        stop = entry_price * (1 - self._sl) if self._sl is not None else None
+        target = entry_price * (1 + self._tp) if self._tp is not None else None
+        return stop, target
+
+    def open_trade(self, *, entry_bar: str, entry_price: float, order_id: str) -> None:
+        """BUY eseguito: livelli da `entry_price`, controllo dalla candela chiusa dopo `entry_bar`."""
+        self.trade = {"entry_order_id": str(order_id), "entry_bar": str(entry_bar), "entry_price": float(entry_price),
+                      "peak": float(entry_price), "checked_through": None, "rebuilt": False}
+        self.note = None
+
+    def rebuild(self, *, entry_price: float, order_id: str, bars, entry_time: str | None = None) -> None:
+        """
+        Stato mancante, illeggibile o di un altro ordine con una posizione aperta: il controllo parte dalla candela
+        chiusa dopo l'ultima di `bars` (mai uscite retroattive su candele vecchie); picco = massimo di
+        `entry_price` e dei massimi delle candele di `bars` iniziate dopo l'ora dell'ordine `entry_time` (solo
+        `entry_price` se non si conosce). `entry_bar` = ultima candela iniziata non dopo l'ordine (None se non c'è).
+        """
+        import numpy as np
+
+        entry_price = float(entry_price)
+        index = _naive_index(bars.index)
+        checked = index[-1].isoformat() if len(index) else None
+        peak, entry_bar = entry_price, None
+        when = None
+        if entry_time is not None:
+            try:
+                when = _naive_ts(entry_time)
+            except (TypeError, ValueError):
+                when = None
+        if when is not None and len(index):
+            highs = bars["high"].to_numpy(dtype=float) if "high" in bars.columns else \
+                bars["close"].to_numpy(dtype=float)
+            cut = int(index.searchsorted(when, side="right"))     # candele iniziate dopo l'ordine: da `cut`
+            if cut > 0:
+                entry_bar = index[cut - 1].isoformat()
+            vals = highs[cut:]
+            vals = vals[np.isfinite(vals)]
+            if len(vals):
+                peak = max(peak, float(vals.max()))
+        self.trade = {"entry_order_id": str(order_id), "entry_bar": entry_bar, "entry_price": entry_price,
+                      "peak": peak, "checked_through": checked, "rebuilt": True}
+        self.note = (f"stato delle uscite ricostruito per l'ordine {order_id}: controllo dalla candela chiusa dopo "
+                     f"{checked}, picco del trailing dai massimi disponibili dopo l'acquisto")
+
+    def scan(self, bars) -> ExitScan:
+        """
+        Controlla le candele chiuse `bars` (indice crescente, colonne close e, se ci sono, open/high/low) dopo la
+        candela d'acquisto e dopo `checked_through`, fermandosi alla prima uscita. Non cambia lo stato.
+        """
+        import numpy as np
+
+        from strategy.quant_model import _bar_exit, exit_bars
+
+        trade = self.trade
+        if trade is None:
+            return ExitScan(None, None, None, 0)
+        peak, checked, prudent = float(trade["peak"]), trade["checked_through"], 0
+        if not len(bars):
+            return ExitScan(None, peak, checked, 0)
+        marks = [trade[k] for k in ("entry_bar", "checked_through") if trade.get(k) is not None]
+        index = _naive_index(bars.index)
+        n = len(index)
+        if not marks:
+            # Né candela d'acquisto né candele già controllate (stato ricostruito senza candele chiuse): non si sa
+            # quali candele vengono dopo l'acquisto, quindi nessun controllo; si riparte dalla candela dopo l'ultima
+            # di `bars`. Mai uscite retroattive.
+            return ExitScan(None, peak, index[-1].isoformat(), 0)
+        after = max(_naive_ts(m) for m in marks)
+        first = int(index.searchsorted(after, side="right"))
+
+        def column(name):
+            return bars[name].to_numpy(dtype=float) if name in bars.columns else np.full(n, np.nan)
+
+        close = bars["close"].to_numpy(dtype=float)
+        opens, high, low = exit_bars(close, bars["open"].to_numpy(dtype=float) if "open" in bars.columns else None,
+                                     column("high"), column("low"))
+        stop_fixed, target = self._levels(float(trade["entry_price"]))
+        for i in range(first, n):
+            trail = peak * (1 - self._tr) if self._tr is not None else None
+            hit, lens_state = _bar_exit(opens[i], high[i], low[i], stop_fixed, trail, target, gap=True, cap=False,
+                                        lens_bar=None, peak=peak if self._tr is not None else None)
+            if lens_state == "unresolved":
+                prudent += 1
+            checked = index[i].isoformat()
+            if hit is not None:
+                return ExitScan(ExitHit(checked, float(hit[0]), str(hit[1])), float(peak), checked, prudent)
+            peak = max(peak, float(high[i]))
+        return ExitScan(None, float(peak), checked, prudent)
+
+    def commit(self, scan: ExitScan) -> None:
+        """Nessuna uscita: avanzano picco, ultima candela controllata e barre prudenti."""
+        if self.trade is None or scan.hit is not None:
+            return
+        if scan.peak is not None:
+            self.trade["peak"] = float(scan.peak)
+        self.trade["checked_through"] = scan.checked_through
+        self.prudent_bars += int(scan.prudent)
+
+    def commit_exit(self, scan: ExitScan, order) -> None:
+        """Uscita eseguita (`order`, il SELL): trade chiuso, `stopped` vero, `last_exit` scritto."""
+        hit = scan.hit
+        self.prudent_bars += int(scan.prudent)
+        self.last_exit = {"bar": hit.bar, "reason": hit.reason, "level_price": float(hit.price),
+                          "fill_price": float(getattr(order, "price", hit.price)),
+                          "order_id": getattr(order, "id", None), "at": getattr(order, "timestamp", None)}
+        self.trade = None
+        self._stopped = True
+        self.note = None
+
+    def flat(self) -> None:
+        """Posizione a 0 per altri motivi (segnale, protezioni, a mano): trade chiuso, `stopped` invariato."""
+        self.trade = None
+
+    def signal_flat(self) -> None:
+        """Segnale a 0 su dati veri: rientro di nuovo possibile."""
+        self._stopped = False
+
+    def reentry_text(self) -> str:
+        return EXIT_REENTRY_TEXT.format(reason=_exit_words((self.last_exit or {}).get("reason")))
+
+    # ------------------------------------------------------------ Stato
+    def to_state(self) -> dict:
+        return {"version": _EXIT_STATE_VERSION, "trade": dict(self.trade) if self.trade is not None else None,
+                "stopped": self._stopped, "last_exit": dict(self.last_exit) if self.last_exit is not None else None,
+                "prudent_bars": self.prudent_bars}
+
+    def load_state(self, state: Any) -> None:
+        """Riprende lo stato di `to_state`; uno stato non valido solleva `ValueError` e non cambia nulla."""
+        def bad(what):
+            return ValueError(f"stato delle uscite della strategia non valido: {what}")
+
+        if not isinstance(state, dict) or state.get("version") != _EXIT_STATE_VERSION:
+            raise bad(f"atteso un oggetto con version {_EXIT_STATE_VERSION}, ricevuto {str(state)[:80]!r}")
+
+        def number(obj, name, positive=False, optional=False):
+            v = obj.get(name)
+            if v is None and optional:
+                return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or \
+                    (positive and v <= 0):
+                raise bad(f"{name}={v!r}")
+            return float(v)
+
+        def text(obj, name, optional=True):
+            v = obj.get(name)
+            if (v is None and optional) or isinstance(v, str):
+                return v
+            raise bad(f"{name}={v!r}")
+
+        trade = state.get("trade")
+        if trade is not None:
+            if not isinstance(trade, dict):
+                raise bad(f"trade={trade!r}")
+            rebuilt = trade.get("rebuilt", False)
+            if not isinstance(rebuilt, bool):
+                raise bad(f"rebuilt={rebuilt!r}")
+            trade = {"entry_order_id": text(trade, "entry_order_id", optional=False),
+                     "entry_bar": text(trade, "entry_bar"),
+                     "entry_price": number(trade, "entry_price", positive=True),
+                     "peak": number(trade, "peak", positive=True),
+                     "checked_through": text(trade, "checked_through"), "rebuilt": rebuilt}
+            for name in ("entry_bar", "checked_through"):
+                if trade[name] is not None:
+                    try:
+                        _naive_ts(trade[name])
+                    except (TypeError, ValueError) as exc:
+                        raise bad(f"{name}={trade[name]!r}") from exc
+        stopped = state.get("stopped", False)
+        if not isinstance(stopped, bool):
+            raise bad(f"stopped={stopped!r}")
+        last = state.get("last_exit")
+        if last is not None:
+            if not isinstance(last, dict) or last.get("reason") not in BOT_EXIT_REASONS:
+                raise bad(f"last_exit={str(last)[:80]!r}")
+            last = {"bar": text(last, "bar"), "reason": last["reason"],
+                    "level_price": number(last, "level_price", optional=True),
+                    "fill_price": number(last, "fill_price", optional=True),
+                    "order_id": text(last, "order_id"), "at": text(last, "at")}
+        prudent = state.get("prudent_bars", 0)
+        if isinstance(prudent, bool) or not isinstance(prudent, int) or prudent < 0:
+            raise bad(f"prudent_bars={prudent!r}")
+        self.trade, self._stopped, self.last_exit, self.prudent_bars = trade, stopped, last, prudent
+
+    def status(self) -> dict:
+        """Per `/api/status["strategy_exits"]` (contratto I23): configurazione, regola, trade e livelli."""
+        current = self.trade        # una lettura sola: il ciclo può chiudere il trade nel frattempo
+        last = self.last_exit
+        trade = None
+        if current is not None:
+            p_in = float(current["entry_price"])
+            stop, target = self._levels(p_in)
+            peak = float(current["peak"])
+            trade = {"entry_order_id": current["entry_order_id"], "entry_bar": current["entry_bar"],
+                     "entry_price": p_in, "stop_level": stop, "target_level": target,
+                     "trailing_level": peak * (1 - self._tr) if self._tr is not None else None, "peak": peak,
+                     "checked_through": current["checked_through"], "rebuilt": current["rebuilt"]}
+        return {"stop_loss_pct": self.stop_loss_pct, "take_profit_pct": self.take_profit_pct,
+                "trailing_pct": self.trailing_pct, "rule": EXIT_BOT_RULE, "trade": trade, "stopped": self._stopped,
+                "last_exit": dict(last) if last is not None else None,
+                "prudent_bars": self.prudent_bars, "note": self.note}

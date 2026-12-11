@@ -135,6 +135,31 @@ def _env_limit(name: str, default: int, lo: int, hi: int) -> int:
 _SIZERS = ("auto", "percent", "fixed", "volatility")
 
 
+def _exit_level(name: str, raw, hi: float, inclusive: bool) -> float | None:
+    """
+    Livello d'uscita della strategia nel bot (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla variabile
+    grezza o da un numero: None, vuota o 0 = spento (None); altrimenti numero finito in (0, hi) o (0, hi]
+    (gli stessi limiti di `strategy.quant_model.EXIT_LIMITS`). Ogni altro valore è un errore all'avvio.
+    """
+    value = raw
+    if isinstance(raw, str):
+        value = None if not raw.strip() else raw
+        if value is not None:
+            try:
+                value = float(value)
+            except ValueError:
+                value = math.nan          # non numerico: lo rifiuta il controllo sotto, con il testo ricevuto
+    if value is None:
+        return None
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if ok and value == 0:
+        return None
+    if not (ok and value > 0 and (value <= hi if inclusive else value < hi)):
+        bound = f"{hi:g} (compreso)" if inclusive else f"{hi:g} (escluso)"
+        raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e {bound}, ricevuto {raw!r}")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -210,6 +235,15 @@ class Settings:
     # della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si compra a metà di un trend già
     # iniziato. Spento per predefinito.
     entry_after_new_cross: bool = field(default_factory=lambda: _env_bool("ENTRY_AFTER_NEW_CROSS", False))
+
+    # --- Uscite della strategia nel bot (voce 37b, contratto I23): tutte spente per predefinito ----------
+    # Stop loss, take profit e trailing stop in % del prezzo d'ingresso eseguito, con la regola del backtest
+    # (core.pipeline.EXIT_BOT_RULE): dalla candela chiusa dopo quella dell'acquisto, vendita al livello. Diversi
+    # da RISK_STOP_LOSS_PCT (stop delle protezioni, al prezzo del ciclo). Vuota o 0 = spento (None). Si leggono
+    # grezze e si validano in __post_init__, così l'errore mostra il valore ricevuto.
+    stop_loss_pct: float | None = field(default_factory=lambda: os.getenv("STOP_LOSS_PCT"))
+    take_profit_pct: float | None = field(default_factory=lambda: os.getenv("TAKE_PROFIT_PCT"))
+    trailing_pct: float | None = field(default_factory=lambda: os.getenv("TRAILING_PCT"))
 
     # Filtro del consenso tecnico giornaliero (voce 42, contratto I20): off (vuota, predefinito: nessun download),
     # not_sell (BUY solo se il consenso 1d non è «vendita» né «vendita forte») o buy (BUY solo con «acquisto» o
@@ -348,6 +382,12 @@ class Settings:
         if self.risk_max_drawdown_pct > 0 and bars < 1:
             raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
                              "(candele di pausa dopo il drawdown)")
+        # Uscite della strategia nel bot (voce 37b): vuota o 0 = spento (None); testo non numerico, non finito o fuori
+        # dai limiti di EXIT_LIMITS = errore all'avvio, mai uno stop spento in silenzio per un refuso.
+        for attr, name, hi, inclusive in (("stop_loss_pct", "STOP_LOSS_PCT", 100.0, False),
+                                          ("take_profit_pct", "TAKE_PROFIT_PCT", 1000.0, True),
+                                          ("trailing_pct", "TRAILING_PCT", 100.0, False)):
+            object.__setattr__(self, attr, _exit_level(name, getattr(self, attr), hi, inclusive))
         # Calcoli in background: un valore sbagliato è un errore all'avvio, non un ripiego silenzioso.
         if self.jobs_runner not in ("process", "thread"):
             raise ValueError(f"JOBS_RUNNER deve essere process o thread, ricevuto {self.jobs_runner!r}")

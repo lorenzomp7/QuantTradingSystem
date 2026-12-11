@@ -49,9 +49,12 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
   -> uscita all'open; candela che tocca stop e target -> stop (regola prudente); trailing dal massimo
   delle barre **precedenti**; barra d'ingresso con `next_open` solo minimo/massimo, uscita a
   min(livello, open) per stop e trailing (il livello supera l'open se s > sl/(1 − sl)); nessun controllo
-  sulla barra dell'uscita da segnale; nessun rientro finché il segnale non torna a 0. Il bot non li
-  applica: dichiaralo quando presenti un backtest con stop. Ogni modifica va con il test di prefisso
-  (`test_stops_are_prefix_invariant`: `backtest(dati[:t+1])` = inizio di `backtest(dati)`).
+  sulla barra dell'uscita da segnale; nessun rientro finché il segnale non torna a 0. Il bot li
+  applica solo se impostati (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`) con la regola del
+  backtest a eventi `close` (`core.pipeline.StrategyExits`, `EXIT_BOT_RULE`): dalla candela chiusa
+  dopo quella dell'acquisto, vendita al livello, senza lente. Ogni modifica va con il test di prefisso
+  (`test_stops_are_prefix_invariant`: `backtest(dati[:t+1])` = inizio di `backtest(dati)`) e con la
+  parità bot = backtest a eventi `close` con gli stop (`tests/test_bot_exits.py`).
 - `position_size_pct` < 100: a ogni BUY si investe quella quota della cassa e **non si ribilancia**
   fino alla vendita (`scale_exposure`, chiamata dopo i rendimenti al 100%; mai «quota × rendimento
   per barra»). Al 100% la funzione non si chiama e i risultati restano identici al bit. Il Buy &

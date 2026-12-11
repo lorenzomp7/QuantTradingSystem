@@ -184,7 +184,8 @@ class StrategyParams:
     execution: str = "next_open"    # "next_open" (open della barra dopo il segnale) o "close"
     slippage_bps: float = 0.0       # slippage sul prezzo d'esecuzione, a sfavore (consigliato 5)
     position_size_pct: float = 100.0  # quota della cassa investita a ogni BUY (come POSITION_SIZE_PCT del bot)
-    # Uscite protettive del backtest, in % del prezzo d'ingresso eseguito (None = spente). Il bot non le applica.
+    # Uscite protettive, in % del prezzo d'ingresso eseguito (None = spente). Il bot le applica solo se impostate
+    # (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT; core.pipeline.StrategyExits, regola del backtest a eventi close).
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
     trailing_pct: float | None = None
@@ -544,8 +545,10 @@ class BaseStrategy(ABC):
         del prezzo d'ingresso eseguito, regola prudente se una candela tocca
         stop e target, uscita all'open se apre oltre il livello, nessun rientro
         finché il segnale non torna a 0. Servono le colonne `high` e `low`.
-        **Il bot non applica stop**: un backtest con stop non descrive il bot
-        attuale. Il Buy & Hold resta senza stop. Con stop attivi le metriche
+        Il bot li applica solo se impostati (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`,
+        `TRAILING_PCT`), dalla candela chiusa dopo quella dell'acquisto: è la regola
+        del backtest a eventi con `execution="close"` (`core.pipeline.EXIT_BOT_RULE`).
+        Il Buy & Hold resta senza stop. Con stop attivi le metriche
         hanno anche `exit_reasons` (conteggio dei trade chiusi per motivo);
         senza, la chiave non c'è.
 
