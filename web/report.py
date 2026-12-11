@@ -425,6 +425,9 @@ LENS_MOCK_REASON = ("Lente non usata: le candele {lens} non sono di mercato (ser
                     "non ci sono candele intraday vere); vale la regola prudente (stop)")
 LENS_FETCH_REASON = "Lente non usata: candele {lens} non scaricate ({error}); vale la regola prudente (stop)"
 LENS_EMPTY_REASON = "Lente non usata: nessuna candela {lens} nel periodo; vale la regola prudente (stop)"
+LENS_INCOMPLETE_REASON = ("Lente non usata: le candele {lens} scaricate sono incomplete o illeggibili (servono high e "
+                          "low numerici); vale la regola prudente (stop)")
+LENS_ECHO_CHARS = 40                   # valore ricevuto ripetuto nel 422 della scelta, come engine e parse_flag
 LENS_ERROR_CHARS = 120                 # errore del download riportato in LENS_FETCH_REASON
 _CALENDAR_MINUTES = {"1d": 1440, "1wk": 10080, "1mo": 43200}
 # `LensSpec` (contratto I22): dict {"requested", "frame", "reason", "period", "data_source"}, vedi `lens_spec`.
@@ -444,11 +447,13 @@ def check_lens_request(lens: str | None, interval: str, levels: dict) -> tuple[s
 
     Restituisce (intervallo della lente da scaricare o None, motivo per non usarla o None); `(None, None)` senza
     lente o con `off`. `ValueError` (422, stesso testo nei due) se la scelta non è in `LENS_CHOICES` (nessuna pulizia
-    del testo) o se la lente non è più fine delle candele. Senza take profit, o senza stop loss e trailing, nessuna
+    del testo; il valore ricevuto si ripete con repr, tagliato a `LENS_ECHO_CHARS` caratteri con «…») o se la lente non è più fine delle candele. Senza take profit, o senza stop loss e trailing, nessuna
     candela può toccare due livelli: motivo `LENS_NO_AMBIGUITY_REASON` e niente da scaricare.
     """
     if lens is not None and lens not in LENS_CHOICES:
-        raise ValueError(LENS_CHOICE_TEXT.format(choices=list(LENS_CHOICES), received=lens))
+        text = str(lens)
+        echo = repr(text if len(text) <= LENS_ECHO_CHARS else text[:LENS_ECHO_CHARS] + "…")
+        raise ValueError(LENS_CHOICE_TEXT.format(choices=list(LENS_CHOICES), received=echo))
     if lens is None or lens == "off":
         return None, None
     bar = _interval_minutes(interval)
@@ -478,8 +483,14 @@ def lens_spec(requested: str, period: str, frame: pd.DataFrame | None = None, re
 
 
 def lens_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    """Le colonne `high` e `low` delle candele della lente, con l'indice in UTC senza fuso e in ordine."""
-    out = frame[["high", "low"]].astype(float)
+    """
+    Le colonne `high` e `low` delle candele della lente, con l'indice in UTC senza fuso e in ordine. `ValueError`
+    (testo `LENS_INCOMPLETE_REASON` senza l'intervallo) se mancano o non sono numeriche.
+    """
+    try:
+        out = frame[["high", "low"]].astype(float)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError("candele della lente senza high e low numerici") from exc
     index = out.index
     if isinstance(index, pd.DatetimeIndex) and index.tz is not None:
         out.index = index.tz_convert("UTC").tz_localize(None)

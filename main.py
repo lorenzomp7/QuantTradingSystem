@@ -80,6 +80,7 @@ from web.report import (
     LENS_EMPTY_REASON,
     LENS_ERROR_CHARS,
     LENS_FETCH_REASON,
+    LENS_INCOMPLETE_REASON,
     LENS_MOCK_REASON,
     DatasetUnavailableError,
     LensSpec,
@@ -574,21 +575,27 @@ def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
     """
     Candele `lens_interval` del simbolo della richiesta per il periodo più lungo che la fonte dà entro quello del
     backtest (`max_period`). Anche con `dataset=` si scaricano oggi (decisione 7 del giro 10). Mai un errore: un
-    download fallito, la serie simulata (chiesta o di ripiego) o nessuna candela danno lo spec col motivo, e il
-    backtest usa la regola prudente (stop).
+    download fallito (`LENS_FETCH_REASON`), la serie simulata (chiesta o di ripiego), nessuna candela o candele
+    scaricate senza high e low numerici (`LENS_INCOMPLETE_REASON`, senza dettagli interni) danno lo spec col
+    motivo, e il backtest usa la regola prudente (stop). Nel log simbolo ed errore vanno con %r (niente righe finte).
     """
     period = max_period(req.period, lens_interval)
     try:
         frame, info = engine.fetcher.get_ohlcv_with_info(req.symbol, period, lens_interval)
-        if info.source == "mock" or info.fallback:
-            return make_lens_spec(lens_interval, period, reason=LENS_MOCK_REASON.format(lens=lens_interval))
-        frame = lens_frame(frame) if len(frame) else None
-    except Exception as exc:  # noqa: BLE001 — rete, Yahoo, dati senza high/low: la lente non si usa
+    except Exception as exc:  # noqa: BLE001 — rete, Yahoo: la lente non si usa
         error = f"{type(exc).__name__}: {exc}"[:LENS_ERROR_CHARS]
-        logger.warning("Lente %s per %s non scaricata (%s): regola prudente", lens_interval, req.symbol, error)
+        logger.warning("Lente %s per %r non scaricata (%r): regola prudente", lens_interval, req.symbol, error)
         return make_lens_spec(lens_interval, period, reason=LENS_FETCH_REASON.format(lens=lens_interval, error=error))
-    if frame is None:
+    if info.source == "mock" or info.fallback:
+        return make_lens_spec(lens_interval, period, reason=LENS_MOCK_REASON.format(lens=lens_interval))
+    if frame is None or not len(frame):
         return make_lens_spec(lens_interval, period, reason=LENS_EMPTY_REASON.format(lens=lens_interval))
+    try:
+        frame = lens_frame(frame)
+    except ValueError:
+        logger.warning("Lente %s per %r: candele senza high e low numerici, regola prudente", lens_interval,
+                       req.symbol)
+        return make_lens_spec(lens_interval, period, reason=LENS_INCOMPLETE_REASON.format(lens=lens_interval))
     return make_lens_spec(lens_interval, period, frame, data_source=info.source)
 
 

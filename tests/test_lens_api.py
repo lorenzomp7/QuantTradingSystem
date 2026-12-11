@@ -27,6 +27,7 @@ from web.report import (
     LENS_CHOICES,
     LENS_EMPTY_REASON,
     LENS_FETCH_REASON,
+    LENS_INCOMPLETE_REASON,
     LENS_MOCK_REASON,
     LENS_NO_AMBIGUITY_REASON,
     check_lens_request,
@@ -34,7 +35,7 @@ from web.report import (
     run_engine,
 )
 
-CHOICE_TEXT = "lens deve essere uno di ['off', '1m', '5m', '15m', '30m', '1h'], ricevuto {received}"
+CHOICE_TEXT = "lens deve essere uno di ['off', '1m', '5m', '15m', '30m', '1h'], ricevuto {received!r}"
 FINER_TEXT = "lens={lens} non è più fine delle candele del backtest ({interval}): scegli candele più brevi"
 STOPS = {"stop_loss_pct": "5", "take_profit_pct": "5"}
 LEVELS = {"stop_loss_pct": 5.0, "take_profit_pct": 5.0, "trailing_pct": None}
@@ -160,6 +161,8 @@ BAD = [({"lens": "2m"}, CHOICE_TEXT.format(received="2m")),
        ({"lens": "1d"}, CHOICE_TEXT.format(received="1d")),
        ({"lens": "OFF"}, CHOICE_TEXT.format(received="OFF")),
        ({"lens": ""}, CHOICE_TEXT.format(received="")),
+       ({"lens": " 5m"}, CHOICE_TEXT.format(received=" 5m")),
+       ({"lens": "5m "}, CHOICE_TEXT.format(received="5m ")),
        ({"lens": "1h", "interval": "1h", "period": "1mo"}, FINER_TEXT.format(lens="1h", interval="1h")),
        ({"lens": "1h", "interval": "60m", "period": "1mo"}, FINER_TEXT.format(lens="1h", interval="60m")),
        ({"lens": "5m", "interval": "5m", "period": "5d"}, FINER_TEXT.format(lens="5m", interval="5m")),
@@ -198,6 +201,23 @@ def test_error_order_with_a_bad_lens_is_the_same_in_the_site(extra, fetch):
     assert str(exc.value) == r.json()["detail"] and stub.calls == []
 
 
+def test_long_lens_is_echoed_with_repr_and_cut_at_40_characters():
+    # Nell'API una lente oltre 10 caratteri è il 422 di pydantic (max_length, come engine e sizer); il sito
+    # usa il testo della scelta con il valore ricevuto tagliato a 40 caratteri, come engine e parse_flag.
+    q = {**QUERY, **STOPS, "lens": "x" * 200}
+    with pytest.raises(ValueError) as exc:
+        static_api.backtest(q, None)
+    assert str(exc.value) == CHOICE_TEXT.format(received="x" * 40 + "…")
+    with pytest.raises(ValueError) as exc:
+        check_lens_request("y" * 41, "1d", LEVELS)
+    assert str(exc.value) == CHOICE_TEXT.format(received="y" * 40 + "…")
+    with pytest.raises(ValueError) as exc:
+        check_lens_request("z" * 40, "1d", LEVELS)
+    assert str(exc.value) == CHOICE_TEXT.format(received="z" * 40)
+    r = _get(q)
+    assert r.status_code == 422 and r.json()["detail"][0]["type"] == "string_too_long"
+
+
 def test_check_lens_request_rules():
     assert LENS_CHOICES == ("off", "1m", "5m", "15m", "30m", "1h")
     assert check_lens_request(None, "1d", LEVELS) == (None, None)
@@ -212,7 +232,7 @@ def test_check_lens_request_rules():
                    {"stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}):
         assert check_lens_request("5m", "1d", levels) == (None, LENS_NO_AMBIGUITY_REASON)
     # La scelta si controlla prima della finezza, la finezza prima delle uscite.
-    with pytest.raises(ValueError, match="ricevuto 2m"):
+    with pytest.raises(ValueError, match="ricevuto '2m'"):
         check_lens_request("2m", "1d", {})
     with pytest.raises(ValueError, match="non è più fine"):
         check_lens_request("1h", "1h", {})
@@ -297,6 +317,37 @@ def test_unusable_lens_keeps_the_prudent_rule(kwargs, reason, source, engine, fe
                                            "end": None, "sha256": None}
     assert _exit(body) == ("stop_loss", 95.0) and "lens" not in body["metrics"]
     assert _without_lens(body) == _get({**QUERY, **STOPS, "engine": engine}).json()
+
+
+@pytest.mark.parametrize("engine", ["vectorized", "events"])
+@pytest.mark.parametrize("lens", [
+    _lens_frame(TARGET_FIRST).drop(columns=["high"]),                              # manca high
+    _lens_frame(TARGET_FIRST)[["open", "close", "volume"]],                         # mancano high e low
+    _lens_frame(TARGET_FIRST).assign(low=["a", "b", "c"]),                          # low non numerico
+])
+def test_incomplete_lens_has_a_plain_reason_in_the_get_and_in_jobs(lens, engine, fetch, jobs_thread):
+    import main
+
+    fetch(daily=_daily(AMBIGUOUS), lens=lens)
+    q = {**QUERY, **STOPS, "engine": engine, "lens": "5m"}
+    body = _get(q).json()
+    reason = LENS_INCOMPLETE_REASON.format(lens="5m")
+    assert body["assumptions"]["lens"]["reason"] == reason and body["assumptions"]["lens"]["used"] is False
+    assert "Error" not in reason and _exit(body) == ("stop_loss", 95.0)
+    with TestClient(main.app) as client:
+        st = poll_done(client, post_job(client, "backtest", q).json()["id"])
+    assert st["status"] == "done" and st["result"] == body
+
+
+def test_lens_warning_writes_symbol_and_error_with_repr(fetch, caplog):
+    fetch(daily=_daily(AMBIGUOUS), error=RuntimeError("riga 1\nERROR finta"))
+    with caplog.at_level("WARNING", logger="quant.main"):
+        r = _get({**QUERY, **STOPS, "symbol": "SPY\nFAKE", "lens": "5m"})
+    assert r.status_code == 200, r.text
+    records = [rec for rec in caplog.records if "Lente" in rec.getMessage()]
+    assert len(records) == 1
+    text = records[0].getMessage()
+    assert "\n" not in text and "'SPY\\nFAKE'" in text and "riga 1\\nERROR finta" in text
 
 
 # ------------------------------------------------------- 6. Sito = API sui dati mock
