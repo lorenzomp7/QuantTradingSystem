@@ -47,6 +47,13 @@ VARIANTS = {
 METRIC_KEYS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "final_equity", "num_trades",
                "buy_and_hold_return_pct")
 STATUS_VALUES = ("strategy", "strategy_params", "params")
+# Giro 11 (contratti I24, I25, I26): chiavi nuove fuori dall'impronta, i campi di prima restano quelli di 1cd0334.
+ROUND11_KEYS = ("relative_metrics", "risk_profile", "monthly_summary")
+
+
+def _before_round11(body: dict) -> dict:
+    """La risposta di /api/backtest senza le chiavi nuove del giro 11 (ROUND11_KEYS)."""
+    return {k: v for k, v in body.items() if k not in ROUND11_KEYS}
 
 
 def _canon(x):
@@ -145,10 +152,11 @@ def fingerprint() -> dict:
             status = client.get("/api/status").json()
             out["status"] = {"keys": sorted(status), **{k: status.get(k) for k in STATUS_VALUES}}
             for name, q in VARIANTS.items():
-                body = client.get("/api/backtest", params={**REF_QUERY, **q}).json()
+                # Giro 11: chiavi nuove fuori dall'impronta, i campi di prima restano quelli di 1cd0334.
+                body = _before_round11(client.get("/api/backtest", params={**REF_QUERY, **q}).json())
                 out["api"][name] = {"digest": _digest(body), "metrics": {k: body["metrics"].get(k) for k in METRIC_KEYS},
                                     "keys": sorted(body), "assumption_keys": sorted(body["assumptions"])}
-                out["site"][name] = _digest(static_api.backtest({**REF_QUERY, **q}, None))
+                out["site"][name] = _digest(_before_round11(static_api.backtest({**REF_QUERY, **q}, None)))
             costs = client.get("/api/backtest/costs", params=REF_QUERY).json()
             out["api"]["costs"] = {"digest": _digest(costs)}
             out["site"]["costs"] = _digest(static_api.costs(REF_QUERY, None))
@@ -463,6 +471,21 @@ def test_defaults_bot_status_backtest_and_site_are_the_same_as_before_round_10()
     with TestClient(main.app) as client:
         assert client.get("/api/status").json()["strategy_exits"] is None
     assert main.engine.exits is None and main.engine.status()["strategy_exits"] is None
+
+
+@pytest.mark.parametrize("name", ["vectorized", "events"])
+def test_defaults_have_the_round_11_keys_equal_on_the_api_and_the_site(ref_now, name):
+    from fastapi.testclient import TestClient
+
+    import main
+    from web import static_api
+
+    q = {**REF_QUERY, **VARIANTS[name]}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+    site = static_api.backtest(q, None)
+    for key in ROUND11_KEYS:
+        assert isinstance(api.get(key), dict) and api[key] == site[key], key
 
 
 # ------------------------------------------------ 2. Bot con RSI/MACD e stop della strategia = backtest a eventi
