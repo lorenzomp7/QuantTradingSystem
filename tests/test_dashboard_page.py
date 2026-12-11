@@ -8049,3 +8049,140 @@ def test_page_static_bot_months_use_every_row_of_the_csv(page):
     assert b["first"] == "2026-01-01T00:00:00+00:00" and b["notes"] == [] and b["initial_capital"] is None
     m = u["missing"]
     assert m["status"] == 200 and m["body"]["months"] == [] and m["body"]["summary"]["months"] == 0
+
+
+# ------------------------------------------------ Correzioni della revisione del giro 11 (Lotto C)
+BOT_OPEN_JS = """
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({})); await p.settle();
+      const round = async (status, body) => {
+        await p.respond("/api/bot/equity?", 200, { symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] });
+        await p.respond("/api/bot/equity/monthly", status, body);
+      };
+      const tick = async () => { await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS()); };
+"""
+
+
+def test_page_bot_months_same_answer_does_not_redraw_the_scrolling_regions(page):
+    # Con il riquadro aperto refresh() richiede i mesi ogni 10 s: con la stessa risposta il corpo non si riscrive (le
+    # regioni #boteq-months-chart e #boteq-months-table restano gli stessi nodi: scorrimento di lato e fuoco non si
+    # perdono). Una risposta diversa, o i mesi di nuovo dopo «Nessun ciclo», si disegnano.
+    other = {**BOT_I27, "months": BOT_I27["months"][:2]}
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(200, {json.dumps(BOT_I27)});
+      const box = p.el("boteq-months-body"), html = box.innerHTML, first = box.writes;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      const same = {{ writes: box.writes, html: box.innerHTML === html }};
+      await tick(); await round(200, {json.dumps(other)});
+      const changed = {{ writes: box.writes, html: box.innerHTML !== html }};
+      await tick(); await round(200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
+      const empty = box.textContent;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      return {{ first, same, changed, empty, back: {{ writes: box.writes, html: box.innerHTML === html }} }};
+    """)
+    assert u["first"] == 1 and u["same"] == {"writes": 1, "html": True}, u
+    assert u["changed"] == {"writes": 2, "html": True}, u
+    assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
+    assert u["back"] == {"writes": 3, "html": True}, "dopo il testo «Nessun ciclo» i mesi uguali a prima si ridisegnano"
+    assert '<div id="boteq-months-body" tabindex="-1"></div>' in HTML
+
+
+def test_page_bot_months_retry_says_retrying_and_keeps_the_focus(page):
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(500, {{}});
+      const note = p.el("boteq-months-note"), first = note.querySelector("button");
+      first.focus(); first.click(); await p.settle();
+      const during = {{ text: first.textContent, aria: first.getAttribute("aria-disabled"), open: p.open("/api/bot/equity/monthly").length }};
+      first.click(); await p.settle();   // un secondo clic durante l'attesa non fa partire un'altra richiesta
+      const twice = p.open("/api/bot/equity/monthly").length;
+      await p.respond("/api/bot/equity/monthly", 503, {{}});
+      const second = note.querySelector("button"), active = p.run("document.activeElement");
+      const failed = {{ fresh: second !== first, focused: active === second, text: second.textContent, aria: second.getAttribute("aria-disabled") }};
+      second.click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      const ok = {{ focus: p.run("document.activeElement && document.activeElement.id"), button: !!note.querySelector("button") }};
+      // Nell'attesa la persona va su un campo del backtest: il fuoco resta lì, sia se va male sia se va bene.
+      await tick(); await round(500, {{}});
+      note.querySelector("button").focus(); note.querySelector("button").click(); await p.settle();
+      p.el("bt-symbol").focus();
+      await p.respond("/api/bot/equity/monthly", 500, {{}});
+      const away1 = p.run("document.activeElement.id");
+      note.querySelector("button").click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      return {{ during, twice, failed, ok, away1, away2: p.run("document.activeElement.id") }};
+    """)
+    assert u["during"] == {"text": "Riprovo…", "aria": "true", "open": 1} and u["twice"] == 1, u
+    assert u["failed"] == {"fresh": True, "focused": True, "text": "Riprova", "aria": None}, u["failed"]
+    assert u["ok"] == {"focus": "boteq-months-body", "button": False}, "riuscito: il fuoco va sul contenuto, non sul body"
+    assert u["away1"] == "bt-symbol" and u["away2"] == "bt-symbol", u
+
+
+def test_page_risk_class_of_buy_and_hold_without_profile_is_a_dash(page):
+    u = page(f"""
+      const out = [];
+      for (const bench of [null, "x", [1]]) {{
+        const p = await loaded();
+        await p.backtested(BT({{}}, {{ risk_profile: {{ ...{json.dumps(R11_RISK)}, benchmark: bench }} }}));
+        out.push({{ body: p.el("more-stats-risk-body").innerHTML, line: p.el("bt-risk").innerHTML }});
+      }}
+      return out;
+    """)
+    for o in u:
+        rows = {f: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+                for f, r in re.findall(r'<tr data-field="(\w+)">(.*?)</tr>', o["body"])}
+        assert rows["level"] == ["Classe", "intermedio (né prudente né aggressivo)", "—"], rows["level"]
+        assert "null" not in o["body"] and "Buy &amp; Hold:" not in o["line"], o
+
+
+def test_page_relative_note_few_bars_once_and_notes_end_with_a_period(page):
+    # Riproduzione: SPY 1d, period=1mo, short_window=2, long_window=3 (dati mock): 18 barre, few_bars e la nota del server.
+    from fastapi.testclient import TestClient
+
+    import main
+    from web.report import REL_FLAT_STRATEGY_TEXT, RELATIVE_METHOD
+
+    with TestClient(main.app) as client:
+        rel = client.get("/api/backtest", params={"symbol": "SPY", "interval": "1d", "period": "1mo", "short_window": 2,
+                                                  "long_window": 3}).json()["relative_metrics"]
+    assert rel["few_bars"] is True and rel["notes"] == ["Meno di 30 barre: stime poco affidabili"], rel
+    two = {**rel, "notes": rel["notes"] + [REL_FLAT_STRATEGY_TEXT]}
+    old = {**rel, "notes": []}   # API senza la nota: la pagina dice lei «Poche barre»
+    u = page(f"""
+      const out = [];
+      for (const rel of {json.dumps([rel, two, old])}) {{
+        const p = await loaded();
+        await p.backtested(BT({{}}, {{ relative_metrics: rel }}));
+        out.push(p.el("more-stats-relative-note").textContent);
+      }}
+      return out;
+    """)
+    assert u[0] == "Meno di 30 barre: stime poco affidabili. Metodo: " + RELATIVE_METHOD, u[0]
+    assert u[1] == ("Meno di 30 barre: stime poco affidabili. " + REL_FLAT_STRATEGY_TEXT + ". Metodo: " + RELATIVE_METHOD), u[1]
+    assert u[2] == "Poche barre: stime poco affidabili. Metodo: " + RELATIVE_METHOD, u[2]
+    assert all(t.count("poco affidabili") == 1 for t in u), u
+
+
+@needs_node
+def test_month_bars_aria_label_singular_and_plural_partial():
+    one = [{"month": "2025-01", "return_pct": 1, "benchmark_pct": 2}, {"month": "2025-02", "return_pct": -1, "benchmark_pct": 1}]
+    a1 = run_js(f'monthBarsSvg(monthBars({json.dumps(one)}, {{ partial_months: ["2025-01"] }}), {{ id: "t" }})')
+    a2 = run_js(f'monthBarsSvg(monthBars({json.dumps(one)}, {{ partial_months: ["2025-01", "2025-02"] }}), {{ id: "t" }})')
+    assert 'aria-label="2 mesi, 1 parziale;' in a1, a1[:300]
+    assert 'aria-label="2 mesi, 2 parziali;' in a2, a2[:300]
+
+
+@needs_node
+def test_smoke_static_bot_month_cycles_use_the_page_number_format():
+    # La pagina scrive i cicli con num() (separatore delle migliaia): lo smoke li confronta nello stesso formato.
+    s = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
+    assert 'str(m["cycles"])' not in s and 'it(m["cycles"], 0)' in s
+    src = re.search(r"^def it\(v, d=2, sign=False\):\n(?:    .*\n)+", s, re.M).group(0)
+    scope = {}
+    exec(src, scope)
+    for v in (0, 7, 999, 1000, 1234, 1234567):
+        assert scope["it"](v, 0) == run_js(f"num({v})"), v
+    assert scope["it"](None, 0) == run_js("num(null)") == "—"

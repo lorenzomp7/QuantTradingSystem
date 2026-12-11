@@ -218,7 +218,7 @@
       <div id="boteq-months" hidden>
         <h3 class="sub" id="boteq-months-title">Mesi del bot</h3>
         <div class="bt-note" id="boteq-months-note" style="margin:0 0 8px;"></div>
-        <div id="boteq-months-body"></div>
+        <div id="boteq-months-body" tabindex="-1"></div>
       </div>
     </details>
   </section>
@@ -1881,7 +1881,7 @@ function monthBarsSvg(view, opts = {}) {
   const fin = view.bars.filter(m => m.s !== null);
   const best = fin.length ? fin.reduce((a, b) => (b.s > a.s ? b : a)) : null, worst = fin.length ? fin.reduce((a, b) => (b.s < a.s ? b : a)) : null;
   const partials = view.bars.filter(m => m.partial).length, sims = view.bars.filter(m => m.simulated).length;
-  const aria = `${n} ${n === 1 ? "mese" : "mesi"}` + (partials ? `, ${partials} parziali` : "") + (sims ? `, ${sims} con dati simulati` : "") + "; " +
+  const aria = `${n} ${n === 1 ? "mese" : "mesi"}` + (partials ? `, ${partials} ${partials === 1 ? "parziale" : "parziali"}` : "") + (sims ? `, ${sims} con dati simulati` : "") + "; " +
     (view.mean === null && view.benchMean === null ? "media dei mesi interi non disponibile"
       : `media dei mesi interi: ${sName} ${pct(view.mean)}, ${bName} ${pct(view.benchMean)}`) +
     (best ? `; migliore ${best.month} ${pct(best.s)}, peggiore ${worst.month} ${pct(worst.s)}` : "");
@@ -2590,13 +2590,13 @@ function loadBotEquity() {
 }
 // Mesi del bot (giro 11, voce 60, I27): GET /api/bot/equity/monthly (aggregato sul server, tutto l'archivio) o, senza
 // server, tutte le righe di state/equity.csv. Una richiesta alla volta; una risposta superata si scarta. Un errore lascia
-// i mesi di prima (se c'erano) e dà «Riprova».
+// i mesi di prima (se c'erano) e dà «Riprova». La Promise si chiude con "ok" o "error".
 let botMonthsSeq = 0, botMonthsPending = null;
 function loadBotMonths() {
   if (botMonthsPending) return botMonthsPending;
   const seq = ++botMonthsSeq, wrap = $("boteq-months"), body = $("boteq-months-body");
   wrap.hidden = false;
-  if (!body.dataset.loaded) body.textContent = "Caricamento dei mesi…";
+  if (!body.dataset.loaded) { body.textContent = "Caricamento dei mesi…"; delete drawn["boteq-months-body"]; }
   botMonthsPending = (async () => {
     let text = null, got = null;
     try {
@@ -2605,16 +2605,33 @@ function loadBotMonths() {
                                          : `Mesi non disponibili (errore ${r.status}).`;
       else got = r.body;
     } catch (e) { text = `Mesi non disponibili (${errorText(e, navigator.onLine !== false)}).`; }
-    if (seq !== botMonthsSeq) return;
-    if (text === null) { try { drawBotMonths(got); body.dataset.loaded = "1"; return; } catch (e) { text = "Mesi non disponibili: risposta non valida."; } }
+    if (seq !== botMonthsSeq) return "stale";
+    if (text === null) { try { drawBotMonths(got); body.dataset.loaded = "1"; return "ok"; } catch (e) { text = "Mesi non disponibili: risposta non valida."; } }
     const note = $("boteq-months-note"), msg = document.createElement("span"), retry = document.createElement("button");
     msg.textContent = text + (body.dataset.loaded ? " Mesi mostrati: quelli di prima. " : " ");
     retry.type = "button"; retry.className = "secondary"; retry.textContent = "Riprova";
-    retry.addEventListener("click", () => loadBotMonths());
+    retry.addEventListener("click", () => retryBotMonths());
     note.textContent = ""; note.append(msg, retry);
-    if (!body.dataset.loaded) body.textContent = "";
+    if (!body.dataset.loaded) { body.textContent = ""; delete drawn["boteq-months-body"]; }
+    return "error";
   })().finally(() => { botMonthsPending = null; });
   return botMonthsPending;
+}
+// «Riprova» dei mesi del bot, come retry() delle sezioni: «Riprovo…» con aria-disabled (resta raggiungibile da
+// tastiera); alla fine il fuoco va sul contenuto se è andata bene (il pulsante sparisce), sul pulsante nuovo se è andata
+// di nuovo male. Se nell'attesa la persona è andata altrove, il fuoco resta dov'è.
+async function retryBotMonths() {
+  const button = $("boteq-months-note").querySelector("button");
+  if (!button || button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true"); button.textContent = "Riprovo…";
+  const state = await loadBotMonths();
+  const active = document.activeElement;
+  const mine = !active || active === button || active === document.body;   // body: il pulsante non c'è più
+  if (state !== "error") { if (mine) $("boteq-months-body").focus(); return; }
+  const now = $("boteq-months-note").querySelector("button");
+  if (!now) return;
+  now.removeAttribute("aria-disabled"); now.textContent = "Riprova";
+  if (mine) now.focus();
 }
 function drawBotMonths(b) {
   if (!b || typeof b !== "object" || !Array.isArray(b.months) || !b.summary || typeof b.summary !== "object") throw new Error("forma");
@@ -2629,6 +2646,7 @@ function drawBotMonths(b) {
   if (!b.months.length) {
     box.textContent = b.source === "equity.csv" ? "Nessun ciclo in state/equity.csv: i mesi compaiono dopo il primo ciclo del bot su GitHub Actions."
       : "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot.";
+    delete drawn["boteq-months-body"];
     return;
   }
   const view = monthBars(b.months, sum);
@@ -2645,7 +2663,9 @@ function drawBotMonths(b) {
     `gli altri mesi interi non hanno un rendimento)</small>`;
   const tags = (m) => [m.gap_before === true ? "parziale: dopo una pausa" : m.partial === true ? "parziale" : "",
     m.simulated === true ? `dati simulati (${num(m.mock_cycles)} ${m.mock_cycles === 1 ? "ciclo" : "cicli"})` : ""].filter(Boolean).join(" · ") || "intero";
-  box.innerHTML = (sims ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(sims))} ` +
+  // setHtml: a ogni aggiornamento (10 s, riquadro aperto) con la stessa risposta le regioni che scorrono restano le stesse
+  // (posizione di lato e fuoco della tastiera), non vengono ricreate.
+  setHtml("boteq-months-body", (sims ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(sims))} ` +
       `${sims === 1 ? "mese" : "mesi"} con cicli su dati simulati, non di mercato: bordati di rosso nel grafico, fuori dalle medie.</span></div>` : "") +
     `<div class="kv" style="margin:8px 0;"><span>Mesi interi su dati veri</span><span>${esc(num(n(sum.full_months)))} di ${esc(num(n(sum.months)))}</span>` +
     `<span>Media dei mesi interi</span><span>bot <span${tone(sum.mean_full_pct)}>${esc(pc(sum.mean_full_pct))}</span> · ` +
@@ -2662,7 +2682,7 @@ function drawBotMonths(b) {
     `<th scope="col">Note</th></tr></thead><tbody>` + b.months.filter(m => m && typeof m.month === "string").map(m =>
       `<tr data-month="${esc(m.month)}"><th scope="row">${esc(m.month)}</th><td${tone(m.return_pct)}>${esc(signed(n(m.return_pct), 2))}</td>` +
       `<td${tone(m.buy_hold_pct)}>${esc(signed(n(m.buy_hold_pct), 2))}</td><td>${esc(num(n(m.cycles)))}</td><td>${esc(tags(m))}</td></tr>`).join("") +
-    "</tbody></table></div>";
+    "</tbody></table></div>");
 }
 function drawBotEquityNote(extra = "") {
   const note = $("boteq-note"), err = note.dataset.error || "";
@@ -3806,13 +3826,17 @@ function drawRelativeAndRisk(body) {
   if (rel) {
     $("more-stats-relative-body").innerHTML = rel.rows.map(([field, label, text]) =>
       `<div class="stat" data-field="${field}"><small>${esc(label)}</small><b>${esc(text)}</b>${text === "—" ? "<small>non definito (vedi note)</small>" : ""}</div>`).join("");
-    $("more-stats-relative-note").textContent = [rel.few ? "Poche barre: stime poco affidabili." : "", ...rel.notes,
+    // Le note del server non finiscono col punto: lo si aggiunge, così non si attaccano alla nota dopo. La nota «poche
+    // barre» della pagina solo se il server non l'ha già data (REL_FEW_TEXT: «Meno di N barre: stime poco affidabili»).
+    const dot = (x) => (/[.!?…]$/.test(x) ? x : x + ".");
+    const few = rel.few && !rel.notes.some(x => /stime poco affidabili/i.test(x));
+    $("more-stats-relative-note").textContent = [few ? "Poche barre: stime poco affidabili." : "", ...rel.notes.map(dot),
       rel.method ? "Metodo: " + rel.method : ""].filter(Boolean).join(" ");
   } else { $("more-stats-relative-body").textContent = ""; $("more-stats-relative-note").textContent = ""; }
   if (!risk) { $("more-stats-risk-body").textContent = ""; $("more-stats-risk-rules").textContent = ""; $("bt-risk").textContent = ""; return; }
   const s = risk.strategy, b = risk.benchmark || {};
   const row = (field, label, a, c) => `<tr data-field="${field}"><th scope="row">${esc(label)}</th><td>${a}</td><td>${c}</td></tr>`;
-  const t = (v) => esc(v === undefined ? "—" : v);
+  const t = (v) => esc(v === undefined || v === null ? "—" : v);
   const cls = (x) => (x && x.level ? `<span class="risk-word risk-${x.level}">${esc(x.levelText)}</span>` : t(x && x.levelText));
   $("more-stats-risk-body").innerHTML = `<table class="risk"><thead><tr><th scope="col"><span class="sr-only">Voce</span></th>` +
     `<th scope="col">Strategia</th><th scope="col">Buy &amp; Hold</th></tr></thead><tbody>` +

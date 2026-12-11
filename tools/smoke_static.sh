@@ -790,7 +790,8 @@ def tags(m):
     t = ["parziale: dopo una pausa" if m["gap_before"] else "parziale" if m["partial"] else "",
          ("dati simulati (%d %s)" % (m["mock_cycles"], "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
     return " · ".join(x for x in t if x) or "intero"
-assert b["rows"] == [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), str(m["cycles"]), tags(m)]
+# Cicli come num() della pagina: separatore delle migliaia (1.234), non str().
+assert b["rows"] == [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), it(m["cycles"], 0), tags(m)]
                      for m in want["months"]], (b["rows"], want["months"])
 s = want["summary"]
 assert b["sim"] == (s["simulated_months"] > 0) and s["simulated_months"] > 0 and any(m["gap_before"] for m in want["months"]), (b, s)
