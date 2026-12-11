@@ -19,6 +19,7 @@ Logica ripresa da Vibe-Trading (HKUDS), `agent/backtest/metrics.py`:
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -414,3 +415,113 @@ def trade_confidence(pnl, resamples: int = 2000, seed: int = 12345) -> dict:
         "expectancy_ci95_pct": [round(float(expectancy[0]), 4), round(float(expectancy[1]), 4)],
         "win_rate_ci95_pct": [round(float(win_rate[0]), 2), round(float(win_rate[1]), 2)],
     }
+
+
+# ============================================================ Giro 11: metriche relative e drawdown
+# Solo numeri, sulle curve già calcolate (a posteriori): nessuna entra nel segnale o nel bot. Testi, soglie,
+# arrotondamenti e JSON stanno in web/report.py (`relative_metrics`, `risk_profile`).
+
+RELATIVE_ZERO_STD = 1e-12          # deviazione standard per barra sotto cui una serie è «senza variazioni»
+# Tracking error annuo (in %) sotto cui l'information ratio non è definito: con il motore a eventi una strategia
+# sempre investita ha rendimenti attivi di puro arrotondamento (std ~1e-8) e un IR casuale. Ripreso da web/report.py.
+RELATIVE_MIN_TRACKING_ERROR_PCT = 0.01
+
+
+def bar_returns(curve) -> np.ndarray:
+    """curve[1:] / curve[:-1] − 1 (float64); la prima barra non ha rendimento. 0/0 e x/0 danno NaN e inf."""
+    values = np.asarray(curve, dtype=float)
+    if len(values) < 2:
+        return np.empty(0, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return values[1:] / values[:-1] - 1
+
+
+def relative_stats(strategy_curve, benchmark_curve, bars_per_year: int, risk_free_rate: float = 0.0) -> dict:
+    """
+    Beta, alfa di Jensen, correlazione, tracking error e information ratio della strategia contro il Buy & Hold
+    (voce 30, contratto I24), da curve allineate per posizione e della stessa lunghezza (equity e Buy & Hold del
+    risultato, che partono entrambe dalla barra t0): altrimenti `ValueError`.
+
+    Rendimenti **per barra** dalla barra t0+1 (`bar_returns`: la barra t0, dove il Buy & Hold non è ancora
+    investito, non ha rendimento). Le coppie con un valore non finito (equity a zero o non finita) si tolgono
+    (`dropped_bars`); `bars` = coppie usate. Eccessi = rendimento − `risk_free_rate / bars_per_year`, medie e
+    varianze con ddof=0, come Sharpe in `compute_metrics`:
+
+    - beta = cov(eccessi) / var(eccesso B&H); None se la std del B&H è sotto `RELATIVE_ZERO_STD` (`flat_benchmark`);
+    - alfa annuo = (media eccesso strategia − beta × media eccesso B&H) × barre l'anno; None senza beta;
+    - correlazione = cov / (std × std), in [−1, 1]; None se una delle due std è sotto `RELATIVE_ZERO_STD`
+      (`flat_strategy` per la strategia);
+    - rendimenti attivi = strategia − B&H: tracking error annuo = std × √barre l'anno, rendimento attivo annuo =
+      media × barre l'anno, information ratio = media / std × √barre l'anno, None con un tracking error annuo
+      sotto `RELATIVE_MIN_TRACKING_ERROR_PCT`.
+
+    Frazioni non arrotondate. Con meno di 2 barre tutto None (`bars` e `dropped_bars` restano numeri).
+    """
+    s = np.asarray(strategy_curve, dtype=float)
+    b = np.asarray(benchmark_curve, dtype=float)
+    if len(s) != len(b):
+        raise ValueError(f"Curve di lunghezza diversa: strategia {len(s)}, Buy & Hold {len(b)}.")
+    rs, rb = bar_returns(s), bar_returns(b)
+    ok = np.isfinite(rs) & np.isfinite(rb)
+    rs, rb = rs[ok], rb[ok]
+    n = len(rs)
+    out = {"bars": int(n), "dropped_bars": int((~ok).sum()), "beta": None, "alpha_annual": None, "correlation": None,
+           "tracking_error_annual": None, "information_ratio": None, "active_return_annual": None,
+           "flat_benchmark": None, "flat_strategy": None}
+    if n < 2:
+        return out
+    bpy = float(bars_per_year)
+    rf = float(risk_free_rate) / bpy
+    xs, xb = rs - rf, rb - rf
+    ms, mb = float(xs.mean()), float(xb.mean())
+    ds, db = xs - ms, xb - mb
+    cov = float(np.mean(ds * db))
+    var_s, var_b = float(np.mean(ds * ds)), float(np.mean(db * db))
+    std_s, std_b = math.sqrt(var_s), math.sqrt(var_b)
+    flat_b, flat_s = std_b < RELATIVE_ZERO_STD, std_s < RELATIVE_ZERO_STD
+    beta = None if flat_b else cov / var_b
+    active = rs - rb
+    ma = float(active.mean())
+    sa = math.sqrt(float(np.mean((active - ma) ** 2)))
+    te = sa * math.sqrt(bpy)
+    out.update({
+        "beta": beta,
+        "alpha_annual": None if beta is None else (ms - beta * mb) * bpy,
+        "correlation": None if flat_b or flat_s else min(1.0, max(-1.0, cov / (std_s * std_b))),
+        "tracking_error_annual": te,
+        "information_ratio": ma / sa * math.sqrt(bpy) if te * 100 >= RELATIVE_MIN_TRACKING_ERROR_PCT else None,
+        "active_return_annual": ma * bpy,
+        "flat_benchmark": bool(flat_b),
+        "flat_strategy": bool(flat_s),
+    })
+    return out
+
+
+def drawdown_episodes(equity) -> list[dict]:
+    """
+    Episodi sotto il massimo (voce 44, contratto I25): `[{"peak", "start", "trough", "end", "recovery", "depth"}]`,
+    posizioni intere nella curva, `depth` ≤ 0 (frazione).
+
+    Sotto il massimo = equity < massimo precedente (la stessa regola stretta di `max_drawdown_duration_bars` in
+    `compute_metrics`); un episodio è una sequenza massima di barre sotto il massimo, `start`…`end`. `peak` =
+    `start − 1`, l'ultima barra al massimo prima della discesa; `recovery` = `end + 1`, la prima barra di nuovo
+    ≥ quel massimo (tornarci basta), None se a fine serie l'equity è ancora sotto; `trough` = prima barra del minimo
+    di equity / massimo − 1 nell'episodio, `depth` quel minimo. Valori NaN non contano come barre sotto il massimo.
+    """
+    values = np.asarray(equity, dtype=float)
+    n = len(values)
+    if n == 0:
+        return []
+    peak = np.fmax.accumulate(values)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        under = values < peak
+        dd = values / peak - 1
+    edges = np.diff(np.r_[0, under.astype(np.int8), 0])
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1) - 1
+    out = []
+    for start, end in zip(starts.tolist(), ends.tolist()):
+        trough = start + int(np.argmin(dd[start:end + 1]))
+        out.append({"peak": start - 1, "start": start, "trough": trough, "end": end,
+                    "recovery": end + 1 if end + 1 < n else None, "depth": float(dd[trough])})
+    return out

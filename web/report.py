@@ -16,7 +16,15 @@ Ciò che la risposta di `/api/backtest` dice oltre ai numeri della strategia:
   in valuta e in % del capitale, solo a richiesta (`costs_breakdown=true`: fino a
   due backtest in più); senza il parametro è None (`null` nel JSON);
 * `monthly_returns` (giro 5, voce 60): rendimento di ogni mese, della strategia
-  e del Buy & Hold.
+  e del Buy & Hold;
+* `relative_metrics` (giro 11, voce 30, contratto I24): beta, alfa di Jensen,
+  correlazione, tracking error e information ratio contro il Buy & Hold dello
+  stesso periodo e capitale, su rendimenti per barra dopo il riscaldamento;
+* `risk_profile` (giro 11, voce 44, contratto I25): per strategia e Buy & Hold,
+  tempo sotto il massimo del drawdown peggiore e medio, recovery factor e classe
+  (prudente / intermedio / aggressivo; recupero) con le soglie nella risposta;
+* `monthly_summary` (giro 11, voce 60, contratto I26): mesi interi e parziali,
+  medie mensili e rendimento composto, per il grafico a barre dei mesi.
 
 `backtest_response` sceglie il motore (`engine`): `vectorized` (predefinito,
 `BaseStrategy.backtest`) o `events` (`backtest/event_driven.py`: ordini veri del
@@ -61,7 +69,14 @@ from core.pipeline import (
     check_volatility_number,
     check_volatility_window,
 )
-from strategy.metrics import infer_market, time_formatter, trade_confidence
+from strategy.metrics import (
+    RELATIVE_MIN_TRACKING_ERROR_PCT,
+    drawdown_episodes,
+    infer_market,
+    relative_stats,
+    time_formatter,
+    trade_confidence,
+)
 from strategy.quant_model import BacktestResult, BaseStrategy, compute_metrics
 
 OHLCV = ("open", "high", "low", "close", "volume")
@@ -274,6 +289,271 @@ def monthly_returns(equity: pd.Series, capital: float, benchmark: pd.Series | No
         bench = by_month(np.r_[np.full(len(equity) - len(b), np.nan), b])
     return [{"month": f"{key[e] // 100:04d}-{key[e] % 100:02d}", "return_pct": r, "benchmark_pct": b}
             for e, r, b in zip(ends, strat, bench)]
+
+
+# ============================================================ Giro 11: metriche relative, profilo di rischio, mesi
+# Calcolati sul risultato già pronto (a posteriori), senza toccare `compute_metrics` né le chiavi di prima:
+# `report()` aggiunge `relative_metrics` (I24), `risk_profile` (I25) e `monthly_summary` (I26).
+
+def _rounded(value, digits: int):
+    """Numero arrotondato per il JSON (`+ 0.0`: niente -0.0), None se manca o non è finito."""
+    if value is None or not math.isfinite(value):
+        return None
+    return round(float(value), digits) + 0.0
+
+
+# ------------------------------------------------------------ Voce 30: metriche relative (contratto I24)
+RELATIVE_MIN_BARS = 30                     # sotto: few_bars = true e nota (si calcola lo stesso)
+# RELATIVE_MIN_TRACKING_ERROR_PCT (0,01% annuo: IR non definito sotto) viene da strategy.metrics, che la usa.
+RELATIVE_METHOD = ("Rendimenti per barra della strategia e del Buy & Hold dello stesso periodo e capitale, dalla prima "
+                   "barra in cui il Buy & Hold è investito (dopo il riscaldamento); beta = cov/var; alfa di Jensen "
+                   "annuo = (media eccesso strategia − beta × media eccesso B&H) × barre l'anno; tracking error = "
+                   "deviazione dei rendimenti attivi × √barre l'anno; information ratio = media/deviazione dei "
+                   "rendimenti attivi × √barre l'anno. Stesse barre l'anno e tasso privo di rischio di Sharpe.")
+REL_SHORT_TEXT = "Meno di 2 barre con il Buy & Hold investito: metriche relative non calcolabili"
+REL_FEW_TEXT = "Meno di {n} barre: stime poco affidabili"
+REL_FLAT_BENCH_TEXT = "Buy & Hold senza variazioni nel periodo: beta, alfa e correlazione non definiti"
+REL_FLAT_STRATEGY_TEXT = "Strategia senza variazioni nel periodo (sempre in liquidità): correlazione non definita"
+REL_SAME_TEXT = ("Strategia e Buy & Hold con gli stessi rendimenti (tracking error sotto lo 0,01% annuo): information "
+                 "ratio non definito")
+REL_DROPPED_TEXT = "{n} barre senza rendimento valido escluse (equity a zero o non finita)"
+
+
+def relative_metrics(result) -> dict:
+    """
+    Chiave `relative_metrics` (voce 30, contratto I24): beta, alfa di Jensen annuo, correlazione, tracking error,
+    information ratio e rendimento attivo annuo della strategia contro il Buy & Hold della stessa curva
+    (`_benchmark_curve`, dalla barra t0 dopo il riscaldamento), con `strategy.metrics.relative_stats` e le stesse
+    barre l'anno (`metrics["bars_per_year"]`) e tasso privo di rischio di Sharpe. Beta e correlazione a 4 decimali,
+    percentuali a 2, IR a 3; `notes` nell'ordine SHORT (e basta) oppure FEW, DROPPED, FLAT_BENCH, FLAT_STRATEGY, SAME.
+    """
+    m = result.metrics
+    stats = relative_stats(result.equity_curve, _benchmark_curve(result), m["bars_per_year"],
+                           m.get("params", {}).get("risk_free_rate", 0.0))
+    bars = stats["bars"]
+    te = stats["tracking_error_annual"]
+    if bars < 2:
+        notes = [REL_SHORT_TEXT]
+    else:
+        notes = []
+        if bars < RELATIVE_MIN_BARS:
+            notes.append(REL_FEW_TEXT.format(n=RELATIVE_MIN_BARS))
+        if stats["dropped_bars"]:
+            notes.append(REL_DROPPED_TEXT.format(n=stats["dropped_bars"]))
+        if stats["flat_benchmark"]:
+            notes.append(REL_FLAT_BENCH_TEXT)
+        if stats["flat_strategy"]:
+            notes.append(REL_FLAT_STRATEGY_TEXT)
+        if te is not None and te * 100 < RELATIVE_MIN_TRACKING_ERROR_PCT:
+            notes.append(REL_SAME_TEXT)
+
+    def pct(key, digits=2):
+        return _rounded(stats[key] * 100, digits) if stats[key] is not None else None
+
+    return {
+        "method": RELATIVE_METHOD,
+        "bars": bars, "dropped_bars": stats["dropped_bars"], "few_bars": bars < RELATIVE_MIN_BARS,
+        "beta": _rounded(stats["beta"], 4), "alpha_annual_pct": pct("alpha_annual"),
+        "correlation": _rounded(stats["correlation"], 4),
+        "tracking_error_pct": pct("tracking_error_annual"), "information_ratio": _rounded(stats["information_ratio"], 3),
+        "active_return_annual_pct": pct("active_return_annual"),
+        "notes": notes,
+    }
+
+
+# ------------------------------------------------------------ Voce 44: profilo di rischio (contratto I25)
+RISK_THRESHOLDS = {"prudent_max_drawdown_pct": 10.0, "prudent_max_volatility_pct": 15.0,
+                   "aggressive_max_drawdown_pct": 25.0, "fast_recovery_bars": 20, "slow_recovery_bars": 100,
+                   "min_bars": 30}
+RISK_LEVELS = ("prudente", "intermedio", "aggressivo")
+RECOVERY_CLASSES = ("veloce", "medio", "lento", "non recuperato", "nessun drawdown")
+RISK_RULES_TEXT = ("Soglie nostre, da tarare: prudente se max drawdown < {prudent_max_drawdown_pct:g}% e volatilità "
+                   "annua < {prudent_max_volatility_pct:g}%; aggressivo se max drawdown > "
+                   "{aggressive_max_drawdown_pct:g}%; altrimenti intermedio. Recupero del drawdown peggiore: veloce "
+                   "sotto {fast_recovery_bars} barre, lento oltre {slow_recovery_bars} (barre del backtest: con "
+                   "candele intraday sono poche ore). Sotto {min_bars} barre nessuna classe.").format(**RISK_THRESHOLDS)
+LEVEL_TEXTS = {
+    "prudente": ("prudente (max drawdown sotto il {prudent_max_drawdown_pct:g}% e volatilità annua sotto il "
+                 "{prudent_max_volatility_pct:g}%)").format(**RISK_THRESHOLDS),
+    "intermedio": "intermedio (né prudente né aggressivo)",
+    "aggressivo": "aggressivo (max drawdown oltre il {aggressive_max_drawdown_pct:g}%)".format(**RISK_THRESHOLDS),
+}
+RECOVERY_TEXTS = {
+    "veloce": "veloce (meno di {fast_recovery_bars:g} barre per tornare al massimo)".format(**RISK_THRESHOLDS),
+    "medio": "medio (da {fast_recovery_bars:g} a {slow_recovery_bars:g} barre)".format(**RISK_THRESHOLDS),
+    "lento": "lento (oltre {slow_recovery_bars:g} barre)".format(**RISK_THRESHOLDS),
+    "non recuperato": "non recuperato: a fine periodo l'equity è ancora sotto il massimo prima del drawdown peggiore",
+    "nessun drawdown": "nessun drawdown: l'equity non è mai scesa sotto un massimo precedente",
+}
+RISK_UNCLASSIFIED_TEXT = "non classificato: meno di {min_bars} barre".format(**RISK_THRESHOLDS)
+
+
+def classify_risk(max_dd_pct, vol_pct, tuw_bars, recovered: bool, has_drawdown: bool, bars: int,
+                  thresholds: dict = RISK_THRESHOLDS) -> tuple:
+    """
+    Classe di rischio e di recupero `(level, recovery)` con le soglie `thresholds` (`RISK_THRESHOLDS`), sui valori
+    mostrati (max drawdown e volatilità annua in %, arrotondati come nella risposta):
+
+    - meno di `min_bars` barre: `(None, None)`;
+    - `level`: «prudente» se |max DD| < prudente **e** volatilità < prudente; «aggressivo» se |max DD| > aggressivo;
+      altrimenti «intermedio» (sul bordo: 25 esatto intermedio, 10 esatto non prudente). Un valore mancante: None;
+    - `recovery` del drawdown peggiore: «nessun drawdown», «non recuperato», «veloce» sotto `fast_recovery_bars`,
+      «lento» oltre `slow_recovery_bars`, altrimenti «medio» (i due bordi compresi).
+    """
+    if bars < thresholds["min_bars"]:
+        return None, None
+    if max_dd_pct is None or vol_pct is None:
+        level = None
+    elif abs(max_dd_pct) < thresholds["prudent_max_drawdown_pct"] and vol_pct < thresholds["prudent_max_volatility_pct"]:
+        level = "prudente"
+    elif abs(max_dd_pct) > thresholds["aggressive_max_drawdown_pct"]:
+        level = "aggressivo"
+    else:
+        level = "intermedio"
+    if not has_drawdown:
+        recovery = "nessun drawdown"
+    elif not recovered or tuw_bars is None:
+        recovery = "non recuperato"
+    elif tuw_bars < thresholds["fast_recovery_bars"]:
+        recovery = "veloce"
+    elif tuw_bars > thresholds["slow_recovery_bars"]:
+        recovery = "lento"
+    else:
+        recovery = "medio"
+    return level, recovery
+
+
+def _bars_text(n: int) -> str:
+    return f"{n} barra" if n == 1 else f"{n} barre"
+
+
+def _risk_profile(curve: pd.Series, capital: float, shown: dict) -> dict:
+    """Profilo di una curva (strategia o Buy & Hold); `shown` = max drawdown, volatilità e rendimento mostrati."""
+    values = np.asarray(curve, dtype=float)
+    n = len(values)
+    episodes = drawdown_episodes(values)
+    index = curve.index
+    fmt = time_formatter(index) if isinstance(index, pd.DatetimeIndex) else None
+
+    def date(pos):
+        return fmt(index[pos]) if fmt is not None and pos is not None else None
+
+    worst = None
+    if episodes:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dd = values / np.fmax.accumulate(values) - 1
+        low = int(np.nanargmin(dd))
+        worst = next(e for e in episodes if e["start"] <= low <= e["end"])
+    recovered_eps = [e for e in episodes if e["recovery"] is not None]
+    if worst is None:
+        tuw = days = None
+        tuw_text = "nessun drawdown"
+        worst_out = None
+        recovery_factor = None
+    else:
+        recovered = worst["recovery"] is not None
+        under = worst["end"] - worst["start"] + 1
+        tuw = worst["recovery"] - worst["peak"] if recovered else None
+        days = None
+        if recovered and isinstance(index, pd.DatetimeIndex):
+            days = _rounded((index[worst["recovery"]] - index[worst["peak"]]).total_seconds() / 86_400, 2)
+        tuw_text = _bars_text(tuw) if recovered else f"non recuperato (sotto il massimo da {_bars_text(under)})"
+        worst_out = {"depth_pct": _rounded(worst["depth"] * 100, 2), "peak": date(worst["peak"]),
+                     "trough": date(worst["trough"]), "recovery": date(worst["recovery"]), "recovered": recovered,
+                     "bars_under_water": int(under)}
+        recovery_factor = _rounded((values[-1] / capital - 1) / abs(worst["depth"]), 3)
+    level, recovery = classify_risk(shown.get("max_drawdown_pct"), shown.get("annual_volatility_pct"), tuw,
+                                    worst is not None and worst["recovery"] is not None, worst is not None, n)
+    unclassified = n < RISK_THRESHOLDS["min_bars"]
+    return {
+        "bars": n,
+        "max_drawdown_pct": shown.get("max_drawdown_pct"),
+        "annual_volatility_pct": shown.get("annual_volatility_pct"),
+        "total_return_pct": shown.get("total_return_pct"),
+        "recovery_factor": recovery_factor,
+        "time_under_water_bars": tuw, "time_under_water_days": days, "time_under_water_text": tuw_text,
+        "worst_drawdown": worst_out,
+        "avg_time_under_water_bars": (_rounded(sum(e["recovery"] - e["peak"] for e in recovered_eps) / len(recovered_eps), 2)
+                                      if recovered_eps else None),
+        "drawdowns": len(episodes), "recovered_drawdowns": len(recovered_eps),
+        "level": level,
+        "level_text": RISK_UNCLASSIFIED_TEXT if unclassified else LEVEL_TEXTS.get(level),
+        "recovery": recovery,
+        "recovery_text": RISK_UNCLASSIFIED_TEXT if unclassified else RECOVERY_TEXTS.get(recovery),
+    }
+
+
+def risk_profile(result, benchmark_metrics: dict) -> dict:
+    """
+    Chiave `risk_profile` (voce 44, contratto I25): per la strategia (`equity_curve`, `result.metrics`) e per il
+    Buy & Hold dello stesso capitale e periodo (`_benchmark_curve`, `benchmark_metrics` già calcolate da `report`)
+    tempo sotto il massimo del drawdown peggiore e medio degli episodi recuperati (`drawdown_episodes`), recovery
+    factor (rendimento netto / |max drawdown|, dalla curva) e classe con le soglie dichiarate (`RISK_THRESHOLDS`,
+    `RISK_RULES_TEXT`), calcolata sui valori mostrati (`classify_risk`).
+    """
+    m = result.metrics
+    capital = float(m.get("params", {}).get("initial_capital", m["initial_capital"]))
+    return {
+        "thresholds": dict(RISK_THRESHOLDS),
+        "rules": RISK_RULES_TEXT,
+        "strategy": _risk_profile(result.equity_curve, capital, m),
+        "benchmark": _risk_profile(_benchmark_curve(result), capital, benchmark_metrics),
+    }
+
+
+# ------------------------------------------------------------ Voce 60, backtest: riepilogo dei mesi (contratto I26)
+MONTHLY_RULE_TEXT = ("Rendimento di ogni mese: equity all'ultima barra del mese contro l'ultima del mese prima (il primo "
+                     "mese contro il capitale). Il primo e l'ultimo mese sono parziali e restano fuori dalla media dei "
+                     "mesi interi; media aritmetica dei mesi.")
+MONTHLY_FEW_TEXT = "Meno di 3 mesi: il primo e l'ultimo sono parziali, nessuna media sui mesi interi"
+MONTHLY_NO_MONTHS_TEXT = "Nessun mese: l'indice dei dati non è di date"
+
+
+def _mean(values: list):
+    present = [v for v in values if v is not None]
+    if not present:
+        return None
+    total = 0.0
+    for v in present:                       # da sinistra a destra, come la pagina
+        total += v
+    return total / len(present) + 0.0
+
+
+def _compounded(values: list):
+    if not values or any(v is None for v in values):
+        return None
+    product = 1.0
+    for v in values:
+        product *= 1 + v / 100
+    return (product - 1) * 100 + 0.0
+
+
+def monthly_summary(rows: list[dict]) -> dict:
+    """
+    Chiave `monthly_summary` (voce 60, contratto I26) dalle righe di `monthly_returns` (gli stessi numeri della
+    tabella): il primo e l'ultimo mese sono sempre parziali; medie aritmetiche dei mesi interi (la linea del grafico)
+    e di tutti, mesi interi positivi, rendimento composto (∏(1 + r) − 1 = rendimento totale della curva), per la
+    strategia e il Buy & Hold. Numeri non arrotondati; i mesi senza valore (None) restano fuori dalle medie e
+    rendono None il composto.
+    """
+    months = len(rows)
+    partial = [rows[0]["month"], rows[-1]["month"]] if months >= 2 else [r["month"] for r in rows]
+    full = rows[1:-1]
+    strat_full = [r["return_pct"] for r in full]
+    bench_full = [r["benchmark_pct"] for r in full]
+    note = MONTHLY_NO_MONTHS_TEXT if months == 0 else MONTHLY_FEW_TEXT if not full else None
+    return {
+        "rule": MONTHLY_RULE_TEXT,
+        "months": months, "full_months": len(full), "partial_months": partial,
+        "mean_full_pct": _mean(strat_full), "benchmark_mean_full_pct": _mean(bench_full),
+        "mean_all_pct": _mean([r["return_pct"] for r in rows]),
+        "benchmark_mean_all_pct": _mean([r["benchmark_pct"] for r in rows]),
+        "positive_full_months": sum(1 for v in strat_full if v is not None and v > 0),
+        "benchmark_positive_full_months": sum(1 for v in bench_full if v is not None and v > 0),
+        "compounded_pct": _compounded([r["return_pct"] for r in rows]),
+        "benchmark_compounded_pct": _compounded([r["benchmark_pct"] for r in rows]),
+        "note": note,
+    }
 
 
 def _num(value, digits: int = 8):
@@ -602,7 +882,8 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
                       sizing: dict | None = None, lens: dict | None = None) -> dict:
     """
     Risposta completa di `/api/backtest` (API e sito senza server): risultato del motore
-    scelto, campi comuni (`tail`) e `report`. Il backtest a eventi gira con `strict=False`
+    scelto, campi comuni (`tail`) e `report` (con `relative_metrics`, `risk_profile` e `monthly_summary` del
+    giro 11, che arrivano così uguali anche ai lavori e al sito senza server). Il backtest a eventi gira con `strict=False`
     (segnali calcolati una volta: uguale a `strict` per le strategie senza look-ahead, che
     `tests/test_lookahead.py` verifica), con la quantità fissa `trade_quantity` (0 = quota), con il
     simbolo della richiesta (nei motivi degli ordini) e senza log degli ordini (`quiet_orders`):
@@ -630,7 +911,9 @@ def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, en
            sizing: dict | None = None, lens: dict | None = None) -> dict:
     """
     I campi da aggiungere alla risposta di `/api/backtest` (API e sito senza server): ipotesi, metriche del
-    Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`) e il dettaglio dei costi
+    Buy & Hold, barre del grafico, rendimenti mensili (`monthly_returns`), metriche relative al Buy & Hold
+    (`relative_metrics`), profilo di rischio (`risk_profile`), riepilogo dei mesi (`monthly_summary`; giro 11,
+    calcolati sul risultato già pronto, senza toccare le metriche) e il dettaglio dei costi
     (`costs_breakdown`): solo se chiesto (`costs`) e con la strategia, perché rifà il backtest senza costi;
     altrimenti None. `sizing` è lo spec di `check_sizing`: le varianti dei costi usano lo stesso dimensionamento.
     `lens` è il `LensSpec` (contratto I22) o None: le varianti dei costi usano la stessa lente.
@@ -640,6 +923,10 @@ def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, en
            "benchmark_metrics": benchmark_metrics(result),
            "bars": price_bars(result, data, strategy),
            "monthly_returns": monthly_returns(result.equity_curve, capital, _benchmark_curve(result))}
+    # Giro 11 (contratti I24, I25, I26): chiavi nuove, calcolate sul risultato già pronto.
+    out["relative_metrics"] = relative_metrics(result)
+    out["risk_profile"] = risk_profile(result, out["benchmark_metrics"])
+    out["monthly_summary"] = monthly_summary(out["monthly_returns"])
     out["costs_breakdown"] = (costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
                                               str(tail.get("symbol") or "ASSET"), (sizing or {}).get("volatility"),
                                               *_lens_args(lens, tail))
