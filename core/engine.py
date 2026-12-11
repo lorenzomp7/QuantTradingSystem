@@ -15,6 +15,7 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -25,6 +26,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Callable
@@ -33,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from config import Settings
+from core.bot_months import BOT_MONTHS_RULE, month_digests, monthly_from_digests
 from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
     _MAX_FIT_STEPS,
     AccountView,
@@ -353,6 +356,16 @@ EQUITY_ROW_FIELDS = ("timestamp", "price", "cash", "equity", "position", "action
                      "orders_blocked", "order_reason")
 EQUITY_HISTORY_MAX = 2_000
 
+# Mesi del conto del bot (voce 60, contratto I27; regola in core/bot_months.py): GET /api/bot/equity/monthly.
+# Cache di 60 s (orologio monotono) per non rifare l'aggregato dell'archivio a ogni aggiornamento del riquadro;
+# un ciclo scritto (store.writes) o una scrittura fallita la rinnovano. Oltre BOT_MONTHS_SLOW_SECONDS di lettura
+# (lock dell'archivio tenuto, il ciclo che scrive aspetta) un WARNING nei log.
+BOT_MONTHS_CACHE_SECONDS = 60
+BOT_MONTHS_SLOW_SECONDS = 2.0
+BOT_MONTHS_MEMORY = "Dalla memoria del server: solo gli ultimi cicli (al massimo 2000), si azzera al riavvio"
+BOT_MONTHS_FAILED_WRITES = "Archivio con scritture fallite: i cicli non scritti non sono nei mesi"
+_monotonic = time.monotonic
+
 
 def equity_row(signal: dict, account: dict, symbol: str) -> dict:
     """Riga di equity di un ciclo: conto dopo il ciclo, azione e motivo dell'ordine eseguito (se c'è)."""
@@ -490,6 +503,7 @@ class TradingEngine:
         self.signal_history: deque[dict] = deque(maxlen=200)
         # Una riga per ciclo su dati veri (non con la serie mock di ripiego): /api/bot/equity.
         self.equity_history: deque[dict] = deque(maxlen=EQUITY_HISTORY_MAX)
+        self._months_cache: tuple | None = None        # (chiave, istante monotono, risposta) di equity_months
         path = str(getattr(cfg, "state_db_path", "") or "").strip()
         if path and broker is None:
             # Un broker passato da fuori (tools/bot_once.py, prove) ha il suo stato altrove.
@@ -1153,6 +1167,48 @@ class TradingEngine:
         return {"symbol": self.symbol,
                 "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
                 "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
+
+    def equity_months(self) -> dict:
+        """
+        Mesi del conto paper del bot per /api/bot/equity/monthly (voce 60, contratto I27):
+        {"symbol", "initial_capital", "source": "state_db" | "memory", "rule", "first", "last", "cycles", "months",
+        "summary", "notes"}. Con l'archivio acceso tutti i cicli registrati (aggregato SQL, non tutte le righe);
+        se non si legge, WARNING e memoria. A differenza di `equity()` i cicli non scritti non si recuperano dalla
+        memoria: una nota lo dice. Mai chiamata dal ciclo del bot.
+        """
+        store = self.state_store
+        use_store = store is not None and not store.suspended
+        key = ("state_db", store.writes, store.failed_writes) if use_store else \
+            ("memory", self.cycles, len(self.equity_history))
+        now = _monotonic()
+        cached = self._months_cache
+        if cached is not None and cached[0] == key and now - cached[1] < BOT_MONTHS_CACHE_SECONDS:
+            return copy.deepcopy(cached[2])
+        source, digests, notes = "memory", None, []
+        if use_store:
+            try:
+                t0 = _monotonic()
+                digests, skipped = store.equity_month_digests()
+                took = _monotonic() - t0
+                source = "state_db"
+                if took > BOT_MONTHS_SLOW_SECONDS:
+                    logger.warning("Archivio %s: mesi del bot letti in %.1f s (lock dell'archivio tenuto)",
+                                   store.name, took)
+            except Exception as exc:
+                logger.warning("Archivio %s: mesi del bot non leggibili (%s), uso la memoria",
+                               store.name, type(exc).__name__)
+                digests = None
+                key = ("memory", self.cycles, len(self.equity_history))
+        if digests is None:
+            digests, skipped = month_digests(list(self.equity_history))
+            notes.append(BOT_MONTHS_MEMORY)
+        elif store.failed_writes > 0:
+            notes.append(BOT_MONTHS_FAILED_WRITES)
+        out = {"symbol": self.symbol,
+               "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
+               "source": source, "rule": BOT_MONTHS_RULE, **monthly_from_digests(digests, skipped), "notes": notes}
+        self._months_cache = (key, now, out)
+        return copy.deepcopy(out)
 
     def _risk_context(self, info, price: float, position, closed) -> RiskContext:
         """

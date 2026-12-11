@@ -13,6 +13,7 @@ Avvia un server FastAPI che espone:
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
+    GET  /api/bot/equity/monthly -> mesi del conto paper del bot, Buy & Hold e medie dei mesi interi (reserve)
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot;
                                  engine=events: backtest a eventi con il PaperBroker)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
@@ -394,6 +395,19 @@ async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
     fallite completate dalla memoria, altrimenti "memory" (si azzera al riavvio).
     """
     return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
+
+
+@app.get("/api/bot/equity/monthly", tags=["bot"])
+async def get_bot_equity_monthly() -> dict:
+    """
+    Mesi del conto paper del bot (voce 60, contratto I27): rendimento di ogni mese (UTC) dall'ultimo ciclo del mese
+    contro l'ultimo del mese prima con cicli, Buy & Hold dal prezzo, mesi parziali e simulati segnalati, medie
+    dei soli mesi interi su dati veri (regola in `rule`, core/bot_months.py). `source` = "state_db" (tutti i cicli
+    dell'archivio) o "memory" (ultimi cicli del processo); cache di 60 s. `reserve` = questo è il server di
+    riserva (Render): i mesi sono quelli del suo conto, non della VM.
+    """
+    body = await run_job(engine.equity_months, "Mesi del bot")
+    return {**body, "reserve": relay is not None}
 
 
 def _strategy_defaults() -> dict:
