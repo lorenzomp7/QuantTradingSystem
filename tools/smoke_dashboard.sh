@@ -46,6 +46,10 @@
 # /api/backtest?strategy=rsi_macd_fuzzy…, training/test e griglia bloccati con RSI e Monte Carlo che risponde, lente 5m
 # (sul server mock: riga «Lente» col motivo dell'API), riga «Uscite della strategia» da /api/status, storico con una prova
 # RSI e una con le medie mobili confrontate, 1280 e 390 px senza scorrimento laterale.
+# Giro 11: caselle «Rispetto al Buy & Hold», riga e tabella del profilo di rischio con le soglie e grafico dei mesi (barre,
+# mesi parziali, media dei mesi interi) uguali alla stessa risposta di /api/backtest; «Mesi del bot» uguali a
+# GET /api/bot/equity/monthly dopo un ciclo (sul server locale) e un caso della fixture condivisa con pausa e dati simulati
+# (risposta sostituita nel browser); CORS della GET nuova con PAGES=1; 1280 e 390 px senza scorrimento laterale.
 # Richiede agent-browser (npm i -g agent-browser && agent-browser install --with-deps).
 # Variabili: PORT (10123), API_KEY (smoke-key), OUT_DIR (/tmp/qts-smoke),
 # ALLOW_NO_CHARTJS=1 per non fallire se Chart.js non arriva dal CDN (rete chiusa),
@@ -180,7 +184,10 @@ if [[ "$CROSS_ORIGIN" == 1 ]]; then
   # Giro 10 (I21): il catalogo delle strategie si legge da un'altra origine come lo stato.
   got="$(header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies")"
   [[ "$got" == "$PAGE_ORIGIN" ]] || fail "CORS: /api/strategies non autorizza $PAGE_ORIGIN (ricevuto: '$got')"
-  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key e GET /api/strategies), https://example.com no"
+  # Giro 11 (I27): i mesi del bot si leggono da un'altra origine come l'andamento (GET semplice, nessun preflight).
+  got="$(header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/bot/equity/monthly")"
+  [[ "$got" == "$PAGE_ORIGIN" ]] || fail "CORS: /api/bot/equity/monthly non autorizza $PAGE_ORIGIN (ricevuto: '$got')"
+  ok "CORS: $PAGE_ORIGIN autorizzata (anche il preflight di X-API-Key e Idempotency-Key, GET /api/strategies e /api/bot/equity/monthly), https://example.com no"
   if [[ "$jobs_on" == 1 ]]; then
     # La POST dei lavori dalla pagina è una «simple request» (nessun header proprio, nessun corpo): niente preflight, e la
     # risposta 202 ha l'header CORS; con X-API-Key il preflight è autorizzato. Il lavoro di prova si annulla subito.
@@ -845,6 +852,162 @@ PYEOF
   ok "$label giro 10: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("strategie %d · RSI %s%% · lente «%s» · uscite «%s»" % (len(g["menu"]), g["rsi"]["ret"], g["lens"]["row"], g["status"]["exits"]))' "$got"); studi MA bloccati con RSI, Monte Carlo risponde, storico RSI e SMA confrontati"
 }
 
+# Giro 11 (voci 30, 44 e 60; contratti I24-I27). Scheda del backtest: caselle «Rispetto al Buy & Hold» uguali a
+# relative_metrics della stessa risposta (con la virgola), riga #bt-risk e tabella del profilo con le classi di risk_profile e
+# il testo delle soglie (rules); grafico dei mesi con una barra per mese e serie, i mesi parziali di monthly_summary
+# tratteggiati e l'etichetta della media dei mesi interi. Riquadro del bot: «Mesi del bot» uguali a GET /api/bot/equity/monthly
+# (sul server locale dopo un ciclo: 1 mese, parziale e simulato, DATA_SOURCE=mock), poi la risposta sostituita con un caso della
+# fixture condivisa (tests/fixtures/bot_months.json) con un mese dopo una pausa e uno simulato. 390 px senza scorrimento laterale.
+R11_LOOK="$(cat <<'EOF'
+(async () => {
+  const $ = (id) => document.getElementById(id), wait = (ms) => new Promise(r => setTimeout(r, ms));
+  const until = async (f, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await wait(100); } return false; };
+  await backtest();
+  $("more-stats").open = true;
+  const out = { q: formQuery().toString(), relHidden: $("more-stats-relative").hidden, riskHidden: $("more-stats-risk").hidden,
+    tiles: Object.fromEntries([...document.querySelectorAll("#more-stats-relative-body [data-field]")].map(e => [e.dataset.field, e.querySelector("b").textContent])),
+    btRisk: $("bt-risk").hidden ? null : $("bt-risk").textContent,
+    riskWords: [...document.querySelectorAll("#bt-risk .risk-word")].map(e => [e.className, e.textContent]),
+    riskRows: Object.fromEntries([...document.querySelectorAll("#more-stats-risk-body tr[data-field]")].map(r => [r.dataset.field, [...r.querySelectorAll("td")].map(c => c.textContent)])),
+    rules: $("more-stats-risk-rules").textContent,
+    chart: { hidden: $("monthly-chart").hidden, bars: document.querySelectorAll("#monthly-chart .mb-bar").length,
+      partial: [...new Set([...document.querySelectorAll('#monthly-chart .mb-bar[data-partial="1"]')].map(e => e.dataset.month))],
+      months: [...new Set([...document.querySelectorAll("#monthly-chart .mb-bar")].map(e => e.dataset.month))],
+      mean: ($("monthly-chart").querySelector('.mb-mean-label[data-series="s"]') || {}).textContent || null,
+      scroll: $("monthly-chart").scrollWidth - $("monthly-chart").clientWidth },
+    overflow: document.documentElement.scrollWidth - innerWidth };
+  $("more-stats").open = false;
+  // Riquadro del bot: andamento, poi i mesi.
+  const box = $("boteq-box");
+  if (!box.open) { box.open = true; await wait(50); }
+  delete $("boteq-months-body").dataset.loaded;
+  loadBotEquity();
+  await until(() => !botMonthsPending && !boteqPending && ($("boteq-months-body").dataset.loaded === "1" || /Mesi non disponibili/.test($("boteq-months-note").textContent)));
+  await until(() => !botMonthsPending, 5000);
+  const bot = () => ({ loaded: $("boteq-months-body").dataset.loaded === "1", note: $("boteq-months-note").textContent,
+    body: $("boteq-months-body").textContent, sim: !!document.querySelector("#boteq-months-body .badge.danger"),
+    rows: [...document.querySelectorAll("#boteq-months-table tbody tr")].map(r => [...r.querySelectorAll("th, td")].map(c => c.textContent)),
+    bars: document.querySelectorAll("#boteq-months-chart .mb-bar").length,
+    partial: document.querySelectorAll('#boteq-months-chart .mb-bar[data-partial="1"]').length,
+    simulated: document.querySelectorAll('#boteq-months-chart .mb-bar[data-simulated="1"]').length,
+    mean: ($("boteq-months-chart") && $("boteq-months-chart").querySelector('.mb-mean-label[data-series="s"]') || {}).textContent || null,
+    overflow: document.documentElement.scrollWidth - innerWidth });
+  out.bot = bot();
+  return out;
+})()
+EOF
+)"
+R11_MOCKED="$(cat <<'EOF'
+(async () => {
+  const $ = (id) => document.getElementById(id), wait = (ms) => new Promise(r => setTimeout(r, ms));
+  await loadBotMonths();
+  await wait(100);
+  return { note: $("boteq-months-note").textContent, sim: !!document.querySelector("#boteq-months-body .badge.danger"),
+    rows: [...document.querySelectorAll("#boteq-months-table tbody tr")].map(r => [...r.querySelectorAll("th, td")].map(c => c.textContent)),
+    bars: document.querySelectorAll("#boteq-months-chart .mb-bar").length,
+    partial: [...document.querySelectorAll('#boteq-months-chart .mb-bar[data-partial="1"]')].map(e => e.dataset.month),
+    simulated: [...document.querySelectorAll('#boteq-months-chart .mb-bar[data-simulated="1"]')].map(e => e.dataset.month),
+    mean: ($("boteq-months-chart").querySelector('.mb-mean-label[data-series="s"]') || {}).textContent || null,
+    scroll: $("boteq-months-chart").scrollWidth - $("boteq-months-chart").clientWidth,
+    overflow: document.documentElement.scrollWidth - innerWidth };
+})()
+EOF
+)"
+# Numeri come li scrive la pagina (num() e signed() con i decimali fissi, all'italiana), per i controlli in Python.
+R11_FORMAT='
+def it(v, d=2, sign=False):
+    if v is None:
+        return "—"
+    r = float(f"{v:.{d}f}")
+    s = f"{abs(r):,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return ("+" if sign and r > 0 else "-" if r < 0 else "") + s
+'
+check_round11() {   # check_round11 <etichetta>
+  local label="$1" got q mocked case_body
+  if [[ "$REMOTE" == 0 ]]; then   # un ciclo del bot sul server locale (registro paper, dati mock): il primo mese del bot
+    curl -fs --max-time 60 -o /dev/null -X POST -H "X-API-Key: $API_KEY" "$API_URL/api/bot/run-once" || fail "$label run-once non riuscito"
+  fi
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$R11_LOOK")" || fail "$label giro 11: prova non eseguita"
+  q="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["q"])' "$got")"
+  curl -fs --max-time 120 "$API_URL/api/backtest?$q" -o "$OUT_DIR/backtest-r11.json" || fail "$label /api/backtest?$q non risponde"
+  months_code="$(curl -s --max-time 60 -o "$OUT_DIR/bot-months.json" -w '%{http_code}' "$API_URL/api/bot/equity/monthly")"
+  python3 - "$got" "$OUT_DIR/backtest-r11.json" "$OUT_DIR/bot-months.json" "$months_code" "$REMOTE" <<PYEOF || fail "$label giro 11: $got"
+import json, sys
+$R11_FORMAT
+g, body, code, remote = json.loads(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[4], sys.argv[5] == "1"
+rel, risk, summ, rows = body["relative_metrics"], body["risk_profile"], body["monthly_summary"], body["monthly_returns"]
+assert not g["relHidden"] and not g["riskHidden"], g
+assert g["tiles"] == {"beta": it(rel["beta"], 4), "alpha_annual_pct": it(rel["alpha_annual_pct"], 2, True),
+                      "correlation": it(rel["correlation"], 4), "tracking_error_pct": it(rel["tracking_error_pct"], 2),
+                      "information_ratio": it(rel["information_ratio"], 3, True)}, (g["tiles"], rel)
+word = lambda p: p["level"] or "non classificato"
+assert g["btRisk"] == "Profilo di rischio: %s · Buy & Hold: %s · recupero del drawdown peggiore: %s" % (
+    word(risk["strategy"]), word(risk["benchmark"]), risk["strategy"]["recovery"] or "non classificato"), (g["btRisk"], risk)
+assert all(cls == "risk-word risk-" + w for cls, w in g["riskWords"]), g["riskWords"]
+assert g["riskRows"]["level"] == [risk["strategy"]["level_text"], risk["benchmark"]["level_text"]], g["riskRows"]
+assert g["riskRows"]["recovery_factor"] == [it(risk["strategy"]["recovery_factor"], 3), it(risk["benchmark"]["recovery_factor"], 3)]
+assert g["rules"] == risk["rules"] and g["rules"].startswith("Soglie nostre"), g["rules"]
+c = g["chart"]
+assert not c["hidden"] and c["months"] == [r["month"] for r in rows], c
+assert c["bars"] == sum((r["return_pct"] is not None) + (r["benchmark_pct"] is not None) for r in rows) == 2 * len(rows), (c["bars"], len(rows))
+assert c["partial"] == summ["partial_months"], (c["partial"], summ["partial_months"])
+assert c["mean"] == ("media mesi interi " + it(summ["mean_full_pct"], 2, True) + "%" if summ["mean_full_pct"] is not None else None), (c["mean"], summ)
+assert g["overflow"] <= 0, "la pagina scorre di lato: %s" % g["overflow"]
+b = g["bot"]
+if code == "404":
+    assert remote and b["note"].startswith("Mesi non disponibili: il server non ha ancora /api/bot/equity/monthly."), b
+else:
+    api = json.load(open(sys.argv[3]))
+    assert code == "200" and b["loaded"], (code, b)
+    assert b["note"].startswith(api["rule"]) and ("Conto di riserva (Render)" in b["note"]) == bool(api["reserve"]), b["note"]
+    def tags(m):
+        t = ["parziale: dopo una pausa" if m["gap_before"] else "parziale" if m["partial"] else "",
+             ("dati simulati (%d %s)" % (m["mock_cycles"], "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
+        return " · ".join(x for x in t if x) or "intero"
+    want = [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), str(m["cycles"]), tags(m)] for m in api["months"]]
+    assert b["rows"] == want, (b["rows"], want)
+    assert b["sim"] == (api["summary"]["simulated_months"] > 0) and b["partial"] == sum((m["return_pct"] is not None) + (m["buy_hold_pct"] is not None)
+                                                                         for m in api["months"] if m["partial"]), b
+    if not remote:   # dopo «Esegui un ciclo» su dati mock: almeno un mese, l'ultimo parziale e simulato
+        assert api["months"] and api["months"][-1]["partial"] and api["months"][-1]["simulated"] and b["sim"], api
+    if not api["months"]:
+        assert b["body"].startswith("Nessun ciclo registrato"), b["body"]
+assert b["overflow"] <= 0, "la pagina scorre di lato col riquadro del bot aperto: %s" % b["overflow"]
+PYEOF
+  # Un caso della fixture condivisa al posto della risposta del server: mesi dopo una pausa e simulati, in parole e nel grafico.
+  case_body="$(python3 - <<'PYEOF'
+import json
+from core.bot_months import BOT_MONTHS_RULE
+cases = json.load(open("tests/fixtures/bot_months.json"))
+c = next(c for c in cases if any(m["gap_before"] for m in c["expected"]["months"]) and any(m["simulated"] for m in c["expected"]["months"]))
+print(json.dumps({"symbol": "SPY", "initial_capital": 10000.0, "source": "state_db", "reserve": False, "rule": BOT_MONTHS_RULE,
+                  **c["expected"], "notes": []}))
+PYEOF
+)" || fail "$label giro 11: fixture tests/fixtures/bot_months.json senza un caso con pausa e dati simulati"
+  if [[ "$CROSS_ORIGIN" == 1 ]]; then
+    ab network route "**/api/bot/equity/monthly*" --body "$case_body" --allow-origin "$PAGE_ORIGIN" >/dev/null
+  else
+    ab network route "**/api/bot/equity/monthly*" --body "$case_body" >/dev/null
+  fi
+  mocked="$(js "$R11_MOCKED")" || { ab network unroute >/dev/null; fail "$label giro 11: mesi della fixture non mostrati"; }
+  ab network unroute >/dev/null
+  python3 - "$mocked" "$case_body" <<PYEOF || fail "$label giro 11: mesi della fixture: $mocked"
+import json, sys
+$R11_FORMAT
+g, api = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+ms, s = api["months"], api["summary"]
+assert [r[0] for r in g["rows"]] == [m["month"] for m in ms], g["rows"]
+assert g["bars"] == sum((m["return_pct"] is not None) + (m["buy_hold_pct"] is not None) for m in ms), g["bars"]
+assert sorted(set(g["simulated"])) == [m["month"] for m in ms if m["simulated"]] and g["sim"], g
+assert sorted(set(g["partial"])) == [m["month"] for m in ms if m["partial"]], g
+assert any("dopo una pausa" in r[4] for r in g["rows"]) and any("dati simulati" in r[4] for r in g["rows"]), g["rows"]
+assert g["mean"] == ("media mesi interi " + it(s["mean_full_pct"], 2, True) + "%" if s["mean_full_pct"] is not None else None), (g["mean"], s)
+assert g["overflow"] <= 0, "la pagina scorre di lato: %s" % g["overflow"]
+PYEOF
+  js 'loadBotMonths().then(() => true)' >/dev/null   # di nuovo i mesi veri del server
+  ok "$label giro 11: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("beta %s, IR %s · «%s» · grafico dei mesi %d barre (parziali %s, %s) · mesi del bot %d" % (g["tiles"]["beta"], g["tiles"]["information_ratio"], g["btRisk"], g["chart"]["bars"], ", ".join(g["chart"]["partial"]), g["chart"]["mean"], len(g["bot"]["rows"])))' "$got"); fixture con pausa e dati simulati mostrata in parole e nel grafico"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -929,6 +1092,7 @@ assert code == "404" and g["gone"]["text"] == "Errore: " + api["detail"], (code,
 PYEOF
   check_round9 "[$W×$H]"
   check_round10 "[$W×$H]"
+  check_round11 "[$W×$H]"
 
   # Prima l'essenziale (Piano 57): costi e log aperti su schermi larghi, chiusi sotto i 600 px; a 390 px
   # dall'inizio della scheda del backtest alla fine del grafico si scorre al massimo due schermate.

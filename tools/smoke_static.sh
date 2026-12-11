@@ -45,6 +45,9 @@
 # con RSI, riga «Uscite della strategia» da state/status.json (il bot gira con STOP_LOSS_PCT=5 e TAKE_PROFIT_PCT=10, che
 # «Usa la configurazione del bot» porta nel modulo) e uno status.json con last_signal = {"strategy_exit": {...}} soltanto
 # (stop accesi, nessun segnale ancora): nessun errore, «Ultimo segnale» vuoto.
+# Giro 11: metriche relative, profilo di rischio e riepilogo dei mesi del backtest nel browser (pandas 3) uguali al Python
+# locale (pandas 2) e mostrati dalla pagina; «Mesi del bot» da tutte le righe di state/equity.csv (casi «gap» e «mock»
+# della fixture condivisa) uguali a core.bot_months.bot_monthly; 1280 e 390 px senza scorrimento laterale.
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
 # e si caricano con l'integrity dei tag della pagina).
@@ -373,6 +376,21 @@ from utils import data_fetcher
 data_fetcher.fetch_yahoo = lambda s, p, i: data_fetcher.generate_mock_ohlcv(s, p, i)
 sys.exit(data_snapshot.main(["--out", sys.argv[1], "--symbols", "SPY"]))
 EOF
+# Giro 11 (I27): state/equity.csv con le righe dei casi «gap» e «mock» della fixture condivisa, al posto delle due righe di
+# bot_once: più mesi, uno dopo una pausa e uno con cicli simulati, per i «Mesi del bot» senza server (check_round11_static).
+# Le righe di «mock» vanno un anno più avanti: dopo quelle di «gap» (stessi mesi) e con una pausa in mezzo.
+python - "$OUT_DIR/state/equity.csv" <<'EOF'
+import csv, json, sys
+from tools.bot_once import EQUITY_FIELDS
+cases = {c["name"]: c for c in json.load(open("tests/fixtures/bot_months.json", encoding="utf-8"))}
+later = lambda r: {**r, "timestamp": str(int(r["timestamp"][:4]) + 1) + r["timestamp"][4:]}
+rows = cases["gap"]["rows"] + [later(r) for r in cases["mock"]["rows"]]
+with open(sys.argv[1], "w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(f, fieldnames=EQUITY_FIELDS, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in EQUITY_FIELDS})
+EOF
 PYODIDE_URL="https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"
 [[ -n "${PYODIDE_DIR:-}" ]] && PYODIDE_URL="$PAGE_URL/pyodide/"
 python -m tools.build_static_site --out "$SITE" --state "$OUT_DIR/state" --data "$OUT_DIR/state/data" \
@@ -674,6 +692,109 @@ PYEOF
   ok "$label giro 10 senza server: catalogo da Python uguale al locale, RSI rendimento $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["rsi"]["ret"])' "$got")% come pandas 2, lente «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["lens"]["row"])' "$got")», studi MA bloccati, uscite «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["status"]["exits"])' "$got")»"
 }
 
+# Giro 11 (voci 30, 44 e 60; contratti I24-I27) senza server. Mesi del bot: state/equity.csv ha le righe dei casi «gap» e
+# «mock» della fixture condivisa (scritte prima della costruzione del sito): #boteq-months = core.bot_months.bot_monthly sulle
+# stesse righe lette come le legge la pagina (stessi mesi, flag e medie). Backtest nel browser (pandas 3 in Pyodide) = Python
+# locale (pandas 2) nelle tre chiavi nuove, e la pagina mostra quei valori. 390 px senza scorrimento laterale.
+R11_STATIC_LOOK="$(cat <<'EOF'
+(async () => {
+  const $ = (id) => document.getElementById(id), wait = (ms) => new Promise(r => setTimeout(r, ms));
+  const until = async (f, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await wait(100); } return false; };
+  await backtest();
+  const q = formQuery(), r = await apiGet("/api/backtest", q);
+  $("more-stats").open = true;
+  const out = { q: q.toString(), ok: r.ok,
+    keys: r.ok ? { relative_metrics: r.body.relative_metrics, risk_profile: r.body.risk_profile, monthly_summary: r.body.monthly_summary } : r.body,
+    tiles: Object.fromEntries([...document.querySelectorAll("#more-stats-relative-body [data-field]")].map(e => [e.dataset.field, e.querySelector("b").textContent])),
+    btRisk: $("bt-risk").hidden ? null : $("bt-risk").textContent, rules: $("more-stats-risk-rules").textContent,
+    chart: { bars: document.querySelectorAll("#monthly-chart .mb-bar").length,
+      partial: [...new Set([...document.querySelectorAll('#monthly-chart .mb-bar[data-partial="1"]')].map(e => e.dataset.month))],
+      mean: ($("monthly-chart").querySelector('.mb-mean-label[data-series="s"]') || {}).textContent || null } };
+  $("more-stats").open = false;
+  const box = $("boteq-box");
+  if (!box.open) { box.open = true; await wait(50); }
+  loadBotEquity();
+  await until(() => !boteqPending && !botMonthsPending && ($("boteq-months-body").dataset.loaded === "1" || /Mesi non disponibili/.test($("boteq-months-note").textContent)));
+  out.bot = { loaded: $("boteq-months-body").dataset.loaded === "1", note: $("boteq-months-note").textContent,
+    sim: !!document.querySelector("#boteq-months-body .badge.danger"),
+    rows: [...document.querySelectorAll("#boteq-months-table tbody tr")].map(r => [...r.querySelectorAll("th, td")].map(c => c.textContent)),
+    kv: [...document.querySelectorAll("#boteq-months-body .kv span")].map(e => e.textContent),
+    bars: document.querySelectorAll("#boteq-months-chart .mb-bar").length,
+    mean: ($("boteq-months-chart") && $("boteq-months-chart").querySelector('.mb-mean-label[data-series="s"]') || {}).textContent || null };
+  out.overflow = document.documentElement.scrollWidth - innerWidth;
+  return out;
+})()
+EOF
+)"
+check_round11_static() {   # check_round11_static <etichetta>
+  local label="$1" got
+  got="$(AGENT_BROWSER_DEFAULT_TIMEOUT=240000 js "$R11_STATIC_LOOK")" || fail "$label giro 11 senza server: prova non eseguita"
+  python - "$got" "$OUT_DIR/state/data/SPY.csv" "$SITE/state/equity.csv" <<'PYEOF' || fail "$label giro 11 senza server diverso dal Python locale: $got"
+import csv, json, math, sys, urllib.parse as up
+from pathlib import Path
+from core.bot_months import bot_monthly, BOT_MONTHS_RULE
+from web import static_api
+
+def it(v, d=2, sign=False):
+    if v is None:
+        return "—"
+    r = float(f"{v:.{d}f}")
+    s = f"{abs(r):,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return ("+" if sign and r > 0 else "-" if r < 0 else "") + s
+
+def norm(x):   # JSON passato dal browser: 1.0 arriva come 1
+    if isinstance(x, bool) or x is None or isinstance(x, str):
+        return x
+    if isinstance(x, (int, float)):
+        return float(x)
+    return [norm(v) for v in x] if isinstance(x, list) else {k: norm(v) for k, v in x.items()}
+
+g, data = json.loads(sys.argv[1]), Path(sys.argv[2]).read_text(encoding="utf-8")
+assert g["ok"], g["keys"]
+q = dict(up.parse_qsl(g["q"], keep_blank_values=True))
+local = static_api.backtest(q, data)
+for k in ("relative_metrics", "risk_profile", "monthly_summary"):
+    assert norm(g["keys"][k]) == norm(json.loads(json.dumps(local[k]))), (k, g["keys"][k], local[k])
+rel, risk, summ = local["relative_metrics"], local["risk_profile"], local["monthly_summary"]
+assert g["tiles"] == {"beta": it(rel["beta"], 4), "alpha_annual_pct": it(rel["alpha_annual_pct"], 2, True),
+                      "correlation": it(rel["correlation"], 4), "tracking_error_pct": it(rel["tracking_error_pct"], 2),
+                      "information_ratio": it(rel["information_ratio"], 3, True)}, (g["tiles"], rel)
+word = lambda p: p["level"] or "non classificato"
+assert g["btRisk"] == "Profilo di rischio: %s · Buy & Hold: %s · recupero del drawdown peggiore: %s" % (
+    word(risk["strategy"]), word(risk["benchmark"]), risk["strategy"]["recovery"] or "non classificato"), g["btRisk"]
+assert g["rules"] == risk["rules"], g["rules"]
+assert g["chart"]["bars"] == 2 * len(local["monthly_returns"]) and g["chart"]["partial"] == summ["partial_months"], g["chart"]
+assert g["chart"]["mean"] == ("media mesi interi " + it(summ["mean_full_pct"], 2, True) + "%" if summ["mean_full_pct"] is not None else None)
+# Mesi del bot: le righe di state/equity.csv lette come parseEquityCsv (numeri finiti o None), poi la funzione del server.
+def num(x):
+    try:
+        v = float(x)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+with open(sys.argv[3], newline="", encoding="utf-8") as f:
+    rows = [{k: (None if (v or "").strip() == "" else num(v.strip()) if k in ("price", "equity", "cash", "position") else v.strip())
+             for k, v in r.items()} for r in csv.DictReader(f)]
+want = bot_monthly(rows)
+b = g["bot"]
+assert b["loaded"] and b["note"].startswith(BOT_MONTHS_RULE) and "Fonte: da state/equity.csv, tutte le righe." in b["note"], b["note"]
+def tags(m):
+    t = ["parziale: dopo una pausa" if m["gap_before"] else "parziale" if m["partial"] else "",
+         ("dati simulati (%d %s)" % (m["mock_cycles"], "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
+    return " · ".join(x for x in t if x) or "intero"
+assert b["rows"] == [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), str(m["cycles"]), tags(m)]
+                     for m in want["months"]], (b["rows"], want["months"])
+s = want["summary"]
+assert b["sim"] == (s["simulated_months"] > 0) and s["simulated_months"] > 0 and any(m["gap_before"] for m in want["months"]), (b, s)
+assert "%d di %d" % (s["full_months"], s["months"]) in b["kv"], b["kv"]
+assert "bot %s%% · B&H %s%%" % (it(s["mean_full_pct"], 2, True), it(s["buy_hold_mean_full_pct"], 2, True)) in b["kv"], (b["kv"], s)
+assert "bot %s%% · B&H %s%%" % (it(s["compounded_pct"], 2, True), it(s["buy_hold_compounded_pct"], 2, True)) in b["kv"], (b["kv"], s)
+assert b["mean"] == ("media mesi interi " + it(s["mean_full_pct"], 2, True) + "%" if s["mean_full_pct"] is not None else None), b["mean"]
+assert g["overflow"] <= 0, "la pagina scorre di lato: %s" % g["overflow"]
+PYEOF
+  ok "$label giro 11 senza server: metriche relative, profilo e mesi del backtest uguali al Python locale (pandas 2), «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["btRisk"])' "$got")»; mesi del bot da state/equity.csv uguali a core.bot_months ($(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["bot"]["rows"]))' "$got") mesi, con pausa e dati simulati)"
+}
+
 for vp in "1280 800" "390 844"; do
   read -r W H <<<"$vp"
   ab set viewport "$W" "$H" >/dev/null
@@ -750,6 +871,7 @@ EOF
   check_same_data "[$W×$H]"
   check_round9_static "[$W×$H]"
   check_round10_static "[$W×$H]"
+  check_round11_static "[$W×$H]"
   # Calcoli in background (giro 7, I16): solo con il server; il sito senza server non li chiede mai.
   jobs_req="$(js 'performance.getEntriesByType("resource").filter(e => e.name.includes("/api/jobs")).length')"
   [[ "$jobs_req" == 0 ]] || fail "[$W×$H] il sito senza server ha chiesto /api/jobs ($jobs_req volte)"
