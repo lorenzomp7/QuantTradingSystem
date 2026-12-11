@@ -57,6 +57,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -66,6 +67,7 @@ SCHEMA_VERSION = 1
 LOST_ARCHIVE_WARNING = "archivio mancante ma lock presente: possibile perdita dell'archivio"
 EQUITY_KEEP_DAYS = 365          # righe di equity_snapshots tenute (sulla VM ~525 000 righe l'anno)
 PRUNE_EVERY = 1_000             # pulizia di equity_snapshots ogni tante scritture (e alla prima)
+_monotonic = time.monotonic     # orologio dei tempi di lettura dei mesi (i test lo sostituiscono)
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -95,6 +97,36 @@ _SCHEMA = (
 _HISTORY_TABLES = ("orders", "equity_snapshots", "signals")
 EQUITY_COLUMNS = ("timestamp", "price", "cash", "equity", "position", "action", "data_source", "orders_blocked",
                   "order_reason")
+
+
+# Mesi del bot (voce 60, I27; regola in core/bot_months.py): righe valide come `STAMP_RE` e i numeri di
+# `month_digests`. Timestamp testo `AAAA-MM-GGTHH:MM:SS` con mese 01-12, poi una coda che, tolto `Z` o `+00:00`
+# finale, è vuota o una frazione `.` + 1-9 cifre; equity numero finito >= 0, prezzo numero finito > 0 (NaN in
+# SQLite è NULL, 9e999 è +Inf). Per ogni mese prima e ultima riga valida (per id) in una sola riga di risultato.
+_MONTHS_SQL = """
+WITH stamped AS (
+    SELECT id, timestamp, data_source,
+           CASE WHEN substr(timestamp, 20) GLOB '*Z' THEN substr(timestamp, 20, length(timestamp) - 20)
+                WHEN substr(timestamp, 20) GLOB '*+00:00' THEN substr(timestamp, 20, length(timestamp) - 25)
+                ELSE substr(timestamp, 20) END AS frac
+    FROM equity_snapshots
+    WHERE typeof(timestamp) = 'text'
+      AND timestamp GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+      AND substr(timestamp, 6, 2) BETWEEN '01' AND '12'
+      AND typeof(equity) IN ('integer', 'real') AND equity >= 0 AND equity < 9e999
+      AND typeof(price) IN ('integer', 'real') AND price > 0 AND price < 9e999
+),
+months AS (
+    SELECT substr(timestamp, 1, 7) AS m, MIN(id) AS lo, MAX(id) AS hi, COUNT(*) AS n,
+           SUM(CASE WHEN data_source = 'mock' THEN 1 ELSE 0 END) AS mock
+    FROM stamped
+    WHERE frac = '' OR (length(frac) BETWEEN 2 AND 10 AND substr(frac, 1, 1) = '.'
+                        AND NOT substr(frac, 2) GLOB '*[^0-9]*')
+    GROUP BY m
+)
+SELECT months.m, months.n, months.mock, a.timestamp, a.equity, a.price, b.timestamp, b.equity, b.price
+FROM months JOIN equity_snapshots AS a ON a.id = months.lo JOIN equity_snapshots AS b ON b.id = months.hi
+ORDER BY months.m"""
 
 
 class StateStoreError(RuntimeError):
@@ -183,6 +215,8 @@ class StateStore:
         self.writes = 0
         self.broker_writes = 0
         self.failed_writes = 0
+        # (attesa del lock, lettura con il lock tenuto) in secondi dell'ultimo equity_month_digests riuscito
+        self.last_months_read: tuple[float, float] | None = None
         self.last_write_at: str | None = None
         self.last_error: str | None = None
         self.suspended: str | None = None
@@ -497,6 +531,33 @@ class StateStore:
         except sqlite3.Error as exc:
             raise StateStoreError(f"archivio {self.name} illeggibile: {self.public(exc)}") from exc
         return [dict(zip(EQUITY_COLUMNS, r)) for r in reversed(rows)]
+
+    def equity_month_digests(self) -> tuple[list[dict], int]:
+        """
+        Riassunto per mese di equity_snapshots per i mesi del bot (voce 60, I27): stessa forma e stessa regola di
+        `core.bot_months.month_digests` su tutte le righe, ma con una query aggregata (sulla VM ~525 000 righe
+        l'anno): una riga per mese con la prima e l'ultima riga valida (per id) più il conteggio totale, sotto il
+        lock dell'archivio. Il GLOB non scarta le date impossibili (2026-02-30): il motore non le scrive.
+        `last_months_read` = (attesa del lock, lettura con il lock tenuto) in secondi: solo la seconda blocca
+        il ciclo che scrive. StateStoreError se non si legge.
+        """
+        if self._con is None:
+            raise StateStoreError("archivio non aperto")
+        try:
+            asked = _monotonic()
+            with self._lock:
+                started = _monotonic()
+                months = self._con.execute(_MONTHS_SQL).fetchall()
+                total = self._con.execute("SELECT COUNT(*) FROM equity_snapshots").fetchone()[0]
+                ended = _monotonic()
+        except sqlite3.Error as exc:
+            raise StateStoreError(f"archivio {self.name} illeggibile: {self.public(exc)}") from exc
+        self.last_months_read = (started - asked, ended - started)
+        digests = [{"month": m, "cycles": int(n), "mock_cycles": int(mock),
+                    "first": {"timestamp": t0, "equity": float(e0), "price": float(p0)},
+                    "last": {"timestamp": t1, "equity": float(e1), "price": float(p1)}}
+                   for m, n, mock, t0, e0, p0, t1, e1, p1 in months]
+        return digests, int(total) - sum(d["cycles"] for d in digests)
 
     @staticmethod
     def _insert_signal(con, signal: dict) -> None:

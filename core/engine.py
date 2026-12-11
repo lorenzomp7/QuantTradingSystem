@@ -15,6 +15,7 @@ thread con `asyncio.to_thread` per non bloccare l'event loop di FastAPI.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -25,6 +26,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Callable
@@ -33,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from config import Settings
+from core.bot_months import BOT_MONTHS_RULE, month_digests, monthly_from_digests
 from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi di sempre di questo modulo)
     _MAX_FIT_STEPS,
     AccountView,
@@ -353,6 +356,19 @@ EQUITY_ROW_FIELDS = ("timestamp", "price", "cash", "equity", "position", "action
                      "orders_blocked", "order_reason")
 EQUITY_HISTORY_MAX = 2_000
 
+# Mesi del conto del bot (voce 60, contratto I27; regola in core/bot_months.py): GET /api/bot/equity/monthly.
+# Cache di 60 s (orologio monotono) per non rifare l'aggregato dell'archivio a ogni aggiornamento del riquadro;
+# un ciclo scritto (store.writes) o una scrittura fallita la rinnovano. Una sola lettura alla volta
+# (`_months_lock`): le richieste che arrivano insieme a cache scaduta aspettano quella in corso e ne ricevono una
+# copia, invece di rifare l'aggregato una dopo l'altra tenendo ognuna il lock dell'archivio. Oltre
+# BOT_MONTHS_SLOW_SECONDS di lettura con il lock dell'archivio tenuto (il ciclo che scrive aspetta; l'attesa del lock
+# prima della lettura non conta) un WARNING nei log.
+BOT_MONTHS_CACHE_SECONDS = 60
+BOT_MONTHS_SLOW_SECONDS = 2.0
+BOT_MONTHS_MEMORY = "Dalla memoria del server: solo gli ultimi cicli (al massimo 2000), si azzera al riavvio"
+BOT_MONTHS_FAILED_WRITES = "Archivio con scritture fallite: i cicli non scritti non sono nei mesi"
+_monotonic = time.monotonic
+
 
 def equity_row(signal: dict, account: dict, symbol: str) -> dict:
     """Riga di equity di un ciclo: conto dopo il ciclo, azione e motivo dell'ordine eseguito (se c'è)."""
@@ -490,6 +506,8 @@ class TradingEngine:
         self.signal_history: deque[dict] = deque(maxlen=200)
         # Una riga per ciclo su dati veri (non con la serie mock di ripiego): /api/bot/equity.
         self.equity_history: deque[dict] = deque(maxlen=EQUITY_HISTORY_MAX)
+        self._months_cache: tuple | None = None        # (chiave, istante monotono, risposta) di equity_months
+        self._months_lock = threading.Lock()           # una sola lettura dei mesi alla volta
         path = str(getattr(cfg, "state_db_path", "") or "").strip()
         if path and broker is None:
             # Un broker passato da fuori (tools/bot_once.py, prove) ha il suo stato altrove.
@@ -1153,6 +1171,72 @@ class TradingEngine:
         return {"symbol": self.symbol,
                 "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
                 "source": source, "rows": [{k: r.get(k) for k in EQUITY_ROW_FIELDS} for r in rows]}
+
+    def equity_months(self) -> dict:
+        """
+        Mesi del conto paper del bot per /api/bot/equity/monthly (voce 60, contratto I27):
+        {"symbol", "initial_capital", "source": "state_db" | "memory", "rule", "first", "last", "cycles", "months",
+        "summary", "notes"}. Con l'archivio acceso tutti i cicli registrati (aggregato SQL, non tutte le righe);
+        se non si legge, WARNING e memoria. A differenza di `equity()` i cicli non scritti non si recuperano dalla
+        memoria: una nota lo dice. Mai chiamata dal ciclo del bot.
+        Cache di 60 s con chiave (fonte, scritture, scritture fallite) o (memoria, cicli, righe); una sola lettura
+        alla volta: chi arriva mentre un'altra è in corso aspetta e riceve la copia appena messa in cache.
+        """
+        hit = self._months_cached()
+        if hit is not None:
+            return hit
+        with self._months_lock:
+            hit = self._months_cached()          # la lettura appena finita di un'altra richiesta
+            if hit is not None:
+                return hit
+            return self._months_read()
+
+    def _months_key(self) -> tuple[tuple, object]:
+        """(chiave della cache dei mesi, archivio da leggere o None)."""
+        store = self.state_store
+        if store is not None and not store.suspended:
+            return ("state_db", store.writes, store.failed_writes), store
+        return ("memory", self.cycles, len(self.equity_history)), None
+
+    def _months_cached(self) -> dict | None:
+        key, _ = self._months_key()
+        cached = self._months_cache
+        if cached is not None and cached[0] == key and _monotonic() - cached[1] < BOT_MONTHS_CACHE_SECONDS:
+            return copy.deepcopy(cached[2])
+        return None
+
+    def _months_read(self) -> dict:
+        """Legge i mesi (archivio o memoria) e li mette in cache; da chiamare con `_months_lock` tenuto."""
+        key, store = self._months_key()
+        now = _monotonic()
+        source, digests, notes = "memory", None, []
+        if store is not None:
+            before = getattr(store, "last_months_read", None)
+            try:
+                digests, skipped = store.equity_month_digests()
+                source = "state_db"
+            except Exception as exc:
+                # Il ripiego resta in cache con la chiave dell'archivio: al massimo 60 s o fino alla prossima
+                # scrittura (riuscita o fallita), non una query e un WARNING a ogni richiesta.
+                logger.warning("Archivio %s: mesi del bot non leggibili (%s), uso la memoria",
+                               store.name, type(exc).__name__)
+                digests = None
+            else:
+                timing = getattr(store, "last_months_read", None)
+                if timing is not None and timing is not before and timing[1] > BOT_MONTHS_SLOW_SECONDS:
+                    logger.warning("Archivio %s: mesi del bot letti in %.1f s con il lock dell'archivio tenuto "
+                                   "(il ciclo che scrive aspetta), dopo %.1f s di attesa del lock",
+                                   store.name, timing[1], timing[0])
+        if digests is None:
+            digests, skipped = month_digests(list(self.equity_history))
+            notes.append(BOT_MONTHS_MEMORY)
+        elif store.failed_writes > 0:
+            notes.append(BOT_MONTHS_FAILED_WRITES)
+        out = {"symbol": self.symbol,
+               "initial_capital": _real(getattr(self.broker, "initial_cash", None)) or self.cfg.initial_capital,
+               "source": source, "rule": BOT_MONTHS_RULE, **monthly_from_digests(digests, skipped), "notes": notes}
+        self._months_cache = (key, now, out)
+        return copy.deepcopy(out)
 
     def _risk_context(self, info, price: float, position, closed) -> RiskContext:
         """
