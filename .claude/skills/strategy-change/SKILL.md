@@ -83,6 +83,8 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
   Sharpe, max drawdown e numero di trade della strategia, accanto al Buy & Hold
   (`buy_and_hold_return_pct`: stesso inizio dopo il riscaldamento, stessa esecuzione, commissione
   d'ingresso). Per confrontare strategie con riscaldamenti diversi passa lo stesso `start`.
+- Nella tabella del resoconto aggiungi beta, alfa, tracking error (`relative_metrics`) e il profilo di rischio
+  (`risk_profile`) di strategia e Buy & Hold (giro 11: dalla risposta di `/api/backtest` o da `web.report`).
 - Se confronti con backtesting.py o Backtrader, usa stessi dati, commissioni e
   regola di esecuzione (ordine deciso alla chiusura di t, eseguito all'open di t+1: `next_open`
   di QTS, il predefinito di Backtrader e backtesting.py) e spiega le differenze.
