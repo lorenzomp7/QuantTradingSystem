@@ -488,7 +488,9 @@ def lens_frame(frame: pd.DataFrame) -> pd.DataFrame:
     Le colonne `high` e `low` delle candele della lente, con l'indice in UTC senza fuso e in ordine.
     `ValueError("candele della lente senza high e low numerici")` se le colonne mancano o non sono numeriche;
     `ValueError("candele della lente con un indice di date illeggibile")` se l'indice non è di date
-    (`DatetimeIndex`) o non si porta in UTC o non si ordina. Chi la chiama risponde con `LENS_INCOMPLETE_REASON`.
+    (`DatetimeIndex`), ha date mancanti (NaT), non si porta in UTC né in nanosecondi (date fuori dal range dei
+    nanosecondi, come l'anno 2500) o non è crescente dopo l'ordinamento. Chi la chiama risponde con
+    `LENS_INCOMPLETE_REASON`.
     """
     try:
         out = frame[["high", "low"]].astype(float)
@@ -498,9 +500,15 @@ def lens_frame(frame: pd.DataFrame) -> pd.DataFrame:
         index = out.index
         if not isinstance(index, pd.DatetimeIndex):
             raise TypeError(f"indice {type(index).__name__} di tipo {index.dtype}, non di date")
+        if index.hasnans:
+            raise ValueError("indice con date mancanti (NaT)")
         if index.tz is not None:
-            out.index = index.tz_convert("UTC").tz_localize(None)
-        return out.sort_index()
+            index = index.tz_convert("UTC").tz_localize(None)
+        out.index = index.as_unit("ns")                  # come `dataset_sha256`: fuori range → OutOfBoundsDatetime
+        out = out.sort_index()
+        if not out.index.is_monotonic_increasing:
+            raise ValueError("indice non crescente dopo l'ordinamento")
+        return out
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("candele della lente con un indice di date illeggibile") from exc
 

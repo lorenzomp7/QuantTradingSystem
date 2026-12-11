@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pickle
 
+import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -350,6 +351,12 @@ BAD_INDEXES = {
     "testo": pd.Index(["a", "b", "c"]),                                              # non è di date
     "interi": pd.RangeIndex(3),
     "date_in_testo": pd.Index([str(s) for s in _STAMPS]),
+    "nat": pd.DatetimeIndex([_STAMPS[0], pd.NaT, _STAMPS[2]]),                     # una data mancante
+    "nat_in_testa": pd.DatetimeIndex([pd.NaT, _STAMPS[1], _STAMPS[2]]),
+    "nat_con_fuso": pd.DatetimeIndex([_STAMPS[0], pd.NaT, _STAMPS[2]]).tz_localize("Europe/Rome"),
+    "tutto_nat": pd.DatetimeIndex([pd.NaT] * 3),
+    "anno_2500": pd.DatetimeIndex(np.array(["2500-01-01T09:30", "2500-01-01T09:35", "2500-01-01T09:40"],
+                                           dtype="datetime64[s]")),                 # fuori dai nanosecondi
 }
 
 
