@@ -379,6 +379,8 @@ class TradingEngine:
             self.strategy = with_exit_levels(self.strategy, cfg)
         self.exits: StrategyExits | None = StrategyExits.from_params(self.strategy.params)
         self._exits_loaded = False            # stato preso da last_signal al primo ciclo
+        # /api/status (event loop) e il ciclo (asyncio.to_thread) possono caricare insieme: un solo caricamento.
+        self._exits_load_lock = threading.Lock()
         if self.exits is not None and self.exits.stop_loss_pct is not None \
                 and float(getattr(cfg, "risk_stop_loss_pct", 0) or 0) > 0:
             logger.info("Stop della strategia (STOP_LOSS_PCT, dentro la candela al livello) e stop delle protezioni "
@@ -974,8 +976,22 @@ class TradingEngine:
 
     # ------------------------------------------- Uscite della strategia (voce 37b)
     def _load_exits(self) -> None:
-        """Prima volta: stato delle uscite da `last_signal` (status.json o archivio); illeggibile = WARNING."""
-        self._exits_loaded = True
+        """
+        Prima volta: stato delle uscite da `last_signal` (status.json o archivio); illeggibile = WARNING.
+
+        Atomico e una volta sola (lock e doppio controllo): una richiesta di stato che ha visto «non caricato» prima
+        che il primo ciclo caricasse e magari uscisse non ricarica il last_signal salvato, che riporterebbe lo stato
+        a prima dell'uscita. Una lettura di /api/status non riporta mai indietro lo stato.
+        """
+        with self._exits_load_lock:
+            if self._exits_loaded:
+                return
+            try:
+                self._load_exits_once()
+            finally:
+                self._exits_loaded = True
+
+    def _load_exits_once(self) -> None:
         saved = self.last_signal.get("strategy_exit") if isinstance(self.last_signal, dict) else None
         if not isinstance(saved, dict) or saved.get("state") is None:
             return                              # nessuno stato salvato: con una posizione aperta si ricostruisce

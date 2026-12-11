@@ -737,6 +737,57 @@ def test_bot_once_unsaved_broker_keeps_the_previous_exit_state(once, monkeypatch
     assert sells[0]["reference_price"] == P_IN * 0.95
 
 
+def test_bot_once_unsaved_broker_shows_the_saved_exit_state_in_status(once, monkeypatch):
+    # broker.json non riscritto dopo un'uscita: anche `strategy_exits` in alto mostra lo stato che si salva (trade
+    # aperto, non fermo), non quello in memoria con un ordine d'uscita che su disco non esiste.
+    assert once.run(0) == 0 and once.run(1) == 0
+    real = PaperBroker.to_state
+    calls = {"n": 0}
+
+    def flaky(self):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ValueError("stato rotto")
+        return real(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(PaperBroker, "to_state", flaky)
+        assert once.run(2) == 1
+    status = json.loads((once.state / "status.json").read_text())
+    assert status["broker_saved"] is False
+    st = status["strategy_exits"]
+    assert st["trade"] is not None and st["stopped"] is False and st["last_exit"] is None
+    assert st["trade"] == {**st["trade"], "entry_price": P_IN, "stop_level": P_IN * 0.95}
+    assert st["trade"]["checked_through"] == once.data.index[1].isoformat()
+    assert status["last_signal"]["strategy_exit"]["state"]["trade"]["entry_order_id"] == st["trade"]["entry_order_id"]
+
+
+def test_bot_once_without_saved_signal_keeps_the_rebuilt_exit_state(once, monkeypatch):
+    # status.json perso (last_signal null) con la posizione aperta: il primo ciclo ricostruisce lo stato (nessuna
+    # uscita retroattiva). Se il ciclo poi fallisce, lo stato ricostruito si salva comunque con il conto: il ciclo
+    # dopo controlla la candela successiva invece di ricostruire di nuovo e saltarla.
+    assert once.run(0) == 0 and once.run(1) == 0
+    path = once.state / "status.json"
+    saved = json.loads(path.read_text())
+    saved["last_signal"] = None
+    path.write_text(json.dumps(saved))
+    with monkeypatch.context() as m:
+        m.setattr(TradingEngine, "_risk_context", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("guasto")))
+        assert once.run(2) == 1                     # candela 2 sotto lo stop ma già passata: si ricostruisce
+    assert [o["side"] for o in once.orders()] == ["BUY"]
+    status = json.loads(path.read_text())
+    trade = status["last_signal"]["strategy_exit"]["state"]["trade"]
+    assert trade["rebuilt"] is True and trade["checked_through"] == once.data.index[2].isoformat()
+    assert once.run(3) == 0                         # la candela 3 tocca lo stop: si controlla e si esce
+    sells = [o for o in once.orders() if o["side"] == "SELL"]
+    assert len(sells) == 1 and sells[0]["reason"] == "stop_loss"
+    assert sells[0]["reference_price"] == P_IN * 0.95
+    status = json.loads(path.read_text())
+    assert status["last_signal"]["strategy_exit"]["state"]["stopped"] is True
+    assert once.run(4) == 0                         # segnale ancora a 1: nessun rientro
+    assert [o["side"] for o in once.orders()] == ["BUY", "SELL"]
+
+
 # 3. /api/status prima del primo ciclo mostra lo stato salvato.
 def test_status_before_the_first_cycle_shows_the_saved_state():
     bot, _ = _run(BASE, stop_loss_pct=5.0)
@@ -746,6 +797,57 @@ def test_status_before_the_first_cycle_shows_the_saved_state():
     st = other.engine.status()["strategy_exits"]
     assert st["trade"] == bot.engine.status()["strategy_exits"]["trade"] and st["trade"] is not None
     assert other.engine.status()["strategy_exits"] == st        # idempotente
+
+
+def test_status_during_the_first_cycle_never_reloads_an_old_state(monkeypatch):
+    # /api/status (thread dell'event loop) vede lo stato non ancora caricato e si ferma; intanto il primo ciclo
+    # (asyncio.to_thread) carica lo stato ed esce. Quando la richiesta riprende non deve ricaricare il last_signal
+    # salvato: lo stato tornerebbe a prima dell'uscita (TypeError sul last_exit, stopped=False, rientro possibile).
+    import threading
+
+    from core import pipeline
+
+    rows = BASE + [(100, 100.5, 94, 96, 1), (96, 97, 95, 96, 1)]
+    first = Bot(_candles(rows), _params(stop_loss_pct=5.0))
+    first.cycle(0)
+    first.cycle(1)
+    saved = json.loads(json.dumps(first.engine.last_signal))
+    broker = PaperBroker.from_state(json.loads(json.dumps(first.broker.to_state())))
+    bot = Bot(_candles(rows), _params(stop_loss_pct=5.0), broker=broker)
+    bot.engine.last_signal = saved
+
+    go, entered = threading.Event(), threading.Event()
+    real_load = TradingEngine._load_exits
+    real_commit = pipeline.StrategyExits.commit_exit
+
+    def slow_load(self):
+        if threading.current_thread().name == "api":
+            entered.set()                           # la richiesta di stato ha già visto «non caricato»
+            go.wait(5)
+        return real_load(self)
+
+    def commit_then_status(self, scan, order):
+        real_commit(self, scan, order)
+        go.set()                                    # la richiesta riprende proprio dopo l'uscita
+        api.join(5)
+
+    monkeypatch.setattr(TradingEngine, "_load_exits", slow_load)
+    monkeypatch.setattr(pipeline.StrategyExits, "commit_exit", commit_then_status)
+    seen = {}
+    api = threading.Thread(target=lambda: seen.update(st=bot.engine.status()["strategy_exits"]), name="api")
+    api.start()
+    assert entered.wait(5)                          # la richiesta è ferma prima del caricamento
+    sig = bot.cycle(2)
+    go.set()
+    api.join(5)
+    assert not api.is_alive()
+    assert sig["strategy_exit"]["fired"]["reason"] == "stop_loss"
+    assert bot.engine.exits.stopped is True and bot.engine.exits.trade is None
+    assert bot.engine.exits.last_exit is not None
+    monkeypatch.setattr(pipeline.StrategyExits, "commit_exit", real_commit)
+    bot.cycle(3)                                    # segnale ancora a 1: nessun rientro
+    assert [o.side for o in broker.orders] == ["BUY", "SELL"]
+    assert bot.engine.status()["strategy_exits"]["stopped"] is True
 
 
 # 4. status() legge il trade una volta sola (il ciclo può chiuderlo nel frattempo).

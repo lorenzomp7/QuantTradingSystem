@@ -180,6 +180,26 @@ def _annotation(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def _saved_exits_status(engine, saved) -> dict | None:
+    """
+    `strategy_exits` di /api/status ricalcolato dallo stato delle uscite che resta su disco (`saved`, il
+    `strategy_exit` dell'ultimo segnale salvato), quando broker.json non si riscrive e lo stato in memoria
+    (un'uscita mai salvata) non vale.
+    """
+    from core.pipeline import StrategyExits
+
+    exits = StrategyExits.from_params(engine.strategy.params)
+    if exits is None:
+        return None
+    state = saved.get("state") if isinstance(saved, dict) else None
+    if state is not None:
+        try:
+            exits.load_state(state)
+        except ValueError as exc:
+            exits.note = f"stato delle uscite della strategia illeggibile ({exc}): si ricostruisce"
+    return exits.status()
+
+
 def _write_json(path: Path, data) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=1, default=str, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -417,19 +437,24 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     # Anche lo stato delle uscite della strategia (voce 37b) va con il conto: con broker.json riscritto è quello
     # vero del motore, anche se il ciclo è fallito dopo un'uscita; senza, resta quello dell'ultimo segnale salvato.
     sig = status.get("last_signal")
-    if getattr(engine, "exits", None) is not None and isinstance(sig, dict):
+    if getattr(engine, "exits", None) is not None:
         if broker_state is not None:
-            if engine.cycles == prev_cycles:
-                if not engine._exits_loaded:
-                    engine._load_exits()
-                status["last_signal"] = {**sig, "strategy_exit": {"state": engine.exits.to_state(), "fired": None}}
+            if engine.cycles == prev_cycles or not isinstance(sig, dict):
+                # Ciclo non riuscito (o non eseguito): lo stato del motore, anche se last_signal era null (status.json
+                # perso). Così uno stato ricostruito in questo ciclo non si ricostruisce di nuovo saltando una candela.
+                engine._load_exits()
+                base = sig if isinstance(sig, dict) else {}
+                status["last_signal"] = {**base, "strategy_exit": {"state": engine.exits.to_state(), "fired": None}}
         else:
             old = prev.get("last_signal")
             old = old.get("strategy_exit") if isinstance(old, dict) else None
-            sig = {k: v for k, v in sig.items() if k != "strategy_exit"}
-            if old is not None:
-                sig["strategy_exit"] = old
-            status["last_signal"] = sig
+            if isinstance(sig, dict):
+                sig = {k: v for k, v in sig.items() if k != "strategy_exit"}
+                if old is not None:
+                    sig["strategy_exit"] = old
+                status["last_signal"] = sig
+            # Anche `strategy_exits` in alto dice lo stato che si salva, non quello in memoria (uscita mai salvata).
+            status["strategy_exits"] = _saved_exits_status(engine, old)
     status.pop("entry_await_cross", None)
     status.pop("quality_blocked_since", None)
     status.pop("quality_alerted_at", None)
