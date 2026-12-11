@@ -842,7 +842,7 @@ h = g["history"]
 assert h and spec["label"] in h["text"] and "Incrocio di medie mobili (SMA)" in h["text"] and "Parametri della strategia" in h["text"], h
 assert g["overflow"] <= 0 and h["overflow"] <= 0, "la pagina scorre di lato: %s" % g
 PYEOF
-  ok "$label giro 10: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("strategie", len(g["menu"]), "· RSI", g["rsi"]["ret"], "% · lente «%s» · uscite «%s»" % (g["lens"]["row"], g["status"]["exits"]))' "$got"); studi MA bloccati con RSI, Monte Carlo risponde, storico RSI e SMA confrontati"
+  ok "$label giro 10: $(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print("strategie %d · RSI %s%% · lente «%s» · uscite «%s»" % (len(g["menu"]), g["rsi"]["ret"], g["lens"]["row"], g["status"]["exits"]))' "$got"); studi MA bloccati con RSI, Monte Carlo risponde, storico RSI e SMA confrontati"
 }
 
 for vp in "1280 800" "390 844"; do
