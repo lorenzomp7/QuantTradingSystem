@@ -4,18 +4,22 @@ import os
 import sys
 from pathlib import Path
 
-os.environ.setdefault("DATA_SOURCE", "mock")
+# Forzata, non setdefault: un DATA_SOURCE=yahoo esportato nella shell porterebbe i test in rete. I test che
+# vogliono un'altra fonte la impostano con monkeypatch.
+os.environ["DATA_SOURCE"] = "mock"
 os.environ.setdefault("CONTROL_API_KEY", "test-key")
 os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
 # Protezioni, archivio (giro 4), staffetta di Render, blocco per la qualità delle candele (giro 5), archivio dei
-# dati dei backtest (DATASET_DIR, giro 7), dimensionamento per volatilità (SIZER*, giro 9) e filtro del consenso
-# (RATING_FILTER, giro 9): spenti nei test, qualunque sia l'ambiente di chi li lancia. Vuoti e non tolti: load_dotenv()
-# di config.py non sovrascrive una variabile già impostata, mentre una variabile tolta tornerebbe dal .env dello
-# sviluppatore (vuoto = spento). Con STANDBY_PRIMARY_URL impostata main.py creerebbe la staffetta, che sonda la VM in rete.
+# dati dei backtest (DATASET_DIR, giro 7), dimensionamento per volatilità (SIZER*, giro 9), filtro del consenso
+# (RATING_FILTER, giro 9) e strategia del bot (STRATEGY, STRATEGY_PARAMS, giro 10: vuote = moving_average_crossover
+# con i parametri predefiniti): spenti nei test, qualunque sia l'ambiente di chi li lancia. Vuoti e non tolti:
+# load_dotenv() di config.py non sovrascrive una variabile già impostata, mentre una variabile tolta tornerebbe dal
+# .env dello sviluppatore (vuoto = spento). Con STANDBY_PRIMARY_URL impostata main.py creerebbe la staffetta, che sonda
+# la VM in rete.
 for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH", "STANDBY_PRIMARY_URL",
               "DATA_QUALITY_BLOCK", "RENDER", "ENTRY_AFTER_NEW_CROSS", "DATASET_DIR", "SIZER", "SIZER_RISK_PCT",
-              "SIZER_ATR_MULT", "SIZER_ATR_WINDOW", "RATING_FILTER"):
+              "SIZER_ATR_MULT", "SIZER_ATR_WINDOW", "RATING_FILTER", "STRATEGY", "STRATEGY_PARAMS"):
     os.environ[_name] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

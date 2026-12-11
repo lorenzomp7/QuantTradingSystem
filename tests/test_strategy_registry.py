@@ -395,8 +395,9 @@ _RSI_INT = "STRATEGY_PARAMS: rsi_window deve essere un intero, ricevuto "
     ('{"rsi_window": [' + "[" * 100_000 + "]" * 100_000 + "]}",
      _JSON_TEXT + "'" + '{"rsi_window": ' + "[" * 25 + "…'"),
     ("x" * 1000, _JSON_TEXT + "'" + "x" * 40 + "…'"),
-    # Valori lunghissimi ma leggibili da json: repr troncato.
-    ('{"rsi_window": ' + "[" * 900 + "]" * 900 + "}", _RSI_INT + "[" * 40 + "…"),
+    # Valori lunghissimi ma leggibili da json: repr troncato. 100 livelli (repr di 200 caratteri, oltre i 40)
+    # bastano e restano lontani dal limite di ricorsione di Python 3.10/3.11.
+    ('{"rsi_window": ' + "[" * 100 + "]" * 100 + "}", _RSI_INT + "[" * 40 + "…"),
     ('{"rsi_window": "' + "7" * 10_000 + '"}', _RSI_INT + "'" + "7" * 40 + "…'"),
     ('{"rsi_window": [' + ",".join(["1"] * 5000) + "]}", _RSI_INT + "[" + "1, " * 13 + "…"),
     ('{"' + "k" * 10_000 + '": 1}', "STRATEGY_PARAMS: parametri sconosciuti per rsi_macd_fuzzy: ['" + "k" * 40
