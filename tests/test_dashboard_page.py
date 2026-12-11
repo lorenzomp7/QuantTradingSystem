@@ -7622,99 +7622,41 @@ def test_smoke_scripts_cover_round10():
 
 
 # ------------------------------------------- Giro 11: metriche relative, profilo di rischio, mesi (voci 30, 44 e 60)
-# I casi dei mesi del bot del Piano del giro 11 (3.6), scritti a mano finché non c'è tests/fixtures/bot_months.json (Lotto D):
-# con la fixture la pagina deve dare esattamente il suo `expected`; senza, quello di _ref_bot_monthly, la regola 3.1 scritta
-# qui in Python riga per riga (e, se c'è, quello di core.bot_months.bot_monthly).
+# I casi dei mesi del bot (Piano del giro 11, 3.6) sono quelli della fixture condivisa del Lotto D,
+# tests/fixtures/bot_months.json (10 casi, con «extreme» ed «extreme_sums» aggiunti in revisione): la pagina deve dare
+# esattamente il loro `expected`, cioè core.bot_months.bot_monthly sulle stesse righe. La regola è quella del server.
+from core.bot_months import BOT_MONTHS_RULE as BOT_MONTHS_RULE_TEXT, bot_monthly  # noqa: E402
+
+FIXTURE_BOT_MONTHS = Path(__file__).resolve().parent / "fixtures" / "bot_months.json"
+BOT_MONTH_FIXTURE = json.loads(FIXTURE_BOT_MONTHS.read_text(encoding="utf-8"))
+BOT_MONTH_NAMES = ("base", "gap", "mock", "invalid", "same_month", "empty", "zero_equity", "formats", "extreme", "extreme_sums")
+BOT_MONTH_CASES = [(c["name"], c["rows"]) for c in BOT_MONTH_FIXTURE]
+BOT_MONTH_EXPECTED = {c["name"]: c["expected"] for c in BOT_MONTH_FIXTURE}
+
+
 def _row(ts, equity, price, source="yahoo"):
     return {"timestamp": ts, "equity": equity, "price": price, "data_source": source}
 
 
-BOT_MONTH_CASES = [
-    ("base", [_row("2026-01-15T10:00:00+00:00", 10000, 100), _row("2026-01-31T23:00:00+00:00", 10100, 101),
-              _row("2026-02-10T10:00:00Z", 10201, 99), _row("2026-02-28T10:00:00+00:00", 10302.01, 100),
-              _row("2026-04-02T10:00:00+00:00", 10200, 98, "mock"), _row("2026-04-30T10:00:00+00:00", 10404, 102)]),
-    ("gap", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 10100, 101),
-             _row("2026-02-15T10:00:00+00:00", 10200, 102), _row("2026-02-27T10:00:00+00:00", 10150, 100),
-             _row("2026-04-03T10:00:00+00:00", 10300, 103), _row("2026-04-29T10:00:00+00:00", 10400, 104),
-             _row("2026-05-02T10:00:00+00:00", 10450, 105)]),
-    ("mock", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 10050, 100.5),
-              _row("2026-02-27T10:00:00+00:00", 10150, 101), _row("2026-03-10T10:00:00+00:00", 10100, 99, "mock"),
-              _row("2026-03-31T10:00:00+00:00", 10250, 102), _row("2026-04-30T10:00:00+00:00", 10300, 103),
-              _row("2026-05-05T10:00:00+00:00", 10320, 104)]),
-    ("invalid", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-20T10:00:00+00:00", None, 100),
-                 _row("2026-01-21T10:00:00+00:00", 10010, 0), _row("2026-01-22T10:00:00+00:00", "abc", 100),
-                 _row("2026-01-23T10:00:00+01:00", 10020, 100), _row("2026-13-01T10:00:00+00:00", 10030, 100),
-                 _row("2026-02-10T10:00:00+00:00", 10100, 101)]),
-    ("same_month", [_row("2026-03-02T10:00:00+00:00", 10000, 100), _row("2026-03-03T10:00:00+00:00", 10010, 100.2),
-                    _row("2026-03-04T10:00:00+00:00", 9990, 99.9)]),
-    ("empty", []),
-    ("zero_equity", [_row("2026-01-05T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 9000, 95),
-                     _row("2026-02-28T10:00:00+00:00", 0, 90), _row("2026-03-31T10:00:00+00:00", 500, 92),
-                     _row("2026-04-15T10:00:00+00:00", 600, 93)]),
-    ("formats", [_row("2026-03-01T00:00:00Z", 10000, 100), _row("2026-03-01T00:00:00+00:00", 10001, 100.1),
-                 _row("2026-03-01T00:00:00", 10002, 100.2), _row("2026-03-01T00:00:00.123456", 10003, 100.3),
-                 _row("2026-04-01T00:00:00.5Z", 10100, 101)]),
+# Righe che JSON e CSV possono dare e che la regola scarta o accetta allo stesso modo in Python e in JS (I27 dopo le
+# revisioni): booleani e testi non sono numeri, il timestamp vale solo se la regex copre tutto il testo (niente «\n»
+# finale), equity 0 valida e prezzo 0 no, fusi diversi da UTC scartati.
+BOT_MONTH_EDGE_ROWS = [
+    _row("2026-01-02T10:00:00+00:00", 10000, 100), _row("2026-01-03T10:00:00+00:00", True, 100),
+    _row("2026-01-04T10:00:00+00:00", 10010, False), _row("2026-01-05T10:00:00+00:00", "10020", 100),
+    _row("2026-01-06T10:00:00+00:00", 10030, "100"), _row("2026-01-07T10:00:00+00:00\n", 10040, 100),
+    _row("2026-01-08T10:00:00-00:00", 10050, 100), _row(" 2026-01-09T10:00:00Z", 10060, 100),
+    _row("2026-01-10T10:00:00.1234567890Z", 10070, 100), _row(20260111, 10080, 100), _row(None, 10090, 100),
+    _row("2026-01-31T10:00:00Z", 10100, 101), {"timestamp": "2026-02-01T10:00:00Z", "equity": 10150},
+    _row("2026-02-27T10:00:00Z", 0, 100), _row("2026-03-31T10:00:00Z", 10, 100, None), ["2026-03-31T11:00:00Z", 10, 100],
+    "testo", None, _row("2026-04-30T10:00:00Z", 12, 99.5, "mock"),
 ]
-BOT_MONTHS_RULE_TEXT = (
-    "Rendimento di ogni mese del conto paper del bot: equity all'ultimo ciclo del mese contro l'ultimo ciclo "
-    "del mese prima con cicli (il primo mese contro il primo ciclo registrato); Buy & Hold dal prezzo, "
-    "senza costi. Mesi in UTC. Il primo mese, quello in corso e quelli dopo una pausa sono parziali; i mesi "
-    "con cicli su dati simulati sono segnalati. Le medie sono sui soli mesi interi su dati veri.")
-FIXTURE_BOT_MONTHS = Path(__file__).resolve().parent / "fixtures" / "bot_months.json"
 
 
-def _ref_bot_monthly(rows):
-    """Regola 3.1 del Piano del giro 11, solo per i test della pagina (il codice vero è core/bot_months.py del Lotto D)."""
-    stamp = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)?$")
-    fin = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
-    months, skipped = {}, 0
-    for r in rows:
-        ts = r.get("timestamp") if isinstance(r, dict) else None
-        if not (isinstance(ts, str) and stamp.fullmatch(ts) and fin(r.get("equity")) and r["equity"] >= 0
-                and fin(r.get("price")) and r["price"] > 0):
-            skipped += 1
-            continue
-        row = {"timestamp": ts, "equity": r["equity"], "price": r["price"]}
-        d = months.setdefault(ts[:7], {"month": ts[:7], "cycles": 0, "mock_cycles": 0, "first": row, "last": row})
-        d["cycles"] += 1
-        d["last"] = row
-        d["mock_cycles"] += r.get("data_source") == "mock"
-    digests = [months[k] for k in sorted(months)]
-    z = lambda v: None if v is None else v + 0.0
-    pct = lambda b, a: None if a == 0 else z((b / a - 1) * 100)
-    prev = lambda m: f"{int(m[:4]) - 1:04d}-12" if m[5:] == "01" else f"{m[:4]}-{int(m[5:]) - 1:02d}"
-
-    def mean(xs):
-        v = [x for x in xs if x is not None]
-        return z(sum(v) / len(v)) if v else None
-    if not digests:
-        return {"first": None, "last": None, "cycles": 0, "months": [], "summary": {
-            "months": 0, "full_months": 0, "simulated_months": 0, "mean_full_pct": None, "buy_hold_mean_full_pct": None,
-            "positive_full_months": 0, "compounded_pct": None, "buy_hold_compounded_pct": None, "skipped_rows": skipped}}
-    base, end, n, out = digests[0]["first"], digests[-1]["last"], len(digests), []
-    for i, d in enumerate(digests):
-        before = digests[i - 1]["last"] if i else base
-        gap = i > 0 and digests[i - 1]["month"] != prev(d["month"])
-        out.append({"month": d["month"], "return_pct": pct(d["last"]["equity"], before["equity"]),
-                    "buy_hold_pct": pct(d["last"]["price"], before["price"]), "start": d["first"]["timestamp"],
-                    "end": d["last"]["timestamp"], "cycles": d["cycles"], "mock_cycles": d["mock_cycles"],
-                    "partial": i == 0 or i == n - 1 or gap, "gap_before": gap, "simulated": d["mock_cycles"] > 0})
-    full = [m for m in out if not m["partial"] and not m["simulated"]]
-    return {"first": base["timestamp"], "last": end["timestamp"], "cycles": sum(d["cycles"] for d in digests), "months": out,
-            "summary": {"months": n, "full_months": len(full), "simulated_months": sum(m["simulated"] for m in out),
-                        "mean_full_pct": mean([m["return_pct"] for m in full]),
-                        "buy_hold_mean_full_pct": mean([m["buy_hold_pct"] for m in full]),
-                        "positive_full_months": sum(m["return_pct"] is not None and m["return_pct"] > 0 for m in full),
-                        "compounded_pct": None if any(m["return_pct"] is None for m in out) else pct(end["equity"], base["equity"]),
-                        "buy_hold_compounded_pct": None if any(m["buy_hold_pct"] is None for m in out) else pct(end["price"], base["price"]),
-                        "skipped_rows": skipped}}
-
-
-def _bot_month_cases():
-    """[(nome, righe, atteso)]: dalla fixture del Lotto D se c'è, altrimenti i casi scritti qui con _ref_bot_monthly."""
-    if FIXTURE_BOT_MONTHS.exists():
-        return [(c["name"], c["rows"], c["expected"]) for c in json.loads(FIXTURE_BOT_MONTHS.read_text(encoding="utf-8"))]
-    return [(name, rows, _ref_bot_monthly(rows)) for name, rows in BOT_MONTH_CASES]
+def test_bot_month_fixture_has_the_ten_cases_of_the_lot_d():
+    assert tuple(c["name"] for c in BOT_MONTH_FIXTURE) == BOT_MONTH_NAMES
+    for name, rows in BOT_MONTH_CASES:   # la fixture è proprio la funzione del server
+        assert bot_monthly(rows) == BOT_MONTH_EXPECTED[name], name
 
 
 def _same_json(a, b) -> bool:
@@ -7731,27 +7673,26 @@ def _same_json(a, b) -> bool:
 
 
 def _js_bot_monthly_all(cases):
-    return run_js("[" + ", ".join(f"botMonthly({json.dumps(rows)})" for _, rows, _ in cases) + "]")
+    return run_js("[" + ", ".join(f"botMonthly({json.dumps(rows)})" for _, rows in cases) + "]")
 
 
 @needs_node
 def test_bot_monthly_in_the_page_is_exactly_the_shared_rule():
-    cases = _bot_month_cases()
-    got = _js_bot_monthly_all(cases)
-    for (name, _, expected), g in zip(cases, got):
+    got = _js_bot_monthly_all(BOT_MONTH_CASES)
+    assert len(got) == len(BOT_MONTH_NAMES) == 10
+    for (name, _), g in zip(BOT_MONTH_CASES, got):
         # Uguaglianza esatta (stessi numeri bit per bit, stesse chiavi, null dove Python ha None).
-        assert _same_json(g, expected), (name, g, expected)
-    try:   # dopo il merge del Lotto D: anche la funzione Python vera
-        from core.bot_months import bot_monthly
-    except ImportError:
-        return
-    for (name, rows, _), g in zip(cases, got):
-        assert _same_json(g, bot_monthly(rows)), name
+        assert _same_json(g, BOT_MONTH_EXPECTED[name]), (name, g, BOT_MONTH_EXPECTED[name])
+    # Righe al limite fuori dalla fixture: stessa risposta della funzione del server.
+    edge = run_js(f"botMonthly({json.dumps(BOT_MONTH_EDGE_ROWS)})")
+    ref = bot_monthly(BOT_MONTH_EDGE_ROWS)
+    assert _same_json(edge, ref), (edge, ref)
+    assert ref["summary"]["skipped_rows"] == 14 and ref["cycles"] == 5 and ref["months"][2]["return_pct"] is None
 
 
 @needs_node
 def test_bot_monthly_hand_checked_values_of_the_plan():
-    by = dict(zip([c[0] for c in BOT_MONTH_CASES], _js_bot_monthly_all([(n, r, None) for n, r in BOT_MONTH_CASES])))
+    by = dict(zip([c[0] for c in BOT_MONTH_CASES], _js_bot_monthly_all(BOT_MONTH_CASES)))
     b = by["base"]
     assert [m["month"] for m in b["months"]] == ["2026-01", "2026-02", "2026-04"]
     jan, feb, apr = b["months"]
@@ -7769,7 +7710,7 @@ def test_bot_monthly_hand_checked_values_of_the_plan():
         for m in by[name]["months"]:
             prod *= 1 + m["return_pct"] / 100
         assert abs((prod - 1) * 100 - by[name]["summary"]["compounded_pct"]) <= 1e-12 * 100, name
-    assert by["invalid"]["summary"]["skipped_rows"] == 5 and by["invalid"]["cycles"] == 2
+    assert by["invalid"]["summary"]["skipped_rows"] == 5 and by["invalid"]["cycles"] == 3
     assert by["same_month"]["months"][0]["partial"] and not by["same_month"]["months"][0]["gap_before"]
     assert by["same_month"]["summary"]["mean_full_pct"] is None and by["same_month"]["summary"]["full_months"] == 0
     assert by["empty"] == {"first": None, "last": None, "cycles": 0, "months": [], "summary": {
@@ -7778,9 +7719,15 @@ def test_bot_monthly_hand_checked_values_of_the_plan():
     z = by["zero_equity"]["months"]
     assert z[1]["return_pct"] == -100.0 and z[2]["return_pct"] is None and by["zero_equity"]["summary"]["compounded_pct"] is None
     f = by["formats"]
-    assert f["months"][0]["cycles"] == 4 and f["months"][0]["start"] == "2026-03-01T00:00:00Z" and f["summary"]["skipped_rows"] == 0
-    assert by["gap"]["months"][2]["gap_before"] and by["gap"]["summary"]["full_months"] == 1   # febbraio; aprile dopo la pausa
+    assert f["months"][0]["cycles"] == 4 and f["months"][0]["start"] == "2026-01-31T23:59:59Z" and f["summary"]["skipped_rows"] == 0
+    assert by["gap"]["months"][2]["gap_before"] and by["gap"]["summary"]["full_months"] == 2   # febbraio e maggio
     assert by["mock"]["months"][2]["simulated"] and by["mock"]["summary"]["full_months"] == 2   # febbraio e aprile
+    # Numeri estremi (I27 dopo le revisioni): un rendimento, una media o un composto non finito è null, mai Infinity.
+    e, es = by["extreme"], by["extreme_sums"]
+    assert e["months"][1]["return_pct"] is None and e["months"][3]["buy_hold_pct"] is None
+    assert e["summary"]["full_months"] == 3 and e["summary"]["mean_full_pct"] == 5e305   # media dei 2 mesi interi con un rendimento
+    assert e["summary"]["compounded_pct"] is None and e["summary"]["buy_hold_compounded_pct"] is None
+    assert es["summary"]["buy_hold_mean_full_pct"] is None and es["summary"]["buy_hold_compounded_pct"] == 1e308
 
 
 def test_bot_months_rule_in_the_page_is_the_one_of_the_server():
@@ -7871,8 +7818,8 @@ def test_month_bars_from_the_backtest_and_from_the_bot():
     assert (v["mean"], v["benchMean"], v["lo"], v["hi"]) == (4.998, 6.5, -10, 10)
     old = run_js(f"monthBars({MONTHS_JS})")
     assert old["mean"] is None and old["benchMean"] is None and not any(b["partial"] for b in old["bars"])
-    bot = run_js("monthBars(" + json.dumps(_ref_bot_monthly(BOT_MONTH_CASES[0][1])["months"]) + ", " +
-                 json.dumps(_ref_bot_monthly(BOT_MONTH_CASES[0][1])["summary"]) + ")")
+    bot = run_js("monthBars(" + json.dumps(BOT_MONTH_EXPECTED["base"]["months"]) + ", " +
+                 json.dumps(BOT_MONTH_EXPECTED["base"]["summary"]) + ")")
     assert [(b["month"], b["partial"], b["simulated"], b["gap"]) for b in bot["bars"]] == [
         ("2026-01", True, False, False), ("2026-02", False, False, False), ("2026-04", True, True, True)]
     assert bot["bars"][1]["b"] == (100 / 101 - 1) * 100 and bot["mean"] == bot["bars"][1]["s"]
@@ -7905,7 +7852,7 @@ def test_month_bars_svg_marks_partial_and_simulated_months_and_draws_the_means()
     old = run_js(f'monthBarsSvg(monthBars({MONTHS_JS}), {{ id: "t" }})')
     assert "mb-mean" not in old and "media dei mesi interi non disponibile" in old and "data-partial" not in old
     # Mesi del bot simulati: bordo rosso e «dati simulati» nel titolo; due anni di mesi: 22 px a mese (la regione scorre).
-    ref = _ref_bot_monthly(BOT_MONTH_CASES[0][1])
+    ref = BOT_MONTH_EXPECTED["base"]
     bot = run_js(f'monthBarsSvg(monthBars({json.dumps(ref["months"])}, {json.dumps(ref["summary"])}), {{ id: "b", series: "Bot" }})')
     sim = [b for b in _bars(bot) if b.get("data-simulated") == "1"]
     assert len(sim) == 2 and all(b["stroke"] == "#ef4444" and b["title"].endswith("· parziale, dopo una pausa · dati simulati") for b in sim)
@@ -7983,7 +7930,7 @@ def test_page_round11_server_texts_are_never_inserted_as_markup(page):
 
 
 BOT_I27 = {"symbol": "SPY", "initial_capital": 10000.0, "source": "state_db", "reserve": False, "rule": BOT_MONTHS_RULE_TEXT,
-           **_ref_bot_monthly(BOT_MONTH_CASES[0][1]), "notes": []}
+           **BOT_MONTH_EXPECTED["base"], "notes": []}
 
 
 def test_page_bot_months_after_the_equity_with_chart_table_and_notes(page):
@@ -8036,7 +7983,7 @@ def test_page_bot_months_404_reserve_and_empty(page):
       await b.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, "reserve": True, "source": "memory", "notes": ["Dalla memoria del server: solo gli ultimi cicli (al massimo 2000), si azzera al riavvio"]})});
       const reserve = b.el("boteq-months-note").textContent;
       const c = await loaded(); await open(c);
-      await c.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, **_ref_bot_monthly([])})});
+      await c.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
       const c2 = await loaded(); await open(c2);
       await c2.respond("/api/bot/equity/monthly", 200, {{ months: "x" }});
       return {{ notFound, reserve, empty: c.el("boteq-months-body").textContent, bad: c2.el("boteq-months-note").textContent }};
@@ -8047,6 +7994,33 @@ def test_page_bot_months_404_reserve_and_empty(page):
     assert "Fonte: dalla memoria del server: solo gli ultimi cicli." in u["reserve"] and "al massimo 2000" in u["reserve"]
     assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
     assert u["bad"].startswith("Mesi non disponibili: risposta non valida.")
+
+
+def test_page_bot_months_say_how_many_months_the_means_use(page):
+    # full_months conta anche i mesi interi senza rendimento: la pagina non deve far credere che la media sia su quelli.
+    bodies = {name: {**BOT_I27, **BOT_MONTH_EXPECTED[name]} for name in ("base", "extreme", "extreme_sums")}
+    bodies["edge"] = {**BOT_I27, **bot_monthly(BOT_MONTH_EDGE_ROWS)}
+    u = page(f"""
+      const out = {{}};
+      for (const [name, body] of Object.entries({json.dumps(bodies)})) {{
+        const p = await loaded();
+        p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+        await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] }});
+        await p.respond("/api/bot/equity/monthly", 200, body);
+        out[name] = p.el("boteq-months-body").innerHTML;
+      }}
+      return out;
+    """)
+    t = {k: flat(v) for k, v in u.items()}
+    assert "Media dei mesi interi bot +2,00% · B&H -0,99% Composto" in t["base"] and "media su" not in t["base"]
+    # extreme: 3 mesi interi, febbraio senza rendimento del bot e aprile senza quello del B&H; composti null.
+    assert "Mesi interi su dati veri 3 di 5" in t["extreme"]
+    assert "(media su 2 mesi: gli altri mesi interi non hanno un rendimento)" in t["extreme"]
+    assert "Composto bot — · B&H —" in t["extreme"] and "—%" not in t["extreme"]
+    # extreme_sums: tutti i mesi interi hanno un rendimento, ma la somma del B&H supera 1.8e308: media null, nessun conteggio.
+    assert "media su" not in t["extreme_sums"] and "B&H — " in t["extreme_sums"] and "Infinity" not in t["extreme_sums"]
+    assert "(media su 1 mese per il bot e 2 mesi per il B&H: gli altri mesi interi non hanno un rendimento)" in t["edge"]
+    assert "Righe scartate 14" in t["edge"]
 
 
 def test_page_static_bot_months_use_every_row_of_the_csv(page):

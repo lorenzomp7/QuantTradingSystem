@@ -1917,7 +1917,9 @@ function botMonthDigests(rows) {
   return [[...by.values()].sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0)), skipped];
 }
 function botMonthlyFromDigests(digests, skipped = 0) {
-  const z = (v) => (v === null ? null : v + 0);                       // mai -0, come «+ 0.0» in Python
+  // Mai -0 (come «+ 0.0» in Python) e mai Infinity/NaN: un rendimento, una media o un composto non finito (numeri
+  // validi ma estremi, somme oltre 1.8e308) diventa null come in core/bot_months.py (casi «extreme» della fixture).
+  const z = (v) => { if (v === null) return null; const x = v + 0; return Number.isFinite(x) ? x : null; };
   const pct = (b, a) => (a === 0 ? null : z((b / a - 1) * 100));
   const prevMonth = (m) => { const y = Number(m.slice(0, 4)), mo = Number(m.slice(5, 7));
     return mo === 1 ? `${String(y - 1).padStart(4, "0")}-12` : `${m.slice(0, 4)}-${String(mo - 1).padStart(2, "0")}`; };
@@ -2632,15 +2634,24 @@ function drawBotMonths(b) {
   const view = monthBars(b.months, sum);
   const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
   const sims = n(sum.simulated_months) || 0;
+  const pc = (v) => (n(v) === null ? "—" : signed(v, 2) + "%");   // null: «—», non «—%»
+  // `full_months` conta anche i mesi interi senza rendimento (equity a 0 prima, numeri estremi): le medie sono sui soli
+  // mesi con un rendimento. Se non coincidono lo si dice, con i mesi davvero usati (mai «media di full_months mesi»).
+  const fullM = b.months.filter(m => m && m.partial !== true && m.simulated !== true);
+  const usedS = fullM.filter(m => n(m.return_pct) !== null).length, usedB = fullM.filter(m => n(m.buy_hold_pct) !== null).length;
+  const mesi = (k) => `${num(k)} ${k === 1 ? "mese" : "mesi"}`;
+  const usedNote = usedS === fullM.length && usedB === fullM.length ? "" :
+    ` <small>(media su ${usedS === usedB ? mesi(usedS) : `${mesi(usedS)} per il bot e ${mesi(usedB)} per il B&amp;H`}: ` +
+    `gli altri mesi interi non hanno un rendimento)</small>`;
   const tags = (m) => [m.gap_before === true ? "parziale: dopo una pausa" : m.partial === true ? "parziale" : "",
     m.simulated === true ? `dati simulati (${num(m.mock_cycles)} ${m.mock_cycles === 1 ? "ciclo" : "cicli"})` : ""].filter(Boolean).join(" · ") || "intero";
   box.innerHTML = (sims ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(sims))} ` +
       `${sims === 1 ? "mese" : "mesi"} con cicli su dati simulati, non di mercato: bordati di rosso nel grafico, fuori dalle medie.</span></div>` : "") +
     `<div class="kv" style="margin:8px 0;"><span>Mesi interi su dati veri</span><span>${esc(num(n(sum.full_months)))} di ${esc(num(n(sum.months)))}</span>` +
-    `<span>Media dei mesi interi</span><span>bot <span${tone(sum.mean_full_pct)}>${esc(signed(n(sum.mean_full_pct), 2))}%</span> · ` +
-    `B&amp;H <span${tone(sum.buy_hold_mean_full_pct)}>${esc(signed(n(sum.buy_hold_mean_full_pct), 2))}%</span></span>` +
-    `<span>Composto</span><span>bot <span${tone(sum.compounded_pct)}>${esc(signed(n(sum.compounded_pct), 2))}%</span> · ` +
-    `B&amp;H <span${tone(sum.buy_hold_compounded_pct)}>${esc(signed(n(sum.buy_hold_compounded_pct), 2))}%</span></span>` +
+    `<span>Media dei mesi interi</span><span>bot <span${tone(sum.mean_full_pct)}>${esc(pc(sum.mean_full_pct))}</span> · ` +
+    `B&amp;H <span${tone(sum.buy_hold_mean_full_pct)}>${esc(pc(sum.buy_hold_mean_full_pct))}</span>${usedNote}</span>` +
+    `<span>Composto</span><span>bot <span${tone(sum.compounded_pct)}>${esc(pc(sum.compounded_pct))}</span> · ` +
+    `B&amp;H <span${tone(sum.buy_hold_compounded_pct)}>${esc(pc(sum.buy_hold_compounded_pct))}</span></span>` +
     (n(sum.skipped_rows) ? `<span>Righe scartate</span><span>${esc(num(sum.skipped_rows))} (data non UTC o valori non validi)</span>` : "") + `</div>` +
     `<div id="boteq-months-chart" class="scroll" tabindex="0" role="region" aria-labelledby="boteq-months-title">` +
     monthBarsSvg(view, { id: "mbb", series: "Bot", bench: "Buy & Hold", width: $("boteq").clientWidth }) + `</div>` +
