@@ -175,6 +175,20 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   fragility ratio, trade migliore e peggiore, vincite e perdite consecutive, esposizione, Calmar,
   durata del drawdown, ordini eseguiti (BUY e SELL) e, con gli stop attivi, le uscite per motivo
   (`exit_reasons`: «stop loss 4 · trailing stop 1»).
+- **Rispetto al Buy & Hold** (giro 11, voce 30; `relative_metrics`, in «Altre statistiche»): beta, alfa annua
+  (di Jensen), correlazione, tracking error e information ratio della strategia contro il Buy & Hold dello stesso
+  capitale e periodo, con le note del server (poche barre, Buy & Hold fermo, strategia sempre in liquidità,
+  stessi rendimenti) e il metodo; un valore non definito è «—» con «non definito (vedi note)». Come si calcolano:
+  «Trade e metriche».
+- **Profilo di rischio** (giro 11, voce 44; `risk_profile`): sotto le metriche principali una riga «Profilo di
+  rischio: intermedio · Buy & Hold: aggressivo · recupero del drawdown peggiore: non recuperato» (la classe è
+  scritta, il colore la accompagna soltanto) e in «Altre statistiche» la tabella strategia / Buy & Hold: classe,
+  tempo sotto il massimo del drawdown peggiore (barre e giorni, oppure «non recuperato (sotto il massimo da N
+  barre)»), tempo medio dei drawdown recuperati, recupero, recovery factor, max drawdown, volatilità e numero di
+  drawdown. Sotto la tabella il testo delle soglie **come lo manda il server** (`rules`): «Soglie nostre, da
+  tarare: prudente se max drawdown < 10% e volatilità annua < 15%; aggressivo se max drawdown > 25%; altrimenti
+  intermedio. Recupero del drawdown peggiore: veloce sotto 20 barre, lento oltre 100 (barre del backtest: con
+  candele intraday sono poche ore). Sotto 30 barre nessuna classe.»
 - **Campione piccolo**: badge quando i trade chiusi sono meno di 30 (`sample_warning`).
 - **Tabella dei trade** (`round_trips`): ingresso, uscita, barre, netto %, P&L, commissioni, stato,
   motivo dell'uscita (`exit_reason`: segnale, stop loss, take profit, trailing stop; «—» per il trade aperto);
@@ -192,6 +206,13 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   del mese prima (il primo contro il capitale), quindi ∏(1 + m) − 1 è il rendimento totale; un mese senza
   barre è «·». Il mese è quello della data così come arriva (UTC per l'intraday). Sul telefono la colonna
   dell'anno resta ferma mentre la tabella scorre; un Buy & Hold più corto della curva lascia vuoti i primi mesi.
+  Sopra la tabella (giro 11) un **grafico a barre** in SVG, senza librerie: per ogni mese la barra della
+  strategia (blu) e quella del Buy & Hold (arancio), il primo e l'ultimo mese **tratteggiati** perché parziali, e
+  due linee tratteggiate con la **media aritmetica dei mesi interi** («media mesi interi +0,31%», «B&H +0,62%»),
+  da `monthly_summary` (che ha anche la media su tutti i mesi, i mesi positivi e il composto). Con pochi mesi
+  (meno di 3) non c'è media e la nota lo dice; con molti mesi il grafico scorre dentro il suo riquadro (22 px a
+  mese), non la pagina. La tabella resta: è l'alternativa testuale del grafico. Con un server di prima, senza
+  `monthly_summary`, le barre ci sono senza medie e la nota dice «media non disponibile con questa API».
 - **Motore a eventi** (giro 4): con «A eventi» il backtest passa dal `PaperBroker` del bot
   (`backtest/event_driven.py`, `strict=False`), anche nel sito senza server (Pyodide). Una nota sotto
   le altre dice come compra («quantità fissa 3 a ogni acquisto» o «quota 40% della cassa») e quanti
@@ -337,6 +358,20 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   lo dà, e un grafico SVG con le due linee. Sul server di riserva la nota dice «conto di riserva»; se ci sono
   righe sulla serie simulata (`data_source` mock) la nota non dice «su dati veri» e un avviso rosso le conta. Si aggiorna con la pagina solo finché è aperto; un errore lascia i
   dati di prima con l'avviso.
+  Sotto l'andamento, **Mesi del bot** (giro 11, voce 60; `GET /api/bot/equity/monthly`, contratto I27): grafico a
+  barre bot / Buy & Hold e tabella (mese, bot %, B&H %, cicli, «parziale», «parziale: dopo una pausa», «dati
+  simulati (N cicli)»), mesi interi su dati veri, media dei mesi interi e composto. Il rendimento di un mese è
+  l'equity all'ultimo ciclo del mese contro l'ultimo ciclo del mese prima con cicli (il primo mese contro il primo
+  ciclo registrato, non il capitale iniziale), il Buy & Hold dal prezzo senza costi, i mesi in UTC. Limiti, detti
+  nella nota: il primo mese, quello in corso e quelli dopo una pausa (bot spento) sono parziali; i mesi con cicli
+  su dati simulati sono bordati di rosso; entrambi restano **fuori dalle medie**, e se un mese intero non ha
+  rendimento (equity a 0 il mese prima) la media lo dice («media su 2 mesi: gli altri mesi interi non hanno un
+  rendimento»). Con la memoria del server (senza archivio) i mesi sono solo quelli degli ultimi 2000 cicli e si
+  azzerano al riavvio; sul server di riserva sono quelli del conto di Render, non della VM; un conto azzerato o
+  un cambio di `INITIAL_CAPITAL` sullo stesso server sembra un rendimento (non si riconosce). Nel sito senza server
+  gli stessi mesi si calcolano nella pagina (`botMonthly`, la stessa regola di `core/bot_months.py`) da **tutte**
+  le righe di `state/equity.csv`, non solo dalle ultime 1000 dell'andamento. Un server di prima risponde 404 e la
+  pagina scrive «Mesi non disponibili: il server non ha ancora /api/bot/equity/monthly.».
 - **Librerie dal CDN** (Piano 66): Chart.js 4.4.1 e Lightweight Charts 5.3.0 da jsDelivr (`/npm/`, i
   file dei pacchetti npm così come sono), con versione esatta, `integrity` sha384 e
   `crossorigin="anonymous"`: un file diverso non viene eseguito, e la pagina lo dice («Grafico
@@ -408,7 +443,7 @@ QuantTradingSystem/
 
 | File | Ruolo |
 |---|---|
-| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/rating`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
+| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/bot/equity/monthly`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/rating`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
@@ -418,6 +453,7 @@ QuantTradingSystem/
 | `utils/data_fetcher.py` | `MarketDataFetcher` con cache TTL; Yahoo Finance via `yfinance`, fallback su serie GBM deterministica, sempre dichiarato (`DataInfo`) |
 | `utils/data_health.py` | `python -m utils.data_health`: prova BTC-USD e SPY su Yahoo senza ripiego, esce con 1 se una fonte non risponde o è vecchia |
 | `core/engine.py` | `TradingEngine`: ciclo periodico asincrono che allinea la posizione al segnale |
+| `core/bot_months.py` | Mesi del conto paper del bot (giro 11, contratto I27): funzioni pure (`bot_monthly`, `month_digests`, `monthly_from_digests`) usate da `TradingEngine.equity_months` per `GET /api/bot/equity/monthly`; la pagina ha la stessa regola in JavaScript (`botMonthly`), provata sulla fixture condivisa `tests/fixtures/bot_months.json`. Non è nel sito senza server |
 | `execution/broker.py` | `PaperBroker` in memoria; `AlpacaBroker` e `CcxtBroker` pronti da completare. Stati dell'ordine (`new`, `open`, `partially_filled`, `filled`, `canceled`, `rejected`, `pending_cancel`); un ordine senza liquidità è `rejected`, fuori dal registro: resta tra gli ultimi rifiutati (`rejected_orders`) |
 | `execution/reconcile.py` | `reconcile_broker(broker)`: rifà cassa, posizioni, costo medio e NAV in `Decimal` dagli ordini e segnala ogni campo del conto che non torna |
 
@@ -755,6 +791,34 @@ a 5 minuti per barre giornaliere) **solo per quelle barre**.
 Con la lente le metriche hanno `lens` = `{"used", "ambiguous_bars", "resolved", "unresolved"}` (`used`
 vero se ci sono stop attivi; `unresolved` sono le barre ambigue decise dalla regola prudente); senza
 lente la chiave non c'è e i risultati sono identici al bit.
+
+**Rispetto al Buy & Hold, profilo di rischio e mesi (giro 11).** La risposta di `/api/backtest` (anche dei lavori
+`kind=backtest` e del sito senza server, che usano la stessa `web/report.py`) ha tre chiavi in più, calcolate a
+posteriori sull'equity già pronta: `res.metrics`, la griglia e il genetico non cambiano, e i campi di prima sono
+identici (`tests/test_round11_integration.py`).
+
+- `relative_metrics` (voce 30, contratto I24): rendimenti **per barra** della strategia e del Buy & Hold della
+  stessa curva (`benchmark_curve`, stesso capitale e periodo), dalla prima barra in cui il Buy & Hold è investito
+  (t0 + 1, dopo il riscaldamento); `beta` = cov/var, `alpha_annual_pct` = alfa di Jensen (media eccesso strategia −
+  beta × media eccesso B&H) × barre l'anno, `correlation`, `tracking_error_pct` = deviazione dei rendimenti attivi ×
+  √barre l'anno, `information_ratio` = media/deviazione dei rendimenti attivi × √barre l'anno, con le stesse barre
+  l'anno e lo stesso tasso privo di rischio di Sharpe e Sortino (con le candele intraday sono metriche per candela).
+  Sotto 30 barre si calcolano lo stesso con l'avviso «stime poco affidabili»; l'IR non è definito con un tracking
+  error sotto lo 0,01% annuo (`RELATIVE_MIN_TRACKING_ERROR_PCT`: una strategia sempre investita ha beta 1 e alfa 0,
+  e col motore a eventi resterebbe solo rumore di arrotondamento). Metodo e note sono nella risposta.
+- `risk_profile` (voce 44, contratto I25): per la strategia **e** per il Buy & Hold tempo sotto il massimo del
+  drawdown peggiore (dall'ultima barra al massimo al primo ritorno a quel massimo; «non recuperato» se a fine
+  periodo è ancora sotto), tempo medio dei drawdown recuperati, recovery factor (rendimento / |max drawdown|) e una
+  classe con **soglie nostre, dichiarate nella risposta** (`thresholds`, `rules`) e da tarare: prudente se max
+  drawdown < 10% **e** volatilità annua < 15%, aggressivo se max drawdown > 25%, altrimenti intermedio; recupero
+  veloce sotto 20 barre, lento oltre 100, medio in mezzo. La classe si decide sui valori mostrati (2 decimali), così
+  numero e classe coincidono; sotto 30 barre nessuna classe («non classificato: meno di 30 barre»,
+  `RISK_UNCLASSIFIED_TEXT`). Le soglie sono in barre: con candele a 5 minuti «lento» vuol dire poche ore, e la
+  pagina mostra anche i giorni.
+- `monthly_summary` (voce 60, contratto I26): dalle righe di `monthly_returns` (stessi numeri), il primo e l'ultimo
+  mese sempre parziali (`partial_months`), media aritmetica dei mesi interi e di tutti i mesi per strategia e Buy &
+  Hold, mesi interi positivi e composto (= rendimento totale della curva). Meno di 3 mesi: nessuna media sui mesi
+  interi (`note`); indice non di date: nessun mese (`MONTHLY_NO_MONTHS_TEXT`).
 
 ### Backtest a eventi (punto 8)
 
@@ -1775,7 +1839,13 @@ archivio di prima si aggiunge da sola all'apertura. `GET /api/bot/equity?limit=`
 `{symbol, initial_capital, source, rows}`: con l'archivio acceso le righe vengono da `equity_snapshots`
 (`source` = `state_db`, sopravvivono al riavvio), altrimenti dalla memoria del processo (`memory`, al massimo
 2000 righe, si azzerano al riavvio). Se alcune scritture dell'archivio sono fallite, i cicli che mancano si
-prendono dalla memoria (`state_db+memory`): l'ultima riga è sempre il conto attuale. All'avvio il conto si ricarica
+prendono dalla memoria (`state_db+memory`): l'ultima riga è sempre il conto attuale. `GET /api/bot/equity/monthly`
+(giro 11, contratto I27) restituisce i mesi del conto paper (`{symbol, initial_capital, source, reserve, rule, first,
+last, cycles, months, summary, notes}`, regola in `core/bot_months.py`): con l'archivio da **tutte** le righe di
+`equity_snapshots` con una query aggregata (due righe lette per mese, non le ~525 000 dell'anno), altrimenti dalla
+memoria con una nota; le scritture fallite non si coprono con la memoria e una nota lo dice. Cache di 60 s, una
+lettura alla volta, mai chiamata dal ciclo del bot; `reserve` vero sul server di riserva (Render). Un numero non
+finito (valori validi ma estremi) diventa `null`, mai `Infinity`. All'avvio il conto si ricarica
 con `PaperBroker.from_state` (riconciliato con i suoi ordini; per i nuovi ordini valgono `FEE_BPS` e
 `SLIPPAGE_BPS` della configurazione).
 
