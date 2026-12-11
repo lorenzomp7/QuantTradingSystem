@@ -576,7 +576,8 @@ def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
     Candele `lens_interval` del simbolo della richiesta per il periodo più lungo che la fonte dà entro quello del
     backtest (`max_period`). Anche con `dataset=` si scaricano oggi (decisione 7 del giro 10). Mai un errore: un
     download fallito (`LENS_FETCH_REASON`), la serie simulata (chiesta o di ripiego), nessuna candela o candele
-    scaricate senza high e low numerici (`LENS_INCOMPLETE_REASON`, senza dettagli interni) danno lo spec col
+    scaricate senza high e low numerici o con un indice di date illeggibile (`lens_frame`;
+    `LENS_INCOMPLETE_REASON`, senza dettagli interni) danno lo spec col
     motivo, e il backtest usa la regola prudente (stop). Nel log simbolo ed errore vanno con %r (niente righe finte).
     """
     period = max_period(req.period, lens_interval)
@@ -592,9 +593,8 @@ def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
         return make_lens_spec(lens_interval, period, reason=LENS_EMPTY_REASON.format(lens=lens_interval))
     try:
         frame = lens_frame(frame)
-    except ValueError:
-        logger.warning("Lente %s per %r: candele senza high e low numerici, regola prudente", lens_interval,
-                       req.symbol)
+    except ValueError as exc:
+        logger.warning("Lente %s per %r: %s, regola prudente", lens_interval, req.symbol, exc)
         return make_lens_spec(lens_interval, period, reason=LENS_INCOMPLETE_REASON.format(lens=lens_interval))
     return make_lens_spec(lens_interval, period, frame, data_source=info.source)
 

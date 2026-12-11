@@ -339,6 +339,58 @@ def test_incomplete_lens_has_a_plain_reason_in_the_get_and_in_jobs(lens, engine,
     assert st["status"] == "done" and st["result"] == body
 
 
+def _with_index(index) -> pd.DataFrame:
+    return _lens_frame(TARGET_FIRST).set_axis(pd.Index(index, dtype=object) if isinstance(index, list) else index)
+
+
+_STAMPS = list(_lens_frame(TARGET_FIRST).index)
+BAD_INDEXES = {
+    "misto": [_STAMPS[0], "abc", _STAMPS[2]],                                        # non si ordina
+    "fusi_misti": [_STAMPS[0].tz_localize("UTC"), _STAMPS[1], _STAMPS[2]],           # con e senza fuso
+    "testo": pd.Index(["a", "b", "c"]),                                              # non è di date
+    "interi": pd.RangeIndex(3),
+    "date_in_testo": pd.Index([str(s) for s in _STAMPS]),
+}
+
+
+@pytest.mark.parametrize("engine", ["vectorized", "events"])
+@pytest.mark.parametrize("name", sorted(BAD_INDEXES))
+def test_lens_with_an_unreadable_index_is_200_with_the_plain_reason(name, engine, fetch, jobs_thread, monkeypatch):
+    """Indice delle candele della lente che non si ordina o non è di date: 200, motivo e stop, GET e lavori."""
+    import main
+
+    fetch(daily=_daily(AMBIGUOUS), lens=_with_index(BAD_INDEXES[name]))
+    q = {**QUERY, **STOPS, "engine": engine, "lens": "5m"}
+    r = _get(q)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["assumptions"]["lens"] == {"requested": "5m", "used": False,
+                                           "reason": LENS_INCOMPLETE_REASON.format(lens="5m"), "interval": "5m",
+                                           "period": "1mo", "data_source": None, "rows": 0, "start": None,
+                                           "end": None, "sha256": None}
+    assert _exit(body) == ("stop_loss", 95.0) and "lens" not in body["metrics"]
+    with TestClient(main.app) as client:
+        st = poll_done(client, post_job(client, "backtest", q).json()["id"])
+    assert st["status"] == "done" and st["result"] == body
+
+    captured = {}                                   # runner process: lo spec va al figlio col pickle
+
+    def fake_submit(kind_, spec_):
+        captured["spec"] = spec_
+        return {k: None for k in jobs_mod.SUBMIT_KEYS}
+
+    monkeypatch.setattr(main.jobs, "submit", fake_submit)
+    with TestClient(main.app) as client:
+        assert post_job(client, "backtest", q).status_code == 202
+    spec_ = captured["spec"]
+    args, kwargs = spec_.load(_Ctx())
+    payload = pickle.loads(pickle.dumps({"func": spec_.func, "args": tuple(args), "kwargs": dict(kwargs),
+                                         "what": spec_.what}, protocol=pickle.HIGHEST_PROTOCOL))
+    reply = job_worker.execute(payload)
+    assert reply["ok"], reply
+    assert main._encode_result(reply["result"]) == main._encode_result(body)
+
+
 def test_lens_warning_writes_symbol_and_error_with_repr(fetch, caplog):
     fetch(daily=_daily(AMBIGUOUS), error=RuntimeError("riga 1\nERROR finta"))
     with caplog.at_level("WARNING", logger="quant.main"):
