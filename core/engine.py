@@ -53,7 +53,14 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
-from strategy.quant_model import BaseStrategy, InsufficientDataError, MovingAverageCrossover, StrategyParams
+from strategy.quant_model import (
+    DEFAULT_STRATEGY,
+    BaseStrategy,
+    InsufficientDataError,
+    MovingAverageCrossover,
+    StrategyParams,
+    make_strategy,
+)
 from strategy.metrics import infer_market
 from strategy.rating import TIMEFRAME_PERIODS, last_closed, technical_rating
 from utils import data_fetcher as _data_fetcher
@@ -294,6 +301,29 @@ def _sizer_name(cfg) -> str:
     return "percent"
 
 
+def strategy_from_settings(cfg) -> BaseStrategy:
+    """
+    Strategia del bot dalla configurazione (STRATEGY, STRATEGY_PARAMS; contratto I21). Per le medie mobili
+    esattamente l'oggetto di sempre (finestre SHORT_WINDOW/LONG_WINDOW, capitale, commissioni, slippage); per
+    le altre `make_strategy` con i campi di STRATEGY_PARAMS più capitale, commissioni e slippage. Gli stop
+    della strategia non si leggono qui.
+    """
+    name = getattr(cfg, "strategy", None) or DEFAULT_STRATEGY
+    if name == DEFAULT_STRATEGY:
+        return MovingAverageCrossover(
+            StrategyParams(
+                short_window=cfg.short_window,
+                long_window=cfg.long_window,
+                initial_capital=cfg.initial_capital,
+                fee_bps=cfg.fee_bps,
+                slippage_bps=cfg.slippage_bps,
+            )
+        )
+    return make_strategy(name, {**(getattr(cfg, "strategy_params", None) or {}),
+                                "initial_capital": cfg.initial_capital, "fee_bps": cfg.fee_bps,
+                                "slippage_bps": cfg.slippage_bps})
+
+
 # Storia dell'equity del bot (voce 65, contratto I13): stesse colonne di equity.csv del bot senza VM
 # (tools/bot_once.py, EQUITY_FIELDS più order_reason). In memoria al massimo EQUITY_HISTORY_MAX righe;
 # con l'archivio acceso si legge da equity_snapshots.
@@ -335,15 +365,7 @@ class TradingEngine:
         self.symbol = cfg.symbol
         # Periodo che il fetcher userà davvero: ridotto se troppo lungo per l'intervallo.
         self.data_period = clamp_period(cfg.data_period, cfg.data_interval)
-        self.strategy = strategy or MovingAverageCrossover(
-            StrategyParams(
-                short_window=cfg.short_window,
-                long_window=cfg.long_window,
-                initial_capital=cfg.initial_capital,
-                fee_bps=cfg.fee_bps,
-                slippage_bps=cfg.slippage_bps,
-            )
-        )
+        self.strategy = strategy or strategy_from_settings(cfg)
         self.fetcher = fetcher or MarketDataFetcher(
             source=cfg.data_source, cache_ttl_seconds=min(cfg.loop_interval_seconds, 300)
         )
@@ -1251,10 +1273,23 @@ class TradingEngine:
         sizing = self._size_buy(price, Target(self.symbol, 1.0))
         return sizing.intent.quantity if sizing.intent is not None else 0.0
 
+    def strategy_summary(self) -> tuple[str, dict]:
+        """
+        (nome, parametri specifici) della strategia del bot, per la riga INFO all'avvio (contratto I21): i campi
+        di `param_specs` (finestre per le medie mobili, STRATEGY_PARAMS completati dai predefiniti per le altre);
+        per una strategia non registrata (test) i parametri sono vuoti.
+        """
+        params = self.strategy.params
+        specs = getattr(type(self.strategy), "param_specs", ()) or ()
+        return self.strategy.name, {s.name: getattr(params, s.name, None) for s in specs}
+
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:
         assert self._stop_event is not None
         logger.info("Bot avviato su %s (intervallo %ss).", self.symbol, self.cfg.loop_interval_seconds)
+        name, params = self.strategy_summary()
+        logger.info("Strategia del bot: %r, parametri %s", name,
+                    ", ".join(f"{k}={v!r}" for k, v in params.items()) or "nessuno")
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.run_cycle)

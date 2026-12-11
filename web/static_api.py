@@ -23,9 +23,9 @@ import pandas as pd
 
 from strategy.quant_model import (
     EXECUTIONS,
-    MovingAverageCrossover,
     StrategyParams,
     resolve_position_size,
+    strategy_from_params,
 )
 from utils.data_fetcher import (
     BACKTEST_PERIODS,
@@ -35,7 +35,14 @@ from utils.data_fetcher import (
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import backtest_response, check_dataset, parse_dataset, parse_flag
+from web.report import (
+    backtest_response,
+    check_dataset,
+    parse_dataset,
+    parse_flag,
+    parse_strategy_query,
+    strategies_response,
+)
 from web.rating import STATIC_INTRADAY_REASON, parse_rating_query, rating_response
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
@@ -76,7 +83,11 @@ def _int(params: dict, name: str, default: int, lo: int, hi: int) -> int:
 
 
 def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
-    """Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri)."""
+    """
+    Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri).
+    I parametri sono la dataclass della strategia scelta con `strategy` (contratto I21, `parse_strategy_query`):
+    senza, `StrategyParams` delle medie mobili come sempre.
+    """
     raw_symbol = str(params.get("symbol", DEFAULT_SYMBOL))
     symbol = raw_symbol.strip()
     # Come l'API: la lunghezza si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi.
@@ -129,16 +140,14 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
     execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
-    strat = StrategyParams(
-        short_window=_int(params, "short_window", DEFAULT_SHORT_WINDOW, 1, 400),
-        long_window=_int(params, "long_window", DEFAULT_LONG_WINDOW, 2, 500),
-        initial_capital=capital,
-        fee_bps=fee,
-        execution=execution,
-        slippage_bps=slippage,
-        position_size_pct=resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT),
-        **exits,
-    )
+    common = {"initial_capital": capital, "fee_bps": fee, "execution": execution, "slippage_bps": slippage,
+              "position_size_pct": resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT), **exits}
+    # Finestre SMA con `_int` come sempre (l'API le converte con i Query di pydantic), solo se presenti: con
+    # un'altra strategia una finestra è un parametro sconosciuto (`parse_strategy_query`).
+    windows = {name: _int(params, name, 0, lo, hi)
+               for name, lo, hi in (("short_window", 1, 400), ("long_window", 2, 500)) if name in params}
+    strat = parse_strategy_query(params, common, mapped=windows, defaults={
+        "moving_average_crossover": {"short_window": DEFAULT_SHORT_WINDOW, "long_window": DEFAULT_LONG_WINDOW}})
     return symbol, period, interval, strat
 
 
@@ -175,7 +184,7 @@ def _run(params: dict, csv_text: str | None):
     check_dataset(dataset, data, symbol.upper(), interval, period)
     bpy = backtest_bars_per_year(symbol, interval, source)
     tail = {"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source}
-    return MovingAverageCrossover(strat), data, bpy, tail
+    return strategy_from_params(strat), data, bpy, tail
 
 
 # Interi come li accetta il Query `int` dell'API (pydantic, modalità lax, da testo): spazi ai bordi, segno,
@@ -248,6 +257,11 @@ def costs(params: dict, csv_text: str | None) -> dict:
     out = cost_sensitivity(strategy, data, bars_per_year=bpy)
     out.update(tail)
     return out
+
+
+def strategies() -> dict:
+    """Come GET /api/strategies (contratto I21), con i predefiniti delle dataclass (nel browser non c'è config)."""
+    return strategies_response(None)
 
 
 # Consenso tecnico (voce 42, contratto I20): solo il giornaliero, dallo snapshot o dalla serie mock.

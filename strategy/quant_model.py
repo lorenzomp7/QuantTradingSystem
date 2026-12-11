@@ -29,8 +29,12 @@ implementare `generate_signals()`: backtest e metriche sono riutilizzati.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -307,14 +311,112 @@ class BacktestResult:
         return out
 
 
+# ============================================================== Registro delle strategie
+# Giro 10, voce 72, contratto I21: strategie scelte per nome (API, sito, studi, bot). Idea della registrazione
+# con `__init_subclass__` da pyrobosim (MIT), codice nostro. Si registra solo una sottoclasse di `BaseStrategy`
+# che dichiara `params_class` nel proprio corpo (opt-in esplicito): le classi di prova dei test no.
+# Definito prima di `BaseStrategy` perché le strategie di questo modulo si registrano mentre si carica.
+@dataclass(frozen=True)
+class ParamSpec:
+    """
+    Parametro specifico di una strategia, come lo leggono API, sito e pagina: nome del campo della
+    dataclass, etichetta, tipo (`"int"` o `"float"`) e limiti `lo`–`hi` (compresi, salvo `lo_open`/`hi_open`).
+    """
+
+    name: str
+    label: str
+    kind: str
+    lo: float
+    hi: float
+    lo_open: bool = False
+    hi_open: bool = False
+
+    def check(self, value):
+        """`value` (già int o float) se sta nei limiti, altrimenti ValueError con STRATEGY_RANGE_TEXT."""
+        ok = ((value > self.lo if self.lo_open else value >= self.lo)
+              and (value < self.hi if self.hi_open else value <= self.hi))
+        if not ok:                                   # NaN compreso: ogni confronto è falso
+            try:
+                shown = format(value, "g")
+            except (OverflowError, TypeError, ValueError):   # intero enorme (JSON di STRATEGY_PARAMS)
+                shown = _received(str(value))
+            text = STRATEGY_RANGE_TEXT.replace("{value:g}", "{value}")
+            raise ValueError(text.format(
+                field=self.name, lo=self.lo, hi=self.hi, value=shown,
+                lo_side="escluso" if self.lo_open else "compreso", hi_side="escluso" if self.hi_open else "compreso"))
+        return value
+
+
+# Campi comuni a ogni dataclass di parametri (capitale, costi, esecuzione, quota, uscite): hanno i loro
+# parametri nell'API e nel bot. Gli altri campi sono «specifici» e vanno descritti da `param_specs`.
+COMMON_PARAM_FIELDS = ("initial_capital", "fee_bps", "risk_free_rate", "execution", "slippage_bps",
+                       "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct")
+DEFAULT_STRATEGY = "moving_average_crossover"
+STRATEGY_CHOICE_TEXT = "strategy deve essere uno di {choices}, ricevuto {received}"
+STRATEGY_FIELDS_TEXT = "parametri sconosciuti per {strategy}: {unknown}; ammessi: {allowed}"
+STRATEGY_INT_TEXT = "{field} deve essere un intero, ricevuto {raw!r}"
+STRATEGY_NUMBER_TEXT = "{field} deve essere un numero"
+STRATEGY_RANGE_TEXT = "{field} deve essere tra {lo:g} ({lo_side}) e {hi:g} ({hi_side}), ricevuto {value:g}"
+_STRATEGY_NAME = re.compile(r"[a-z][a-z0-9_]{1,39}")
+_REGISTRY: dict[str, type] = {}
+
+
+def _register(cls: type) -> None:
+    """
+    Registra `cls` sotto `cls.name`. TypeError (all'import) se il nome non è valido, se `params_class` non è
+    una dataclass con tutti i campi comuni o se `param_specs` non descrive, nello stesso ordine, i suoi campi
+    specifici. Un nome già preso da un'altra classe è un TypeError, e così una `params_class` già usata da
+    un'altra classe (`strategy_from_params` sceglie dal tipo dei parametri); la stessa `module.qualname`
+    (reload del modulo) sostituisce la classe registrata.
+    """
+    name = cls.__dict__.get("name", getattr(cls, "name", None))
+    where = f"{cls.__module__}.{cls.__qualname__}"
+    if not isinstance(name, str) or not _STRATEGY_NAME.fullmatch(name):
+        raise TypeError(f"{where}: nome di strategia non valido {name!r} (serve [a-z][a-z0-9_]{{1,39}})")
+    pc = cls.params_class
+    if not (isinstance(pc, type) and dataclasses.is_dataclass(pc)):
+        raise TypeError(f"{where}: params_class deve essere una dataclass, ricevuto {pc!r}")
+    names = [f.name for f in dataclasses.fields(pc)]
+    missing = [n for n in COMMON_PARAM_FIELDS if n not in names]
+    if missing:
+        raise TypeError(f"{where}: a {pc.__name__} mancano i campi comuni {missing}")
+    specific = [n for n in names if n not in COMMON_PARAM_FIELDS]
+    specs = tuple(cls.param_specs)
+    if [s.name for s in specs] != specific or any(s.kind not in ("int", "float") for s in specs):
+        raise TypeError(f"{where}: param_specs deve descrivere, nello stesso ordine, i campi {specific} di "
+                        f"{pc.__name__} (tipo int o float), ricevuto {[s.name for s in specs]}")
+    old = _REGISTRY.get(name)
+    if old is not None and f"{old.__module__}.{old.__qualname__}" != where:
+        raise TypeError(f"strategia {name!r} già registrata da {old.__module__}.{old.__qualname__}")
+    # `strategy_from_params` sceglie la strategia dal tipo dei parametri: due strategie con la stessa dataclass
+    # farebbero girare la seconda come la prima, senza avvisi.
+    for other_name, other in _REGISTRY.items():
+        other_where = f"{other.__module__}.{other.__qualname__}"
+        if other.params_class is pc and other_where != where:
+            raise TypeError(f"{where}: {pc.__name__} è già la dataclass dei parametri di {other_where} "
+                            f"({other_name!r}): ogni strategia ha la sua dataclass dei parametri")
+    _REGISTRY[name] = cls
+
+
 # ============================================================== Strategie
 class BaseStrategy(ABC):
     """Interfaccia comune a tutte le strategie."""
 
     name: str = "base"
+    # Registro (contratto I21): etichetta e descrizione per /api/strategies, dataclass dei parametri e
+    # parametri specifici. Dichiarare `params_class` nel corpo della classe la registra (`_register`).
+    label: ClassVar[str] = ""
+    description: ClassVar[str] = ""
+    params_class: ClassVar[type | None] = None
+    param_specs: ClassVar[tuple[ParamSpec, ...]] = ()
     # Colonne di `generate_signals` che sono indicatori, per `warmup_report`. None = tutte le colonne numeriche
     # aggiunte ai dati, tolte `signal`, `position` e `in_market`: va dichiarato da chi aggiunge altre colonne.
     indicator_columns: tuple[str, ...] | None = None
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if "params_class" in cls.__dict__:      # opt-in esplicito: le sottoclassi dei test non si registrano
+            _register(cls)
 
     def __init__(self, params: StrategyParams | None = None) -> None:
         self.params = params or StrategyParams()
@@ -556,6 +658,13 @@ class MovingAverageCrossover(BaseStrategy):
     """Strategia trend-following basata sull'incrocio di due SMA."""
 
     name = "moving_average_crossover"
+    label = "Incrocio di medie mobili (SMA)"
+    description = ("Long quando la media mobile semplice breve è sopra quella lunga, altrimenti in liquidità; "
+                   "il segnale alla chiusura di una candela diventa un ordine sulla candela dopo.")
+    params_class = StrategyParams
+    # Stessi limiti dei Query di /api/backtest.
+    param_specs = (ParamSpec("short_window", "SMA breve", "int", 1, 400),
+                   ParamSpec("long_window", "SMA lunga", "int", 2, 500))
 
     def warmup_bars(self) -> int:
         """La SMA lunga è definita dalla barra `long_window − 1`."""
@@ -1258,3 +1367,62 @@ def compute_metrics(
         **rt,
         **ci,
     }
+
+
+# ============================================================== Strategie per nome
+# Funzioni pubbliche del registro (contratto I21), usate da API, sito, studi e bot.
+def _received(value) -> str:
+    """Valore ricevuto nei messaggi: repr, troncato a 40 caratteri con «…» (come KIND_DETAIL dei lavori)."""
+    if isinstance(value, str) and len(value) > 40:
+        value = value[:40] + "…"
+    return repr(value)
+
+
+def strategy_names() -> tuple[str, ...]:
+    """Nomi registrati, in ordine di registrazione (medie mobili, poi RSI/MACD)."""
+    return tuple(_REGISTRY)
+
+
+def strategy_class(name) -> type[BaseStrategy]:
+    """Classe registrata con quel nome; ValueError con STRATEGY_CHOICE_TEXT se sconosciuto."""
+    cls = _REGISTRY.get(name) if isinstance(name, str) else None
+    if cls is None:
+        raise ValueError(STRATEGY_CHOICE_TEXT.format(choices=list(_REGISTRY), received=_received(name)))
+    return cls
+
+
+def strategy_specific_fields(name: str) -> tuple[str, ...]:
+    """Campi specifici della strategia (quelli di `param_specs`, nell'ordine della dataclass)."""
+    return tuple(s.name for s in strategy_class(name).param_specs)
+
+
+def all_strategy_fields() -> frozenset[str]:
+    """Unione dei campi specifici di tutte le strategie registrate."""
+    return frozenset(s.name for cls in _REGISTRY.values() for s in cls.param_specs)
+
+
+def make_strategy(name: str, params: Mapping[str, Any] | None = None) -> BaseStrategy:
+    """
+    Strategia `name` con i parametri `params` (campi della sua dataclass; mancanti = predefiniti).
+    Nome sconosciuto → ValueError STRATEGY_CHOICE_TEXT; chiavi che non sono campi della dataclass →
+    ValueError STRATEGY_FIELDS_TEXT; gli errori di `__post_init__` passano così come sono.
+    """
+    cls = strategy_class(name)
+    values = dict(params or {})
+    allowed = {f.name for f in dataclasses.fields(cls.params_class)}
+    unknown = sorted(str(k) for k in values if k not in allowed)
+    if unknown:
+        raise ValueError(STRATEGY_FIELDS_TEXT.format(strategy=name, unknown=unknown,
+                                                     allowed=sorted(strategy_specific_fields(name))))
+    return cls(cls.params_class(**values))
+
+
+def strategy_from_params(params) -> BaseStrategy:
+    """
+    Strategia registrata il cui `params_class` è esattamente il tipo di `params` (ValueError se nessuna).
+    Al più una: `_register` rifiuta due strategie con la stessa dataclass dei parametri.
+    """
+    for cls in _REGISTRY.values():
+        if cls.params_class is type(params):
+            return cls(params)
+    raise ValueError(f"nessuna strategia registrata per i parametri {type(params).__name__}")

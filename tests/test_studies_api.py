@@ -299,7 +299,8 @@ def test_backtest_parameter_names_match_the_api():
 
     import main
 
-    assert set(studies.BACKTEST_PARAMS) == set(inspect.signature(main.BacktestRequest.__init__).parameters) - {"self"}
+    # «request»: la richiesta serve a leggere i campi della strategia scelta (contratto I21).
+    assert set(studies.BACKTEST_PARAMS) == set(inspect.signature(main.BacktestRequest.__init__).parameters) - {"self", "request"}
 
 
 def test_long_values_are_rejected_before_int_and_echo_is_truncated():

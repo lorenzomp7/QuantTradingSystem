@@ -604,3 +604,101 @@ def check_dataset(requested: str | None, data: pd.DataFrame, symbol: str, interv
     """
     if requested is not None and dataset_sha256(data) != requested:
         raise DatasetUnavailableError(dataset_gone_text(requested, symbol, interval, period))
+
+
+# ------------------------------------------------ Strategia per nome (giro 10, voce 72, contratto I21)
+# Parametro `strategy` di /api/backtest, /api/backtest/costs, degli studi, dei lavori e del sito senza server,
+# e catalogo di GET /api/strategies. Stessa funzione per API e sito: stessi testi d'errore.
+MA_ONLY_STUDIES = ("holdout", "grid")             # cercano coppie di medie mobili: solo moving_average_crossover
+_STUDY_KINDS = ("holdout", "monte-carlo", "signal-study", "grid", "multi")
+# Interi come il Query `int` dell'API (pydantic, da testo): segno, cifre ASCII con «_» tra le cifre, al più una
+# parte decimale di soli zeri (come static_api._INT_TEXT).
+_STRATEGY_INT_RE = re.compile(r"[+-]?[0-9](?:_?[0-9])*(?:\.0+)?")
+_STRATEGY_MAX_TEXT = 300                           # caratteri: oltre, errore prima di int() e float()
+
+
+def _strategy_echo(raw):
+    """Valore ricevuto nei messaggi: un testo oltre 40 caratteri si tronca con «…»."""
+    return raw[:40] + "…" if isinstance(raw, str) and len(raw) > 40 else raw
+
+
+def _strategy_field(spec, raw):
+    """Un campo specifico dalla richiesta (testo o numero), convertito e controllato con il suo ParamSpec."""
+    from strategy.quant_model import STRATEGY_INT_TEXT, STRATEGY_NUMBER_TEXT
+
+    text = str(raw).strip()
+    if spec.kind == "int":
+        if len(text) > _STRATEGY_MAX_TEXT or not _STRATEGY_INT_RE.fullmatch(text):
+            raise ValueError(STRATEGY_INT_TEXT.format(field=spec.name, raw=_strategy_echo(raw)))
+        value = int(text.split(".")[0])
+    else:
+        try:
+            if len(text) > _STRATEGY_MAX_TEXT or not text.isascii():
+                raise ValueError(text)
+            value = float(text)
+        except ValueError as exc:
+            raise ValueError(STRATEGY_NUMBER_TEXT.format(field=spec.name)) from exc
+    return spec.check(value)
+
+
+def parse_strategy_query(raw, common: dict, mapped=None, defaults=None):
+    """
+    Parametri della strategia scelta dalla richiesta (contratto I21); restituisce la dataclass dei parametri.
+
+    1. `raw["strategy"]`: None o assente = DEFAULT_STRATEGY; nessuna pulizia del testo; sconosciuta →
+       ValueError STRATEGY_CHOICE_TEXT.
+    2. Campi «della strategia» = chiavi di `raw` tra `all_strategy_fields()` (None = assenti), più quelle di
+       `mapped` già convertite dal chiamante (finestre SMA: Query di pydantic nell'API, `_int` nel sito; None =
+       assenti). `mapped` vince su `raw`.
+    3. I campi della strategia scelta si convertono con i suoi `param_specs` (testi «deve essere un intero»,
+       «deve essere un numero», «deve essere tra …»); mancanti = `defaults[nome][campo]` o predefiniti della
+       dataclass.
+    4. Un campo di un'altra strategia arriva a `make_strategy`, che lo rifiuta con STRATEGY_FIELDS_TEXT (anche
+       `rsi_window` senza `strategy`: niente backtest delle medie mobili che ignora in silenzio un parametro).
+    5. `make_strategy(nome, {**common, **campi})`: i vincoli di `__post_init__` passano così come sono.
+    """
+    from strategy.quant_model import DEFAULT_STRATEGY, all_strategy_fields, make_strategy, strategy_class
+
+    name = raw.get("strategy")
+    name = DEFAULT_STRATEGY if name is None else name
+    cls = strategy_class(name)
+    mapped = {k: v for k, v in dict(mapped or {}).items() if v is not None}
+    given = {k: v for k, v in raw.items() if k in all_strategy_fields() and v is not None}
+    given.update(mapped)
+    own = dict((defaults or {}).get(name) or {})
+    values = {}
+    for spec in cls.param_specs:
+        if spec.name in mapped:
+            values[spec.name] = mapped[spec.name]
+        elif spec.name in given:
+            values[spec.name] = _strategy_field(spec, given[spec.name])
+        elif spec.name in own:
+            values[spec.name] = own[spec.name]
+    foreign = {k: v for k, v in given.items() if k not in values}
+    return make_strategy(name, {**common, **values, **foreign}).params
+
+
+def strategies_response(defaults=None) -> dict:
+    """
+    JSON di GET /api/strategies (contratto I21), uguale nel sito (`static_api.strategies`): strategia
+    predefinita e, per ogni strategia registrata, nome, etichetta, descrizione, studi che la accettano e
+    parametri specifici con tipo, limiti e predefinito (`defaults[nome]` se c'è, altrimenti la dataclass).
+    """
+    import dataclasses
+
+    from strategy.quant_model import DEFAULT_STRATEGY, StrategyParams, strategy_class, strategy_names
+
+    out = []
+    for name in strategy_names():
+        cls = strategy_class(name)
+        base = {f.name: f.default for f in dataclasses.fields(cls.params_class)}
+        own = dict((defaults or {}).get(name) or {})
+        cast = {"int": int, "float": float}
+        params = [{"name": s.name, "label": s.label, "type": s.kind, "min": cast[s.kind](s.lo),
+                   "max": cast[s.kind](s.hi), "min_open": bool(s.lo_open), "max_open": bool(s.hi_open),
+                   "default": cast[s.kind](own.get(s.name, base[s.name]))}
+                  for s in cls.param_specs]
+        studies = [k for k in _STUDY_KINDS if cls.params_class is StrategyParams or k not in MA_ONLY_STUDIES]
+        out.append({"name": name, "label": cls.label, "description": cls.description, "studies": studies,
+                    "params": params})
+    return {"default": DEFAULT_STRATEGY, "strategies": out}

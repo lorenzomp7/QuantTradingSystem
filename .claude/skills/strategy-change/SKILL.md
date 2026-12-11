@@ -22,6 +22,16 @@ description: Procedura per aggiungere o modificare una strategia, il backtest o 
 - `warmup_bars()`: indice della prima barra con tutti gli indicatori definiti (0 se non servono).
   Il backtest valuta strategia e Buy & Hold solo da lì.
 - Non toccare `BaseStrategy.backtest`: applica già il ritardo di una barra e i costi.
+- Registro (contratto I21): dichiara nel corpo della classe `params_class` (la sua dataclass, con tutti i
+  campi di `COMMON_PARAM_FIELDS`), `label`, `description` e `param_specs` (un `ParamSpec` per ogni campo
+  specifico, nello stesso ordine della dataclass, con tipo e limiti): così la strategia si registra da sola
+  (`__init_subclass__`) e la scelgono per nome API e sito (`strategy=`, `GET /api/strategies`), studi e bot
+  (`STRATEGY`, `STRATEGY_PARAMS`). Senza `params_class` nel corpo non si registra (le classi dei test).
+  Nome già usato o `param_specs` incoerenti = `TypeError` all'import. Una strategia concreta in
+  `strategy/` deve essere registrata (`tests/test_strategy_registry.py`). Training/test e griglia
+  restano solo per le medie mobili (`web.studies.check_study_strategy`).
+- Per costruire una strategia dai parametri usa `strategy_from_params(params)` o
+  `make_strategy(nome, campi)`, non `MovingAverageCrossover(...)` scritto a mano.
 
 ## 3. Regole che non si cambiano
 - La posizione detenuta in t è il segnale di t-1 (`shift(1)` in `backtest`).
