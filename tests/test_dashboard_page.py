@@ -13,9 +13,11 @@ tools/smoke_dashboard.sh e tools/smoke_static.sh.
 
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -131,7 +133,13 @@ const NOW = Date.parse("{NOW}");
 const back = (seconds) => new Date(NOW - seconds * 1000).toISOString();
 console.log(JSON.stringify({expression}));
 """
-    out = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
+    # Da un file e non con «node -e»: il blocco delle funzioni pure supera i 128 KB che un solo argomento può avere.
+    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as f:
+        f.write(code)
+    try:
+        out = subprocess.run(["node", f.name], capture_output=True, text=True, timeout=30)
+    finally:
+        os.unlink(f.name)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -4634,8 +4642,9 @@ def test_page_bot_equity_loads_only_when_opened_and_refreshes_while_open(page):
         { timestamp: "2026-12-01T11:00:00", price: 102, equity: 10100, cash: 0, position: 99, action: "BUY", order_reason: null }] });
       const html = p.el("boteq").innerHTML, note = p.el("boteq-note").textContent;
       await p.tick();
-      const again = p.sentTo("/api/bot/equity");
-      await p.respond("/api/bot/equity", 500, {});
+      // «/api/bot/equity?»: dal giro 11 dopo l'andamento parte anche /api/bot/equity/monthly, che contiene lo stesso testo.
+      const again = p.sentTo("/api/bot/equity?");
+      await p.respond("/api/bot/equity?", 500, {});
       return { closed, q, html, note, again, kept: p.el("boteq").innerHTML === html, after: p.el("boteq-note").textContent };
     """)
     assert u["closed"] == 0 and u["q"] == {"limit": "1000"} and u["again"] == 2
@@ -7610,3 +7619,459 @@ def test_smoke_scripts_cover_round10():
     assert 'header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies"' in dash, "CORS della GET con PAGES=1"
     # I23: status.json di bot_once con il solo stato delle uscite in last_signal (stop accesi, nessun segnale ancora).
     assert 's["last_signal"] = {"strategy_exit": {"state":' in static and 'assert u["signal"] == "—" and u["fired"] is None' in static
+
+
+# ------------------------------------------- Giro 11: metriche relative, profilo di rischio, mesi (voci 30, 44 e 60)
+# I casi dei mesi del bot del Piano del giro 11 (3.6), scritti a mano finché non c'è tests/fixtures/bot_months.json (Lotto D):
+# con la fixture la pagina deve dare esattamente il suo `expected`; senza, quello di _ref_bot_monthly, la regola 3.1 scritta
+# qui in Python riga per riga (e, se c'è, quello di core.bot_months.bot_monthly).
+def _row(ts, equity, price, source="yahoo"):
+    return {"timestamp": ts, "equity": equity, "price": price, "data_source": source}
+
+
+BOT_MONTH_CASES = [
+    ("base", [_row("2026-01-15T10:00:00+00:00", 10000, 100), _row("2026-01-31T23:00:00+00:00", 10100, 101),
+              _row("2026-02-10T10:00:00Z", 10201, 99), _row("2026-02-28T10:00:00+00:00", 10302.01, 100),
+              _row("2026-04-02T10:00:00+00:00", 10200, 98, "mock"), _row("2026-04-30T10:00:00+00:00", 10404, 102)]),
+    ("gap", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 10100, 101),
+             _row("2026-02-15T10:00:00+00:00", 10200, 102), _row("2026-02-27T10:00:00+00:00", 10150, 100),
+             _row("2026-04-03T10:00:00+00:00", 10300, 103), _row("2026-04-29T10:00:00+00:00", 10400, 104),
+             _row("2026-05-02T10:00:00+00:00", 10450, 105)]),
+    ("mock", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 10050, 100.5),
+              _row("2026-02-27T10:00:00+00:00", 10150, 101), _row("2026-03-10T10:00:00+00:00", 10100, 99, "mock"),
+              _row("2026-03-31T10:00:00+00:00", 10250, 102), _row("2026-04-30T10:00:00+00:00", 10300, 103),
+              _row("2026-05-05T10:00:00+00:00", 10320, 104)]),
+    ("invalid", [_row("2026-01-10T10:00:00+00:00", 10000, 100), _row("2026-01-20T10:00:00+00:00", None, 100),
+                 _row("2026-01-21T10:00:00+00:00", 10010, 0), _row("2026-01-22T10:00:00+00:00", "abc", 100),
+                 _row("2026-01-23T10:00:00+01:00", 10020, 100), _row("2026-13-01T10:00:00+00:00", 10030, 100),
+                 _row("2026-02-10T10:00:00+00:00", 10100, 101)]),
+    ("same_month", [_row("2026-03-02T10:00:00+00:00", 10000, 100), _row("2026-03-03T10:00:00+00:00", 10010, 100.2),
+                    _row("2026-03-04T10:00:00+00:00", 9990, 99.9)]),
+    ("empty", []),
+    ("zero_equity", [_row("2026-01-05T10:00:00+00:00", 10000, 100), _row("2026-01-31T10:00:00+00:00", 9000, 95),
+                     _row("2026-02-28T10:00:00+00:00", 0, 90), _row("2026-03-31T10:00:00+00:00", 500, 92),
+                     _row("2026-04-15T10:00:00+00:00", 600, 93)]),
+    ("formats", [_row("2026-03-01T00:00:00Z", 10000, 100), _row("2026-03-01T00:00:00+00:00", 10001, 100.1),
+                 _row("2026-03-01T00:00:00", 10002, 100.2), _row("2026-03-01T00:00:00.123456", 10003, 100.3),
+                 _row("2026-04-01T00:00:00.5Z", 10100, 101)]),
+]
+BOT_MONTHS_RULE_TEXT = (
+    "Rendimento di ogni mese del conto paper del bot: equity all'ultimo ciclo del mese contro l'ultimo ciclo "
+    "del mese prima con cicli (il primo mese contro il primo ciclo registrato); Buy & Hold dal prezzo, "
+    "senza costi. Mesi in UTC. Il primo mese, quello in corso e quelli dopo una pausa sono parziali; i mesi "
+    "con cicli su dati simulati sono segnalati. Le medie sono sui soli mesi interi su dati veri.")
+FIXTURE_BOT_MONTHS = Path(__file__).resolve().parent / "fixtures" / "bot_months.json"
+
+
+def _ref_bot_monthly(rows):
+    """Regola 3.1 del Piano del giro 11, solo per i test della pagina (il codice vero è core/bot_months.py del Lotto D)."""
+    stamp = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)?$")
+    fin = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+    months, skipped = {}, 0
+    for r in rows:
+        ts = r.get("timestamp") if isinstance(r, dict) else None
+        if not (isinstance(ts, str) and stamp.fullmatch(ts) and fin(r.get("equity")) and r["equity"] >= 0
+                and fin(r.get("price")) and r["price"] > 0):
+            skipped += 1
+            continue
+        row = {"timestamp": ts, "equity": r["equity"], "price": r["price"]}
+        d = months.setdefault(ts[:7], {"month": ts[:7], "cycles": 0, "mock_cycles": 0, "first": row, "last": row})
+        d["cycles"] += 1
+        d["last"] = row
+        d["mock_cycles"] += r.get("data_source") == "mock"
+    digests = [months[k] for k in sorted(months)]
+    z = lambda v: None if v is None else v + 0.0
+    pct = lambda b, a: None if a == 0 else z((b / a - 1) * 100)
+    prev = lambda m: f"{int(m[:4]) - 1:04d}-12" if m[5:] == "01" else f"{m[:4]}-{int(m[5:]) - 1:02d}"
+
+    def mean(xs):
+        v = [x for x in xs if x is not None]
+        return z(sum(v) / len(v)) if v else None
+    if not digests:
+        return {"first": None, "last": None, "cycles": 0, "months": [], "summary": {
+            "months": 0, "full_months": 0, "simulated_months": 0, "mean_full_pct": None, "buy_hold_mean_full_pct": None,
+            "positive_full_months": 0, "compounded_pct": None, "buy_hold_compounded_pct": None, "skipped_rows": skipped}}
+    base, end, n, out = digests[0]["first"], digests[-1]["last"], len(digests), []
+    for i, d in enumerate(digests):
+        before = digests[i - 1]["last"] if i else base
+        gap = i > 0 and digests[i - 1]["month"] != prev(d["month"])
+        out.append({"month": d["month"], "return_pct": pct(d["last"]["equity"], before["equity"]),
+                    "buy_hold_pct": pct(d["last"]["price"], before["price"]), "start": d["first"]["timestamp"],
+                    "end": d["last"]["timestamp"], "cycles": d["cycles"], "mock_cycles": d["mock_cycles"],
+                    "partial": i == 0 or i == n - 1 or gap, "gap_before": gap, "simulated": d["mock_cycles"] > 0})
+    full = [m for m in out if not m["partial"] and not m["simulated"]]
+    return {"first": base["timestamp"], "last": end["timestamp"], "cycles": sum(d["cycles"] for d in digests), "months": out,
+            "summary": {"months": n, "full_months": len(full), "simulated_months": sum(m["simulated"] for m in out),
+                        "mean_full_pct": mean([m["return_pct"] for m in full]),
+                        "buy_hold_mean_full_pct": mean([m["buy_hold_pct"] for m in full]),
+                        "positive_full_months": sum(m["return_pct"] is not None and m["return_pct"] > 0 for m in full),
+                        "compounded_pct": None if any(m["return_pct"] is None for m in out) else pct(end["equity"], base["equity"]),
+                        "buy_hold_compounded_pct": None if any(m["buy_hold_pct"] is None for m in out) else pct(end["price"], base["price"]),
+                        "skipped_rows": skipped}}
+
+
+def _bot_month_cases():
+    """[(nome, righe, atteso)]: dalla fixture del Lotto D se c'è, altrimenti i casi scritti qui con _ref_bot_monthly."""
+    if FIXTURE_BOT_MONTHS.exists():
+        return [(c["name"], c["rows"], c["expected"]) for c in json.loads(FIXTURE_BOT_MONTHS.read_text(encoding="utf-8"))]
+    return [(name, rows, _ref_bot_monthly(rows)) for name, rows in BOT_MONTH_CASES]
+
+
+def _same_json(a, b) -> bool:
+    """Stesso JSON a meno di 1 contro 1.0 (JSON.stringify non scrive «.0»): numeri uguali, booleani mai uguali a 0/1."""
+    def norm(x):
+        if isinstance(x, bool) or x is None or isinstance(x, str):
+            return x
+        if isinstance(x, (int, float)):
+            return ("n", float(x))
+        if isinstance(x, list):
+            return [norm(v) for v in x]
+        return {k: norm(v) for k, v in x.items()}
+    return norm(a) == norm(b)
+
+
+def _js_bot_monthly_all(cases):
+    return run_js("[" + ", ".join(f"botMonthly({json.dumps(rows)})" for _, rows, _ in cases) + "]")
+
+
+@needs_node
+def test_bot_monthly_in_the_page_is_exactly_the_shared_rule():
+    cases = _bot_month_cases()
+    got = _js_bot_monthly_all(cases)
+    for (name, _, expected), g in zip(cases, got):
+        # Uguaglianza esatta (stessi numeri bit per bit, stesse chiavi, null dove Python ha None).
+        assert _same_json(g, expected), (name, g, expected)
+    try:   # dopo il merge del Lotto D: anche la funzione Python vera
+        from core.bot_months import bot_monthly
+    except ImportError:
+        return
+    for (name, rows, _), g in zip(cases, got):
+        assert _same_json(g, bot_monthly(rows)), name
+
+
+@needs_node
+def test_bot_monthly_hand_checked_values_of_the_plan():
+    by = dict(zip([c[0] for c in BOT_MONTH_CASES], _js_bot_monthly_all([(n, r, None) for n, r in BOT_MONTH_CASES])))
+    b = by["base"]
+    assert [m["month"] for m in b["months"]] == ["2026-01", "2026-02", "2026-04"]
+    jan, feb, apr = b["months"]
+    assert jan["return_pct"] == (10100 / 10000 - 1) * 100 and jan["buy_hold_pct"] == (101 / 100 - 1) * 100 and jan["partial"]
+    assert feb["return_pct"] == (10302.01 / 10100 - 1) * 100 and abs(feb["return_pct"] - 2.0) < 1e-3
+    assert feb["buy_hold_pct"] == (100 / 101 - 1) * 100 and not feb["partial"] and not feb["simulated"]
+    assert apr["gap_before"] and apr["partial"] and apr["simulated"] and apr["mock_cycles"] == 1 and apr["cycles"] == 2
+    s = b["summary"]
+    assert s["full_months"] == 1 and s["simulated_months"] == 1 and s["mean_full_pct"] == feb["return_pct"]
+    assert s["compounded_pct"] == (10404 / 10000 - 1) * 100 and abs(s["compounded_pct"] - 4.04) < 1e-9
+    assert (b["first"], b["last"], b["cycles"]) == ("2026-01-15T10:00:00+00:00", "2026-04-30T10:00:00+00:00", 6)
+    # Mesi composti = rendimento totale (test del Piano), anche con un mese di pausa.
+    for name in ("base", "gap", "mock"):
+        prod = 1.0
+        for m in by[name]["months"]:
+            prod *= 1 + m["return_pct"] / 100
+        assert abs((prod - 1) * 100 - by[name]["summary"]["compounded_pct"]) <= 1e-12 * 100, name
+    assert by["invalid"]["summary"]["skipped_rows"] == 5 and by["invalid"]["cycles"] == 2
+    assert by["same_month"]["months"][0]["partial"] and not by["same_month"]["months"][0]["gap_before"]
+    assert by["same_month"]["summary"]["mean_full_pct"] is None and by["same_month"]["summary"]["full_months"] == 0
+    assert by["empty"] == {"first": None, "last": None, "cycles": 0, "months": [], "summary": {
+        "months": 0, "full_months": 0, "simulated_months": 0, "mean_full_pct": None, "buy_hold_mean_full_pct": None,
+        "positive_full_months": 0, "compounded_pct": None, "buy_hold_compounded_pct": None, "skipped_rows": 0}}
+    z = by["zero_equity"]["months"]
+    assert z[1]["return_pct"] == -100.0 and z[2]["return_pct"] is None and by["zero_equity"]["summary"]["compounded_pct"] is None
+    f = by["formats"]
+    assert f["months"][0]["cycles"] == 4 and f["months"][0]["start"] == "2026-03-01T00:00:00Z" and f["summary"]["skipped_rows"] == 0
+    assert by["gap"]["months"][2]["gap_before"] and by["gap"]["summary"]["full_months"] == 1   # febbraio; aprile dopo la pausa
+    assert by["mock"]["months"][2]["simulated"] and by["mock"]["summary"]["full_months"] == 2   # febbraio e aprile
+
+
+def test_bot_months_rule_in_the_page_is_the_one_of_the_server():
+    m = re.search(r'const BOT_MONTHS_RULE = ((?:"[^"]*"\s*\+?\s*)+);', SCRIPT)
+    assert m, "BOT_MONTHS_RULE non trovato"
+    page_rule = "".join(json.loads(x) for x in re.findall(r'"[^"]*"', m.group(1)))
+    try:
+        from core.bot_months import BOT_MONTHS_RULE
+    except ImportError:
+        BOT_MONTHS_RULE = BOT_MONTHS_RULE_TEXT   # prima del merge del Lotto D: il testo del Piano (3.2)
+    assert page_rule == BOT_MONTHS_RULE
+
+
+def flat(markup: str) -> str:
+    """Testo del markup con gli spazi ridotti a uno e le entità sciolte, come lo legge chi guarda la pagina."""
+    return re.sub(r"\s+", " ", html.unescape(text_of(markup))).strip()
+
+
+R11_REL = {"method": "Rendimenti per barra…", "bars": 454, "dropped_bars": 0, "few_bars": False, "beta": 0.4703,
+       "alpha_annual_pct": -3.06, "correlation": 0.6854, "tracking_error_pct": 14.74, "information_ratio": -0.541,
+       "active_return_annual_pct": -7.97, "notes": []}
+
+
+def _profile(**extra):
+    p = {"bars": 455, "max_drawdown_pct": -14.65, "annual_volatility_pct": 13.88, "total_return_pct": -6.21,
+         "recovery_factor": -0.424, "time_under_water_bars": None, "time_under_water_days": None,
+         "time_under_water_text": "non recuperato (sotto il massimo da 185 barre)",
+         "worst_drawdown": {"depth_pct": -14.65, "peak": "2025-05-02", "trough": "2025-09-18", "recovery": None,
+                            "recovered": False, "bars_under_water": 185},
+         "avg_time_under_water_bars": 6.4, "drawdowns": 17, "recovered_drawdowns": 16, "level": "intermedio",
+         "level_text": "intermedio (né prudente né aggressivo)", "recovery": "non recuperato",
+         "recovery_text": "non recuperato: a fine periodo l'equity è ancora sotto il massimo prima del drawdown peggiore"}
+    p.update(extra)
+    return p
+
+
+R11_RULES = ("Soglie nostre, da tarare: prudente se max drawdown < 10% e volatilità annua < 15%; aggressivo se max drawdown > 25%; "
+         "altrimenti intermedio.")
+R11_RISK = {"thresholds": {"prudent_max_drawdown_pct": 10.0, "prudent_max_volatility_pct": 15.0, "aggressive_max_drawdown_pct": 25.0,
+                       "fast_recovery_bars": 20, "slow_recovery_bars": 100, "min_bars": 30},
+        "rules": R11_RULES, "strategy": _profile(),
+        "benchmark": _profile(level="aggressivo", level_text="aggressivo (max drawdown oltre il 25%)", time_under_water_bars=40,
+                              time_under_water_days=58.0, time_under_water_text="40 barre", recovery="medio",
+                              recovery_text="medio (da 20 a 100 barre)", max_drawdown_pct=-26.1)}
+R11_SUMMARY = {"rule": "…", "months": 4, "full_months": 2, "partial_months": ["2024-11", "2025-03"], "mean_full_pct": 4.998,
+           "benchmark_mean_full_pct": 6.5, "mean_all_pct": 0.37, "benchmark_mean_all_pct": None, "positive_full_months": 1,
+           "benchmark_positive_full_months": 2, "compounded_pct": 0.1, "benchmark_compounded_pct": None, "note": None}
+
+
+@needs_node
+def test_relative_view_rows_notes_and_old_api():
+    v = run_js(f"relativeView({json.dumps(R11_REL)})")
+    assert v["rows"] == [["beta", "Beta", "0,4703"], ["alpha_annual_pct", "Alfa annua %", "-3,06"],
+                         ["correlation", "Correlazione", "0,6854"], ["tracking_error_pct", "Tracking error %", "14,74"],
+                         ["information_ratio", "Information ratio", "-0,541"]]
+    assert v["notes"] == [] and v["method"] == "Rendimenti per barra…" and v["few"] is False
+    flat = run_js(f'relativeView({json.dumps({**R11_REL, "beta": None, "correlation": None, "information_ratio": None, "few_bars": True, "notes": ["Buy & Hold senza variazioni", 3]})})')
+    assert [r[2] for r in flat["rows"]] == ["—", "-3,06", "—", "14,74", "—"] and flat["notes"] == ["Buy & Hold senza variazioni"]
+    assert flat["few"] is True
+    assert run_js("[relativeView(undefined), relativeView(null), relativeView([]), relativeView('x')]") == [None] * 4
+
+
+@needs_node
+def test_risk_view_line_sides_and_missing_profile():
+    v = run_js(f"riskView({json.dumps(R11_RISK)})")
+    assert v["line"] == ("Profilo di rischio: intermedio · Buy & Hold: aggressivo · recupero del drawdown peggiore: non recuperato")
+    assert v["rules"] == R11_RULES
+    s, b = v["strategy"], v["benchmark"]
+    assert s["tuw"] == "non recuperato (sotto il massimo da 185 barre)" and b["tuw"] == "40 barre (58 giorni)"
+    assert (s["avg"], s["factor"], s["maxDD"], s["vol"], s["drawdowns"]) == ("6,4 barre", "-0,424", "-14,65", "13,88", "17 (recuperati 16)")
+    assert s["levelText"] == "intermedio (né prudente né aggressivo)" and b["recoveryText"] == "medio (da 20 a 100 barre)"
+    # Meno di 30 barre: nessuna classe; una classe che la pagina non conosce non diventa un colore (e si scrive com'è).
+    few = run_js(f'riskView({json.dumps({**R11_RISK, "strategy": _profile(level=None, level_text="non classificato: meno di 30 barre", recovery=None, recovery_text="non classificato: meno di 30 barre"), "benchmark": _profile(level="estremo", level_text="")})})')
+    assert few["line"] == "Profilo di rischio: non classificato · Buy & Hold: non classificato · recupero del drawdown peggiore: non classificato"
+    assert few["strategy"]["levelText"] == "non classificato: meno di 30 barre" and few["benchmark"]["level"] is None
+    assert few["benchmark"]["levelText"] == "estremo"
+    assert run_js("[riskView(undefined), riskView({}), riskView({ strategy: null }), riskView([])]") == [None] * 4
+
+
+MONTHS_SUM_JS = f"monthBars({MONTHS_JS}, {json.dumps(R11_SUMMARY)})"
+
+
+@needs_node
+def test_month_bars_from_the_backtest_and_from_the_bot():
+    v = run_js(MONTHS_SUM_JS)
+    assert [(b["month"], b["s"], b["b"], b["partial"]) for b in v["bars"]] == [
+        ("2024-11", 1.5, -2, True), ("2024-12", -0.004, 3, False), ("2025-01", 10, 10, False), ("2025-03", -10, None, True)]
+    assert (v["mean"], v["benchMean"], v["lo"], v["hi"]) == (4.998, 6.5, -10, 10)
+    old = run_js(f"monthBars({MONTHS_JS})")
+    assert old["mean"] is None and old["benchMean"] is None and not any(b["partial"] for b in old["bars"])
+    bot = run_js("monthBars(" + json.dumps(_ref_bot_monthly(BOT_MONTH_CASES[0][1])["months"]) + ", " +
+                 json.dumps(_ref_bot_monthly(BOT_MONTH_CASES[0][1])["summary"]) + ")")
+    assert [(b["month"], b["partial"], b["simulated"], b["gap"]) for b in bot["bars"]] == [
+        ("2026-01", True, False, False), ("2026-02", False, False, False), ("2026-04", True, True, True)]
+    assert bot["bars"][1]["b"] == (100 / 101 - 1) * 100 and bot["mean"] == bot["bars"][1]["s"]
+    assert run_js("[monthBars(null), monthBars(undefined)]") == [None, None]
+    assert run_js("monthBars([], null)") == {"bars": [], "mean": None, "benchMean": None, "lo": 0, "hi": 0}
+
+
+def _bars(svg):
+    return [dict(re.findall(r'(data-[\w-]+|fill|stroke)="([^"]*)"', r.group(1)), title=html.unescape(r.group(2)))
+            for r in re.finditer(r'<rect class="mb-bar"([^>]*)><title>(.*?)</title></rect>', svg)]
+
+
+@needs_node
+def test_month_bars_svg_marks_partial_and_simulated_months_and_draws_the_means():
+    svg = run_js(f'monthBarsSvg({MONTHS_SUM_JS}, {{ id: "t", series: "Strategia", bench: "Buy & Hold" }})')
+    bars = _bars(svg)
+    assert len(bars) == 7, "due barre a mese, nessuna per il Buy & Hold senza numero"
+    assert [b["data-series"] for b in bars] == ["s", "b", "s", "b", "s", "b", "s"]
+    partial = [b for b in bars if b.get("data-partial") == "1"]
+    assert {b["data-month"] for b in partial} == {"2024-11", "2025-03"} and all(b["fill"].startswith("url(#t-p") for b in partial)
+    assert all("parziale" in b["title"] for b in partial) and bars[2]["title"] == "2024-12 · Strategia 0,00%"
+    assert bars[1]["title"] == "2024-11 · Buy & Hold -2,00% · parziale" and bars[1]["fill"] == "url(#t-pb)"
+    assert re.search(r'<text class="mb-mean-label" data-series="s"[^>]*>media mesi interi \+5,00%</text>', svg)
+    assert re.search(r'<text class="mb-mean-label" data-series="b"[^>]*>B&amp;H \+6,50%</text>', svg)
+    assert len(re.findall(r'<line class="mb-mean"[^>]*stroke-dasharray', svg)) == 2
+    aria = html.unescape(re.search(r'role="img" aria-label="([^"]*)"', svg).group(1))
+    assert aria == ("4 mesi, 2 parziali; media dei mesi interi: Strategia +5,00%, Buy & Hold +6,50%; "
+                    "migliore 2025-01 +10,00%, peggiore 2025-03 -10,00%")
+    assert re.search(r'<svg class="month-bars" width="600" height="200" viewBox="0 0 600 200"', svg)
+    old = run_js(f'monthBarsSvg(monthBars({MONTHS_JS}), {{ id: "t" }})')
+    assert "mb-mean" not in old and "media dei mesi interi non disponibile" in old and "data-partial" not in old
+    # Mesi del bot simulati: bordo rosso e «dati simulati» nel titolo; due anni di mesi: 22 px a mese (la regione scorre).
+    ref = _ref_bot_monthly(BOT_MONTH_CASES[0][1])
+    bot = run_js(f'monthBarsSvg(monthBars({json.dumps(ref["months"])}, {json.dumps(ref["summary"])}), {{ id: "b", series: "Bot" }})')
+    sim = [b for b in _bars(bot) if b.get("data-simulated") == "1"]
+    assert len(sim) == 2 and all(b["stroke"] == "#ef4444" and b["title"].endswith("· parziale, dopo una pausa · dati simulati") for b in sim)
+    long = [{"month": f"{2024 + i // 12}-{i % 12 + 1:02d}", "return_pct": 1, "benchmark_pct": -1} for i in range(40)]
+    assert re.search(r'width="880" height="200"', run_js(f"monthBarsSvg(monthBars({json.dumps(long)}), {{ width: 340 }})"))
+    assert re.search(r'width="1200"', run_js(f"monthBarsSvg(monthBars({json.dumps(long)}), {{ width: 1200 }})"))
+
+
+def test_round11_places_are_in_the_page_once_and_the_charts_scroll_inside_their_region():
+    for element_id in ("bt-risk", "more-stats-relative", "more-stats-relative-body", "more-stats-relative-note", "more-stats-risk",
+                       "more-stats-risk-body", "more-stats-risk-rules", "monthly-chart", "boteq-months", "boteq-months-title",
+                       "boteq-months-note", "boteq-months-body"):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    assert re.search(r'<div class="bt-note" id="bt-risk" role="note" hidden>', HTML)
+    assert re.search(r'<div id="monthly-chart" class="scroll" tabindex="0" role="region" aria-label="[^"]+" hidden>', HTML)
+    assert re.search(r'<div id="more-stats-risk-body" class="scroll" tabindex="0" role="region" aria-labelledby="more-stats-risk-title">', HTML)
+    # Il grafico dei mesi del bot sta in una regione che scorre, con il nome del titolo «Mesi del bot».
+    assert '<div id="boteq-months-chart" class="scroll" tabindex="0" role="region" aria-labelledby="boteq-months-title">' in SCRIPT
+    # Colore della classe sempre con la parola (mai solo colore): le tre classi hanno un colore e la parola scritta.
+    assert re.search(r"\.risk-prudente \{ color:#22c55e; \} \.risk-intermedio \{ color:#fcd34d; \} \.risk-aggressivo \{ color:#f87171; \}", HTML)
+
+
+def test_page_backtest_shows_relative_metrics_risk_profile_and_month_bars(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ monthly_returns: {MONTHS_JS}, monthly_summary: {json.dumps(R11_SUMMARY)},
+                                     relative_metrics: {json.dumps(R11_REL)}, risk_profile: {json.dumps(R11_RISK)} }}));
+      const get = (id) => ({{ html: p.el(id).innerHTML, text: p.el(id).textContent, hidden: !!p.el(id).hidden }});
+      const out = Object.fromEntries(["more-stats-relative", "more-stats-relative-body", "more-stats-relative-note", "more-stats-risk",
+        "more-stats-risk-body", "more-stats-risk-rules", "bt-risk", "monthly-chart", "monthly-note", "monthly", "bt-params"].map(id => [id, get(id)]));
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT({{}}, {{ monthly_returns: {MONTHS_JS} }}));
+      const old = Object.fromEntries(["more-stats-relative", "more-stats-risk", "bt-risk", "monthly-chart", "monthly-note", "bt-params"].map(id => [id, get(id)]));
+      return {{ out, old }};
+    """)
+    o, old = u["out"], u["old"]
+    assert not o["more-stats-relative"]["hidden"] and not o["more-stats-risk"]["hidden"] and not o["bt-risk"]["hidden"]
+    tiles = {f: re.sub(r"\s+", " ", text_of(t)).strip() for f, t in re.findall(r'<div class="stat" data-field="([\w]+)">(.*?)</div>', o["more-stats-relative-body"]["html"])}
+    assert tiles == {"beta": "Beta 0,4703", "alpha_annual_pct": "Alfa annua % -3,06", "correlation": "Correlazione 0,6854",
+                     "tracking_error_pct": "Tracking error % 14,74", "information_ratio": "Information ratio -0,541"}
+    assert o["more-stats-relative-note"]["text"] == "Metodo: Rendimenti per barra…"
+    rows = {f: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+            for f, r in re.findall(r'<tr data-field="(\w+)">(.*?)</tr>', o["more-stats-risk-body"]["html"])}
+    assert rows["level"] == ["Classe", "intermedio (né prudente né aggressivo)", "aggressivo (max drawdown oltre il 25%)"]
+    assert rows["time_under_water"] == ["Tempo sotto il massimo (drawdown peggiore)", "non recuperato (sotto il massimo da 185 barre)",
+                                        "40 barre (58 giorni)"]
+    assert rows["recovery_factor"][1:] == ["-0,424", "-0,424"] and rows["max_drawdown_pct"][1:] == ["-14,65", "-26,10"]
+    assert '<span class="risk-word risk-aggressivo">aggressivo (max drawdown oltre il 25%)</span>' in o["more-stats-risk-body"]["html"]
+    assert o["more-stats-risk-rules"]["text"] == R11_RULES
+    assert flat(o["bt-risk"]["html"]) == "Profilo di rischio: intermedio · Buy & Hold: aggressivo · recupero del drawdown peggiore: non recuperato"
+    assert '<span class="risk-word risk-intermedio">intermedio</span>' in o["bt-risk"]["html"]
+    assert not o["monthly-chart"]["hidden"] and len(_bars(o["monthly-chart"]["html"])) == 7
+    assert "mb-mean-label" in o["monthly-chart"]["html"] and "tratteggiate = mesi parziali" in o["monthly-note"]["text"]
+    assert not o["monthly"]["hidden"] and "<table" in o["monthly"]["html"], "la tabella resta: alternativa testuale del grafico"
+    # API più vecchia (senza le chiavi del giro 11): nessun blocco nuovo, barre senza medie, nessun errore.
+    assert old["more-stats-relative"]["hidden"] and old["more-stats-risk"]["hidden"] and old["bt-risk"]["hidden"]
+    assert not old["monthly-chart"]["hidden"] and "mb-mean" not in old["monthly-chart"]["html"]
+    assert "media non disponibile con questa API" in old["monthly-note"]["text"] and "Errore" not in old["bt-params"]["text"]
+
+
+def test_page_round11_server_texts_are_never_inserted_as_markup(page):
+    bad = "<img src=x onerror=alert(1)>"
+    rel = {**R11_REL, "beta": None, "notes": [bad], "method": bad}
+    risk = {**R11_RISK, "rules": bad, "strategy": _profile(level=bad, level_text=bad, recovery=bad, recovery_text=bad, time_under_water_text=bad)}
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ relative_metrics: {json.dumps(rel)}, risk_profile: {json.dumps(risk)},
+        monthly_returns: [{{ month: "2025-01", return_pct: 1, benchmark_pct: 2 }}], monthly_summary: {{ note: {json.dumps(bad)} }} }}));
+      // Il markup scritto con innerHTML (le note e le soglie vanno con textContent: lì il testo resta testo).
+      return {{ markup: ["more-stats-relative-body", "more-stats-risk-body", "bt-risk", "monthly-chart"].map(id => p.el(id).innerHTML).join("\\n"),
+               text: ["more-stats-relative-note", "more-stats-risk-rules", "monthly-note"].map(id => [p.el(id).innerHTML, p.el(id).textContent]) }};
+    """)
+    assert "<img" not in u["markup"] and "&lt;img" in u["markup"], u["markup"]
+    assert all(h == "" and bad in t for h, t in u["text"]), u["text"]
+
+
+BOT_I27 = {"symbol": "SPY", "initial_capital": 10000.0, "source": "state_db", "reserve": False, "rule": BOT_MONTHS_RULE_TEXT,
+           **_ref_bot_monthly(BOT_MONTH_CASES[0][1]), "notes": []}
+
+
+def test_page_bot_months_after_the_equity_with_chart_table_and_notes(page):
+    u = page(f"""
+      const p = await loaded();
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      const before = p.sentTo("/api/bot/equity/monthly");
+      await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [
+        {{ timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, data_source: "yahoo" }}] }});
+      const q = p.calls.filter(c => c.url.includes("/api/bot/equity/monthly")).map(c => c.url);
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      const ok = {{ hidden: p.el("boteq-months").hidden, note: p.el("boteq-months-note").textContent, html: p.el("boteq-months-body").innerHTML }};
+      // Aggiornamento con il riquadro aperto: andamento e poi mesi; un 500 lascia i mesi di prima e dà «Riprova».
+      await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] }});
+      await p.respond("/api/bot/equity/monthly", 500, {{}});
+      const err = {{ note: p.el("boteq-months-note").textContent, kept: p.el("boteq-months-body").innerHTML === ok.html,
+        button: (p.el("boteq-months-note").querySelector("button") || {{}}).textContent }};
+      p.el("boteq-months-note").querySelector("button").click(); await p.settle();
+      const retried = p.open("/api/bot/equity/monthly").length;
+      return {{ before, q, ok, err, retried }};
+    """)
+    assert u["before"] == 0, "i mesi si chiedono dopo l'andamento, non insieme"
+    assert len(u["q"]) == 1 and u["q"][0].endswith("/api/bot/equity/monthly"), u["q"]
+    ok = u["ok"]
+    assert not ok["hidden"] and ok["note"].startswith(BOT_MONTHS_RULE_TEXT) and "Fonte: dall'archivio del server" in ok["note"]
+    assert "riserva" not in ok["note"]
+    assert '<span class="badge danger">dati simulati</span>' in ok["html"] and "1 mese con cicli su dati simulati" in text_of(ok["html"])
+    rows = {m: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+            for m, r in re.findall(r'<tr data-month="([\d-]+)">(.*?)</tr>', ok["html"])}
+    assert rows == {"2026-01": ["2026-01", "+1,00", "+1,00", "2", "parziale"], "2026-02": ["2026-02", "+2,00", "-0,99", "2", "intero"],
+                    "2026-04": ["2026-04", "+0,99", "+2,00", "2", "parziale: dopo una pausa · dati simulati (1 ciclo)"]}
+    t = flat(ok["html"])
+    assert "Mesi interi su dati veri 1 di 3" in t and "Media dei mesi interi bot +2,00% · B&H -0,99%" in t
+    assert "Composto" in t and "bot +4,04% · B&H +2,00%" in t
+    assert len(_bars(ok["html"])) == 6 and 'aria-labelledby="boteq-months-title"' in ok["html"]
+    e = u["err"]
+    assert e["kept"] and e["button"] == "Riprova" and e["note"].startswith("Mesi non disponibili (errore 500). Mesi mostrati: quelli di prima.")
+    assert u["retried"] == 1
+
+
+def test_page_bot_months_404_reserve_and_empty(page):
+    u = page(f"""
+      const open = async (p, prefix = "") => {{ p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+        await p.respond(prefix + "/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "memory", rows: [] }}); }};
+      const a = await loaded(); await open(a);
+      await a.respond("/api/bot/equity/monthly", 404, {{ detail: "Not Found" }});
+      const notFound = {{ note: a.el("boteq-months-note").textContent, body: a.el("boteq-months-body").textContent }};
+      const b = await loaded(); await open(b);
+      await b.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, "reserve": True, "source": "memory", "notes": ["Dalla memoria del server: solo gli ultimi cicli (al massimo 2000), si azzera al riavvio"]})});
+      const reserve = b.el("boteq-months-note").textContent;
+      const c = await loaded(); await open(c);
+      await c.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, **_ref_bot_monthly([])})});
+      const c2 = await loaded(); await open(c2);
+      await c2.respond("/api/bot/equity/monthly", 200, {{ months: "x" }});
+      return {{ notFound, reserve, empty: c.el("boteq-months-body").textContent, bad: c2.el("boteq-months-note").textContent }};
+    """)
+    assert u["notFound"]["note"].startswith("Mesi non disponibili: il server non ha ancora /api/bot/equity/monthly.")
+    assert u["notFound"]["body"] == ""
+    assert "Conto di riserva (Render), separato da quello della VM: i mesi sono di quel conto." in u["reserve"]
+    assert "Fonte: dalla memoria del server: solo gli ultimi cicli." in u["reserve"] and "al massimo 2000" in u["reserve"]
+    assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
+    assert u["bad"].startswith("Mesi non disponibili: risposta non valida.")
+
+
+def test_page_static_bot_months_use_every_row_of_the_csv(page):
+    # 1 500 righe orarie dal 1° gennaio: con le ultime 1000 (come l'andamento) gennaio sparirebbe.
+    lines = ["timestamp,price,cash,equity,position,action,data_source,orders_blocked"]
+    for i in range(1500):
+        day, hour = divmod(i, 24)
+        month, dom = (1, day + 1) if day < 31 else (2, day - 30) if day < 59 else (3, day - 58)
+        lines.append(f"2026-{month:02d}-{dom:02d}T{hour:02d}:00:00+00:00,{100 + i / 100},0,{10000 + i},1,HOLD,yahoo,false")
+    csv = "\\n".join(lines)
+    u = page(f"""
+      const s = makePage({{ staticSite: true }}); await s.settle();
+      const got = s.run('staticGet("/api/bot/equity/monthly", new URLSearchParams())');
+      await s.settle();
+      const call = s.calls.find(c => c.url.includes("state/equity.csv"));
+      call.done = true; call.resolve({{ ok: true, status: 200, text: async () => "{csv}" }});
+      const missing = s.run('staticGet("/api/bot/equity/monthly", new URLSearchParams())');
+      await s.settle();
+      const call2 = s.calls.filter(c => c.url.includes("state/equity.csv"))[1];
+      call2.done = true; call2.resolve({{ ok: false, status: 404, text: async () => "" }});
+      return {{ got: await got, missing: await missing }};
+    """)
+    b = u["got"]["body"]
+    assert u["got"]["status"] == 200 and b["source"] == "equity.csv" and b["reserve"] is False and b["rule"] == BOT_MONTHS_RULE_TEXT
+    assert [m["month"] for m in b["months"]] == ["2026-01", "2026-02", "2026-03"] and b["cycles"] == 1500
+    assert b["first"] == "2026-01-01T00:00:00+00:00" and b["notes"] == [] and b["initial_capital"] is None
+    m = u["missing"]
+    assert m["status"] == 200 and m["body"]["months"] == [] and m["body"]["summary"]["months"] == 0

@@ -140,6 +140,15 @@
   /* Andamento del bot (voce 65): due linee in SVG, senza librerie. */
   #boteq svg { width:100%; height:160px; display:block; background:#0b0f14; border-radius:6px; }
   .legend-bot { color:#60a5fa; } .legend-bh { color:#f59e0b; }
+  /* Giro 11: metriche relative, profilo di rischio (classe scritta e colorata: mai solo il colore) e barre dei mesi. */
+  h3.sub { font-size:14px; margin:14px 0 6px; }
+  .risk-word { font-weight:600; } .risk-prudente { color:#22c55e; } .risk-intermedio { color:#fcd34d; } .risk-aggressivo { color:#f87171; }
+  table.risk { border-collapse:collapse; font-size:13px; min-width:100%; }
+  table.risk th, table.risk td { padding:4px 8px; text-align:left; border-bottom:1px solid var(--border); vertical-align:top; }
+  table.risk thead th { color:var(--muted); font-weight:500; } table.risk tbody th { color:var(--muted); font-weight:400; }
+  svg.month-bars { display:block; background:#0b0f14; border-radius:6px; }
+  #monthly-chart { margin:0 0 10px; }
+  #monthly-chart:focus-visible, #more-stats-risk-body:focus-visible, #boteq-months-chart:focus-visible, #boteq-months-table:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   /* Storico dei backtest (voce 21): caselle grandi da toccare, prima colonna del confronto ferma, pulsanti larghi sul telefono. */
   table.hist input[type=checkbox] { width:20px; height:20px; margin:0; vertical-align:middle; accent-color:var(--accent); }
   table.hist td.pick { text-align:left; } table.hist td.pick .pick-n { margin-left:6px; color:var(--accent); font-weight:600; }
@@ -206,6 +215,11 @@
       <summary id="boteq-summary"><h2>Andamento del bot</h2></summary>
       <div class="bt-note" id="boteq-note" style="margin:0 0 8px;">Equity del conto paper del bot a ogni ciclo, contro il Buy &amp; Hold dal prezzo della prima riga (senza costi). Si carica quando apri il riquadro.</div>
       <div id="boteq" tabindex="-1"><small>—</small></div>
+      <div id="boteq-months" hidden>
+        <h3 class="sub" id="boteq-months-title">Mesi del bot</h3>
+        <div class="bt-note" id="boteq-months-note" style="margin:0 0 8px;"></div>
+        <div id="boteq-months-body"></div>
+      </div>
     </details>
   </section>
 
@@ -280,6 +294,7 @@
     <button id="bt-costs-more" type="button" class="secondary" aria-controls="bt-costs-detail" aria-expanded="false" hidden>Mostra dettaglio costi</button>
     <div id="bt-costs-detail" class="scroll" tabindex="0" role="region" aria-label="Dettaglio dei costi" hidden></div>
     <div class="bt-note" id="bt-bench-note" hidden>Confronti con il Buy &amp; Hold sul periodo testato.</div>
+    <div class="bt-note" id="bt-risk" role="note" hidden></div>
     <div class="bt-alert" id="bt-sample" hidden></div>
     <details id="bt-assumptions" class="more" hidden>
       <summary>Ipotesi del backtest</summary>
@@ -290,6 +305,16 @@
     <details id="more-stats" class="more">
       <summary>Altre statistiche</summary>
       <div class="metrics" id="more-stats-body">—</div>
+      <div id="more-stats-relative" hidden>
+        <h3 class="sub">Rispetto al Buy &amp; Hold</h3>
+        <div class="metrics" id="more-stats-relative-body"></div>
+        <div class="bt-note" id="more-stats-relative-note"></div>
+      </div>
+      <div id="more-stats-risk" hidden>
+        <h3 class="sub" id="more-stats-risk-title">Profilo di rischio</h3>
+        <div id="more-stats-risk-body" class="scroll" tabindex="0" role="region" aria-labelledby="more-stats-risk-title"></div>
+        <div class="bt-note" id="more-stats-risk-rules"></div>
+      </div>
     </details>
     <div style="position:relative; height:300px;"><canvas id="chart" role="img" aria-label="Grafico dell'equity: nessun grafico disegnato"></canvas></div>
     <div class="bt-note" id="chart-note" hidden></div>
@@ -310,6 +335,7 @@
     <button id="trades-more" type="button" class="secondary" style="margin-top:8px;" aria-controls="trades" aria-expanded="false" hidden></button>
     <h2 style="margin-top:16px;" id="monthly-title" hidden>Rendimenti mensili</h2>
     <div class="bt-note" id="monthly-note" style="margin:0 0 8px;" hidden>Rendimento % di ogni mese della strategia, netto dei costi, e sotto quello del Buy &amp; Hold (B&amp;H) dello stesso mese. «Anno» è il composto dei mesi con barre.</div>
+    <div id="monthly-chart" class="scroll" tabindex="0" role="region" aria-label="Grafico dei rendimenti mensili" hidden></div>
     <div id="monthly" class="scroll" tabindex="0" role="region" aria-labelledby="monthly-title" hidden></div>
     <details id="costs-box" class="fold" style="margin-top:16px;">
       <summary id="costs-summary"><h2>Sensibilità ai costi (rendimento %)</h2></summary>
@@ -1764,6 +1790,161 @@ function pivotLegend(pv, kind) {
   return `Pivot ${kind === "classic" ? "classici" : "di Fibonacci"} dalla candela giornaliera del ${ratingBarText(pv.based_on, "1d")} ` +
     `(H ${num(pv.high)}, L ${num(pv.low)}, C ${num(pv.close)}): linee tratteggiate, dall'alto ${PIVOT_ORDER.join(", ")}.`;
 }
+// ------------------------------------------------ Giro 11: metriche relative, profilo di rischio, barre dei mesi
+// Metriche relative al Buy & Hold (voce 30, `relative_metrics`, I24): righe [campo dell'API, etichetta, testo] per le
+// caselle, più note e metodo dalla risposta. null se la risposta non le ha (API più vecchia).
+function relativeView(rel) {
+  if (!rel || typeof rel !== "object" || Array.isArray(rel)) return null;
+  const rows = [["beta", "Beta", num(rel.beta, 4)], ["alpha_annual_pct", "Alfa annua %", signed(rel.alpha_annual_pct, 2)],
+    ["correlation", "Correlazione", num(rel.correlation, 4)], ["tracking_error_pct", "Tracking error %", num(rel.tracking_error_pct, 2)],
+    ["information_ratio", "Information ratio", signed(rel.information_ratio, 3)]];
+  const notes = Array.isArray(rel.notes) ? rel.notes.filter(n => typeof n === "string" && n) : [];
+  return { rows, notes, method: typeof rel.method === "string" ? rel.method : "", few: rel.few_bars === true };
+}
+// Profilo di rischio (voce 44, `risk_profile`, I25). Le classi e le soglie le decide il server (le soglie sono nella
+// risposta, `rules`): la pagina mostra le parole che riceve, e il colore solo per le tre classi note.
+const RISK_LEVELS = ["prudente", "intermedio", "aggressivo"];
+function riskSide(p) {
+  if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+  const str = (v) => (typeof v === "string" && v ? v : "");
+  const fin = (v) => typeof v === "number" && Number.isFinite(v);
+  const level = RISK_LEVELS.includes(p.level) ? p.level : null;
+  const recovery = str(p.recovery) || null;
+  const days = fin(p.time_under_water_days) ? p.time_under_water_days : null;
+  return { level, levelText: str(p.level_text) || str(p.level) || "non classificato",
+    recovery, recoveryText: str(p.recovery_text) || recovery || "non classificato",
+    tuw: (str(p.time_under_water_text) || "—") + (days === null ? "" : ` (${num(days)} ${days === 1 ? "giorno" : "giorni"})`),
+    avg: fin(p.avg_time_under_water_bars) ? `${num(p.avg_time_under_water_bars, 1)} barre` : "—",
+    factor: num(p.recovery_factor, 3), maxDD: num(p.max_drawdown_pct, 2), vol: num(p.annual_volatility_pct, 2),
+    drawdowns: fin(p.drawdowns) ? `${num(p.drawdowns)}` + (fin(p.recovered_drawdowns) ? ` (recuperati ${num(p.recovered_drawdowns)})` : "") : "—" };
+}
+// { line, strategy, benchmark, rules }: `line` è la riga breve sotto le metriche principali. null senza profilo.
+function riskView(rp) {
+  if (!rp || typeof rp !== "object" || Array.isArray(rp)) return null;
+  const s = riskSide(rp.strategy), b = riskSide(rp.benchmark);
+  if (!s) return null;
+  const word = (x) => (x.level || "non classificato");
+  return { line: `Profilo di rischio: ${word(s)}` + (b ? ` · Buy & Hold: ${word(b)}` : "") +
+      ` · recupero del drawdown peggiore: ${s.recovery || "non classificato"}`,
+    strategy: s, benchmark: b, rules: typeof rp.rules === "string" ? rp.rules : "" };
+}
+// Barre dei mesi (voce 60): dalle righe di `monthly_returns` (con `monthly_summary`: mesi parziali e medie) o dai `months`
+// di /api/bot/equity/monthly (I27: partial, gap_before, simulated e buy_hold_pct). { bars: [{ month, s, b, partial,
+// simulated, gap }], mean, benchMean, lo, hi }; lo e hi comprendono lo zero e le medie. null se le righe non ci sono.
+function monthBars(rows, summary) {
+  if (!Array.isArray(rows)) return null;
+  const fin = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const sum = summary && typeof summary === "object" && !Array.isArray(summary) ? summary : null;
+  const partialSet = new Set(sum && Array.isArray(sum.partial_months) ? sum.partial_months : []);
+  const bars = rows.filter(r => r && typeof r.month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(r.month)).map(r => ({
+    month: r.month, s: fin(r.return_pct), b: fin("benchmark_pct" in r ? r.benchmark_pct : r.buy_hold_pct),
+    partial: r.partial === true || partialSet.has(r.month), simulated: r.simulated === true, gap: r.gap_before === true }));
+  const mean = sum ? fin(sum.mean_full_pct) : null;
+  const benchMean = sum ? fin("benchmark_mean_full_pct" in sum ? sum.benchmark_mean_full_pct : sum.buy_hold_mean_full_pct) : null;
+  const all = [0, mean, benchMean, ...bars.flatMap(x => [x.s, x.b])].filter(v => v !== null);
+  return { bars, mean, benchMean, lo: Math.min(...all), hi: Math.max(...all) };
+}
+// SVG delle barre dei mesi, senza librerie: per mese la barra della serie (blu) e quella del Buy & Hold (arancio)
+// affiancate; mesi parziali tratteggiati, mesi con cicli simulati bordati di rosso, sempre detti anche nel <title>;
+// linea dello zero e linee tratteggiate delle medie dei mesi interi con la loro etichetta. Larghezza = max(contenitore,
+// 22 px a mese): oltre, scorre la regione .scroll che lo contiene. `opts`: id (prefisso dei pattern, unico nella
+// pagina), series e bench (nomi), width (larghezza del contenitore).
+function monthBarsSvg(view, opts = {}) {
+  // esc() è fuori dal blocco delle funzioni pure: qui la stessa sostituzione, così la funzione si prova con node.
+  const esc = (v) => String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const id = opts.id || "mb", sName = opts.series || "Strategia", bName = opts.bench || "Buy & Hold";
+  const n = view.bars.length, W = Math.max(Math.round(opts.width) || 600, 22 * n), H = 200, top = 26, bottom = 20;
+  const r1 = (v) => Math.round(v * 10) / 10, span = view.hi - view.lo || 1;
+  const y = (v) => r1(top + (view.hi - v) / span * (H - top - bottom));
+  const slot = W / Math.max(n, 1), bw = r1(Math.max(3, slot * 0.36)), y0 = y(0);
+  const pct = (v) => (v === null ? "—" : signed(v, 2) + "%");
+  const COLORS = { s: "#60a5fa", b: "#f59e0b" };
+  const pattern = (k) => `<pattern id="${esc(id)}-p${k}" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">` +
+    `<rect width="6" height="6" fill="${COLORS[k]}" fill-opacity="0.25"/><line x1="0" y1="0" x2="0" y2="6" stroke="${COLORS[k]}" stroke-width="3"/></pattern>`;
+  const step = Math.max(1, Math.ceil(36 / slot));
+  const parts = view.bars.map((m, i) => {
+    const tags = (m.partial ? (m.gap ? " · parziale, dopo una pausa" : " · parziale") : "") + (m.simulated ? " · dati simulati" : "");
+    const bar = (k, v, x, name) => {
+      if (v === null) return "";
+      const yv = y(v), h = Math.max(1, r1(Math.abs(y0 - yv)));
+      return `<rect class="mb-bar" data-series="${k}" data-month="${esc(m.month)}"${m.partial ? ' data-partial="1"' : ""}${m.simulated ? ' data-simulated="1"' : ""}` +
+        ` x="${r1(x)}" y="${Math.min(yv, y0)}" width="${bw}" height="${h}" fill="${m.partial ? `url(#${esc(id)}-p${k})` : COLORS[k]}"` +
+        (m.simulated ? ' stroke="#ef4444" stroke-width="2"' : "") + `><title>${esc(`${m.month} · ${name} ${pct(v)}${tags}`)}</title></rect>`;
+    };
+    const x0 = i * slot + slot * 0.12;
+    return bar("s", m.s, x0, sName) + bar("b", m.b, x0 + bw + 1, bName) + (i % step ? "" :
+      `<text x="${r1(i * slot + slot / 2)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#94a3b8">${esc(m.month.slice(5) + "/" + m.month.slice(2, 4))}</text>`);
+  }).join("");
+  const meanLine = (v, k, label, x, anchor) => v === null ? "" :
+    `<line class="mb-mean" data-series="${k}" x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="${COLORS[k]}" stroke-width="1.5" stroke-dasharray="6 4"/>` +
+    `<text class="mb-mean-label" data-series="${k}" x="${x}" y="14" text-anchor="${anchor}" font-size="11" fill="${COLORS[k]}">${esc(label)}</text>`;
+  const fin = view.bars.filter(m => m.s !== null);
+  const best = fin.length ? fin.reduce((a, b) => (b.s > a.s ? b : a)) : null, worst = fin.length ? fin.reduce((a, b) => (b.s < a.s ? b : a)) : null;
+  const partials = view.bars.filter(m => m.partial).length, sims = view.bars.filter(m => m.simulated).length;
+  const aria = `${n} ${n === 1 ? "mese" : "mesi"}` + (partials ? `, ${partials} parziali` : "") + (sims ? `, ${sims} con dati simulati` : "") + "; " +
+    (view.mean === null && view.benchMean === null ? "media dei mesi interi non disponibile"
+      : `media dei mesi interi: ${sName} ${pct(view.mean)}, ${bName} ${pct(view.benchMean)}`) +
+    (best ? `; migliore ${best.month} ${pct(best.s)}, peggiore ${worst.month} ${pct(worst.s)}` : "");
+  return `<svg class="month-bars" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(aria)}">` +
+    `<defs>${pattern("s")}${pattern("b")}</defs>` +
+    `<line x1="0" x2="${W}" y1="${y0}" y2="${y0}" stroke="#64748b" stroke-width="1"/>` + parts +
+    meanLine(view.mean, "s", `media mesi interi ${pct(view.mean)}`, 6, "start") +
+    meanLine(view.benchMean, "b", `${opts.benchShort || "B&H"} ${pct(view.benchMean)}`, W - 6, "end") + "</svg>";
+}
+// Mesi del conto paper del bot (voce 60, I27) senza server, da tutte le righe di state/equity.csv: la stessa regola di
+// core/bot_months.py (Piano del giro 11, 3.1), con le stesse operazioni nello stesso ordine, così il JSON è uguale bit per
+// bit (tests/fixtures/bot_months.json). Righe valide: timestamp UTC (Z, +00:00 o senza fuso; altri fusi scartati, non
+// convertiti: il mese è timestamp[:7]), equity numero finito ≥ 0, prezzo numero finito > 0; le altre in skipped_rows.
+const BOT_MONTHS_RULE = "Rendimento di ogni mese del conto paper del bot: equity all'ultimo ciclo del mese contro l'ultimo ciclo " +
+  "del mese prima con cicli (il primo mese contro il primo ciclo registrato); Buy & Hold dal prezzo, senza costi. Mesi in UTC. " +
+  "Il primo mese, quello in corso e quelli dopo una pausa sono parziali; i mesi con cicli su dati simulati sono segnalati. " +
+  "Le medie sono sui soli mesi interi su dati veri.";
+const BOT_STAMP = /^\d{4}-(0[1-9]|1[0-2])-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|\+00:00)?$/;
+// [digests, skipped_rows]: per mese (in ordine crescente) cicli, cicli mock, prima e ultima riga valida per posizione.
+function botMonthDigests(rows) {
+  const fin = (v) => typeof v === "number" && Number.isFinite(v);
+  const by = new Map();
+  let skipped = 0;
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const ts = r && typeof r === "object" ? r.timestamp : null;
+    if (typeof ts !== "string" || !BOT_STAMP.test(ts) || !fin(r.equity) || r.equity < 0 || !fin(r.price) || r.price <= 0) { skipped++; continue; }
+    const month = ts.slice(0, 7), row = { timestamp: ts, equity: r.equity, price: r.price };
+    if (!by.has(month)) by.set(month, { month, cycles: 0, mock_cycles: 0, first: row, last: row });
+    const d = by.get(month);
+    d.cycles++; d.last = row;
+    if (r.data_source === "mock") d.mock_cycles++;
+  }
+  return [[...by.values()].sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0)), skipped];
+}
+function botMonthlyFromDigests(digests, skipped = 0) {
+  const z = (v) => (v === null ? null : v + 0);                       // mai -0, come «+ 0.0» in Python
+  const pct = (b, a) => (a === 0 ? null : z((b / a - 1) * 100));
+  const prevMonth = (m) => { const y = Number(m.slice(0, 4)), mo = Number(m.slice(5, 7));
+    return mo === 1 ? `${String(y - 1).padStart(4, "0")}-12` : `${m.slice(0, 4)}-${String(mo - 1).padStart(2, "0")}`; };
+  const mean = (xs) => { const v = xs.filter(x => x !== null); if (!v.length) return null;
+    let s = 0; for (const x of v) s += x; return z(s / v.length); };
+  const n = digests.length;
+  if (!n) return { first: null, last: null, cycles: 0, months: [], summary: { months: 0, full_months: 0, simulated_months: 0,
+    mean_full_pct: null, buy_hold_mean_full_pct: null, positive_full_months: 0, compounded_pct: null, buy_hold_compounded_pct: null,
+    skipped_rows: skipped } };
+  const base = digests[0].first, end = digests[n - 1].last;
+  const months = digests.map((d, i) => {
+    const prev = i ? digests[i - 1].last : base, gap = i > 0 && digests[i - 1].month !== prevMonth(d.month);
+    return { month: d.month, return_pct: pct(d.last.equity, prev.equity), buy_hold_pct: pct(d.last.price, prev.price),
+      start: d.first.timestamp, end: d.last.timestamp, cycles: d.cycles, mock_cycles: d.mock_cycles,
+      partial: i === 0 || i === n - 1 || gap, gap_before: gap, simulated: d.mock_cycles > 0 };
+  });
+  const full = months.filter(m => !m.partial && !m.simulated);
+  return { first: base.timestamp, last: end.timestamp, cycles: digests.reduce((a, d) => a + d.cycles, 0), months, summary: {
+    months: n, full_months: full.length, simulated_months: months.filter(m => m.simulated).length,
+    mean_full_pct: mean(full.map(m => m.return_pct)), buy_hold_mean_full_pct: mean(full.map(m => m.buy_hold_pct)),
+    positive_full_months: full.filter(m => m.return_pct !== null && m.return_pct > 0).length,
+    // = prodotto dei mesi; null se un mese non ha il rendimento (equity a 0 in mezzo).
+    compounded_pct: months.some(m => m.return_pct === null) ? null : pct(end.equity, base.equity),
+    buy_hold_compounded_pct: months.some(m => m.buy_hold_pct === null) ? null : pct(end.price, base.price),
+    skipped_rows: skipped } };
+}
+function botMonthly(rows) { const [d, skipped] = botMonthDigests(rows); return botMonthlyFromDigests(d, skipped); }
 // --- funzioni pure: fine ---
 
 // Data relativa con la data completa nel tooltip; tickTimes() la tiene aggiornata.
@@ -2043,6 +2224,15 @@ async function staticGet(path, q, ms = 0) {
     const rows = parseEquityCsv(await r.text());
     return { ok: true, status: 200, body: { symbol: lastStatus && lastStatus.symbol || null, initial_capital: null, source: "equity.csv",
                                             rows: rows.slice(-Number(q.get("limit") || 1000)) } };
+  }, ms);
+  // Mesi del bot (giro 11, I27) senza server: tutte le righe di state/equity.csv (non solo le ultime 1000), stessa regola
+  // di core/bot_months.py (botMonthly), nella forma di GET /api/bot/equity/monthly.
+  if (path === "/api/bot/equity/monthly") return request(async (signal) => {
+    const r = await siteFile("state/equity.csv", signal);
+    if (!r.ok && r.status !== 404) return { ok: false, status: r.status, body: {} };
+    const rows = r.status === 404 ? [] : parseEquityCsv(await r.text());
+    return { ok: true, status: 200, body: { symbol: lastStatus && lastStatus.symbol || null, initial_capital: null, source: "equity.csv",
+                                            reserve: false, rule: BOT_MONTHS_RULE, ...botMonthly(rows), notes: [] } };
   }, ms);
   // Catalogo delle strategie (giro 10, I21): web/static_api.strategies(), uguale a GET /api/strategies.
   if (path === "/api/strategies") {
@@ -2393,8 +2583,75 @@ function loadBotEquity() {
     if (seq !== boteqSeq) return;
     if (text === null) { try { drawBotEquity(body); box.dataset.loaded = "1"; return; } catch (e) { text = "Andamento non disponibile: risposta non valida."; } }
     if (box.dataset.loaded) { $("boteq-note").dataset.error = text; drawBotEquityNote(); } else box.textContent = text;
-  })().finally(() => { boteqPending = null; });
+  })().finally(() => { boteqPending = null; loadBotMonths(); });   // poi i mesi del bot (giro 11), una richiesta a parte
   return boteqPending;
+}
+// Mesi del bot (giro 11, voce 60, I27): GET /api/bot/equity/monthly (aggregato sul server, tutto l'archivio) o, senza
+// server, tutte le righe di state/equity.csv. Una richiesta alla volta; una risposta superata si scarta. Un errore lascia
+// i mesi di prima (se c'erano) e dà «Riprova».
+let botMonthsSeq = 0, botMonthsPending = null;
+function loadBotMonths() {
+  if (botMonthsPending) return botMonthsPending;
+  const seq = ++botMonthsSeq, wrap = $("boteq-months"), body = $("boteq-months-body");
+  wrap.hidden = false;
+  if (!body.dataset.loaded) body.textContent = "Caricamento dei mesi…";
+  botMonthsPending = (async () => {
+    let text = null, got = null;
+    try {
+      const r = await apiGet("/api/bot/equity/monthly", new URLSearchParams(), SECTION_TIMEOUT_MS);
+      if (!r.ok) text = r.status === 404 ? "Mesi non disponibili: il server non ha ancora /api/bot/equity/monthly."
+                                         : `Mesi non disponibili (errore ${r.status}).`;
+      else got = r.body;
+    } catch (e) { text = `Mesi non disponibili (${errorText(e, navigator.onLine !== false)}).`; }
+    if (seq !== botMonthsSeq) return;
+    if (text === null) { try { drawBotMonths(got); body.dataset.loaded = "1"; return; } catch (e) { text = "Mesi non disponibili: risposta non valida."; } }
+    const note = $("boteq-months-note"), msg = document.createElement("span"), retry = document.createElement("button");
+    msg.textContent = text + (body.dataset.loaded ? " Mesi mostrati: quelli di prima. " : " ");
+    retry.type = "button"; retry.className = "secondary"; retry.textContent = "Riprova";
+    retry.addEventListener("click", () => loadBotMonths());
+    note.textContent = ""; note.append(msg, retry);
+    if (!body.dataset.loaded) body.textContent = "";
+  })().finally(() => { botMonthsPending = null; });
+  return botMonthsPending;
+}
+function drawBotMonths(b) {
+  if (!b || typeof b !== "object" || !Array.isArray(b.months) || !b.summary || typeof b.summary !== "object") throw new Error("forma");
+  const sum = b.summary, note = $("boteq-months-note"), box = $("boteq-months-body");
+  const source = b.source === "state_db" ? "dall'archivio del server (tutti i cicli registrati)"
+    : b.source === "memory" ? "dalla memoria del server: solo gli ultimi cicli"
+    : b.source === "equity.csv" ? "da state/equity.csv, tutte le righe" : "";
+  const reserve = b.reserve === true || standbyText(lastStatus && lastStatus.standby) !== null || apiIdx > 0;
+  note.textContent = [typeof b.rule === "string" ? b.rule : "", source ? `Fonte: ${source}.` : "",
+    ...(Array.isArray(b.notes) ? b.notes.filter(x => typeof x === "string" && x) : []),
+    reserve ? "Conto di riserva (Render), separato da quello della VM: i mesi sono di quel conto." : ""].filter(Boolean).join(" ");
+  if (!b.months.length) {
+    box.textContent = b.source === "equity.csv" ? "Nessun ciclo in state/equity.csv: i mesi compaiono dopo il primo ciclo del bot su GitHub Actions."
+      : "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot.";
+    return;
+  }
+  const view = monthBars(b.months, sum);
+  const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const sims = n(sum.simulated_months) || 0;
+  const tags = (m) => [m.gap_before === true ? "parziale: dopo una pausa" : m.partial === true ? "parziale" : "",
+    m.simulated === true ? `dati simulati (${num(m.mock_cycles)} ${m.mock_cycles === 1 ? "ciclo" : "cicli"})` : ""].filter(Boolean).join(" · ") || "intero";
+  box.innerHTML = (sims ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(sims))} ` +
+      `${sims === 1 ? "mese" : "mesi"} con cicli su dati simulati, non di mercato: bordati di rosso nel grafico, fuori dalle medie.</span></div>` : "") +
+    `<div class="kv" style="margin:8px 0;"><span>Mesi interi su dati veri</span><span>${esc(num(n(sum.full_months)))} di ${esc(num(n(sum.months)))}</span>` +
+    `<span>Media dei mesi interi</span><span>bot <span${tone(sum.mean_full_pct)}>${esc(signed(n(sum.mean_full_pct), 2))}%</span> · ` +
+    `B&amp;H <span${tone(sum.buy_hold_mean_full_pct)}>${esc(signed(n(sum.buy_hold_mean_full_pct), 2))}%</span></span>` +
+    `<span>Composto</span><span>bot <span${tone(sum.compounded_pct)}>${esc(signed(n(sum.compounded_pct), 2))}%</span> · ` +
+    `B&amp;H <span${tone(sum.buy_hold_compounded_pct)}>${esc(signed(n(sum.buy_hold_compounded_pct), 2))}%</span></span>` +
+    (n(sum.skipped_rows) ? `<span>Righe scartate</span><span>${esc(num(sum.skipped_rows))} (data non UTC o valori non validi)</span>` : "") + `</div>` +
+    `<div id="boteq-months-chart" class="scroll" tabindex="0" role="region" aria-labelledby="boteq-months-title">` +
+    monthBarsSvg(view, { id: "mbb", series: "Bot", bench: "Buy & Hold", width: $("boteq").clientWidth }) + `</div>` +
+    `<small style="color:var(--muted)"><span class="legend-bot">blu</span> = bot · <span class="legend-bh">arancio</span> = Buy &amp; Hold dal prezzo · ` +
+    `tratteggiate = mesi parziali · bordo rosso = dati simulati · linee tratteggiate = medie dei mesi interi</small>` +
+    `<div id="boteq-months-table" class="scroll" tabindex="0" role="region" aria-label="Tabella dei mesi del bot" style="margin-top:8px;">` +
+    `<table class="monthly"><thead><tr><th scope="col">Mese</th><th scope="col">Bot %</th><th scope="col">B&amp;H %</th><th scope="col">Cicli</th>` +
+    `<th scope="col">Note</th></tr></thead><tbody>` + b.months.filter(m => m && typeof m.month === "string").map(m =>
+      `<tr data-month="${esc(m.month)}"><th scope="row">${esc(m.month)}</th><td${tone(m.return_pct)}>${esc(signed(n(m.return_pct), 2))}</td>` +
+      `<td${tone(m.buy_hold_pct)}>${esc(signed(n(m.buy_hold_pct), 2))}</td><td>${esc(num(n(m.cycles)))}</td><td>${esc(tags(m))}</td></tr>`).join("") +
+    "</tbody></table></div>";
 }
 function drawBotEquityNote(extra = "") {
   const note = $("boteq-note"), err = note.dataset.error || "";
@@ -2855,7 +3112,8 @@ let lastTrips = null, showAllTrades = false;
 function clearBacktest() {
   for (const id of ["bt-mock", "bt-period-note", "bt-execution", "bt-stops", "bt-engine-used", "bt-rating-note", "bt-pending", "bt-sample", "trades-more",
                     "metrics-more", "bt-bench-note", "bt-assumptions", "price-note", "trades-hint", "chart-note", "bt-costs-more",
-                    "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly", "bt-same", "bt-today"]) $(id).hidden = true;
+                    "bt-costs-detail", "trades-sort", "monthly-title", "monthly-note", "monthly", "bt-same", "bt-today",
+                    "bt-risk", "more-stats-relative", "more-stats-risk", "monthly-chart"]) $(id).hidden = true;
   clearPriceChart();
   for (const id of ["more-stats-body", "trades", "costs", "bt-assumptions-body"]) $(id).textContent = "—";
   lastMetricsBody = null;
@@ -3119,6 +3377,7 @@ async function backtest(byUser = false, save = byUser === true) {
     if (dataset) $("bt-params").textContent += ` Stessi dati della prova scelta (impronta ${dataset.slice(0, 8)}).`;
     drawAssumptions(body);
     drawMoreStats(body.metrics);
+    drawRelativeAndRisk(body);
     drawTrades();
     drawMonthly(body);
     drawChart(body);
@@ -3493,18 +3752,70 @@ $("trades").addEventListener("keydown", (e) => {
 });
 
 // Rendimenti mensili (voce 60): una riga per anno della strategia e sotto quella del Buy & Hold. Una risposta senza
-// `monthly_returns` (API più vecchia) non mostra la sezione.
+// `monthly_returns` (API più vecchia) non mostra la sezione. Sopra la tabella (che resta: è l'alternativa testuale) il
+// grafico a barre dei mesi con le medie dei mesi interi (giro 11, `monthly_summary`, I26); senza `monthly_summary` le
+// barre ci sono ma senza medie e senza i mesi parziali segnati.
+const MONTHLY_NOTE = "Rendimento % di ogni mese della strategia, netto dei costi, e sotto quello del Buy & Hold (B&H) dello stesso mese. " +
+  "«Anno» è il composto dei mesi con barre.";
 function drawMonthly(body) {
   const grid = monthlyGrid(body.monthly_returns);
   for (const id of ["monthly-title", "monthly-note", "monthly"]) $(id).hidden = grid === null;
+  $("monthly-chart").hidden = true; $("monthly-chart").textContent = "";
   if (grid === null) { $("monthly").textContent = ""; return; }
+  const sum = body.monthly_summary && typeof body.monthly_summary === "object" && !Array.isArray(body.monthly_summary) ? body.monthly_summary : null;
+  $("monthly-note").textContent = [MONTHLY_NOTE, sum
+    ? "Nel grafico: blu = strategia, arancio = Buy & Hold; barre tratteggiate = mesi parziali (primo e ultimo); linee tratteggiate = media dei mesi interi."
+    : "Nel grafico: blu = strategia, arancio = Buy & Hold; media non disponibile con questa API.",
+    sum && typeof sum.note === "string" ? sum.note : ""].filter(Boolean).join(" ");
   if (!grid.length) { $("monthly").textContent = "Nessun mese nel periodo."; return; }
+  const view = monthBars(body.monthly_returns, sum);
+  if (view && view.bars.length) {
+    $("monthly-chart").hidden = false;
+    $("monthly-chart").innerHTML = monthBarsSvg(view, { id: "mbt", series: "Strategia", bench: "Buy & Hold", width: $("monthly-chart").clientWidth });
+  }
   const td = (c, extra = "") => !c ? "<td>·</td>" : `<td${c.cls || extra ? ` class="${[c.cls, extra].filter(Boolean).join(" ")}"` : ""}>${esc(c.text)}</td>`;
   $("monthly").innerHTML = `<table class="monthly"><thead><tr><th scope="col">Anno</th>${MONTHS.map(m => `<th scope="col">${m}</th>`).join("")}` +
     `<th scope="col">Anno %</th></tr></thead><tbody>` + grid.map(y =>
       `<tr><th scope="row">${y.year}</th>${y.strat.map(c => td(c)).join("")}${td(y.total, "year")}</tr>` +
       `<tr class="bench"><th scope="row">B&amp;H</th>${y.bench.map(c => td(c)).join("")}${td(y.benchTotal, "year")}</tr>`).join("") +
     "</tbody></table>";
+}
+
+// Metriche relative al Buy & Hold (voce 30) e profilo di rischio (voce 44) in «Altre statistiche», più la riga breve
+// #bt-risk sotto le metriche principali (classe scritta e colorata). Una risposta senza le chiavi (API più vecchia) non
+// mostra i blocchi. Tutto ciò che viene dal server passa da esc() o textContent.
+function riskWordHtml(side) {
+  return side && side.level ? `<span class="risk-word risk-${side.level}">${esc(side.level)}</span>` : "non classificato";
+}
+function drawRelativeAndRisk(body) {
+  const rel = relativeView(body.relative_metrics), risk = riskView(body.risk_profile);
+  $("more-stats-relative").hidden = !rel;
+  $("more-stats-risk").hidden = !risk;
+  $("bt-risk").hidden = !risk;
+  if (rel) {
+    $("more-stats-relative-body").innerHTML = rel.rows.map(([field, label, text]) =>
+      `<div class="stat" data-field="${field}"><small>${esc(label)}</small><b>${esc(text)}</b>${text === "—" ? "<small>non definito (vedi note)</small>" : ""}</div>`).join("");
+    $("more-stats-relative-note").textContent = [rel.few ? "Poche barre: stime poco affidabili." : "", ...rel.notes,
+      rel.method ? "Metodo: " + rel.method : ""].filter(Boolean).join(" ");
+  } else { $("more-stats-relative-body").textContent = ""; $("more-stats-relative-note").textContent = ""; }
+  if (!risk) { $("more-stats-risk-body").textContent = ""; $("more-stats-risk-rules").textContent = ""; $("bt-risk").textContent = ""; return; }
+  const s = risk.strategy, b = risk.benchmark || {};
+  const row = (field, label, a, c) => `<tr data-field="${field}"><th scope="row">${esc(label)}</th><td>${a}</td><td>${c}</td></tr>`;
+  const t = (v) => esc(v === undefined ? "—" : v);
+  const cls = (x) => (x && x.level ? `<span class="risk-word risk-${x.level}">${esc(x.levelText)}</span>` : t(x && x.levelText));
+  $("more-stats-risk-body").innerHTML = `<table class="risk"><thead><tr><th scope="col"><span class="sr-only">Voce</span></th>` +
+    `<th scope="col">Strategia</th><th scope="col">Buy &amp; Hold</th></tr></thead><tbody>` +
+    row("level", "Classe", cls(s), cls(risk.benchmark)) +
+    row("time_under_water", "Tempo sotto il massimo (drawdown peggiore)", t(s.tuw), t(b.tuw)) +
+    row("avg_time_under_water_bars", "Tempo medio sotto il massimo (drawdown recuperati)", t(s.avg), t(b.avg)) +
+    row("recovery", "Recupero del drawdown peggiore", t(s.recoveryText), t(b.recoveryText)) +
+    row("recovery_factor", "Recovery factor (rendimento / max drawdown)", t(s.factor), t(b.factor)) +
+    row("max_drawdown_pct", "Max drawdown %", t(s.maxDD), t(b.maxDD)) +
+    row("annual_volatility_pct", "Volatilità annua %", t(s.vol), t(b.vol)) +
+    row("drawdowns", "Drawdown nel periodo", t(s.drawdowns), t(b.drawdowns)) + "</tbody></table>";
+  $("more-stats-risk-rules").textContent = risk.rules;
+  $("bt-risk").innerHTML = `Profilo di rischio: ${riskWordHtml(s)}` + (risk.benchmark ? ` · Buy &amp; Hold: ${riskWordHtml(risk.benchmark)}` : "") +
+    ` · recupero del drawdown peggiore: ${esc(s.recovery || "non classificato")}`;
 }
 
 function drawChart(body) {
