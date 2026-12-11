@@ -505,19 +505,19 @@ const BARS = (curve, base = 100) => curve.map((p, i) => ({ date: p.date, open: b
 // Catalogo delle strategie (giro 10, I21) nella forma di GET /api/strategies (web/report.strategies_response).
 const SPEC = (name, label, type, min, max, def, extra = {}) => ({ name, label, type, min, max, min_open: false, max_open: false, default: def, ...extra });
 const CATALOG = () => ({ default: "moving_average_crossover", strategies: [
-  { name: "moving_average_crossover", label: "Incrocio di medie mobili (SMA)", description: "Compra quando la SMA breve supera la lunga.",
+  { name: "moving_average_crossover", label: "Incrocio di medie mobili (SMA)", description: "Long quando la media mobile semplice breve è sopra quella lunga, altrimenti in liquidità; il segnale alla chiusura di una candela diventa un ordine sulla candela dopo.",
     studies: ["holdout", "monte-carlo", "signal-study", "grid", "multi"],
     params: [SPEC("short_window", "SMA breve", "int", 1, 400, 20), SPEC("long_window", "SMA lunga", "int", 2, 500, 50)] },
-  { name: "rsi_macd_fuzzy", label: "RSI + MACD + stocastico (regole fuzzy)", description: "Regole fuzzy su RSI, MACD e stocastico.",
+  { name: "rsi_macd_fuzzy", label: "RSI + MACD + stocastico (regole fuzzy)", description: "Long-only: entra quando la forza delle regole Buy (RSI, istogramma MACD normalizzato e stocastico con appartenenze gaussiane) supera quella delle Sell di più della soglia, esce nel caso opposto; senza tutti gli indicatori validi mantiene lo stato.",
     studies: ["monte-carlo", "signal-study", "multi"],
     params: [SPEC("rsi_window", "RSI (candele)", "int", 2, 200, 14), SPEC("macd_fast", "MACD veloce", "int", 2, 200, 12),
              SPEC("macd_slow", "MACD lenta", "int", 2, 400, 26), SPEC("macd_signal", "Segnale MACD", "int", 2, 200, 9),
              SPEC("sto_k", "Stocastico %K (candele)", "int", 2, 200, 14), SPEC("sto_smooth", "Smussatura dello stocastico", "int", 1, 50, 3),
-             SPEC("norm_window", "Normalizzazione MACD (candele)", "int", 2, 500, 100),
+             SPEC("norm_window", "Normalizzazione MACD (candele)", "int", 2, 500, 50),
              SPEC("rsi_low", "RSI basso", "float", 0, 100, 30), SPEC("rsi_med", "RSI medio", "float", 0, 100, 50),
              SPEC("rsi_high", "RSI alto", "float", 0, 100, 70), SPEC("sto_low", "Stocastico basso", "float", 0, 100, 20),
              SPEC("sto_med", "Stocastico medio", "float", 0, 100, 50), SPEC("sto_high", "Stocastico alto", "float", 0, 100, 80),
-             SPEC("sigma", "Ampiezza delle gaussiane (σ)", "float", 0, 10, 0.5, { min_open: true }),
+             SPEC("sigma", "Ampiezza delle gaussiane (σ)", "float", 0, 10, 1, { min_open: true }),
              SPEC("threshold", "Soglia tra Buy e Sell", "float", 0, 1, 0.1, { max_open: true })] }] });
 
 // Pagina aperta con il primo caricamento già riuscito. Il riquadro del consenso tecnico (giro 9) chiede /api/rating
@@ -7089,12 +7089,12 @@ def test_page_pivots_503_retries_once_after_five_seconds(page):
 
 # ---------------------------------------------- Giro 10: strategia per nome (voce 72, I21), lente (37, I22), uscite del bot (I23)
 RSI_DEFAULTS = {"rsi_window": "14", "macd_fast": "12", "macd_slow": "26", "macd_signal": "9", "sto_k": "14", "sto_smooth": "3",
-                "norm_window": "100", "rsi_low": "30", "rsi_med": "50", "rsi_high": "70", "sto_low": "20", "sto_med": "50",
-                "sto_high": "80", "sigma": "0.5", "threshold": "0.1"}
+                "norm_window": "50", "rsi_low": "30", "rsi_med": "50", "rsi_high": "70", "sto_low": "20", "sto_med": "50",
+                "sto_high": "80", "sigma": "1", "threshold": "0.1"}
 RSI_QUERY = {k: v for k, v in FIRST_QUERY.items() if k not in ("short_window", "long_window")} | {"strategy": "rsi_macd_fuzzy", **RSI_DEFAULTS}
 # Metriche di una risposta RSI: tutti i campi della dataclass (RsiMacdParams), comuni compresi.
-RSI_PARAMS = {"rsi_window": 7, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9, "sto_k": 14, "sto_smooth": 3, "norm_window": 100,
-              "rsi_low": 30.0, "rsi_med": 50.0, "rsi_high": 70.0, "sto_low": 20.0, "sto_med": 50.0, "sto_high": 80.0, "sigma": 0.5,
+RSI_PARAMS = {"rsi_window": 7, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9, "sto_k": 14, "sto_smooth": 3, "norm_window": 50,
+              "rsi_low": 30.0, "rsi_med": 50.0, "rsi_high": 70.0, "sto_low": 20.0, "sto_med": 50.0, "sto_high": 80.0, "sigma": 1.0,
               "threshold": 0.1, "initial_capital": 10000.0, "fee_bps": 5.0, "risk_free_rate": 0.0, "execution": "next_open",
               "slippage_bps": 0.0, "position_size_pct": 100.0, "stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}
 # Sceglie RSI nel modulo; `sp` legge i campi generati (non si cercano per id: vedi spInputs nella pagina).
@@ -7437,6 +7437,62 @@ def test_page_status_shows_the_strategy_and_its_exits_in_the_bot(page):
     assert "<img" not in u["evil"] and "&lt;img" in u["evil"]
 
 
+def test_page_catalog_fixture_is_the_real_catalog(page):
+    """CATALOG() dei test è la risposta vera (15 campi di RSI: 5 in vista e 10 in «Altri parametri»), API e sito."""
+    from fastapi.testclient import TestClient
+
+    import main
+    from web import static_api
+    from web.report import strategies_response
+
+    fake = page("return CATALOG();")
+    assert fake == strategies_response(None) == static_api.strategies()
+    with TestClient(main.app) as client:
+        assert client.get("/api/strategies").json() == fake
+    rsi = fake["strategies"][1]
+    assert len(rsi["params"]) == 15 and run_js("STRATEGY_MAIN_FIELDS") == 5
+    u = page(f"""
+      const p = await loaded();
+      {RSI_PICK}
+      return {{ main: p.el("bt-strategy-main").children.length, more: p.el("bt-strategy-more-fields").children.length,
+               hidden: p.el("bt-strategy-more").hidden }};
+    """)
+    assert u == {"main": 5, "more": 10, "hidden": False}
+
+
+def test_page_lens_incomplete_reason_is_shown_in_the_lens_row(page):
+    """Candele della lente incomplete o illeggibili (I22, 200 con la regola prudente): la riga «Lente» dà il motivo dell'API."""
+    from web.report import LENS_INCOMPLETE_REASON
+
+    reason = LENS_INCOMPLETE_REASON.format(lens="5m")
+    lens = {"requested": "5m", "used": False, "reason": reason, "interval": "5m", "period": "60d", "data_source": None,
+            "rows": 0, "start": None, "end": None, "sha256": None}
+    u = page("""
+      const p = await loaded();
+      const v = await p.backtested(BT({}, { assumptions: { lens: %s } }));
+      return { assume: v["bt-assumptions-body"].html, more: v["more-stats-body"].html };
+    """ % json.dumps(lens))
+    assert f'<span>Lente</span><span data-field="lens">{html.escape(reason, quote=False)}</span>' in u["assume"]
+    assert "Lente sulle barre ambigue" not in u["more"], "senza metrics.lens nessuna riga delle barre ambigue"
+
+
+def test_page_status_with_only_the_exit_state_in_the_last_signal(page):
+    """status.json di bot_once con gli stop accesi e ancora nessun segnale: last_signal = {"strategy_exit": {...}} (I23)."""
+    state = {"version": 1, "trade": None, "stopped": False, "last_exit": None, "prudent_bars": 0}
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "regola", "trade": None, "stopped": False,
+          "last_exit": None, "prudent_bars": 0, "note": None}
+    u = page("""
+      const rows = (p) => [...p.el("status").innerHTML.matchAll(/<span>(.*?)<\\/span><span>(.*?)<\\/span>/g)].map(m => [m[1], m[2]]);
+      const p = await loaded({}, STATUS({ strategy_exits: %s, last_signal: { strategy_exit: { state: %s, fired: null } } }));
+      return { rows: rows(p), look: p.look(), badge: p.el("badge").textContent };
+    """ % (json.dumps(ex), json.dumps(state)))
+    rows = dict(u["rows"])
+    assert u["look"]["state"]["status"] == "ok" and u["look"]["note"]["status"]["hidden"], "nessun errore nella sezione"
+    assert rows["Ultimo segnale"] == "—" and "Ultima uscita della strategia" not in rows and "Ultimo ordine saltato" not in rows
+    assert rows["Uscite della strategia"] == "stop 5% · target 10% · trailing spento"
+    assert u["badge"] == "STOPPED"
+
+
 def test_page_use_bot_config_brings_the_strategy_its_fields_and_the_stops(page):
     status = {"symbol": "BTC-USD", "strategy": "rsi_macd_fuzzy",
               "params": {"short_window": None, "long_window": None, "fee_bps": 5, "slippage_bps": 0, "initial_capital": 10000,
@@ -7552,3 +7608,5 @@ def test_smoke_scripts_cover_round10():
     assert "$API_URL/api/strategies" in dash and "check_round10 \"[$W×$H]\"" in dash
     assert "static_api.strategies()" in static and "check_round10_static \"[$W×$H]\"" in static
     assert 'header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies"' in dash, "CORS della GET con PAGES=1"
+    # I23: status.json di bot_once con il solo stato delle uscite in last_signal (stop accesi, nessun segnale ancora).
+    assert 's["last_signal"] = {"strategy_exit": {"state":' in static and 'assert u["signal"] == "—" and u["fired"] is None' in static

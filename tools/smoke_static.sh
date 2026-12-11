@@ -43,7 +43,8 @@
 # Giro 10: catalogo delle strategie da Python nel browser uguale a static_api.strategies(), backtest RSI/MACD (pandas 3) uguale
 # al Python locale (pandas 2), lente → stesso motivo del Python locale (dati non di mercato), training/test e griglia bloccati
 # con RSI, riga «Uscite della strategia» da state/status.json (il bot gira con STOP_LOSS_PCT=5 e TAKE_PROFIT_PCT=10, che
-# «Usa la configurazione del bot» porta nel modulo).
+# «Usa la configurazione del bot» porta nel modulo) e uno status.json con last_signal = {"strategy_exit": {...}} soltanto
+# (stop accesi, nessun segnale ancora): nessun errore, «Ultimo segnale» vuoto.
 # Altre variabili: PORT (10140), OUT_DIR (/tmp/qts-static), CHARTJS_FILE e ALLOW_NO_CHARTJS,
 # LWC_FILE e ALLOW_NO_LWC come in tools/smoke_dashboard.sh (le copie locali stanno nel sito, stessa origine,
 # e si caricano con l'integrity dei tag della pagina).
@@ -857,6 +858,32 @@ assert u["state"]["account"] == "ok" and u["state"]["logs"] == "ok", u["state"]
 '
 ok "stato di 3 ore fa: «aggiornato 3 ore fa» (tooltip: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["title"])' "$got")), badge IN RITARDO"
 ab screenshot "$OUT_DIR/static-in-ritardo.png" >/dev/null
+
+# Giro 10 (I23): bot_once con gli stop accesi e ancora nessun segnale scrive last_signal = {"strategy_exit": {...}} senza
+# altre chiavi. La pagina regge: sezione dello stato senza errori, «Ultimo segnale» vuoto, riga delle uscite com'è.
+cp "$SITE/state/status.json" "$OUT_DIR/status-prima-del-segnale-ridotto.json"
+python3 - "$SITE/state/status.json" <<'EOF'
+import json, sys
+from datetime import datetime, timezone
+p = sys.argv[1]; s = json.load(open(p))
+s["written_at"] = datetime.now(timezone.utc).isoformat()
+s["last_signal"] = {"strategy_exit": {"state": {"version": 1, "trade": None, "stopped": False, "last_exit": None, "prudent_bars": 0},
+                                      "fired": None}}
+json.dump(s, open(p, "w"))
+EOF
+js 'refresh(true).then(() => true)' >/dev/null
+reduced="$(js '(() => { const rows = [...document.getElementById("status").querySelectorAll("span")], kv = {};
+  for (let i = 0; i + 1 < rows.length; i += 2) kv[rows[i].textContent] = rows[i + 1].textContent;
+  return { state: sections.status.state, signal: kv["Ultimo segnale"] ?? null, fired: kv["Ultima uscita della strategia"] ?? null,
+           exits: kv["Uscite della strategia"] ?? null, want: lastStatus && "strategy_exits" in lastStatus ? exitsText(lastStatus.strategy_exits) : null,
+           note: document.getElementById("status-note").hidden ? "" : document.getElementById("status-note").textContent }; })()')"
+expect "last_signal con il solo stato delle uscite" "$reduced" '
+assert u["state"] == "ok" and u["note"] == "", u
+assert u["signal"] == "—" and u["fired"] is None, u
+assert u["exits"] and u["exits"] == u["want"], u
+'
+cp "$OUT_DIR/status-prima-del-segnale-ridotto.json" "$SITE/state/status.json"
+ok "last_signal con il solo stato delle uscite: nessun errore, «Ultimo segnale» vuoto, uscite «$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["exits"])' "$reduced")»"
 
 # Due backtest mentre Python si sta ancora caricando (pagina appena riaperta): vale l'ultimo
 # chiesto, chiunque finisca per primo, e la scheda dice a quali parametri si riferisce.
