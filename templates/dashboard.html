@@ -1959,16 +1959,27 @@ function ago(iso, prefix = "") {
 // Scrive il contenuto di una sezione solo se è cambiato. Il giro periodico altrimenti
 // rifarebbe gli elementi ogni pochi secondi, e chi ha aperto la data completa con Tab o con
 // un tocco la vedrebbe chiudersi: se il fuoco era su una data, torna sulla stessa data.
+// Quando il contenuto cambia davvero (i mesi del bot sulla VM: il mese in corso cambia a ogni ciclo) le regioni che
+// scorrono di lato (.scroll con un id) riprendono la posizione di prima, e il fuoco torna sull'elemento con lo stesso id,
+// se ci sono ancora: sul telefono lo scorrimento non torna a zero e il fuoco non finisce sul body.
 const drawn = {};
 function setHtml(id, html) {
   if (drawn[id] === html) return;
   const box = $(id), active = document.activeElement;
-  const iso = active && active !== box && box.contains(active) ? active.getAttribute("datetime") : null;
+  const inside = !!active && active !== box && box.contains(active);
+  const iso = inside ? active.getAttribute("datetime") : null, focusId = inside && active.id ? active.id : null;
+  const scrolled = [...box.querySelectorAll(".scroll[id]")].filter(e => e.scrollLeft).map(e => [e.id, e.scrollLeft]);
   drawn[id] = html;
   box.innerHTML = html;
-  if (iso === null) return;
-  const same = [...box.querySelectorAll("time.ago")].find(t => t.getAttribute("datetime") === iso);
-  if (same) same.focus();
+  const byId = (want, sel) => [...box.querySelectorAll(sel)].find(e => e.id === want);
+  for (const [sid, left] of scrolled) { const e = byId(sid, ".scroll[id]"); if (e) e.scrollLeft = left; }
+  if (iso !== null) {
+    const same = [...box.querySelectorAll("time.ago")].find(t => t.getAttribute("datetime") === iso);
+    if (same) same.focus();
+  } else if (focusId !== null) {
+    const same = byId(focusId, "[id]");
+    if (same) same.focus({ preventScroll: true });
+  }
 }
 function tickTimes() {
   document.querySelectorAll("time.ago").forEach(t => {
@@ -2664,7 +2675,8 @@ function drawBotMonths(b) {
   const tags = (m) => [m.gap_before === true ? "parziale: dopo una pausa" : m.partial === true ? "parziale" : "",
     m.simulated === true ? `dati simulati (${num(m.mock_cycles)} ${m.mock_cycles === 1 ? "ciclo" : "cicli"})` : ""].filter(Boolean).join(" · ") || "intero";
   // setHtml: a ogni aggiornamento (10 s, riquadro aperto) con la stessa risposta le regioni che scorrono restano le stesse
-  // (posizione di lato e fuoco della tastiera), non vengono ricreate.
+  // (posizione di lato e fuoco della tastiera), non vengono ricreate; con una risposta diversa (cicli del mese in corso)
+  // si ricreano, ma riprendono scorrimento di lato e fuoco per id.
   setHtml("boteq-months-body", (sims ? `<div class="bt-alert danger"><span class="badge danger">dati simulati</span><span>${esc(num(sims))} ` +
       `${sims === 1 ? "mese" : "mesi"} con cicli su dati simulati, non di mercato: bordati di rosso nel grafico, fuori dalle medie.</span></div>` : "") +
     `<div class="kv" style="margin:8px 0;"><span>Mesi interi su dati veri</span><span>${esc(num(n(sum.full_months)))} di ${esc(num(n(sum.months)))}</span>` +

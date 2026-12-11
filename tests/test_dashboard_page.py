@@ -250,13 +250,20 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
       attrs: {}, dataset: {}, hidden: false, className: "", value: "", style: {}, listeners: {}, type: "", disabled: false }); }
     get options() { return this.children; }   // <select>: le opzioni sono i figli aggiunti con append()
     get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._html ? this._html.replace(/<[^>]*>/g, "") : this._text; }
-    set textContent(v) { this.children = []; this._html = ""; this._text = String(v); }
+    set textContent(v) { this.children = []; this._html = ""; this._text = String(v);
+      if ([...(this.times || []), ...(this.inner || [])].includes(doc.activeElement)) doc.activeElement = null;
+      this.times = []; this.inner = []; }
     get innerHTML() { return this._html; }
     set innerHTML(v) { this.children = []; this._text = ""; this._html = String(v); this.writes = (this.writes || 0) + 1;
-      if ((this.times || []).includes(doc.activeElement)) doc.activeElement = null;   // l'elemento col fuoco non c'è più
+      // l'elemento col fuoco non c'è più
+      if ([...(this.times || []), ...(this.inner || [])].includes(doc.activeElement)) doc.activeElement = null;
       // Le date (<time class="ago">) del markup diventano elementi veri: servono al fuoco.
       this.times = [...this._html.matchAll(/<time class="ago"[^>]*datetime="([^"]*)"/g)].map(m => {
-        const t = new El("time"); t.attrs.datetime = m[1]; return t; }); }
+        const t = new El("time"); t.attrs.datetime = m[1]; return t; });
+      // Anche gli elementi del markup con un id (nuovi a ogni scrittura, scrollLeft 0): servono a scorrimento e fuoco.
+      this.inner = [...this._html.matchAll(/<(\w+)\b([^>]*)>/g)].filter(m => /\sid="[^"]*"/.test(m[2])).map(m => {
+        const e = new El(m[1], m[2].match(/\sid="([^"]*)"/)[1]), cls = m[2].match(/\sclass="([^"]*)"/);
+        e.className = cls ? cls[1] : ""; e.scrollLeft = 0; return e; }); }
     append(...kids) { this.children.push(...kids); }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
@@ -265,13 +272,15 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     click() { (this.listeners.click || []).forEach(f => f({})); }
     focus() { doc.activeElement = this; }
     closest() { return this.section || (this.section = new El("section")); }
-    contains(other) { return other === this || this.children.some(c => c.contains(other)) || (this.times || []).includes(other); }
+    contains(other) { return other === this || this.children.some(c => c.contains(other)) || (this.times || []).includes(other)
+      || (this.inner || []).includes(other); }
     querySelector(sel) {
       const hit = (e) => sel === "button" ? e.tagName === "BUTTON" : sel === "[role=alert]" ? e.attrs.role === "alert" : false;
       for (const c of this.children) { if (hit(c)) return c; const deep = c.querySelector(sel); if (deep) return deep; }
       return null;
     }
-    querySelectorAll(sel) { return sel === "time.ago" ? this.times || [] : []; }
+    querySelectorAll(sel) { return sel === "time.ago" ? this.times || [] : sel === "[id]" ? this.inner || []
+      : sel === ".scroll[id]" ? (this.inner || []).filter(e => /(^|\s)scroll(\s|$)/.test(e.className)) : []; }
   }
   const doc = { baseURI: "http://pagina.test/", activeElement: null, head: new El("head"), hidden: false, addEventListener() {},
     getElementById: (id) => els[id] || (els[id] = new El("div", id)),
@@ -8080,13 +8089,44 @@ def test_page_bot_months_same_answer_does_not_redraw_the_scrolling_regions(page)
       await tick(); await round(200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
       const empty = box.textContent;
       await tick(); await round(200, {json.dumps(BOT_I27)});
-      return {{ first, same, changed, empty, back: {{ writes: box.writes, html: box.innerHTML === html }} }};
+      const back = {{ writes: box.writes, html: box.innerHTML === html }};
+      // I27 → «Nessun ciclo» → lo stesso I27: l'ultimo disegno è proprio I27, eppure il corpo (ora testo) va riscritto.
+      await tick(); await round(200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
+      const empty2 = box.textContent;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      return {{ first, same, changed, empty, back, empty2, again: {{ writes: box.writes, html: box.innerHTML === html,
+                table: box.innerHTML.includes('id="boteq-months-table"') && box.textContent.includes("2026-") }} }};
     """)
     assert u["first"] == 1 and u["same"] == {"writes": 1, "html": True}, u
     assert u["changed"] == {"writes": 2, "html": True}, u
     assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
     assert u["back"] == {"writes": 3, "html": True}, "dopo il testo «Nessun ciclo» i mesi uguali a prima si ridisegnano"
+    assert u["empty2"] == u["empty"], u["empty2"]
+    assert u["again"] == {"writes": 4, "html": True, "table": True}, "I27 → «Nessun ciclo» → I27: il corpo torna alla tabella"
     assert '<div id="boteq-months-body" tabindex="-1"></div>' in HTML
+
+
+def test_page_bot_months_new_cycles_keep_side_scroll_and_focus(page):
+    # Sulla VM il mese in corso cambia a ogni ciclo (cycles, rendimenti): il corpo si riscrive e le regioni che scorrono
+    # sono nodi nuovi. Scorrimento di lato e fuoco su #boteq-months-table devono restare, non tornare a zero / sul body.
+    more = {**BOT_I27, "months": [*BOT_I27["months"][:-1], {**BOT_I27["months"][-1], "cycles": BOT_I27["months"][-1]["cycles"] + 1}]}
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(200, {json.dumps(BOT_I27)});
+      const box = p.el("boteq-months-body"), region = (id) => box.querySelectorAll(".scroll[id]").find(e => e.id === id);
+      const table0 = region("boteq-months-table"), chart0 = region("boteq-months-chart");
+      table0.scrollLeft = 140; chart0.scrollLeft = 75; table0.focus();
+      const writes0 = box.writes;
+      await tick(); await round(200, {json.dumps(more)});
+      const doc = p.ctx.document, table1 = region("boteq-months-table"), chart1 = region("boteq-months-chart");
+      return {{ redrawn: box.writes - writes0, fresh: table1 !== table0 && chart1 !== chart0,
+                table: table1.scrollLeft, chart: chart1.scrollLeft, focus: doc.activeElement === table1,
+                focusId: doc.activeElement && doc.activeElement.id }};
+    """)
+    assert u["redrawn"] == 1 and u["fresh"], "i cicli nuovi dell'ultimo mese riscrivono il corpo (nodi nuovi)"
+    assert u["table"] == 140 and u["chart"] == 75, u
+    assert u["focus"] and u["focusId"] == "boteq-months-table", u
 
 
 def test_page_bot_months_retry_says_retrying_and_keeps_the_focus(page):
@@ -8178,11 +8218,14 @@ def test_month_bars_aria_label_singular_and_plural_partial():
 @needs_node
 def test_smoke_static_bot_month_cycles_use_the_page_number_format():
     # La pagina scrive i cicli con num() (separatore delle migliaia): lo smoke li confronta nello stesso formato.
-    s = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
-    assert 'str(m["cycles"])' not in s and 'it(m["cycles"], 0)' in s
-    src = re.search(r"^def it\(v, d=2, sign=False\):\n(?:    .*\n)+", s, re.M).group(0)
-    scope = {}
-    exec(src, scope)
-    for v in (0, 7, 999, 1000, 1234, 1234567):
-        assert scope["it"](v, 0) == run_js(f"num({v})"), v
-    assert scope["it"](None, 0) == run_js("num(null)") == "—"
+    # Anche i cicli simulati (mock_cycles) nelle note, e in entrambi gli smoke (con e senza server).
+    for name in ("smoke_static.sh", "smoke_dashboard.sh"):
+        s = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        assert 'str(m["cycles"])' not in s and 'it(m["cycles"], 0)' in s, name
+        assert '%d %s)" % (m["mock_cycles"]' not in s and 'it(m["mock_cycles"], 0)' in s, name
+        src = re.search(r"^def it\(v, d=2, sign=False\):\n(?:    .*\n)+", s, re.M).group(0)
+        scope = {}
+        exec(src, scope)
+        for v in (0, 1, 7, 999, 1000, 1234, 1234567):
+            assert scope["it"](v, 0) == run_js(f"num({v})"), (name, v)
+        assert scope["it"](None, 0) == run_js("num(null)") == "—", name

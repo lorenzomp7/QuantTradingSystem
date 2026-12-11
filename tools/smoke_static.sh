@@ -788,7 +788,7 @@ b = g["bot"]
 assert b["loaded"] and b["note"].startswith(BOT_MONTHS_RULE) and "Fonte: da state/equity.csv, tutte le righe." in b["note"], b["note"]
 def tags(m):
     t = ["parziale: dopo una pausa" if m["gap_before"] else "parziale" if m["partial"] else "",
-         ("dati simulati (%d %s)" % (m["mock_cycles"], "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
+         ("dati simulati (%s %s)" % (it(m["mock_cycles"], 0), "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
     return " · ".join(x for x in t if x) or "intero"
 # Cicli come num() della pagina: separatore delle migliaia (1.234), non str().
 assert b["rows"] == [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), it(m["cycles"], 0), tags(m)]

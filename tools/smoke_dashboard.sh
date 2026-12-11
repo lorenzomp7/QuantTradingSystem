@@ -962,9 +962,9 @@ else:
     assert b["note"].startswith(api["rule"]) and ("Conto di riserva (Render)" in b["note"]) == bool(api["reserve"]), b["note"]
     def tags(m):
         t = ["parziale: dopo una pausa" if m["gap_before"] else "parziale" if m["partial"] else "",
-             ("dati simulati (%d %s)" % (m["mock_cycles"], "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
+             ("dati simulati (%s %s)" % (it(m["mock_cycles"], 0), "ciclo" if m["mock_cycles"] == 1 else "cicli")) if m["simulated"] else ""]
         return " · ".join(x for x in t if x) or "intero"
-    want = [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), str(m["cycles"]), tags(m)] for m in api["months"]]
+    want = [[m["month"], it(m["return_pct"], 2, True), it(m["buy_hold_pct"], 2, True), it(m["cycles"], 0), tags(m)] for m in api["months"]]
     assert b["rows"] == want, (b["rows"], want)
     assert b["sim"] == (api["summary"]["simulated_months"] > 0) and b["partial"] == sum((m["return_pct"] is not None) + (m["buy_hold_pct"] is not None)
                                                                          for m in api["months"] if m["partial"]), b
