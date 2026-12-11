@@ -2602,7 +2602,9 @@ function loadBotEquity() {
 // Mesi del bot (giro 11, voce 60, I27): GET /api/bot/equity/monthly (aggregato sul server, tutto l'archivio) o, senza
 // server, tutte le righe di state/equity.csv. Una richiesta alla volta; una risposta superata si scarta. Un errore lascia
 // i mesi di prima (se c'erano) e dà «Riprova». La Promise si chiude con "ok" o "error".
-let botMonthsSeq = 0, botMonthsPending = null;
+// botMonthsNoteKey: l'avviso d'errore scritto per ultimo (come sec.noteKey delle sezioni). Lo stesso errore al giro
+// dopo (refresh ogni 10 s) non riscrive la nota: il pulsante «Riprova» resta lo stesso nodo e non perde il fuoco.
+let botMonthsSeq = 0, botMonthsPending = null, botMonthsNoteKey = "";
 function loadBotMonths() {
   if (botMonthsPending) return botMonthsPending;
   const seq = ++botMonthsSeq, wrap = $("boteq-months"), body = $("boteq-months-body");
@@ -2617,12 +2619,18 @@ function loadBotMonths() {
       else got = r.body;
     } catch (e) { text = `Mesi non disponibili (${errorText(e, navigator.onLine !== false)}).`; }
     if (seq !== botMonthsSeq) return "stale";
-    if (text === null) { try { drawBotMonths(got); body.dataset.loaded = "1"; return "ok"; } catch (e) { text = "Mesi non disponibili: risposta non valida."; } }
-    const note = $("boteq-months-note"), msg = document.createElement("span"), retry = document.createElement("button");
-    msg.textContent = text + (body.dataset.loaded ? " Mesi mostrati: quelli di prima. " : " ");
-    retry.type = "button"; retry.className = "secondary"; retry.textContent = "Riprova";
-    retry.addEventListener("click", () => retryBotMonths());
-    note.textContent = ""; note.append(msg, retry);
+    if (text === null) { try { drawBotMonths(got); botMonthsNoteKey = ""; body.dataset.loaded = "1"; return "ok"; } catch (e) { text = "Mesi non disponibili: risposta non valida."; } }
+    const note = $("boteq-months-note"), shown = text + (body.dataset.loaded ? " Mesi mostrati: quelli di prima. " : " ");
+    const key = "error|" + shown;
+    if (key !== botMonthsNoteKey || !note.querySelector("button")) {   // stesso avviso di prima: resta com'è
+      botMonthsNoteKey = key;
+      const msg = document.createElement("span"), retry = document.createElement("button");
+      msg.textContent = shown;
+      retry.type = "button"; retry.className = "secondary"; retry.textContent = "Riprova";
+      retry.setAttribute("aria-label", "Riprova: mesi del bot");
+      retry.addEventListener("click", () => retryBotMonths());
+      note.textContent = ""; note.append(msg, retry);
+    }
     if (!body.dataset.loaded) { body.textContent = ""; delete drawn["boteq-months-body"]; }
     return "error";
   })().finally(() => { botMonthsPending = null; });
@@ -2630,7 +2638,7 @@ function loadBotMonths() {
 }
 // «Riprova» dei mesi del bot, come retry() delle sezioni: «Riprovo…» con aria-disabled (resta raggiungibile da
 // tastiera); alla fine il fuoco va sul contenuto se è andata bene (il pulsante sparisce), sul pulsante nuovo se è andata
-// di nuovo male. Se nell'attesa la persona è andata altrove, il fuoco resta dov'è.
+// di nuovo male (lo stesso nodo se l'errore è lo stesso). Se nell'attesa la persona è andata altrove, il fuoco resta dov'è.
 async function retryBotMonths() {
   const button = $("boteq-months-note").querySelector("button");
   if (!button || button.getAttribute("aria-disabled") === "true") return;

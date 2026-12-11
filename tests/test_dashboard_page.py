@@ -8161,6 +8161,39 @@ def test_page_bot_months_retry_says_retrying_and_keeps_the_focus(page):
     assert u["away1"] == "bt-symbol" and u["away2"] == "bt-symbol", u
 
 
+def test_page_bot_months_same_error_keeps_the_retry_button_and_its_focus(page):
+    # Con il riquadro aperto refresh() richiede i mesi ogni 10 s. Se l'errore resta lo stesso, la nota non si riscrive
+    # (come setState() con noteKey): il pulsante «Riprova» che ha il fuoco resta lo stesso nodo, il fuoco non cade sul
+    # body. Un errore diverso aggiorna la nota (pulsante nuovo).
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(500, {{}});
+      const note = p.el("boteq-months-note"), first = note.querySelector("button");
+      first.focus(); first.click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 500, {{}});        // «Riprova» con lo stesso errore
+      const retried = note.querySelector("button");
+      const afterRetry = {{ same: retried === first, focused: p.run("document.activeElement") === retried,
+                           text: retried.textContent, aria: retried.getAttribute("aria-disabled") }};
+      await tick(); await round(500, {{}});                           // giro automatico, stesso errore
+      const kept = note.querySelector("button");
+      const round2 = {{ same: kept === retried, focused: p.run("document.activeElement") === kept, text: kept.textContent,
+                        label: kept.getAttribute("aria-label"), note: note.textContent }};
+      await tick(); await round(503, {{}});                           // errore diverso: la nota si aggiorna
+      const changed = note.querySelector("button");
+      return {{ afterRetry, round2, other: {{ fresh: changed !== kept, note: note.textContent, text: changed.textContent,
+                                            label: changed.getAttribute("aria-label") }} }};
+    """)
+    assert u["afterRetry"] == {"same": True, "focused": True, "text": "Riprova", "aria": None}, u["afterRetry"]
+    r = u["round2"]
+    assert r["same"] and r["focused"], "stesso errore al giro dopo: stesso pulsante, fuoco ancora lì"
+    assert r["text"] == "Riprova" and r["label"] == "Riprova: mesi del bot", r
+    assert r["note"].startswith("Mesi non disponibili (errore 500).") and r["note"].count("Mesi non disponibili") == 1, r
+    o = u["other"]
+    assert o["fresh"] and o["note"].startswith("Mesi non disponibili (errore 503).") and "errore 500" not in o["note"], o
+    assert o["text"] == "Riprova" and o["label"] == "Riprova: mesi del bot", o
+
+
 def test_page_risk_class_of_buy_and_hold_without_profile_is_a_dash(page):
     u = page(f"""
       const out = [];
