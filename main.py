@@ -70,16 +70,27 @@ from utils.data_fetcher import (
     BACKTEST_PERIODS,
     backtest_bars_per_year,
     check_bar_count,
+    max_period,
     resolve_backtest_range,
 )
 from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
 from web.jobs import error_for
 from web.report import (
+    LENS_EMPTY_REASON,
+    LENS_ERROR_CHARS,
+    LENS_FETCH_REASON,
+    LENS_INCOMPLETE_REASON,
+    LENS_MOCK_REASON,
     DatasetUnavailableError,
+    LensSpec,
     backtest_response,
     check_dataset,
+    check_lens_request,
     dataset_sha256,
+    lens_frame,
+    lens_levels,
+    lens_spec as make_lens_spec,
     parse_dataset,
     parse_strategy_query,
     strategies_response,
@@ -563,6 +574,56 @@ def _backtest_sizing(req: BacktestRequest, engine: str, sizer: str | None, risk_
             "atr_window": settings.sizer_atr_window if atr_window is None else atr_window}
 
 
+def _check_lens(req: BacktestRequest, lens: str | None) -> None:
+    """`check_lens_request` prima di caricare i dati: 422 con lo stesso testo del sito senza server."""
+    try:
+        check_lens_request(lens, req.interval, lens_levels(req.params))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _lens_spec(req: BacktestRequest, lens: str | None) -> LensSpec | None:
+    """
+    `LensSpec` della lente chiesta (contratto I22), nel thread del calcolo dopo `req.load()`: None senza lente o con
+    `off`; con un motivo di `check_lens_request` (nessuna barra può essere ambigua) lo spec col motivo, senza
+    scaricare nulla; altrimenti le candele della lente (`_load_lens`).
+    """
+    lens_interval, reason = check_lens_request(lens, req.interval, lens_levels(req.params))
+    if lens_interval is None and reason is None:
+        return None
+    if lens_interval is None:
+        return make_lens_spec(lens, max_period(req.period, lens), reason=reason)
+    return _load_lens(req, lens_interval)
+
+
+def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
+    """
+    Candele `lens_interval` del simbolo della richiesta per il periodo più lungo che la fonte dà entro quello del
+    backtest (`max_period`). Anche con `dataset=` si scaricano oggi (decisione 7 del giro 10). Mai un errore: un
+    download fallito (`LENS_FETCH_REASON`), la serie simulata (chiesta o di ripiego), nessuna candela o candele
+    scaricate senza high e low numerici o con un indice di date illeggibile (`lens_frame`;
+    `LENS_INCOMPLETE_REASON`, senza dettagli interni) danno lo spec col
+    motivo, e il backtest usa la regola prudente (stop). Nel log simbolo ed errore vanno con %r (niente righe finte).
+    """
+    period = max_period(req.period, lens_interval)
+    try:
+        frame, info = engine.fetcher.get_ohlcv_with_info(req.symbol, period, lens_interval)
+    except Exception as exc:  # noqa: BLE001 — rete, Yahoo: la lente non si usa
+        error = f"{type(exc).__name__}: {exc}"[:LENS_ERROR_CHARS]
+        logger.warning("Lente %s per %r non scaricata (%r): regola prudente", lens_interval, req.symbol, error)
+        return make_lens_spec(lens_interval, period, reason=LENS_FETCH_REASON.format(lens=lens_interval, error=error))
+    if info.source == "mock" or info.fallback:
+        return make_lens_spec(lens_interval, period, reason=LENS_MOCK_REASON.format(lens=lens_interval))
+    if frame is None or not len(frame):
+        return make_lens_spec(lens_interval, period, reason=LENS_EMPTY_REASON.format(lens=lens_interval))
+    try:
+        frame = lens_frame(frame)
+    except ValueError as exc:
+        logger.warning("Lente %s per %r: %s, regola prudente", lens_interval, req.symbol, exc)
+        return make_lens_spec(lens_interval, period, reason=LENS_INCOMPLETE_REASON.format(lens=lens_interval))
+    return make_lens_spec(lens_interval, period, frame, data_source=info.source)
+
+
 @app.get("/api/backtest", tags=["strategy"])
 async def run_backtest(
     req: BacktestRequest = Depends(),
@@ -589,6 +650,10 @@ async def run_backtest(
                                                      "Predefinito: SIZER_ATR_MULT del bot"),
     atr_window: int | None = Query(None, description="Candele dell'ATR di Wilder (1-500). "
                                                      "Predefinito: SIZER_ATR_WINDOW del bot"),
+    lens: str | None = Query(None, max_length=10,
+                             description="Candele più fini per le barre ambigue (stop e target nella stessa candela): "
+                                         "off, 1m, 5m, 15m, 30m o 1h. Servono take profit e stop o trailing; senza, "
+                                         "regola prudente (stop)"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
@@ -603,15 +668,24 @@ async def run_backtest(
     `sizer`, `risk_pct`, `atr_mult`, `atr_window` (contratto I19, `web.report.check_sizing`): con
     sizer=volatility il backtest a eventi compra rischiando `risk_pct`% della cassa con uno stop teorico a
     `atr_mult` × ATR(`atr_window`) della candela del segnale, al massimo `position_size_pct`% della cassa.
+
+    `lens` (contratto I22, `web.report.check_lens_request`): candele più fini (off, 1m, 5m, 15m, 30m, 1h) che
+    decidono le sole barre in cui una candela tocca stop e target; senza, o con `off`, risposta di prima. Una scelta
+    sconosciuta o una lente non più fine delle candele è un 422, prima di caricare i dati. Si scaricano per il periodo
+    più lungo che la fonte dà entro quello del backtest; con la serie simulata, un download fallito, nessuna candela
+    o senza take profit e stop (o trailing) la lente non si usa: 200, regola prudente e motivo in
+    `assumptions.lens.reason`. Le varianti di `costs_breakdown` usano la stessa lente.
     """
     sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity)
     trade_quantity = _backtest_quantity(req, engine, trade_quantity, sizer)
+    _check_lens(req, lens)
 
     def _job() -> dict:
         data, bpy, tail = req.load()
+        lens_spec = _lens_spec(req, lens)      # None senza lente, altrimenti LensSpec (download o motivo)
         # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
         return backtest_response(strategy_from_params(req.params), data, bpy, tail, engine, trade_quantity,
-                                 costs_breakdown, sizing)
+                                 costs_breakdown, sizing, lens=lens_spec)
 
     return await run_job(_job, "Backtest")
 
@@ -813,6 +887,7 @@ def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSp
     sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"],
                               bt["trade_quantity"])
     quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"], bt["sizer"])
+    _check_lens(req, bt["lens"])                           # come la GET: prima del dimensionamento e dei dati
     try:
         check_sizing(bt["engine"], quantity, **sizing)     # stesso 422 della GET, ma prima di caricare i dati
     except ValueError as exc:
@@ -820,8 +895,9 @@ def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSp
 
     def load(ctx):
         data, bpy, tail = req.load()
+        lens_spec = _lens_spec(req, bt["lens"])            # le candele della lente vanno al figlio col pickle
         return (strategy_from_params(req.params), data, bpy, tail, bt["engine"], quantity,
-                bt["costs_breakdown"]), {"sizing": sizing}
+                bt["costs_breakdown"]), {"sizing": sizing, "lens": lens_spec}
 
     return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
 
@@ -910,7 +986,7 @@ def _jobs_on() -> None:
 
 
 # Come i Query di GET /api/backtest (engine e sizer max 20 caratteri, trade_quantity, risk_pct e atr_mult float,
-# costs_breakdown bool, atr_window int), nello stesso ordine: stessa validazione di FastAPI (pydantic in modalità
+# costs_breakdown bool, atr_window int, lens max 10 caratteri), nello stesso ordine: stessa validazione di FastAPI (pydantic in modalità
 # python) e stesso corpo del 422.
 _BACKTEST_EXTRAS = {
     "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
@@ -920,15 +996,16 @@ _BACKTEST_EXTRAS = {
     "risk_pct": (TypeAdapter(float | None), None),
     "atr_mult": (TypeAdapter(float | None), None),
     "atr_window": (TypeAdapter(int | None), None),
+    "lens": (TypeAdapter(Annotated[str, Field(max_length=10)]), None),
 }
 
 
 def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None,
                      sizer: str | None = None, risk_pct: str | None = None, atr_mult: str | None = None,
-                     atr_window: str | None = None) -> dict:
+                     atr_window: str | None = None, lens: str | None = None) -> dict:
     """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
     raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown,
-           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window}
+           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window, "lens": lens}
     out, errors = {}, []
     for name, (adapter, default) in _BACKTEST_EXTRAS.items():
         if raw[name] is None:
@@ -960,18 +1037,19 @@ async def submit_job(
     risk_pct: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     atr_mult: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     atr_window: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    lens: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (contratto I22)"),
 ) -> JSONResponse:
     """
     Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
     cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
     `engine`, `trade_quantity`, `costs_breakdown` e il dimensionamento (`sizer`, `risk_pct`, `atr_mult`,
-    `atr_window`) arrivano come testo e si controllano solo con kind=backtest, con le regole e gli errori della
+    `atr_window`) e la lente (`lens`) arrivano come testo e si controllano solo con kind=backtest, con le regole e gli errori della
     GET; gli altri kind li ignorano, come le loro GET.
     """
     prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
     if prepare is None:
         raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
-    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window)
+    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window, lens)
           if kind == "backtest" else {})
     spec = prepare(req, request, bt)
     try:

@@ -32,12 +32,17 @@ from utils.data_fetcher import (
     backtest_bars_per_year,
     check_bar_count,
     generate_mock_ohlcv,
+    max_period,
     normalize_ohlcv,
     resolve_backtest_range,
 )
 from web.report import (
+    LENS_MOCK_REASON,
     backtest_response,
     check_dataset,
+    check_lens_request,
+    lens_levels,
+    lens_spec,
     parse_dataset,
     parse_flag,
     parse_strategy_query,
@@ -215,7 +220,7 @@ def _float(raw, name: str) -> float:
         raise ValueError(f"{name} deve essere un numero") from exc
 
 
-def parse_engine(params: dict) -> tuple[str, float, dict]:
+def parse_engine(params: dict) -> tuple[str, float, dict, str | None]:
     """
     `engine`, `trade_quantity` e dimensionamento (contratto I19: `sizer`, `risk_pct`, `atr_mult`,
     `atr_window`) di GET /api/backtest (solo lì: costi e studi restano vettorizzati). Motore
@@ -223,7 +228,8 @@ def parse_engine(params: dict) -> tuple[str, float, dict]:
     di engine e sizer, come i Query dell'API; i predefiniti sono quelli di `Settings` senza variabili
     d'ambiente (`DEFAULT_*`). Un testo che non è un numero è un errore qui (l'API dà il 422 di pydantic);
     i limiti e le combinazioni li controlla `web.report.check_sizing`, lo stesso codice dell'API.
-    Restituisce (engine, quantità, dimensionamento grezzo per `backtest_response`).
+    Restituisce (engine, quantità, dimensionamento grezzo per `backtest_response`, lente): la lente
+    (contratto I22) è il testo grezzo di `lens` (None se assente), che controlla `web.report.check_lens_request`.
     """
     engine = str(params.get("engine", "auto"))
     raw = params.get("trade_quantity")
@@ -237,16 +243,37 @@ def parse_engine(params: dict) -> tuple[str, float, dict]:
             sizing[name] = _float(params[name], name)
     if params.get("atr_window") is not None:
         sizing["atr_window"] = _window(params["atr_window"])
-    return engine, quantity, sizing
+    lens = params.get("lens")
+    return engine, quantity, sizing, (None if lens is None else str(lens))
+
+
+def _lens(params: dict, lens: str | None) -> dict | None:
+    """
+    `LensSpec` della lente chiesta (contratto I22), controllata come l'API: dopo i parametri del backtest e
+    `dataset`, prima dei dati (stessi testi dei 422). Senza server non ci sono candele intraday vere: una lente
+    usabile ha sempre il motivo `LENS_MOCK_REASON`, senza generare dati, come l'API con `DATA_SOURCE=mock`.
+    """
+    if lens is None or lens == "off":                 # nessuna lente: niente da controllare (risposta di prima)
+        return None
+    _, period, interval, strat = parse_params(params)
+    parse_dataset(params.get("dataset"))
+    lens_interval, reason = check_lens_request(lens, interval, lens_levels(strat))
+    if lens_interval is None and reason is None:
+        return None
+    if lens_interval is None:
+        return lens_spec(lens, max_period(period, lens), reason=reason)
+    return lens_spec(lens_interval, max_period(period, lens_interval),
+                     reason=LENS_MOCK_REASON.format(lens=lens_interval))
 
 
 def backtest(params: dict, csv_text: str | None) -> dict:
-    """Come GET /api/backtest (anche con `engine=events`)."""
-    engine, quantity, sizing = parse_engine(params)
+    """Come GET /api/backtest (anche con `engine=events` e con la lente `lens`)."""
+    engine, quantity, sizing, lens = parse_engine(params)
     costs = parse_flag(params.get("costs_breakdown"), "costs_breakdown")   # dettaglio dei costi solo a richiesta
+    spec = _lens(params, lens)
     strategy, data, bpy, tail = _run(params, csv_text)
     # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
-    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs, sizing)
+    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs, sizing, lens=spec)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:
