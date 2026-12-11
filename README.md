@@ -1,7 +1,7 @@
 # 📈 QuantTradingSystem
 
 Sistema di trading quantitativo in Python 3.10+ con dashboard web (FastAPI),
-strategia di esempio **Moving Average Crossover**, backtest vettorizzato
+strategie registrate per nome (**medie mobili**, predefinita, e **RSI/MACD fuzzy**), backtest vettorizzato
 (Pandas/NumPy), paper broker e deploy automatico gratuito (0 €/mese) in due modi:
 - **senza server**: dashboard su **GitHub Pages**, bot eseguito ogni ora da **GitHub Actions**,
   backtest calcolato nel browser con Pyodide;
@@ -52,14 +52,16 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
   di «Opzioni avanzate» il blocco si apre. Ciò che solo il calcolo può rifiutare (dati insufficienti,
   troppe barre) arriva dal server con il suo testo.
 - **«Usa la configurazione del bot»**: porta nel modulo simbolo e parametri di `/api/status`
-  (`params`, quota investita compresa; nel sito senza server da `state/status.json`) ed esegue il
+  (`params`, quota investita compresa; nel sito senza server da `state/status.json`), la strategia del
+  bot con i suoi campi (`strategy`, `strategy_params`) e i suoi stop (`strategy_exits`) ed esegue il
   backtest. La quota è quella che il bot investe davvero (`POSITION_SIZE_PCT` limitata a 0–100);
   se il bot non investe (quota 0) resta quella del modulo e la riga lo dice; se compra una quantità
   fissa (`trade_quantity` > 0) il modulo passa al **motore a eventi** con quella quantità e la riga
   dice «Il bot compra una quantità fissa (2,5): il backtest usa il motore a eventi, con gli ordini veri
   del PaperBroker»; senza quantità fissa il motore torna vettorizzato e la quantità a 0. I numeri del bot entrano nel modulo con la virgola e tutte le cifre
-  (`12,5`, `0,0000001`), mai in notazione esponenziale. Gli stop non sono del bot: il clic li svuota («Stop svuotati: il bot non li
-  usa»). Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se il
+  (`12,5`, `0,0000001`), mai in notazione esponenziale. Gli stop accesi nel bot (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`,
+  `TRAILING_PCT`) entrano nel modulo e la riga lo dice («Stop del bot caricati: stop loss 5% · take profit 10%»); quelli
+  spenti si svuotano («Stop svuotati: stop spenti nel bot»); la lente si toglie («Lente tolta: il bot non la usa»). Se lo stato non è disponibile il pulsante è disattivato e la riga sotto dice perché; se il
   bot usa candele o un periodo che il backtest non ha (`2m`, `90m`, `3y`) il resto si carica ma il
   backtest non parte da solo. La riga dice cosa è stato caricato (anche quando lo stato ha solo
   alcuni parametri) e la quota se non è 100; torna neutra appena si tocca il modulo. Nel sito senza server lo
@@ -68,7 +70,8 @@ La scheda del backtest mostra ciò che restituisce `/api/backtest` (uguale sul s
 - **A cosa si riferiscono i numeri**: «Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 ·
   capitale 10.000 · commissione 5 bps · slippage 0 bps», con simbolo, candele e periodo presi dalla
   risposta e, se non è 100, « · quota investita 50%». Con almeno uno stop attivo una nota li elenca
-  e dice «Gli stop valgono solo nel backtest: il bot non li applica». È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
+  e dice «Nel bot valgono solo se impostati (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo
+  quella dell'acquisto». È la riga che gli screen reader annunciano; al suo posto compare l'errore, con il
   testo del server così com'è (per esempio il motivo di un 422). Durante il calcolo il pulsante dice
   «Calcolo…» e non ne avvia un altro; se arrivano due risposte fuori ordine resta quella dell'ultimo
   backtest chiesto. Una richiesta senza risposta diventa un errore dopo 120 secondi (300 nel sito
@@ -360,7 +363,7 @@ QuantTradingSystem/
 │   └── pipeline.py          # Passi del ciclo: Target, RiskManager, Sizer, Executor
 ├── strategy/
 │   ├── __init__.py
-│   ├── quant_model.py       # Moving Average Crossover, backtest e metriche
+│   ├── quant_model.py       # registro delle strategie, Moving Average Crossover, backtest e metriche
 │   ├── rsi_macd.py          # RSI + MACD + stocastico con regole fuzzy (long-only)
 │   ├── indicators.py        # RSI, MACD, stocastico, ATR, ADX, Bollinger, Donchian, %R, CCI, OBV, MFI, PSAR, Ichimoku, ATR trailing stop
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
@@ -487,8 +490,9 @@ non è modellata. Con una quota diversa da 100 `sma_grid_vectorized` passa il la
 
 **Stop loss, take profit e trailing stop** (`stop_loss_pct`, `take_profit_pct`, `trailing_pct`;
 predefinito spenti; in `StrategyParams`, `RsiMacdParams`, `/api/backtest` e sito senza server)
-valgono **solo nel backtest: il bot non li applica**, quindi un backtest con stop non descrive il
-bot attuale. Tutto passa da `quant_model.position_path`, unica fonte di rendimenti, costi, prezzi e
+nel bot valgono **solo se impostati** con `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT` e `TRAILING_PCT` (giro 10,
+vedi «Strategia per nome, lente e stop nel bot»): con quelle variabili spente un backtest con stop non
+descrive il bot. Nel backtest tutto passa da `quant_model.position_path`, unica fonte di rendimenti, costi, prezzi e
 posizione effettiva:
 
 - i livelli si misurano dal prezzo d'ingresso eseguito P_in (slippage compreso): stop a
@@ -624,14 +628,17 @@ backtest funziona comunque.
 | `initial_capital` | da 1 a 1e12 | `INITIAL_CAPITAL` |
 | `fee_bps` / `slippage_bps` | 0–500 | `FEE_BPS` / `SLIPPAGE_BPS` |
 | `execution` | `next_open`, `close` | `next_open` |
-| `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (solo backtest, il bot non li usa) |
-| `take_profit_pct` | maggiore di 0, fino a 1000 | spento (solo backtest) |
+| `strategy` (contratto I21) | `moving_average_crossover`, `rsi_macd_fuzzy` (elenco in `GET /api/strategies`); nessuna pulizia del testo, un nome sconosciuto è un 422 «strategy deve essere uno di […], ricevuto '…'» (valore tagliato a 40 caratteri, stesso testo nel sito) | `moving_average_crossover`, anche se il bot usa un'altra strategia |
+| campi della strategia (con `strategy=rsi_macd_fuzzy`) | i 15 di `RsiMacdParams` (`rsi_window`, `macd_fast`, `macd_slow`, `macd_signal`, `sto_k`, `sto_smooth`, `norm_window`, `rsi_low`/`rsi_med`/`rsi_high`, `sto_low`/`sto_med`/`sto_high`, `sigma`, `threshold`) con i limiti di `/api/strategies`; un campo di un'altra strategia (per esempio `short_window` con RSI, o `rsi_window` senza `strategy`) è un 422 «parametri sconosciuti per …» | `STRATEGY_PARAMS` del bot se il bot usa quella strategia, altrimenti quelli della classe (nel sito sempre quelli della classe) |
+| `stop_loss_pct` / `trailing_pct` | maggiore di 0, minore di 100 | spenti (nel bot solo con `STOP_LOSS_PCT` / `TRAILING_PCT`) |
+| `take_profit_pct` | maggiore di 0, fino a 1000 | spento (nel bot solo con `TAKE_PROFIT_PCT`) |
 | `position_size_pct` | maggiore di 0, fino a 100 | `POSITION_SIZE_PCT` limitata a 0–100; se è 0 va indicata (422 «il bot non investe: indica position_size_pct») |
 | `engine` (solo `/api/backtest`) | `auto`, `vectorized`, `events` (ordini veri del `PaperBroker`, `strict=False`, stop compresi) | `auto`: `events` se la richiesta porta una `trade_quantity` > 0 o `sizer=volatility`, altrimenti `vectorized` (senza parametri, tutto come prima) |
 | `trade_quantity` (solo `/api/backtest`) | numero finito ≥ 0 (0 = quota della cassa); > 0 con `engine=vectorized` è un 422 | 0; con `engine=events` `TRADE_QUANTITY` del bot (≤ 0 = quota) **solo se simbolo e candele sono quelli del bot** (2 BTC non sono 2 azioni SPY), altrimenti 0; nel sito senza server 0, come `Settings` |
 | `sizer` (solo `/api/backtest`, contratto I19) | `auto`, `percent`, `fixed` (richiede `trade_quantity` > 0), `volatility` (solo col motore a eventi: con `engine=vectorized` è un 422); `trade_quantity` > 0 solo con `auto` o `fixed`; nessuna pulizia del testo | `auto` (quantità fissa con `trade_quantity` > 0, altrimenti quota); con `engine=events` `SIZER` del bot **solo se simbolo e candele sono quelli del bot** e la richiesta non porta una `trade_quantity` > 0 (che vince, come un `sizer` esplicito vince sulla `TRADE_QUANTITY` del bot); nel sito senza server `auto` |
 | `risk_pct` / `atr_mult` (solo `/api/backtest`) | numeri finiti, maggiori di 0 e al massimo 100 (controllati anche con un altro `sizer`) | `SIZER_RISK_PCT` / `SIZER_ATR_MULT` del bot; nel sito senza server 1 / 2 |
 | `atr_window` (solo `/api/backtest`) | intero da 1 a 500 | `SIZER_ATR_WINDOW` del bot; nel sito senza server 14 |
+| `lens` (solo `/api/backtest` e `POST /api/jobs kind=backtest`, contratto I22) | `off`, `1m`, `5m`, `15m`, `30m`, `1h`, più fine delle candele del backtest; altro è un 422 «lens deve essere uno di […], ricevuto '…'» o «lens=… non è più fine delle candele del backtest» | `off` (nessuna chiave nuova nella risposta) |
 | `costs_breakdown` (solo `/api/backtest`) | `true` o `false` (come FastAPI: anche `1`/`0`, `yes`/`no`, `on`/`off`; niente spazi ai bordi) | `false`: il campo `costs_breakdown` della risposta è `null`; con `true` lordo, commissioni, slippage e netto (fino a due backtest in più) |
 
 - Le metriche si annualizzano con `bars_per_year(interval, mercato del simbolo)`: 365 × 288 per
@@ -786,8 +793,9 @@ parity_report(strategia, dati, strict=False)                 # confronto con Bas
   L'uscita è un SELL al livello X inviato al broker (eseguito a X·(1 − s), con commissione e motivo
   `stop_loss`, `take_profit` o `trailing_stop`), che non passa dal controllo del rischio; nessun
   rientro finché il segnale non torna a 0 (e niente BUY in attesa). Metriche `exit_reasons` e, con
-  `lens=`, `lens`, come il vettorizzato. Servono `high` e `low`. Il bot non applica gli stop della
-  strategia (`stop_loss_pct` dei parametri); lo stop delle protezioni del bot (`RISK_STOP_LOSS_PCT`) è
+  `lens=`, `lens`, come il vettorizzato. Servono `high` e `low`. Il bot applica gli stop della
+  strategia solo se impostati (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`), con la regola di
+  questo motore con `close` (vedi «Strategia per nome, lente e stop nel bot»); lo stop delle protezioni del bot (`RISK_STOP_LOSS_PCT`) è
   al ciclo, al prezzo di mercato: qui è un `RiskManager` che chiede la vendita, e il SELL porta il
   motivo del target, `risk_stop_loss` (in `trades`, `round_trips` ed `exit_reasons`, che nel backtest
   a eventi ha anche questa chiave). Le note del rischio, per barra, sono in `risk_notes`.
@@ -1035,8 +1043,8 @@ l'avvio:
   SELL normale, **al ciclo e al prezzo di mercato** di quel ciclo (il prezzo del ciclo, non il close
   chiuso), con commissione e slippage. L'ordine porta il motivo `risk_stop_loss` (`reason` in
   `broker.json`, nella tabella `orders` dell'archivio e nella colonna `order_reason` di `equity.csv`):
-  lo storico distingue lo stop del bot da un SELL del segnale e da `stop_loss`, lo stop della
-  strategia nel backtest. Poi non rientra finché il segnale non torna a 0 (un nuovo incrocio, non lo
+  lo storico distingue lo stop delle protezioni da un SELL del segnale e da `stop_loss`, lo stop della
+  strategia (nel backtest e, con `STOP_LOSS_PCT`, nel bot). Poi non rientra finché il segnale non torna a 0 (un nuovo incrocio, non lo
   stesso segnale di prima).
 
 La pausa e lo stop non fermano mai le vendite e **non sospendono gli ordini**: `orders_blocked` resta
@@ -1084,6 +1092,70 @@ che arriva a 120), o `start` se è più tardi. Con lo stesso inizio del genetico
 (`start=data.index[119]`) la griglia dà 30/71 con Sharpe 1,24. Prima di questa regola ogni coppia
 era valutata dal proprio riscaldamento, cioè su periodi diversi (30/71 con 1,17 e 30/70 con 1,25).
 Una coppia in griglia può quindi dare un risultato diverso dal suo backtest da sola.
+
+### Strategia per nome, lente e stop nel bot (giro 10)
+
+**Strategia per nome** (voce 72, contratto I21). Le strategie si registrano da sole
+(`BaseStrategy.__init_subclass__`, solo quelle che dichiarano `params_class`): oggi
+`moving_average_crossover` (predefinita) e `rsi_macd_fuzzy`. `GET /api/strategies` (pubblico, nessun
+calcolo; nel sito senza server `static_api.strategies()`, uguale) dà per ognuna etichetta, descrizione,
+studi ammessi e campi propri con tipo, limiti e predefinito. Il parametro `strategy` vale per
+`/api/backtest`, `/api/backtest/costs`, gli studi e `POST /api/jobs`, con i campi della strategia nella
+query (tabella dei parametri sopra). Training/test e griglia cercano coppie di medie mobili: con un'altra
+strategia sono un 422 («Lo studio training/test vale solo per strategy=moving_average_crossover…»),
+anche nel sito; Monte Carlo, studio del segnale e più simboli valgono per tutte. Il bot sceglie la
+strategia con `STRATEGY` e `STRATEGY_PARAMS`; all'avvio (anche in `tools/bot_once.py`, cioè nei log
+della modalità senza VM) una riga INFO dice quale gira: «Strategia del bot: 'rsi_macd_fuzzy', parametri
+rsi_window=7, …». Nella pagina il menu «Strategia» viene dal catalogo: con RSI/MACD 5 campi in vista e
+gli altri 10 in «Altri parametri della strategia».
+
+**Lente** (voce 37a, contratto I22). Con take profit e stop loss (o trailing) una candela può toccare
+entrambi i livelli: la regola prudente sceglie lo stop. Con `lens=5m` (o `1m`, `15m`, `30m`, `1h`, più
+fine delle candele) l'API scarica quelle candele (il massimo che Yahoo dà entro il periodo:
+`utils.data_fetcher.max_period`, per esempio 60 giorni a 5 minuti) e guarda quale livello arriva prima;
+le barre fuori dalla lente o con candele incoerenti restano alla regola prudente e si contano
+(`metrics.lens`: `ambiguous_bars`, `resolved`, `unresolved`). `assumptions.lens` dice cosa è stato usato
+(candele, date, fonte, impronta SHA-256) o perché no, sempre con risposta 200 e regola prudente: senza take
+profit e stop (nessun download), candele simulate («non sono di mercato»: con `DATA_SOURCE=mock` e
+**sempre nel sito senza server**, che non scarica nulla e dà la stessa risposta), download fallito, nessuna
+candela nel periodo, candele incomplete o con date illeggibili. Con `dataset=` la lente si scarica
+comunque di nuovo (la sua impronta è nelle ipotesi).
+
+**Stop della strategia nel bot** (voce 37b, contratto I23). Con `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT` o
+`TRAILING_PCT` il bot applica gli stop della strategia con la regola del backtest (`EXIT_BOT_RULE` in
+`core/pipeline.py`): si controllano solo le candele **chiuse dopo quella dell'acquisto** (mai quella in
+formazione), con la stessa funzione per barra dei backtest (gap all'apertura → uscita all'open; stop e
+target nella stessa candela → stop, contata in `prudent_bars`; trailing dal massimo delle candele
+precedenti), e la vendita è un SELL al livello, come un ordine di stop già al broker (eseguito dal
+`PaperBroker` con slippage e commissione, motivo `stop_loss`, `take_profit` o `trailing_stop`). È il
+backtest a eventi con `execution="close"`: con un ciclo per candela coincidono ordine per ordine (test in
+`tests/test_bot_exits.py` e `tests/test_round10_integration.py`, anche con RSI/MACD). Dopo un'uscita
+nessun rientro finché il segnale non torna a 0 su dati veri. Con dati di ripiego, vecchi o archivio
+sospeso il controllo aspetta il ciclo buono successivo (le candele non si saltano); la staffetta che
+blocca gli ordini rimanda l'uscita al ciclo dopo. Lo stato viaggia in `last_signal.strategy_exit`
+(archivio SQLite sulla VM, `status.json` senza VM: dopo un riavvio si riprende da lì; se manca, si
+ricostruisce e si controlla dalla candela chiusa successiva, mai all'indietro). `/api/status` ha la
+chiave `strategy_exits` (null con gli stop spenti, l'unica chiave nuova) con livelli, posizione, ultima
+uscita e la regola; la pagina la mostra nelle righe «Uscite della strategia» e «Ultima uscita della
+strategia».
+
+Differenza da `RISK_STOP_LOSS_PCT` (stop delle protezioni, voce 23): quello si controlla **al ciclo**,
+sul prezzo del ciclo, e vende al prezzo di mercato (motivo `risk_stop_loss`); `STOP_LOSS_PCT` si controlla
+**dentro le candele chiuse** e vende al livello. Possono stare accesi insieme (all'avvio un INFO lo dice):
+esce per primo quello che scatta prima, e dopo lo stop della strategia le protezioni vedono la posizione già
+chiusa (pausa per chiusura in perdita compresa).
+
+Limiti noti:
+- l'uscita al livello è simulata dopo il fatto: con il ciclo orario può arrivare fino a un'ora dopo la
+  candela (di più con dati vecchi o la staffetta), al livello o all'open, mai a un prezzo migliore;
+- la candela dell'acquisto non si controlla: un tocco dello stop dopo l'acquisto ma nella stessa candela,
+  con ritorno sopra il livello, non fa uscire; se il prezzo resta sotto si esce al gap della candela dopo;
+- con candele da 5 minuti e un ciclo all'ora gli stop guardano tutte le candele chiuse, il segnale solo
+  l'ultima: la parità esatta con il backtest vale con un ciclo per candela;
+- niente lente nel bot (le candele con stop e target vanno sullo stop); Yahoo dà la lente a 1 minuto per 7
+  giorni e a 5 per 60: su backtest lunghi la lente copre solo la parte recente;
+- in produzione (`deploy/compose.yml`, `.github/workflows/pages.yml`) `STRATEGY`, `STRATEGY_PARAMS` e gli
+  stop della strategia non sono passati: il bot resta medie mobili senza stop finché non si aggiungono.
 
 ### Griglia di parametri: ciclo contro versione vettorizzata (punto 15)
 
@@ -1338,9 +1410,9 @@ e replay → 26 e 27). Nelle schede solo dichiarazioni e conteggi, niente codice
 `tools/smoke_dashboard.sh` usa [agent-browser](https://github.com/vercel-labs/agent-browser)
 (Apache-2.0): avvia l'app con dati mock, apre la dashboard a 1280×800 e 390×844, controlla
 metriche, grafico e assenza di errori nella pagina, un backtest con quota investita 50% e stop
-(motivi d'uscita, nota «solo nel backtest», BUY e SELL sulla stessa barra, «Opzioni avanzate»
+(motivi d'uscita, nota «Nel bot valgono solo se impostati…», BUY e SELL sulla stessa barra, «Opzioni avanzate»
 aperte a 390 px senza scorrimento laterale), «Usa la configurazione del bot» con il server a
-`POSITION_SIZE_PCT=50`, prova Avvia/Ferma senza chiave (401) e con chiave, salva gli screenshot.
+`POSITION_SIZE_PCT=50`, `STOP_LOSS_PCT=5` e `TAKE_PROFIT_PCT=10` (gli stop del bot entrano nel modulo), prova Avvia/Ferma senza chiave (401) e con chiave, salva gli screenshot.
 Dal giro 4 controlla anche il grafico dei prezzi (una candela per barra, tempi crescenti, un segno per
 ordine, drawdown, logo di TradingView, clic su una riga dei trade che porta il grafico su quel tratto),
 un backtest col motore a eventi uguale a `/api/backtest?…&engine=events&trade_quantity=3` (nel sito
@@ -1368,6 +1440,13 @@ Dal giro 9 (`check_round9`) i tre badge del consenso tecnico uguali a `/api/rati
 390 px, le 7 linee dei pivot classici con i prezzi di `/api/rating?symbol=SPY&timeframes=1d` e un backtest col rischio
 fisso per trade uguale a `/api/backtest?…&sizer=volatility`; nel sito senza server (`check_round9_static`) 15m e 1h
 «solo con il server», il giornaliero calcolato in Pyodide e i pivot uguali al Python locale.
+Dal giro 10 (`check_round10`) il menu «Strategia» uguale a `/api/strategies` (con `PAGES=1` anche il CORS di quella GET),
+un backtest RSI/MACD uguale a `/api/backtest?strategy=rsi_macd_fuzzy…`, training/test e griglia bloccati con RSI e il
+Monte Carlo che risponde, la lente 5m (sul server mock la riga «Lente» col motivo dell'API), la riga «Uscite della
+strategia» uguale a `/api/status`, lo storico con una prova RSI e una SMA confrontate; senza server
+(`check_round10_static`) il catalogo da Pyodide uguale a `static_api.strategies()`, il backtest RSI in pandas 3 uguale
+al Python locale, la lente col motivo del Python locale e uno `status.json` con il solo stato delle uscite in
+`last_signal` (nessun errore, «Ultimo segnale» vuoto).
 `tools/smoke_static.sh` fa lo stesso sul sito senza server, con il bot a `POSITION_SIZE_PCT=50`. Con `PAGES=1` serve la pagina come la pubblica
 `pages.yml` (con `config.js`) da un'altra origine e controlla anche CORS: origine della
 dashboard autorizzata, preflight di `X-API-Key`, origine estranea rifiutata. Con
@@ -1598,6 +1677,8 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
+| `STRATEGY` | no | vuota = `moving_average_crossover` | Strategia del bot per nome (giro 10, contratto I21): `moving_average_crossover` o `rsi_macd_fuzzy` (elenco in `/api/strategies`). Maiuscole e spazi ai bordi non contano; un nome sconosciuto blocca l'avvio |
+| `STRATEGY_PARAMS` | no | vuota = parametri predefiniti | Oggetto JSON con i soli campi propri della strategia scelta, per esempio `{"rsi_window": 7, "threshold": 0.05}` (interi per i campi interi, niente `true`/`false`); campi sconosciuti o fuori limiti bloccano l'avvio. Per le medie mobili le finestre si impostano con `SHORT_WINDOW`/`LONG_WINDOW` (con `STRATEGY_PARAMS` è un errore). Valgono anche da predefiniti dei campi di quella strategia in `/api/backtest` |
 | `INITIAL_CAPITAL` / `FEE_BPS` | no | `10000` / `5` | Capitale iniziale del paper broker e commissioni (bps). `FEE_BPS` non numerico, negativo o ≥ 10000 blocca l'avvio con un errore (prima ricadeva su 5 in silenzio). `INITIAL_CAPITAL` deve stare tra 1 e 1e12 come in `/api/backtest`: fuori da quei limiti, `nan` o `inf` bloccano l'avvio; un valore non numerico (per esempio `abc`) ricade invece sul predefinito `10000` |
 | `SLIPPAGE_BPS` | no | `0` | Slippage in punti base sul prezzo eseguito dal paper broker, a sfavore (consigliato `5`); è anche il predefinito di `/api/backtest`. Un valore non numerico, negativo o ≥ 10000 blocca l'avvio con un errore; `tools/bot_once.py` lo scrive in `status.json` (`last_error`) ed esce con 1 |
 | `POSITION_SIZE_PCT` | no | `100` | % della liquidità investita a ogni BUY (quantità frazionaria), limitata a 0-100. `nan` o `inf` bloccano l'avvio con un errore; un valore non numerico (per esempio `abc`) o vuoto ricade sul predefinito `100` |
@@ -1608,7 +1689,9 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `LOOP_INTERVAL_SECONDS` | no | `60` | Frequenza del ciclo del bot |
 | `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
 | `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero da 0 a 10000) |
-| `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop del bot: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
+| `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop delle protezioni: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
+| `STOP_LOSS_PCT` / `TRAILING_PCT` | no | vuota o `0` (spenti) | Stop della strategia nel bot (giro 10, contratto I23): la stessa regola del backtest a eventi `close`, dalla candela chiusa dopo quella dell'acquisto, vendita al livello (o all'open se apre oltre). Numero finito tra 0 (spento) e 100 (escluso); testo, `nan` o fuori limiti bloccano l'avvio. Diversi da `RISK_STOP_LOSS_PCT`: vedi «Strategia per nome, lente e stop nel bot» |
+| `TAKE_PROFIT_PCT` | no | vuota o `0` (spento) | Take profit della strategia nel bot, stessa regola; tra 0 (spento) e 1000 (compreso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |
 | `DATASET_DIR` | no | `auto` | Cartella dei dati delle ultime prove per `dataset=` (voce 24): `auto` = cartella temporanea del sistema + `qts-datasets` (`/tmp/qts-datasets` nel container, permessi 0700, si perde a ogni deploy); vuota o `off` = spento. Vedi «Dati ripetibili» sotto la tabella |
 | `DATASET_MAX_FILES` | no | `50` | Numero massimo di file dell'archivio dei dati (da 1 a 1000; oltre si tolgono i meno usati). Fuori dai limiti o non intero blocca l'avvio |

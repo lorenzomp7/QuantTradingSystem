@@ -416,8 +416,10 @@ class BacktestRequest:
     backtest senza parametri è quello della strategia che gira. `position_size_pct`
     è la quota della cassa investita a ogni BUY: senza, vale `POSITION_SIZE_PCT`
     del bot limitata a [0, 100]; se il bot non investe (0) va indicata (422).
-    `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti)
-    valgono solo per il backtest: il bot non li applica. `strategy` (contratto I21) sceglie la
+    `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti) sono gli
+    stop della strategia nel backtest; nel bot valgono solo se impostati (STOP_LOSS_PCT,
+    TAKE_PROFIT_PCT, TRAILING_PCT, contratto I23), dalla candela chiusa dopo quella
+    dell'acquisto con la regola del backtest a eventi `close`. `strategy` (contratto I21) sceglie la
     strategia per nome, con i suoi campi nella query (elenco in /api/strategies); senza è
     `moving_average_crossover` anche se il bot usa un'altra strategia, e i campi di un'altra strategia
     sono un 422. Periodo e
@@ -446,11 +448,11 @@ class BacktestRequest:
         execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
         slippage_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: SLIPPAGE_BPS del bot"),
         stop_loss_pct: float | None = Query(None, gt=0, lt=100, description="Stop loss in % dal prezzo"
-                                            " d'ingresso eseguito (solo backtest: il bot non lo applica)"),
+                                            " d'ingresso eseguito (nel bot solo con STOP_LOSS_PCT)"),
         take_profit_pct: float | None = Query(None, gt=0, le=1000, description="Take profit in % dal prezzo"
-                                              " d'ingresso eseguito (solo backtest)"),
+                                              " d'ingresso eseguito (nel bot solo con TAKE_PROFIT_PCT)"),
         trailing_pct: float | None = Query(None, gt=0, lt=100, description="Trailing stop in % dal massimo"
-                                           " delle barre precedenti del trade (solo backtest)"),
+                                           " delle barre precedenti del trade (nel bot solo con TRAILING_PCT)"),
         position_size_pct: float | None = Query(None, gt=0, le=100,
                                                 description="Quota della cassa investita a ogni BUY, in %."
                                                             " Predefinito: POSITION_SIZE_PCT del bot"),
