@@ -419,6 +419,8 @@ class BacktestRequest:
 
     def __init__(
         self,
+        # La richiesta (FastAPI la inietta): serve a leggere i campi della strategia scelta (contratto I21).
+        request: Request,
         symbol: str | None = Query(None, min_length=1, max_length=20, description="Predefinito: simbolo del bot"),
         short_window: int | None = Query(None, ge=1, le=400, description="Predefinito: SHORT_WINDOW del bot"),
         long_window: int | None = Query(None, ge=2, le=500, description="Predefinito: LONG_WINDOW del bot"),
@@ -444,10 +446,10 @@ class BacktestRequest:
         # Niente pattern/max_length: il 422 deve avere lo stesso testo del sito senza server (parse_dataset).
         dataset: str | None = Query(None, description="Impronta assumptions.dataset_sha256 di una prova: rifà il"
                                                       " calcolo sugli stessi dati (404 se non più disponibili)"),
-        strategy: str | None = Query(None, max_length=40,
-                                     description="moving_average_crossover (predefinita) o rsi_macd_fuzzy: elenco e"
-                                                 " parametri in /api/strategies"),
-        request: Request = None,
+        # Niente max_length: il 422 deve avere lo stesso testo (troncato) del sito senza server. Il valore si
+        # legge da `request.query_params` (parse_strategy_query, con i campi della strategia): qui per la doc.
+        strategy: str | None = Query(None, description="moving_average_crossover (predefinita) o rsi_macd_fuzzy:"
+                                                       " elenco e parametri in /api/strategies"),
     ) -> None:
         cfg = settings
         # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
@@ -468,9 +470,7 @@ class BacktestRequest:
             }
             # Strategia scelta (contratto I21) e suoi campi, letti dalla query con la funzione del sito; le
             # finestre SMA arrivano già convertite dai Query. Senza `strategy`: le medie mobili di sempre.
-            raw = dict(request.query_params) if request is not None else {"strategy": strategy}
-            self.strategy_name = DEFAULT_STRATEGY if strategy is None else strategy
-            self.params = parse_strategy_query(raw, common,
+            self.params = parse_strategy_query(dict(request.query_params), common,
                                                mapped={"short_window": short_window, "long_window": long_window},
                                                defaults=_strategy_defaults())
             # Dopo i parametri del backtest, come static_api._run (stesso ordine degli errori).

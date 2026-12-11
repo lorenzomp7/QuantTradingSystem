@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from backtest.event_driven import run_event_backtest
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from strategy.rsi_macd import RsiMacdFuzzy, RsiMacdParams
+import utils.data_fetcher as df_mod
 from tests.test_jobs import api_jobs, poll_done, post_job  # noqa: F401  (api_jobs è una fixture)
 from utils.data_fetcher import DataInfo, backtest_bars_per_year, generate_mock_ohlcv
 from web import static_api, studies
@@ -29,6 +30,31 @@ RSI_PARAMS = {"rsi_window": 7, "threshold": 0.05}
 STUDY_PATHS = {"holdout": "/api/backtest/holdout", "monte-carlo": "/api/backtest/monte-carlo",
                "signal-study": "/api/backtest/signal-study", "grid": "/api/backtest/grid",
                "multi": "/api/backtest/multi"}
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    """Ora ferma: la serie mock finisce «oggi», e API, sito e calcolo a mano la generano in momenti diversi
+    (a cavallo della mezzanotte UTC i dati sarebbero diversi)."""
+    import main
+
+    monkeypatch.setattr(df_mod, "utc_now", lambda: pd.Timestamp("2026-12-10 23:59:59"))
+    main.engine.fetcher.clear_cache()
+    yield
+    main.engine.fetcher.clear_cache()
+
+
+def test_the_frozen_clock_is_needed_across_midnight(monkeypatch):
+    # Perché serve `frozen_now`: la serie mock finisce «oggi», quindi un secondo dopo la mezzanotte UTC il
+    # calcolo a mano avrebbe dati diversi da quelli già letti dall'API (parità falsamente rotta).
+    import main
+
+    a = _data()[0]
+    monkeypatch.setattr(df_mod, "utc_now", lambda: pd.Timestamp("2026-12-11 00:00:01"))
+    main.engine.fetcher.clear_cache()
+    b = _data()[0]
+    assert a.index[-1] != b.index[-1]
+    assert a.index[-1] == pd.Timestamp("2026-12-10")         # con l'ora ferma: sempre la stessa serie
 
 
 def _dump(obj) -> str:
@@ -227,6 +253,13 @@ RSI_ALLOWED = str(sorted(["rsi_window", "macd_fast", "macd_slow", "macd_signal",
 REJECT = [
     ({"strategy": "xyz"}, "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto 'xyz'"),
     ({"strategy": ""}, "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto ''"),
+    # Oltre 40 caratteri: stesso testo troncato nell'API e nel sito (nessun limite di lunghezza nel Query).
+    ({"strategy": "x" * 50},
+     "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto '" + "x" * 40 + "…'"),
+    ({"strategy": "s" * 200},
+     "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto '" + "s" * 40 + "…'"),
+    ({"strategy": "y" * 5000},
+     "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto '" + "y" * 40 + "…'"),
     ({"strategy": "rsi_macd_fuzzy", "short_window": "10"},
      f"parametri sconosciuti per rsi_macd_fuzzy: ['short_window']; ammessi: {RSI_ALLOWED}"),
     ({"rsi_window": "7"},
@@ -261,6 +294,26 @@ def test_api_and_site_reject_with_the_same_text(extra, text):
             fn(q, None)
         assert str(exc.value) == detail
     assert _get("/api/backtest/costs", q).json()["detail"] == detail
+
+
+@pytest.mark.parametrize("kind", ["holdout", "monte-carlo", "signal-study", "grid", "multi"])
+def test_long_strategy_has_the_same_text_in_studies_jobs_and_site(kind, api_jobs):  # noqa: F811
+    # 200 caratteri: niente 422 di pydantic (max_length), lo stesso testo troncato del sito e dei lavori.
+    import main
+
+    text = "strategy deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'], ricevuto '" + "s" * 40 + "…'"
+    q = {**BASE, "strategy": "s" * 200}
+    r = _get(STUDY_PATHS[kind], q)
+    assert r.status_code == 422 and r.json()["detail"] == text, r.text
+    site = {"monte-carlo": studies.monte_carlo, "signal-study": studies.signal_study}.get(kind) or getattr(studies, kind)
+    with pytest.raises(ValueError) as exc:
+        site(q, None)
+    assert str(exc.value) == text
+    api_jobs()
+    with TestClient(main.app) as client:
+        for job_kind in dict.fromkeys((kind, "backtest")):
+            r = post_job(client, job_kind, q)
+            assert r.status_code == 422 and r.json()["detail"] == text, r.text
 
 
 def test_errors_come_after_the_backtest_parameters_and_before_dataset():
@@ -349,6 +402,23 @@ def test_other_studies_run_rsi_like_the_direct_strategy(kind, options):
         assert row["num_trades"] == m["num_trades"]
         assert set(body["params"]) == {"initial_capital", "fee_bps", "slippage_bps", "execution",
                                        "position_size_pct", "stop_loss_pct", "take_profit_pct", "trailing_pct"}
+
+
+@pytest.mark.parametrize("name", ["atr_window", "ATR_WINDOW", "atr-window", " Atr-Window ", "ATR_MULT"])
+def test_backtest_only_parameters_in_any_spelling_are_ignored_by_the_studies(name, api_jobs):  # noqa: F811
+    # Come a 1cd0334: i parametri del solo backtest, scritti in qualunque modo, non diventano «forse rsi_window?»
+    # (GET, lavori e sito uguali).
+    import main
+
+    q = {**BASE, name: "3", "short_windows": "5,10", "long_windows": "30,50"}
+    r = _get(STUDY_PATHS["holdout"], q)
+    assert r.status_code == 200, r.text
+    assert _dump(studies.holdout(q, None)) == _dump(r.json())
+    api_jobs()
+    with TestClient(main.app) as client:
+        job = post_job(client, "grid", q)
+        assert job.status_code == 202, job.text
+        assert poll_done(client, job.json()["id"])["status"] == "done"
 
 
 def test_misspelled_rsi_field_gets_a_suggestion():

@@ -1273,10 +1273,23 @@ class TradingEngine:
         sizing = self._size_buy(price, Target(self.symbol, 1.0))
         return sizing.intent.quantity if sizing.intent is not None else 0.0
 
+    def strategy_summary(self) -> tuple[str, dict]:
+        """
+        (nome, parametri specifici) della strategia del bot, per la riga INFO all'avvio (contratto I21): i campi
+        di `param_specs` (finestre per le medie mobili, STRATEGY_PARAMS completati dai predefiniti per le altre);
+        per una strategia non registrata (test) i parametri sono vuoti.
+        """
+        params = self.strategy.params
+        specs = getattr(type(self.strategy), "param_specs", ()) or ()
+        return self.strategy.name, {s.name: getattr(params, s.name, None) for s in specs}
+
     # ------------------------------------------------------------ Loop
     async def _loop(self) -> None:
         assert self._stop_event is not None
         logger.info("Bot avviato su %s (intervallo %ss).", self.symbol, self.cfg.loop_interval_seconds)
+        name, params = self.strategy_summary()
+        logger.info("Strategia del bot: %r, parametri %s", name,
+                    ", ".join(f"{k}={v!r}" for k, v in params.items()) or "nessuno")
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.run_cycle)

@@ -365,8 +365,9 @@ def _register(cls: type) -> None:
     """
     Registra `cls` sotto `cls.name`. TypeError (all'import) se il nome non è valido, se `params_class` non è
     una dataclass con tutti i campi comuni o se `param_specs` non descrive, nello stesso ordine, i suoi campi
-    specifici. Un nome già preso da un'altra classe è un TypeError; la stessa `module.qualname` (reload del
-    modulo) sostituisce la classe registrata.
+    specifici. Un nome già preso da un'altra classe è un TypeError, e così una `params_class` già usata da
+    un'altra classe (`strategy_from_params` sceglie dal tipo dei parametri); la stessa `module.qualname`
+    (reload del modulo) sostituisce la classe registrata.
     """
     name = cls.__dict__.get("name", getattr(cls, "name", None))
     where = f"{cls.__module__}.{cls.__qualname__}"
@@ -387,6 +388,13 @@ def _register(cls: type) -> None:
     old = _REGISTRY.get(name)
     if old is not None and f"{old.__module__}.{old.__qualname__}" != where:
         raise TypeError(f"strategia {name!r} già registrata da {old.__module__}.{old.__qualname__}")
+    # `strategy_from_params` sceglie la strategia dal tipo dei parametri: due strategie con la stessa dataclass
+    # farebbero girare la seconda come la prima, senza avvisi.
+    for other_name, other in _REGISTRY.items():
+        other_where = f"{other.__module__}.{other.__qualname__}"
+        if other.params_class is pc and other_where != where:
+            raise TypeError(f"{where}: {pc.__name__} è già la dataclass dei parametri di {other_where} "
+                            f"({other_name!r}): ogni strategia ha la sua dataclass dei parametri")
     _REGISTRY[name] = cls
 
 
@@ -1410,7 +1418,10 @@ def make_strategy(name: str, params: Mapping[str, Any] | None = None) -> BaseStr
 
 
 def strategy_from_params(params) -> BaseStrategy:
-    """Strategia registrata il cui `params_class` è esattamente il tipo di `params` (ValueError se nessuna)."""
+    """
+    Strategia registrata il cui `params_class` è esattamente il tipo di `params` (ValueError se nessuna).
+    Al più una: `_register` rifiuta due strategie con la stessa dataclass dei parametri.
+    """
     for cls in _REGISTRY.values():
         if cls.params_class is type(params):
             return cls(params)

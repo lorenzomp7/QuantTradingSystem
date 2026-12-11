@@ -166,7 +166,8 @@ STUDY_MA_ONLY_TEXT = ("{label} vale solo per strategy=moving_average_crossover (
                       "del segnale o più simboli")
 _MA_ONLY_LABELS = {"holdout": "Lo studio training/test", "grid": "La griglia"}
 # Parametri del solo backtest (GET /api/backtest e POST /api/jobs kind=backtest): gli studi li ignorano, come
-# prima. Esclusi dal suggerimento perché `atr_window` somiglia a `rsi_window`, un campo della strategia.
+# prima. Esclusi dal suggerimento perché `atr_window` somiglia a `rsi_window`, un campo della strategia; anche
+# scritti con maiuscole, spazi o trattini (`ATR_WINDOW`, `atr-window`), come li normalizza `check_query`.
 _BACKTEST_ONLY = ("engine", "trade_quantity", "costs_breakdown", "sizer", "risk_pct", "atr_mult", "atr_window")
 MAX_TEXT = 300                        # caratteri di un valore: oltre, errore prima di int() e float()
 _ECHO = 40                            # caratteri del valore ricevuto ripetuti nei messaggi
@@ -229,9 +230,11 @@ def check_query(raw: dict) -> dict:
             raise ValueError(f"Parametro {_echo(str(key))} ripetuto con valori diversi ({shown}): indicane uno solo.")
         flat[key] = values[-1] if values else None
     for key in flat:
-        if key in _KNOWN or key in _BACKTEST_ONLY:
+        if key in _KNOWN:
             continue
         name = str(key).strip().lower().replace("-", "_")
+        if name in _BACKTEST_ONLY:          # anche ATR_WINDOW o atr-window: ignorati come prima (1cd0334)
+            continue
         hint = name if name in _KNOWN else next(iter(difflib.get_close_matches(name, _KNOWN, n=1, cutoff=0.8)), None)
         if hint is not None:
             raise ValueError(f"Parametro sconosciuto {_echo(str(key))}: forse {hint!r}?")

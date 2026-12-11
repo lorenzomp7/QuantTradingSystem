@@ -131,6 +131,36 @@ def test_specs_must_match_the_dataclass_and_the_name_must_be_valid():
     assert strategy_names() == NAMES
 
 
+def test_two_strategies_cannot_share_the_params_class(monkeypatch):
+    # Con la stessa dataclass `strategy_from_params` farebbe girare FastMA come le medie mobili (o il
+    # contrario), senza avvisi: errore all'import. Registro copiato: ripulito dopo il test in ogni caso.
+    monkeypatch.setattr(quant_model, "_REGISTRY", dict(quant_model._REGISTRY))
+    with pytest.raises(TypeError, match=r"^tests\.test_strategy_registry\.test_two_strategies_cannot_share_the_"
+                                        r"params_class\.<locals>\.FastMA: StrategyParams è già la dataclass dei "
+                                        r"parametri di strategy\.quant_model\.MovingAverageCrossover "
+                                        r"\('moving_average_crossover'\): ogni strategia ha la sua dataclass dei "
+                                        r"parametri$"):
+        class FastMA(MovingAverageCrossover):
+            name = "fast_ma"
+            params_class = StrategyParams
+            param_specs = MovingAverageCrossover.param_specs
+    assert quant_model.strategy_names() == NAMES
+    assert type(quant_model.strategy_from_params(StrategyParams())) is MovingAverageCrossover
+    # Una sottoclasse con la sua dataclass si registra; il reload della stessa classe resta permesso.
+    @dataclasses.dataclass
+    class FastParams(StrategyParams):
+        pass
+
+    class FastMA2(MovingAverageCrossover):
+        name = "fast_ma"
+        params_class = FastParams
+        param_specs = MovingAverageCrossover.param_specs
+
+    assert quant_model.strategy_names() == (*NAMES, "fast_ma")
+    assert type(quant_model.strategy_from_params(FastParams())) is FastMA2
+    assert type(quant_model.strategy_from_params(StrategyParams())) is MovingAverageCrossover
+
+
 def test_same_module_and_qualname_replaces(monkeypatch):
     # Un reload del modulo (Pyodide, test) ricrea la classe con lo stesso nome qualificato: non è un duplicato.
     monkeypatch.setattr(quant_model, "_REGISTRY", dict(quant_model._REGISTRY))
@@ -343,6 +373,129 @@ def test_settings_errors(clean_env, env, text):
     with pytest.raises(ValueError) as exc:
         Settings()
     assert str(exc.value) == text
+
+
+_JSON_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto "
+_RSI_RANGE = "STRATEGY_PARAMS: rsi_window deve essere tra 2 (compreso) e 200 (compreso), ricevuto "
+_SIGMA_RANGE = "STRATEGY_PARAMS: sigma deve essere tra 0 (escluso) e 10 (compreso), ricevuto "
+_RSI_INT = "STRATEGY_PARAMS: rsi_window deve essere un intero, ricevuto "
+
+
+@pytest.mark.parametrize(("raw", "text"), [
+    # Intero JSON enorme in un campo float o int: testo dei limiti, valore troncato (niente OverflowError).
+    ('{"sigma": ' + "9" * 400 + "}", _SIGMA_RANGE + "'" + "9" * 40 + "…'"),
+    ('{"sigma": -' + "9" * 400 + "}", _SIGMA_RANGE + "'-" + "9" * 39 + "…'"),
+    ('{"rsi_window": ' + "9" * 400 + "}", _RSI_RANGE + "'" + "9" * 40 + "…'"),
+    ('{"rsi_window": 1e308}', _RSI_RANGE + "1e+308"),
+    ('{"sigma": 1e999}', _SIGMA_RANGE + "inf"),
+    # Oltre 4300 cifre Python non converte l'intero: per json è un JSON non valido (testo di sempre).
+    ('{"rsi_window": ' + "9" * 5000 + "}", _JSON_TEXT + "'" + '{"rsi_window": ' + "9" * 25 + "…'"),
+    # JSON annidato molto profondo (RecursionError) o lunghissimo: il testo di sempre, troncato.
+    ("[" * 100_000 + "]" * 100_000, _JSON_TEXT + "'" + "[" * 40 + "…'"),
+    ('{"rsi_window": [' + "[" * 100_000 + "]" * 100_000 + "]}",
+     _JSON_TEXT + "'" + '{"rsi_window": ' + "[" * 25 + "…'"),
+    ("x" * 1000, _JSON_TEXT + "'" + "x" * 40 + "…'"),
+    # Valori lunghissimi ma leggibili da json: repr troncato.
+    ('{"rsi_window": ' + "[" * 900 + "]" * 900 + "}", _RSI_INT + "[" * 40 + "…"),
+    ('{"rsi_window": "' + "7" * 10_000 + '"}', _RSI_INT + "'" + "7" * 40 + "…'"),
+    ('{"rsi_window": [' + ",".join(["1"] * 5000) + "]}", _RSI_INT + "[" + "1, " * 13 + "…"),
+    ('{"' + "k" * 10_000 + '": 1}', "STRATEGY_PARAMS: parametri sconosciuti per rsi_macd_fuzzy: ['" + "k" * 40
+     + "…']; ammessi: " + str(sorted(RSI_FIELDS))),
+], ids=["sigma-huge-int", "sigma-huge-negative", "rsi-huge-int", "rsi-1e308", "sigma-inf", "int-over-4300-digits",
+        "deep-array", "deep-value", "long-text", "nested-value", "long-string", "long-list", "long-key"])
+def test_settings_errors_on_extreme_json(clean_env, raw, text):
+    from config import Settings
+
+    clean_env.setenv("STRATEGY", "rsi_macd_fuzzy")
+    clean_env.setenv("STRATEGY_PARAMS", raw)
+    with pytest.raises(ValueError) as exc:
+        Settings()
+    assert str(exc.value) == text
+
+
+def test_long_strategy_name_is_truncated(clean_env):
+    from config import Settings
+
+    clean_env.setenv("STRATEGY", "z" * 5000)
+    with pytest.raises(ValueError) as exc:
+        Settings()
+    assert str(exc.value) == ("STRATEGY deve essere uno di ['moving_average_crossover', 'rsi_macd_fuzzy'] (vuota = "
+                              "moving_average_crossover), ricevuto '" + "z" * 40 + "…'")
+
+
+@pytest.mark.parametrize("forming", ["after_buy", "buy"])
+def test_bot_rsi_ignores_the_candle_still_forming(clean_env, monkeypatch, forming):
+    # Ultima candela oraria ancora in formazione (come test_volatility_sizer) con STRATEGY=rsi_macd_fuzzy:
+    # - "after_buy": la candela chiusa è quella in cui RSI/MACD compra; la candela aperta, se usata, direbbe
+    #   «posizione 0» (HOLD): il bot compra, deciso sulla candela chiusa;
+    # - "buy": la candela aperta è quella che, a candela finita, comprerebbe: oggi il bot non fa nulla.
+    # Il segnale è sempre quello dell'ultima candela chiusa; il prezzo dell'ordine è quello del ciclo.
+    import utils.data_fetcher as df_mod
+    from config import Settings
+    from core.engine import TradingEngine
+    from core.pipeline import NoRisk
+    from execution.broker import PaperBroker
+    from tests.test_volatility_sizer import _Fetcher
+
+    monkeypatch.setattr(df_mod, "utc_now", lambda: pd.Timestamp("2026-12-10 23:59:59"))   # serie fissa
+    clean_env.setenv("STRATEGY", "rsi_macd_fuzzy")
+    clean_env.setenv("STRATEGY_PARAMS", '{"rsi_window": 7}')
+    full = generate_mock_ohlcv("X", "60d", "1h")
+    strat = RsiMacdFuzzy(RsiMacdParams(rsi_window=7))
+    pos = strat.generate_signals(full)["position"]
+    k = next(i for i in range(strat.warmup_bars() + 50, len(full) - 1) if pos.iloc[i] == 1)   # candela del BUY
+    data = full.iloc[:k + 2] if forming == "after_buy" else full.iloc[:k + 1]
+    closed_pos = int(strat.generate_signals(data.iloc[:-1])["position"].iloc[-1])
+    open_pos = int(strat.generate_signals(data)["position"].iloc[-1])
+    assert (closed_pos, open_pos) == ((1, 0) if forming == "after_buy" else (0, 1))   # le due candele dissentono
+    cfg = replace(Settings(), data_source="mock", symbol="X", data_interval="1h", data_period="60d",
+                  fee_bps=0.0, slippage_bps=0.0, position_size_pct=100.0, trade_quantity=0.0)
+    clock = {"now": data.index[-1] + pd.Timedelta(minutes=30)}               # ultima candela in formazione
+    broker = PaperBroker(initial_cash=10_000.0, fee_bps=0.0)
+    eng = TradingEngine(cfg, fetcher=_Fetcher(data, lambda: clock["now"]), broker=broker, risk=NoRisk(),
+                        clock=lambda: clock["now"])
+    assert type(eng.strategy) is RsiMacdFuzzy and eng.strategy.params.rsi_window == 7
+    signal = eng.run_cycle()
+    assert signal["timestamp"] == data.index[-2].isoformat()
+    assert signal["signal_bar_close"] == round(float(data["close"].iloc[-2]), 4)
+    if forming == "after_buy":
+        assert signal["signal"] == 1 and signal["action"] == "BUY", signal
+        # Eseguito al prezzo del ciclo (l'ultimo disponibile), come per le medie mobili.
+        assert [(o.side, o.price) for o in broker.orders] == [("BUY", pytest.approx(float(data["close"].iloc[-1])))]
+    else:
+        assert signal["signal"] == 0 and signal["action"] == "HOLD", signal
+        assert broker.orders == []
+
+
+def test_bot_logs_the_strategy_at_start(clean_env, caplog):
+    import asyncio
+    import logging
+
+    from config import Settings
+    from core.engine import TradingEngine
+    from core.pipeline import NoRisk
+
+    clean_env.setenv("STRATEGY", "rsi_macd_fuzzy")
+    clean_env.setenv("STRATEGY_PARAMS", '{"rsi_window": 7}')
+    cfg = replace(Settings(), data_source="mock", symbol="SPY", data_interval="1d", data_period="1y")
+    eng = TradingEngine(cfg, risk=NoRisk())
+
+    async def run():
+        await eng.start()
+        await asyncio.sleep(0)
+        await eng.stop()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Strategia del bot")]
+    p = RsiMacdParams(rsi_window=7)
+    want = "Strategia del bot: 'rsi_macd_fuzzy', parametri " + ", ".join(
+        f"{f}={getattr(p, f)!r}" for f in RSI_FIELDS)
+    assert lines == [want]
+    assert "rsi_window=7, macd_fast=12" in want and "sigma=1.0" in want
+    default = TradingEngine(replace(cfg, strategy="moving_average_crossover", strategy_params={}), risk=NoRisk())
+    assert default.strategy_summary() == ("moving_average_crossover", {"short_window": cfg.short_window,
+                                                                       "long_window": cfg.long_window})
 
 
 def test_json_integers_are_accepted_for_floats_and_x_0_for_ints(clean_env):

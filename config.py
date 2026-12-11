@@ -367,9 +367,27 @@ _DEFAULT_STRATEGY = "moving_average_crossover"     # = strategy.quant_model.DEFA
 _STRATEGY_PARAMS_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto {raw}"
 
 
+_ECHO = 40                                          # caratteri del valore ricevuto nei messaggi (come l'API)
+
+
 def _short_repr(value) -> str:
+    """Testo ricevuto nei messaggi: repr, troncato a 40 caratteri con «…» (come STRATEGY_CHOICE_TEXT)."""
     text = value if isinstance(value, str) else str(value)
-    return repr(text if len(text) <= 80 else text[:80] + "…")
+    return repr(text if len(text) <= _ECHO else text[:_ECHO] + "…")
+
+
+def _short_value(value) -> str:
+    """
+    Valore JSON di STRATEGY_PARAMS nei messaggi: un testo come `_short_repr`, gli altri con il loro repr
+    troncato a 40 caratteri con «…» (liste lunghissime, interi enormi, annidamenti profondi: mai un traceback).
+    """
+    if isinstance(value, str):
+        return _short_repr(value)
+    try:
+        text = repr(value)
+    except (RecursionError, ValueError):                # annidato troppo / intero oltre il limite di str()
+        text = type(value).__name__
+    return text if len(text) <= _ECHO else text[:_ECHO] + "…"
 
 
 def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
@@ -387,7 +405,7 @@ def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
         text = raw_params.strip()
         try:
             parsed = json.loads(text) if text else {}
-        except ValueError:
+        except (ValueError, RecursionError):           # JSON non valido o annidato troppo in profondità
             parsed = None
         if not isinstance(parsed, dict):
             raise ValueError(_STRATEGY_PARAMS_TEXT.format(raw=_short_repr(raw_params)))
@@ -406,7 +424,8 @@ def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
                          "e LONG_WINDOW")
     specs = strategy_class(name).param_specs
     allowed = [s.name for s in specs]
-    unknown = sorted(str(k) for k in parsed if k not in allowed)
+    # Nomi lunghissimi troncati, come i valori: il messaggio finisce nei log e nella pagina.
+    unknown = sorted(k if len(k) <= _ECHO else k[:_ECHO] + "…" for k in map(str, parsed) if k not in allowed)
     if unknown:
         raise ValueError("STRATEGY_PARAMS: " + STRATEGY_FIELDS_TEXT.format(strategy=name, unknown=unknown,
                                                                          allowed=sorted(allowed)))
@@ -420,15 +439,15 @@ def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
                 integral = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)
                                                       and value.is_integer())
                 if isinstance(value, bool) or not integral:
-                    raise ValueError(f"{spec.name} deve essere un intero, ricevuto {value!r}")
-                value = int(value)
+                    raise ValueError(f"{spec.name} deve essere un intero, ricevuto {_short_value(value)}")
+                values[spec.name] = spec.check(int(value))
             else:
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise ValueError(f"{spec.name} deve essere un numero")
-                value = float(value)
-            values[spec.name] = spec.check(value)
+                # Limiti controllati sul valore JSON (anche un intero enorme), poi float: niente OverflowError.
+                values[spec.name] = float(spec.check(value))
         make_strategy(name, values)                     # vincoli tra campi (__post_init__)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ValueError(f"STRATEGY_PARAMS: {exc}") from exc
     return name, values
 
