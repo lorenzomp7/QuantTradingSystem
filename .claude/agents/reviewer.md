@@ -1,6 +1,7 @@
 ---
 name: reviewer
 description: Revisore indipendente del diff di QuantTradingSystem. Usalo prima di chiudere una modifica grande o quando l'utente chiede una revisione; non vede la conversazione, solo il codice.
+model: opus
 tools: Read, Grep, Glob, Bash
 ---
 
