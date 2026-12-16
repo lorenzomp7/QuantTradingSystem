@@ -1309,6 +1309,17 @@ sono quelli di prima; le sole chiavi in più sono `round_trips` e `sample_warnin
 valgono −∞ nella selezione). Il walk-forward non ha un endpoint né una pagina: le opzioni valgono nella
 libreria.
 
+**Scegliere anche la strategia (voce 76).** I candidati di `walk_forward` e `holdout_validation` possono avere
+la chiave `"strategy"` (nome registrato: `moving_average_crossover`, `rsi_macd_fuzzy`); il primo argomento
+`strategy_cls` può essere `None` (allora vale la strategia dei parametri di base). Un candidato con
+`"strategy"` usa i parametri predefiniti di quella strategia più i campi comuni dei parametri di base (capitale,
+costi, esecuzione, quota, uscite): i parametri specifici della richiesta non si applicano ai candidati. Il
+riscaldamento è il più lungo tra le strategie, il test non partecipa alla scelta e a parità vince il primo
+dell'elenco. Solo se almeno un candidato ha `"strategy"`: ogni fold del walk-forward ha `chosen_strategy` e la
+risposta `strategy_counts` (fold vinti da ciascuna), `candidates_count` e `selection_note`; l'holdout ha
+`chosen_strategy`, `strategy_counts` (la scelta vale 1) e `selection_note` («Più candidati rendono più ottimista
+il punteggio di training: conta solo il test»). Senza la chiave l'output è quello di prima.
+
 Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
 
 - `holdout_validation` (punto 16): un solo taglio training/test (70/30 di norma), scelta dei
@@ -1341,6 +1352,11 @@ Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
   `usable_candidates` né per `chosen_reason`; la risposta riporta `min_round_trips` solo se è > 0, e se
   nessuna riga la raggiunge è un errore (`ValueError` «Nessuna combinazione ha almeno N trade chiusi nel
   training», 422 nell'API). Ogni riga ha `sample_warning` (meno di 30 trade chiusi sul training).
+  Con `strategies=moving_average_crossover,rsi_macd_fuzzy` (voce 76, da 1 a 4 nomi registrati, senza
+  ripetizioni, solo con `method=grid`: con la genetica 422) i candidati sono, nell'ordine dei nomi, le coppie
+  di medie mobili di sempre e per ogni altra strategia una combinazione con i parametri predefiniti (al
+  massimo 40 in tutto); in questo caso la richiesta non è più limitata alle medie mobili: `strategy` e i suoi
+  parametri danno solo i campi comuni. Vedi sopra per `chosen_strategy` e `strategy_counts`.
 - `monte_carlo` (punto 17): rimescola (`shuffle`) o ricampiona (`bootstrap`) i trade chiusi della
   tabella `round_trips` e dà i percentili 5/25/50/75/95 di rendimento finale e drawdown. Con
   `shuffle` il rendimento finale non cambia (cambia solo il drawdown). Il drawdown è sull'equity a
@@ -1376,7 +1392,7 @@ studio, e solo con il motore vettorizzato:
 
 | Endpoint | Opzioni (predefinito) | Limiti |
 |---|---|---|
-| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `method` (`grid` o `genetic`), `seed` (12345, solo con `genetic`), `min_round_trips` (0, spento: trade chiusi minimi nel training per poter essere scelti) | `min_round_trips` 0–500; `train_frac` 0,5–0,9; con `grid` candidati = coppie con corta < lunga, da 1 a 40; con `genetic` le liste danno gli intervalli (serve corta minima < lunga massima), al massimo 176 valutazioni, `seed` 0–4294967295 |
+| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `method` (`grid` o `genetic`), `seed` (12345, solo con `genetic`), `min_round_trips` (0, spento: trade chiusi minimi nel training per poter essere scelti), `strategies` (nomi separati da virgole, da 1 a 4, solo con `grid`) | `min_round_trips` 0–500; `strategies` al massimo 4 nomi registrati e 40 candidati in tutto; `train_frac` 0,5–0,9; con `grid` candidati = coppie con corta < lunga, da 1 a 40; con `genetic` le liste danno gli intervalli (serve corta minima < lunga massima), al massimo 176 valutazioni, `seed` 0–4294967295 |
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
 | `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400; al massimo 40 con stop o quota diversa da 100 |

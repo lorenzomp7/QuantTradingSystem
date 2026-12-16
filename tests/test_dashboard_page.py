@@ -8353,3 +8353,70 @@ def test_page_min_trades_is_sent_checked_and_cleared(page):
     assert "esclusa: 2 trade chiusi" in u["html"]
     assert u["bad"] == {"sent": 0, "invalid": "true", "text": "Errore: Trade chiusi minimi: scrivi un numero intero tra 0 e 500."}
     assert u["valid"] is None
+
+
+# ------------------------------------------- Voce 76: «Strategie da confrontare» in «Training e test»
+_TWO = {**HOLDOUT, "chosen": {"strategy": "rsi_macd_fuzzy"}, "chosen_strategy": "rsi_macd_fuzzy", "chosen_index": 1,
+        "strategy_counts": {"moving_average_crossover": 0, "rsi_macd_fuzzy": 1}, "candidates_count": 2,
+        "selection_note": "Più candidati rendono più ottimista il punteggio di training: conta solo il test",
+        "candidates": [{"parameters": {"strategy": "moving_average_crossover", "short_window": 5, "long_window": 50}, "score": 0.0001,
+                        "usable": False, "training": _TRAIN, "sample_warning": True},
+                       {"parameters": {"strategy": "rsi_macd_fuzzy"}, "score": 0.0001, "usable": False, "training": _TRAIN,
+                        "sample_warning": True}]}
+
+
+def test_holdout_panel_has_the_strategies_to_compare():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label>Strategie da confrontare[^<]*<select id="ho-strategies" multiple', box), "scelta multipla mancante"
+    assert box.index('id="ho-strategies"') < box.index('id="study-holdout-body"')
+
+
+@needs_node
+def test_check_holdout_sends_strategies_only_with_the_grid():
+    u = run_js("""[checkHoldout("grid", "", "", ["moving_average_crossover", "rsi_macd_fuzzy"]), checkHoldout("grid", "", "", []),
+                   checkHoldout("grid", "", "", ["a", "b", "c", "d", "e"]), checkHoldout("genetic", "7", "", ["rsi_macd_fuzzy"]),
+                   checkHoldout("grid", "", "20", ["rsi_macd_fuzzy"])]""")
+    assert u[0] == {"value": {"strategies": "moving_average_crossover,rsi_macd_fuzzy"}}
+    assert u[1] == {"value": {}}, "nessuna scelta: la richiesta di sempre (solo medie mobili)"
+    assert u[2] == {"error": "Strategie da confrontare: al massimo 4.", "field": "ho-strategies"}
+    assert u[3] == {"value": {"method": "genetic", "seed": "7"}}, "con la ricerca genetica le strategie non si mandano"
+    assert u[4] == {"value": {"min_round_trips": "20", "strategies": "rsi_macd_fuzzy"}}
+
+
+@needs_node
+def test_holdout_html_shows_the_chosen_strategy_the_fold_table_and_the_note():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_TWO), json.dumps(HOLDOUT)))
+    t = text_of(h[0])
+    assert "Strategia scelta: RSI + MACD + stocastico (regole fuzzy)." in t
+    assert ("Scelte per strategia: Incrocio di medie mobili (SMA) 0, RSI + MACD + stocastico (regole fuzzy) 1" in t)
+    assert "Più candidati rendono più ottimista il punteggio di training: conta solo il test." in t
+    assert "Per taglio" in t and "taglio unico" in t, "tabella per fold: l'holdout è un taglio solo"
+    assert "SMA 5/50" in t and "RSI + MACD" in text_of(re.search(r"<tbody>.*?</tbody>", h[0], re.S).group(0))
+    assert "Strategia scelta" not in text_of(h[1]) and "Per taglio" not in text_of(h[1]), "senza strategie: la pagina di sempre"
+
+
+def test_page_strategies_are_listed_from_the_catalog_sent_and_off_with_the_genetic_search(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const names = p.el("ho-strategies").options.map(o => o.value);
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("ho-strategies").options.forEach(o => {{ o.selected = true; }});
+      (p.el("ho-strategies").listeners.change || []).forEach(f => f({{}})); await p.settle();
+      const both = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_TWO)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-method", "genetic"); await p.settle();
+      const genetic = p.query("/api/backtest/holdout"), off = p.el("ho-strategies").disabled;
+      p.change("ho-method", "grid"); await p.settle();
+      return {{ names, first, both, html, genetic, off, on: p.el("ho-strategies").disabled }};
+    """)
+    assert u["names"] == ["moving_average_crossover", "rsi_macd_fuzzy"]
+    assert u["first"] == FIRST_QUERY
+    assert u["both"] == {**FIRST_QUERY, "strategies": "moving_average_crossover,rsi_macd_fuzzy"}
+    assert "Strategia scelta: " in text_of(u["html"])
+    assert u["genetic"] == {**FIRST_QUERY, "method": "genetic", "seed": "12345"} and u["off"] is True and u["on"] is False

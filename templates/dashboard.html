@@ -371,9 +371,10 @@
       <div class="row study-controls">
         <label>Scelta dei parametri sul training<select id="ho-method" aria-describedby="ho-method-note"></select></label>
         <label>Seme (solo ricerca genetica)<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" value="12345"></label>
+        <label>Strategie da confrontare (nessuna = solo medie mobili; al massimo 4, solo con la griglia)<select id="ho-strategies" multiple size="3" aria-describedby="ho-method-note"></select></label>
         <label>Trade chiusi minimi (0–500; vuoto = 0, spento)<input id="ho-min-trades" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" placeholder="0"></label>
       </div>
-      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica. «Trade chiusi minimi»: le combinazioni con meno trade chiusi sul training restano in tabella ma non possono essere scelte.</div>
+      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica. «Trade chiusi minimi»: le combinazioni con meno trade chiusi sul training restano in tabella ma non possono essere scelte. «Strategie da confrontare»: ogni strategia scelta entra con i suoi parametri predefiniti (le medie mobili con le coppie di sempre) e ne vince una sola; più candidati rendono più ottimista il punteggio di training: conta solo il test.</div>
       <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
     </details>
     <div class="bt-note study-lock" id="study-holdout-lock" hidden></div>
@@ -1120,7 +1121,7 @@ function sentence(v) {
   return t === "—" ? t : t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
 }
 // `asked`: le opzioni mandate (checkHoldout). Una risposta senza method è della griglia (server di prima del giro 6).
-function holdoutHtml(o, asked = {}) {
+function holdoutHtml(o, asked = {}, catalog = null) {
   const sp = o.split || {}, isNum = (v) => typeof v === "number" && Number.isFinite(v);
   const g = o.method === "genetic" && o.genetic && typeof o.genetic === "object" ? o.genetic : null;
   const range = (r) => Array.isArray(r) && r.length === 2 ? `${num(r[0])}–${num(r[1])}` : "—";
@@ -1133,7 +1134,8 @@ function holdoutHtml(o, asked = {}) {
     `<span>Questo server non ha la ricerca genetica: risultato con la griglia.</span></div>` : "";
   const listTitle = g ? `<p class="bt-note">Migliori combinazioni valutate (prime ${esc(num(isNum(g.shown) ? g.shown : 20))}), la scelta in testa.</p>` : "";
   const rows = Array.isArray(o.candidates) ? o.candidates : [];
-  const pair = (p) => p && isNum(p.short_window) && isNum(p.long_window) ? `SMA ${num(p.short_window)}/${num(p.long_window)}` : "—";
+  const pair = (p) => p && isNum(p.short_window) && isNum(p.long_window) ? `SMA ${num(p.short_window)}/${num(p.long_window)}`
+    : p && typeof p.strategy === "string" ? strategyLabel(p.strategy, catalog) : "—";
   const head = `<p class="bt-note">Training dal ${esc(when(sp.training_evaluated_from))} al ${esc(when(sp.train_end))} ` +
     `(${esc(num(sp.training_evaluated_bars))} barre valutate), test dal ${esc(when(sp.test_start))} al ${esc(when(sp.test_end))} ` +
     `(${esc(num(sp.test_bars))} barre). Obiettivo: ${esc(OBJECTIVES[o.objective] || txt(o.objective))}. ` +
@@ -1166,7 +1168,21 @@ function holdoutHtml(o, asked = {}) {
   const vs = studyTable(["Parametri scelti", "Training", "Test"], [metric("Rendimento %", "total_return_pct", 2, true),
     metric("CAGR %", "cagr_pct", 2, true), metric("Sharpe", "sharpe_ratio", 3), metric("Sortino", "sortino_ratio", 3),
     metric("Max DD %", "max_drawdown_pct", 2), metric("Trade chiusi", "round_trips"), metric("Buy & Hold %", "buy_and_hold_return_pct", 2, true)]);
-  return gHead + head + minNote + fallback + alerts.join("") + listTitle + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
+  // Voce 76: con più strategie, quella scelta, quante volte ha vinto ciascuna e la tabella per taglio (l'holdout ne ha uno).
+  let multi = "";
+  if (typeof o.chosen_strategy === "string") {
+    const counts = o.strategy_counts && typeof o.strategy_counts === "object" ? o.strategy_counts : {};
+    multi = `<p class="bt-note">Strategia scelta: ${esc(strategyLabel(o.chosen_strategy, catalog))}. Scelte per strategia: ` +
+      Object.entries(counts).map(([n, c]) => `${esc(strategyLabel(n, catalog))} ${esc(num(c))}`).join(", ") + `.</p>` +
+      `<p class="bt-note">Per taglio (l'holdout è un taglio unico):</p>` +
+      studyTable(["Taglio", "Training", "Test", "Strategia scelta", "Parametri", "Rendimento test %", "Buy & Hold test %"],
+        [`<tr><td>taglio unico</td><td>${esc(when(sp.training_evaluated_from))} – ${esc(when(sp.train_end))}</td>` +
+         `<td>${esc(when(sp.test_start))} – ${esc(when(sp.test_end))}</td><td>${esc(strategyLabel(o.chosen_strategy, catalog))}</td>` +
+         `<td>${esc(pair(o.chosen))}</td><td${tone(te.total_return_pct)}>${esc(signed(te.total_return_pct, 2))}</td>` +
+         `<td${tone(te.buy_and_hold_return_pct)}>${esc(signed(te.buy_and_hold_return_pct, 2))}</td></tr>`]) +
+      (typeof o.selection_note === "string" && o.selection_note ? `<p class="bt-note">${esc(sentence(o.selection_note))}</p>` : "");
+  }
+  return gHead + head + minNote + fallback + alerts.join("") + listTitle + cand + vs + multi + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
     `${esc(sentence(typeof o.note === "string" && o.note ? o.note : "rilanciarlo con altri candidati equivale a scegliere sul test"))}</p>`;
 }
 // `engine`: motore del backtest sopra (assumptions.engine). La banda si disegna solo sull'equity vettorizzata.
@@ -1215,8 +1231,8 @@ function checkHorizons(text) {
 // Opzioni di «Training e test»: metodo e seme (voce 16, contratto I15: con la griglia la richiesta resta quella di sempre,
 // nessun method né seed; con la ricerca genetica method e un seme intero tra 0 e 4294967295) e trade chiusi minimi nel
 // training (voce 88: intero tra 0 e 500, vuoto o 0 = spento, nessuna chiave). { value } o { error, field }.
-const HOLDOUT_SEED_MAX = 4294967295, HOLDOUT_MIN_TRADES_MAX = 500;
-function checkHoldout(method, seedText, minText = "") {
+const HOLDOUT_SEED_MAX = 4294967295, HOLDOUT_MIN_TRADES_MAX = 500, HOLDOUT_STRATEGIES_MAX = 4;
+function checkHoldout(method, seedText, minText = "", strategies = []) {
   const value = {}, m = typeof minText === "string" ? minText.trim() : "";
   if (m !== "") {
     if (!/^\d{1,3}$/.test(m) || Number(m) > HOLDOUT_MIN_TRADES_MAX)
@@ -1229,6 +1245,11 @@ function checkHoldout(method, seedText, minText = "") {
     value.method = "genetic"; value.seed = String(Number(t));
   }
   if (m !== "" && Number(m) > 0) value.min_round_trips = String(Number(m));
+  // Voce 76: strategie da confrontare, solo con la griglia (la ricerca genetica non sceglie tra strategie).
+  const names = Array.isArray(strategies) ? strategies.filter(n => typeof n === "string" && n) : [];
+  if (method !== "genetic" && names.length > HOLDOUT_STRATEGIES_MAX)
+    return { error: `Strategie da confrontare: al massimo ${HOLDOUT_STRATEGIES_MAX}.`, field: "ho-strategies" };
+  if (method !== "genetic" && names.length) value.strategies = names.join(",");
   return { value };
 }
 // Banda Monte Carlo (I5) sui punti della curva: step 0 = inizio della curva, step k = il k-esimo trade chiuso
@@ -3035,7 +3056,18 @@ function fillStrategyMenu(keep = null) {
     select.append(option);
   }
   select.value = strategyEntry(cat, want) ? want : strategyEntry(cat, DEFAULT_STRATEGY) ? DEFAULT_STRATEGY : cat.default;
+  fillHoldoutStrategies();
   showStrategyFields();
+}
+// «Strategie da confrontare» (voce 76): le strategie del catalogo; restano scelte quelle che ci sono ancora.
+function fillHoldoutStrategies() {
+  const select = $("ho-strategies"), kept = new Set(holdoutStrategies());
+  select.textContent = "";
+  for (const st of currentCatalog().strategies) {
+    const option = document.createElement("option");
+    option.value = st.name; option.textContent = st.label; option.selected = kept.has(st.name);
+    select.append(option);
+  }
 }
 // Mostra i campi della strategia scelta: le due SMA per le medie mobili, altrimenti quelli del catalogo.
 function showStrategyFields() {
@@ -3963,15 +3995,20 @@ function drawChart(body) {
 fillSelect("mc-method", { shuffle: "ordine dei trade rimescolato", bootstrap: "trade ricampionati (bootstrap)" }, "shuffle");
 fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid", false);
 // Il seme conta solo con la ricerca genetica: con la griglia il campo è spento.
-const syncHoldoutSeed = () => { $("ho-seed").disabled = $("ho-method").value !== "genetic"; };
+const syncHoldoutSeed = () => {
+  $("ho-seed").disabled = $("ho-method").value !== "genetic";
+  $("ho-strategies").disabled = $("ho-method").value === "genetic";   // la ricerca genetica non sceglie tra strategie
+};
+// Strategie scelte nel menu multiplo (`options` e `selected` come nel DOM; i nomi, nell'ordine del menu).
+const holdoutStrategies = () => Array.from($("ho-strategies").options || []).filter(o => o.selected).map(o => o.value);
 // Le opzioni lette dai campi della pagina, controllate come le vuole l'API.
-const holdoutCheck = () => checkHoldout($("ho-method").value, $("ho-seed").value, $("ho-min-trades").value || "");
+const holdoutCheck = () => checkHoldout($("ho-method").value, $("ho-seed").value, $("ho-min-trades").value || "", holdoutStrategies());
 syncHoldoutSeed();
 const STUDIES = {
   // Giro 6 (voce 16, I15): griglia (richiesta di sempre) o ricerca genetica con il seme.
-  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed", "ho-min-trades"],
+  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed", "ho-min-trades", "ho-strategies"],
              check: () => holdoutCheck(), extra: () => holdoutCheck().value,
-             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : /min_round_trips|trade chiusi minimi/i.test(d) ? "ho-min-trades" : null,
+             html: (o, asked) => holdoutHtml(o, asked, strategyCatalog), errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : /min_round_trips|trade chiusi minimi/i.test(d) ? "ho-min-trades" : /strateg/i.test(d) ? "ho-strategies" : null,
              // Nella pagina le SMA dell'holdout sono quelle predefinite: l'unica cosa da cambiare è il seme.
              detail: (d) => /^Nessuna combinazione valida trovata dalla ricerca genetica/.test(d)
                ? "Nessuna combinazione valida trovata dalla ricerca genetica: prova un altro «Seme» (le SMA provate sono quelle predefinite)." : userNames(d) },
@@ -4281,6 +4318,7 @@ $("ho-seed").addEventListener("focusout", (e) => {
   if (e && e.relatedTarget === $("ho-method")) seedForMenu = true; else holdoutChanged(true);
 });
 $("ho-min-trades").addEventListener("change", () => holdoutChanged(false));
+$("ho-strategies").addEventListener("change", () => holdoutChanged(false));
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
