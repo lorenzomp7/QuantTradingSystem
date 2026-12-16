@@ -127,3 +127,14 @@ def test_holdout_job_with_min_round_trips_equals_the_get(store, api_jobs):
         job = poll_done(client, post_job(client, "holdout", params).json()["id"])
     _same_json(job, get)
     assert job["result"]["min_round_trips"] == 3
+
+
+def test_holdout_job_with_strategies_and_select_equals_the_get(store, api_jobs):
+    # Voce 76: `strategies` passa dal lavoro in background come dalla GET (e con parametri RSI nella richiesta).
+    api_jobs()
+    params = {**HOLDOUT, "strategies": "moving_average_crossover,rsi_macd_fuzzy", "min_round_trips": "3"}
+    with TestClient(main.app) as client:
+        get = client.get("/api/backtest/holdout", params=params)
+        job = poll_done(client, post_job(client, "holdout", params).json()["id"])
+    _same_json(job, get)
+    assert job["result"]["chosen_strategy"] in ("moving_average_crossover", "rsi_macd_fuzzy")

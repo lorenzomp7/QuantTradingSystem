@@ -750,16 +750,20 @@ def _study_options(request: Request, parse) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def _check_study_strategy(kind: str, req: BacktestRequest) -> None:
-    """Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio."""
+def _check_study_strategy(kind: str, req: BacktestRequest, request: Request | None = None) -> None:
+    """
+    Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio. Il
+    training/test con `strategies` nella query (voce 76) sceglie tra le strategie elencate e non è bloccato.
+    """
+    query = studies.query_items(request.query_params.multi_items()) if request is not None else None
     try:
-        studies.check_study_strategy(kind, req.params)
+        studies.check_study_strategy(kind, req.params, query)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str, kind: str) -> dict:
-    _check_study_strategy(kind, req)
+    _check_study_strategy(kind, req, request)
     options = _study_options(request, parse)
 
     def _work() -> dict:
@@ -934,7 +938,7 @@ def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 
 def _study_kind(parse, func: str, what: str, kind: str):
     def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
-        _check_study_strategy(kind, req)          # 422 sincrono, niente lavoro in coda
+        _check_study_strategy(kind, req, request)          # 422 sincrono, niente lavoro in coda
         options = _study_options(request, parse)
         state: dict = {}
 

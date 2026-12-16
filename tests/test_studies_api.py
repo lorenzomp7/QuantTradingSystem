@@ -52,6 +52,8 @@ PARITY = [
                  "short_windows": "5,30", "long_windows": "40,150"}),
     ("holdout", {"min_round_trips": "10"}),                                              # voce 88
     ("holdout", {"method": "genetic", "min_round_trips": "5"}),
+    ("holdout", {"strategies": "moving_average_crossover,rsi_macd_fuzzy"}),             # voce 76
+    ("holdout", {"strategies": "rsi_macd_fuzzy", "min_round_trips": "3", "objective": "sharpe"}),
     ("monte_carlo", {}),
     ("monte_carlo", {"n": "300", "seed": "7", "method": "bootstrap"}),
     ("monte_carlo", {"bands": "false", "position_size_pct": "40", "fee_bps": "10"}),
@@ -98,6 +100,13 @@ BAD = [
     ("holdout", {"min_round_trips": "2.5"}),
     ("holdout", {"min_round_trips": "500"}),                      # nessuna combinazione la raggiunge: 422, mai 500
     ("holdout", {"method": "genetic", "min_round_trips": "500"}),
+    ("holdout", {"strategies": "a,b,c,d,e"}),                                            # voce 76
+    ("holdout", {"strategies": "moving_average_crossover,moving_average_crossover"}),
+    ("holdout", {"strategies": "sconosciuta"}),
+    ("holdout", {"strategies": ""}),
+    ("holdout", {"strategies": "moving_average_crossover", "method": "genetic"}),
+    ("holdout", {"strategies": "moving_average_crossover,rsi_macd_fuzzy", "min_round_trips": "500"}),
+    ("holdout", {"strategy": "rsi_macd_fuzzy"}),                                          # senza strategies: come prima
     ("monte_carlo", {"n": "0"}),
     ("monte_carlo", {"n": "2001"}),
     ("monte_carlo", {"n": "1.5"}),
@@ -1279,3 +1288,96 @@ def test_88_7_grid_cells_have_round_trips_and_a_small_sample_badge():
     for c in out["cells"]:
         assert isinstance(c["round_trips"], int) and c["sample_warning"] is (c["round_trips"] < 30)
     assert out["best"]["round_trips"] == max(out["cells"], key=lambda c: c["value"])["round_trips"]
+
+
+# ============================================ Voce 76: strategie da confrontare
+MA_NAME, RSI_NAME = "moving_average_crossover", "rsi_macd_fuzzy"
+
+
+def test_76_3_parse_strategies_gives_the_pairs_then_the_other_strategy_in_the_order_asked():
+    both = studies.parse_holdout_options({"strategies": f"{MA_NAME},{RSI_NAME}"})
+    assert both["strategies"] == [MA_NAME, RSI_NAME]
+    plain = studies.parse_holdout_options({})["candidates"]
+    assert len(plain) == 19 and "strategies" not in studies.parse_holdout_options({})
+    assert both["candidates"] == [{"strategy": MA_NAME, **c} for c in plain] + [{"strategy": RSI_NAME}]
+    swapped = studies.parse_holdout_options({"strategies": f"{RSI_NAME}, {MA_NAME}"})
+    assert swapped["candidates"][0] == {"strategy": RSI_NAME} and len(swapped["candidates"]) == 20
+    only_rsi = studies.parse_holdout_options({"strategies": RSI_NAME})
+    assert only_rsi["candidates"] == [{"strategy": RSI_NAME}]
+
+
+@pytest.mark.parametrize(("raw", "text"), [
+    ("a,b,c,d,e", "strategies: al massimo 4 nomi, ricevuti 5"),
+    (f"{MA_NAME},{MA_NAME}", "strategies non deve avere ripetizioni"),
+    ("x", f"strategy deve essere uno di ['{MA_NAME}', '{RSI_NAME}'], ricevuto 'x'"),
+    (f"{MA_NAME},", "strategies: nomi separati da virgole"),
+    ("", "strategies: nomi separati da virgole"),
+])
+def test_76_3_bad_strategies_are_422_texts(raw, text):
+    with pytest.raises(ValueError) as exc:
+        studies.parse_holdout_options({"strategies": raw})
+    assert text in str(exc.value)
+
+
+def test_76_3_strategies_with_the_genetic_search_is_an_error_with_a_clear_text():
+    with pytest.raises(ValueError) as exc:
+        studies.parse_holdout_options({"strategies": MA_NAME, "method": "genetic"})
+    assert str(exc.value) == studies.STRATEGIES_GENETIC_TEXT == (
+        "strategies vale solo con method=grid: la ricerca genetica cerca numeri in un intervallo e non sceglie "
+        "tra strategie")
+
+
+def test_76_3_more_than_40_candidates_including_the_other_strategies_is_too_many():
+    shorts, longs = "1,2,3,4,5,6,7,8", "50,60,70,80,90"                     # 40 coppie
+    assert len(studies.parse_holdout_options({"short_windows": shorts, "long_windows": longs,
+                                              "strategies": MA_NAME})["candidates"]) == 40
+    with pytest.raises(ValueError, match="Troppi candidati: 41"):
+        studies.parse_holdout_options({"short_windows": shorts, "long_windows": longs,
+                                       "strategies": f"{MA_NAME},{RSI_NAME}"})
+
+
+def test_76_3_check_study_strategy_is_skipped_only_when_strategies_is_asked():
+    from strategy.rsi_macd import RsiMacdParams
+
+    with pytest.raises(ValueError, match="vale solo per strategy=moving_average_crossover"):
+        studies.check_study_strategy("holdout", RsiMacdParams())
+    with pytest.raises(ValueError, match="vale solo per strategy=moving_average_crossover"):
+        studies.check_study_strategy("holdout", RsiMacdParams(), {"strategies": ""})
+    studies.check_study_strategy("holdout", RsiMacdParams(), {"strategies": RSI_NAME})
+    studies.check_study_strategy("holdout", RsiMacdParams(), {"strategies": [RSI_NAME]})
+    with pytest.raises(ValueError, match="La griglia vale solo"):
+        studies.check_study_strategy("grid", RsiMacdParams(), {"strategies": RSI_NAME})   # solo per l'holdout
+
+
+def test_76_3_run_holdout_with_two_strategies():
+    out = studies.holdout({**BASE, "strategies": f"{MA_NAME},{RSI_NAME}"}, None)
+    assert out["candidates_count"] == 20 and out["method"] == "grid"
+    assert out["chosen_strategy"] in (MA_NAME, RSI_NAME) and out["chosen"]["strategy"] == out["chosen_strategy"]
+    assert sum(out["strategy_counts"].values()) == 1 and set(out["strategy_counts"]) == {MA_NAME, RSI_NAME}
+    assert out["selection_note"].startswith("Più candidati")
+    assert any(r["parameters"] == {"strategy": RSI_NAME} for r in out["candidates"])
+    assert "chosen_strategy" not in studies.holdout(BASE, None)
+
+
+def test_76_3_holdout_works_with_the_parameters_of_another_strategy_when_strategies_is_asked():
+    q = {**BASE, "strategy": RSI_NAME}
+    del q["short_window"], q["long_window"]
+    out = studies.holdout({**q, "strategies": f"{MA_NAME},{RSI_NAME}"}, None)
+    assert out["chosen_strategy"] in (MA_NAME, RSI_NAME)
+    with pytest.raises(ValueError, match="vale solo per strategy=moving_average_crossover"):
+        studies.holdout(q, None)
+
+
+def test_76_4_holdout_with_strategies_and_rsi_parameters_is_identical_in_api_and_site():
+    q = {"symbol": "SPY", "period": "5y", "strategy": RSI_NAME, "strategies": f"{MA_NAME},{RSI_NAME}", "fee_bps": "8"}
+    r = _api(ENDPOINTS["holdout"], q)
+    assert r.status_code == 200, r.text
+    assert _dump(r.json()) == _dump(studies.holdout(q, None))
+    assert r.json()["base_params"]["fee_bps"] == 8.0 and "rsi_window" in r.json()["base_params"]
+    # Senza `strategies` il blocco «solo medie mobili» c'è ancora, nell'API e nel sito.
+    bad = {k: v for k, v in q.items() if k != "strategies"}
+    api = _api(ENDPOINTS["holdout"], bad)
+    assert api.status_code == 422
+    with pytest.raises(ValueError) as exc:
+        studies.holdout(bad, None)
+    assert api.json()["detail"] == str(exc.value)
