@@ -49,6 +49,7 @@ import pandas as pd
 from strategy.metrics import time_formatter
 from strategy.optimization import NOT_ENOUGH_TRADES, NotEnoughTrades, check_min_round_trips, sample_fields
 from strategy.quant_model import (
+    COMMON_PARAM_FIELDS,
     BaseStrategy,
     StrategyParams,
     check_close,
@@ -59,6 +60,8 @@ from strategy.quant_model import (
     position_path,
     position_returns,
     scale_exposure,
+    strategy_class,
+    strategy_from_params,
 )
 
 _OBJECTIVES = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct"}
@@ -237,17 +240,43 @@ def _window_metrics(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop
     return m, w
 
 
-def _longest_warmup(strategy_cls: type[BaseStrategy], base: StrategyParams,
+SELECTION_NOTE = "Più candidati rendono più ottimista il punteggio di training: conta solo il test"
+
+
+def _candidate_strategy(strategy_cls: type[BaseStrategy] | None, base, c: dict) -> BaseStrategy:
+    """
+    Strategia del candidato `c` (modifiche a `base`). Senza la chiave `"strategy"` è `strategy_cls`
+    (se None, la strategia dei parametri di `base`) con `replace(base, **c)`: come è sempre stato. Con
+    `"strategy": nome` (voce 76) è la classe registrata con quel nome (ValueError con l'elenco se sconosciuta),
+    e il resto di `c` modifica i suoi parametri: da `base` se è già della sua dataclass, altrimenti da
+    predefiniti più i campi comuni di `base` (capitale, costi, esecuzione, quota, uscite).
+    """
+    if "strategy" not in c:
+        cls = strategy_cls if strategy_cls is not None else type(strategy_from_params(base))
+        return cls(replace(base, **c))
+    rest = {k: v for k, v in c.items() if k != "strategy"}
+    cls = strategy_class(c["strategy"])
+    if type(base) is cls.params_class:
+        return cls(replace(base, **rest))
+    return cls(cls.params_class(**{f: getattr(base, f) for f in COMMON_PARAM_FIELDS}, **rest))
+
+
+def _strategy_counts(names: Sequence[str], chosen: Sequence[str]) -> dict:
+    """Quante volte è stata scelta ogni strategia dei candidati (nell'ordine in cui compaiono), anche zero."""
+    return {n: sum(c == n for c in chosen) for n in dict.fromkeys(names)}
+
+
+def _longest_warmup(strategy_cls: type[BaseStrategy] | None, base: StrategyParams,
                     candidates: list[dict]) -> tuple[int, dict]:
     """Riscaldamento più lungo tra i candidati e il candidato che lo ha (il primo a parità)."""
-    warmups = [int(strategy_cls(replace(base, **c)).warmup_bars()) for c in candidates]
+    warmups = [int(_candidate_strategy(strategy_cls, base, c).warmup_bars()) for c in candidates]
     i = int(np.argmax(warmups))
     return warmups[i], candidates[i]
 
 
 # ===================================================== Walk-forward
 def walk_forward(
-    strategy_cls: type[BaseStrategy],
+    strategy_cls: type[BaseStrategy] | None,
     data: pd.DataFrame,
     candidates: Iterable[dict],
     train_bars: int,
@@ -263,6 +292,12 @@ def walk_forward(
 ) -> dict:
     """
     Scelta dei parametri sul training, poi test fuori campione con parametri congelati.
+
+    `strategy_cls` può essere None: la strategia è quella dei parametri di `base_params`. Un candidato può
+    avere la chiave `"strategy"` (nome registrato, voce 76): allora ogni fold sceglie anche la strategia, con i
+    suoi parametri predefiniti più i campi comuni di `base_params` (il riscaldamento è il più lungo tra le
+    strategie). Solo in quel caso ogni fold ha `chosen_strategy` e la risposta `strategy_counts` (fold vinti da
+    ciascuna strategia), `candidates_count` e `selection_note`; senza la chiave nulla cambia.
 
     `min_round_trips` (voce 88, 0 = spento, al massimo 500): in ogni fold le combinazioni con meno trade
     chiusi sul training sono `excluded` (con `excluded_reason`), restano nell'elenco e non possono essere
@@ -300,7 +335,8 @@ def walk_forward(
         raise ValueError("Serve almeno un candidato.")
     base = base_params or StrategyParams()
     for c in candidates:                     # parametri non validi: errore subito
-        replace(base, **c)
+        _candidate_strategy(strategy_cls, base, c)
+    multi = any("strategy" in c for c in candidates)
 
     n = len(data)
     limit = n - holdout_bars
@@ -323,7 +359,7 @@ def walk_forward(
                              f"(servono almeno 2); aumenta train_bars o togli le finestre più lunghe.")
         results = []
         for c in candidates:
-            m, _ = _window_metrics(strategy_cls(replace(base, **c)), data, first, boundary, bars_per_year)
+            m, _ = _window_metrics(_candidate_strategy(strategy_cls, base, c), data, first, boundary, bars_per_year)
             score = m[key]
             if score is None or not np.isfinite(score):
                 raise ValueError(f"Il candidato {c} non ha un punteggio finito sul training.")
@@ -331,15 +367,18 @@ def walk_forward(
                             "metrics": {k: m[k] for k in ("total_return_pct", "sharpe_ratio",
                                                           "max_drawdown_pct", "num_trades", "round_trips")},
                             **sample_fields(int(m["round_trips"]), min_round_trips)})
-        pool = [r for r in results if not r.get("excluded")]
+        pool = [i for i, r in enumerate(results) if not r.get("excluded")]
         if not pool:
             raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
-        chosen = max(pool, key=lambda r: r["score"])["parameters"]  # il primo vince a parità
-        test_m, test_w = _window_metrics(strategy_cls(replace(base, **chosen)), data, boundary, end, bars_per_year)
+        picked = max(pool, key=lambda i: results[i]["score"])           # il primo vince a parità
+        chosen = results[picked]["parameters"]
+        chosen_strategy = _candidate_strategy(strategy_cls, base, chosen)
+        test_m, test_w = _window_metrics(chosen_strategy, data, boundary, end, bars_per_year)
         return {
             "training_start": fmt(idx[start]), "training_evaluated_from": fmt(idx[first]),
             "training_end": fmt(idx[boundary - 1]), "test_start": fmt(idx[boundary]), "test_end": fmt(idx[end - 1]),
             "training": results, "chosen": chosen,
+            **({"chosen_strategy": chosen_strategy.name} if multi else {}),
             "test": {k: test_m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio",
                                             "max_drawdown_pct", "num_trades", "buy_and_hold_return_pct")},
         }, test_w
@@ -366,6 +405,9 @@ def walk_forward(
         "oos": {k: oos_m[k] for k in ("bars", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                                       "buy_and_hold_return_pct")},
         "holdout": holdout,
+        **({"strategy_counts": _strategy_counts([_candidate_strategy(strategy_cls, base, c).name for c in candidates],
+                                                [f["chosen_strategy"] for f in folds]),
+            "candidates_count": len(candidates), "selection_note": SELECTION_NOTE} if multi else {}),
     }
 
 
@@ -448,7 +490,7 @@ NO_GENETIC_VALID = ("Nessuna combinazione valida trovata dalla ricerca genetica:
 
 
 def holdout_validation(
-    strategy_cls: type[BaseStrategy],
+    strategy_cls: type[BaseStrategy] | None,
     data: pd.DataFrame,
     candidates: Iterable[dict] | None,
     train_frac: float = 0.7,
@@ -527,6 +569,11 @@ def holdout_validation(
     provate), `valid` (quelle valide) e `shown` (righe in `candidates`). Se in tutta
     la ricerca non c'è nessuna combinazione valida: ValueError `NO_GENETIC_VALID`.
 
+    `strategy_cls` può essere None (la strategia dei parametri di `base_params`). Un candidato della griglia può
+    avere la chiave `"strategy"` (voce 76, vedi `_candidate_strategy`): la scelta è anche tra strategie, a
+    parità vince il primo dell'elenco e il test non partecipa. Solo in quel caso la risposta ha
+    `chosen_strategy`, `strategy_counts` (la strategia scelta vale 1, le altre 0) e `selection_note`.
+
     `min_round_trips` (voce 88, 0 = spento, al massimo 500, solo parola chiave): ogni riga ha
     `sample_warning` (meno di 30 trade chiusi sul training); con soglia > 0 le righe con meno trade
     chiusi sul training hanno `excluded` (e `excluded_reason`), restano nell'elenco, non possono essere
@@ -574,7 +621,8 @@ def holdout_validation(
         if not candidates:
             raise ValueError("Serve almeno un candidato.")
         for c in candidates:                                   # parametri non validi: errore subito
-            replace(base, **c)
+            _candidate_strategy(strategy_cls, base, c)
+    multi = any("strategy" in c for c in candidates)
     n = len(data)
     split = round(n * train_frac)
     if split < 2 or n - split < 2:
@@ -607,9 +655,9 @@ def holdout_validation(
             raise ValueError("Un candidato non ha un punteggio finito sul training.")
         return value
 
-    def training_metrics(c: dict, params: StrategyParams) -> dict:
+    def training_metrics(c: dict, strategy: BaseStrategy) -> dict:
         try:
-            m, _ = _window_metrics(strategy_cls(params), data, warmup, split, bars_per_year)
+            m, _ = _window_metrics(strategy, data, warmup, split, bars_per_year)
         except ValueError as exc:
             raise ValueError(f"Il candidato {c} non è valutabile sul training ({split} barre "
                              f"su {n}, train_frac={train_frac}): {exc}") from exc
@@ -621,10 +669,10 @@ def holdout_validation(
 
         def evaluate(p: dict) -> dict | None:
             try:
-                params = replace(base, **p)
+                strategy = _candidate_strategy(strategy_cls, base, p)
             except (ValueError, TypeError):
                 return None                                    # combinazione non valida, come negli angoli
-            m = training_metrics(p, params)                    # solo le barre [warmup, split)
+            m = training_metrics(p, strategy)                  # solo le barre [warmup, split)
             value = raw_score(m)
             if value is None or not np.isfinite(value):
                 return None
@@ -655,7 +703,7 @@ def holdout_validation(
     else:
         rows = []
         for c in candidates:
-            m = training_metrics(c, replace(base, **c))
+            m = training_metrics(c, _candidate_strategy(strategy_cls, base, c))
             value = score(m)
             rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m),
                          **sample_fields(int(m["round_trips"]), min_round_trips)})
@@ -671,7 +719,8 @@ def holdout_validation(
         chosen_reason = "best_score"
     else:
         chosen_reason = "tie_first_by_order" if rows[best]["usable"] else "first_by_order"
-    test_m, _ = _window_metrics(strategy_cls(replace(base, **chosen)), data, split, n, bars_per_year)
+    chosen_strategy = _candidate_strategy(strategy_cls, base, chosen)
+    test_m, _ = _window_metrics(chosen_strategy, data, split, n, bars_per_year)
     train, test = rows[best]["training"], subset(test_m)
     degraded, reason = _degradation(train["sharpe_ratio"], test["sharpe_ratio"], degrade_threshold)
     idx = data.index
@@ -697,6 +746,10 @@ def holdout_validation(
         "degrade_threshold": degrade_threshold,
         "genetic": ga_block,
         **({"min_round_trips": min_round_trips} if min_round_trips else {}),
+        **({"chosen_strategy": chosen_strategy.name,
+            "strategy_counts": _strategy_counts([_candidate_strategy(strategy_cls, base, c).name for c in candidates],
+                                                [chosen_strategy.name]),
+            "selection_note": SELECTION_NOTE} if multi else {}),
     }
 
 
