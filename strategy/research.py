@@ -47,7 +47,21 @@ import numpy as np
 import pandas as pd
 
 from strategy.metrics import time_formatter
-from strategy.optimization import NOT_ENOUGH_TRADES, NotEnoughTrades, check_min_round_trips, sample_fields
+from strategy.optimization import (  # noqa: F401 (eb_shrink e _trade_stats si importano anche da qui)
+    EB_MIN_TRADES,
+    NOT_ENOUGH_TRADES,
+    NotEnoughTrades,
+    _trade_stats,
+    apply_eb,
+    check_min_round_trips,
+    check_select,
+    eb_best,
+    eb_eligible,
+    eb_order_key,
+    eb_raw,
+    eb_shrink,
+    sample_fields,
+)
 from strategy.quant_model import (
     COMMON_PARAM_FIELDS,
     BaseStrategy,
@@ -240,6 +254,7 @@ def _window_metrics(strategy: BaseStrategy, data: pd.DataFrame, start: int, stop
     return m, w
 
 
+EB_NOTE = "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta"
 SELECTION_NOTE = "Più candidati rendono più ottimista il punteggio di training: conta solo il test"
 
 
@@ -259,6 +274,19 @@ def _candidate_strategy(strategy_cls: type[BaseStrategy] | None, base, c: dict) 
     if type(base) is cls.params_class:
         return cls(replace(base, **rest))
     return cls(cls.params_class(**{f: getattr(base, f) for f in COMMON_PARAM_FIELDS}, **rest))
+
+
+def _eb_trades(strategy: BaseStrategy, window: WindowResult) -> tuple[int, float | None, float | None]:
+    """(n, media, errore standard) dei trade chiusi della finestra, in punti percentuali (voce 95)."""
+    return _trade_stats(_window_trades(window), None, strategy.params.fee_bps)
+
+
+def _eb_block(info: dict, row: dict, test_avg_trade_pct: float | None) -> dict:
+    """Blocco `eb` di un fold o dell'holdout: gruppo, scelto (grezzo, corretto, riduzione) e rendimento medio per trade del test."""
+    e = row["eb"]
+    return {"m_pct": info["m_pct"], "tau2": info["tau2"], "pool": info["pool"], "chosen_raw_pct": e["raw_pct"],
+            "chosen_shrunk_pct": e["shrunk_pct"], "chosen_reduction_pct": e["reduction_pct"],
+            "test_avg_trade_pct": test_avg_trade_pct, "note": EB_NOTE}
 
 
 def _strategy_counts(names: Sequence[str], chosen: Sequence[str]) -> dict:
@@ -289,6 +317,7 @@ def walk_forward(
     bars_per_year: int | None = None,
     *,
     min_round_trips: int = 0,
+    select: str = "score",
 ) -> dict:
     """
     Scelta dei parametri sul training, poi test fuori campione con parametri congelati.
@@ -304,6 +333,15 @@ def walk_forward(
     scelte; vince la migliore delle altre. Se in un fold nessuna combinazione raggiunge la soglia,
     `NotEnoughTrades` ferma tutto il walk-forward (nessun test). Ogni riga di training ha `round_trips` e
     `sample_warning` (meno di 30 trade chiusi); la scelta resta solo sul training.
+
+    `select` (voce 95): "score" (predefinito) sceglie per punteggio; "eb" sceglie, tra le combinazioni non
+    escluse con almeno 2 trade chiusi e deviazione per trade > 0, quella con il rendimento medio per trade
+    corretto più alto (`eb_shrink` sui trade chiusi del training di quel fold; a parità la prima). Con "eb" la
+    scelta segue il rendimento medio per trade, non lo Sharpe: il punteggio resta in ogni riga. Ogni riga di
+    training ha `eb` (grezzo, errore standard, corretto, riduzione, n; None se n < 2 o deviazione 0), ogni fold il
+    blocco `eb` (`m_pct`, `tau2`, `pool`, grezzo/corretto/riduzione dello scelto, `test_avg_trade_pct` del test
+    del fold, `note`) e la risposta `select`. Nessuna combinazione nel gruppo: `NotEnoughTrades` (almeno
+    max(min_round_trips, 2) trade chiusi). Senza "eb" niente di tutto questo.
 
     Come in `holdout_validation`, in ogni fold tutti i candidati si valutano sullo
     stesso tratto del training, da `training_evaluated_from`: max(inizio del
@@ -330,6 +368,7 @@ def walk_forward(
     if min(train_bars, test_bars) <= 0 or holdout_bars < 0 or max_folds < 1:
         raise ValueError("train_bars e test_bars devono essere > 0, holdout_bars >= 0, max_folds >= 1.")
     min_round_trips = check_min_round_trips(min_round_trips)
+    check_select(select)
     candidates = [dict(c) for c in candidates]
     if not candidates:
         raise ValueError("Serve almeno un candidato.")
@@ -359,18 +398,27 @@ def walk_forward(
                              f"(servono almeno 2); aumenta train_bars o togli le finestre più lunghe.")
         results = []
         for c in candidates:
-            m, _ = _window_metrics(_candidate_strategy(strategy_cls, base, c), data, first, boundary, bars_per_year)
+            candidate = _candidate_strategy(strategy_cls, base, c)
+            m, window = _window_metrics(candidate, data, first, boundary, bars_per_year)
             score = m[key]
             if score is None or not np.isfinite(score):
                 raise ValueError(f"Il candidato {c} non ha un punteggio finito sul training.")
             results.append({"parameters": c, "score": score,
                             "metrics": {k: m[k] for k in ("total_return_pct", "sharpe_ratio",
                                                           "max_drawdown_pct", "num_trades", "round_trips")},
-                            **sample_fields(int(m["round_trips"]), min_round_trips)})
+                            **sample_fields(int(m["round_trips"]), min_round_trips),
+                            **({"eb": eb_raw(_eb_trades(candidate, window))} if select == "eb" else {})})
         pool = [i for i, r in enumerate(results) if not r.get("excluded")]
         if not pool:
             raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
-        picked = max(pool, key=lambda i: results[i]["score"])           # il primo vince a parità
+        eb_info = None
+        if select == "eb":
+            eb_info = apply_eb(results)
+            if eb_info is None:
+                raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=max(min_round_trips, EB_MIN_TRADES)))
+            picked = eb_best(results)                                   # il primo vince a parità
+        else:
+            picked = max(pool, key=lambda i: results[i]["score"])       # il primo vince a parità
         chosen = results[picked]["parameters"]
         chosen_strategy = _candidate_strategy(strategy_cls, base, chosen)
         test_m, test_w = _window_metrics(chosen_strategy, data, boundary, end, bars_per_year)
@@ -379,6 +427,7 @@ def walk_forward(
             "training_end": fmt(idx[boundary - 1]), "test_start": fmt(idx[boundary]), "test_end": fmt(idx[end - 1]),
             "training": results, "chosen": chosen,
             **({"chosen_strategy": chosen_strategy.name} if multi else {}),
+            **({"eb": _eb_block(eb_info, results[picked], _eb_trades(chosen_strategy, test_w)[1])} if eb_info else {}),
             "test": {k: test_m[k] for k in ("total_return_pct", "cagr_pct", "sharpe_ratio",
                                             "max_drawdown_pct", "num_trades", "buy_and_hold_return_pct")},
         }, test_w
@@ -405,6 +454,7 @@ def walk_forward(
         "oos": {k: oos_m[k] for k in ("bars", "total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct",
                                       "buy_and_hold_return_pct")},
         "holdout": holdout,
+        **({"select": "eb"} if select == "eb" else {}),
         **({"strategy_counts": _strategy_counts([_candidate_strategy(strategy_cls, base, c).name for c in candidates],
                                                 [f["chosen_strategy"] for f in folds]),
             "candidates_count": len(candidates), "selection_note": SELECTION_NOTE} if multi else {}),
@@ -508,6 +558,7 @@ def holdout_validation(
     generations: int = 10,
     shown: int = 20,
     min_round_trips: int = 0,
+    select: str = "score",
 ) -> dict:
     """
     Scelta dei parametri sul training, verifica sul test con parametri congelati
@@ -581,6 +632,18 @@ def holdout_validation(
     `min_round_trips`. Nessuna riga che la raggiunge: `NotEnoughTrades` (un `ValueError`). Con il
     genetico le escluse valgono −∞ nella selezione e in `candidates` vanno dopo le altre. La soglia
     conta solo i trade del training.
+
+    `select` (voce 95, solo parola chiave): "score" (predefinito) è la scelta di sempre; "eb" sceglie, tra le
+    righe non escluse con almeno 2 trade chiusi sul training e deviazione per trade > 0, quella con il
+    rendimento medio per trade corretto più alto (`eb_shrink`, Empirical Bayes; a parità la prima). Con
+    il genetico la ricerca resta quella col punteggio di sempre e la correzione sceglie tra tutte le
+    combinazioni valide valutate; `candidates` ha prima la scelta, poi le altre dal valore corretto più alto.
+    Con "eb" la scelta segue il rendimento medio per trade, non Jesse né lo Sharpe: `usable`, `degraded` e il
+    resto restano quelli del candidato scelto, `chosen_reason` è "eb_best" o "eb_tie_first_by_order". Ogni
+    riga ha `eb` (`raw_pct`, `std_error_pct`, `shrunk_pct`, `reduction_pct`, `n`; None con n < 2 o
+    deviazione 0) e la risposta `select` e il blocco `eb` (`m_pct`, `tau2`, `pool`, grezzo, corretto e riduzione
+    dello scelto, `test_avg_trade_pct` = rendimento medio per trade nel test, `note`). Nessuna riga nel gruppo:
+    `NotEnoughTrades` (almeno max(min_round_trips, 2) trade chiusi). Senza "eb" niente di tutto questo.
     """
     if method not in _HOLDOUT_METHODS:
         raise ValueError(f"method deve essere uno di {', '.join(_HOLDOUT_METHODS)}.")
@@ -593,6 +656,7 @@ def holdout_validation(
     if objective == "jesse":
         jesse_score({}, optimal_trades, jesse_ratio)          # valida optimal_trades e ratio
     min_round_trips = check_min_round_trips(min_round_trips)
+    check_select(select)
     genetic = method == "genetic"
     candidates = [dict(c) for c in candidates] if candidates is not None else []
     base = base_params or StrategyParams()
@@ -655,13 +719,12 @@ def holdout_validation(
             raise ValueError("Un candidato non ha un punteggio finito sul training.")
         return value
 
-    def training_metrics(c: dict, strategy: BaseStrategy) -> dict:
+    def training_metrics(c: dict, strategy: BaseStrategy) -> tuple[dict, WindowResult]:
         try:
-            m, _ = _window_metrics(strategy, data, warmup, split, bars_per_year)
+            return _window_metrics(strategy, data, warmup, split, bars_per_year)
         except ValueError as exc:
             raise ValueError(f"Il candidato {c} non è valutabile sul training ({split} barre "
                              f"su {n}, train_frac={train_frac}): {exc}") from exc
-        return m
 
     ga_block = None
     if genetic:
@@ -672,24 +735,27 @@ def holdout_validation(
                 strategy = _candidate_strategy(strategy_cls, base, p)
             except (ValueError, TypeError):
                 return None                                    # combinazione non valida, come negli angoli
-            m = training_metrics(p, strategy)                  # solo le barre [warmup, split)
+            m, window = training_metrics(p, strategy)          # solo le barre [warmup, split)
             value = raw_score(m)
             if value is None or not np.isfinite(value):
                 return None
             row = {"parameters": dict(p), "score": value, "usable": usable(m, value), "training": subset(m),
-                   **sample_fields(int(m["round_trips"]), min_round_trips)}
+                   **sample_fields(int(m["round_trips"]), min_round_trips),
+                   **({"eb": eb_raw(_eb_trades(strategy, window))} if select == "eb" else {})}
             evaluated.append(row)
             return row
 
         try:
             ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
                                              generations=generations, seed=seed, evaluate=evaluate,
-                                             min_round_trips=min_round_trips, **_GENETIC_FIXED)
+                                             min_round_trips=min_round_trips, select=select, **_GENETIC_FIXED)
         except optimization.NoValidCombination:
             raise ValueError(NO_GENETIC_VALID) from None
         top = ga["best"]
+        eb_info = ga.get("eb")
         rest = (r for r in evaluated if r is not top)
-        others = (sorted(rest, key=lambda r: r["score"], reverse=True) if not min_round_trips else
+        others = (sorted(rest, key=eb_order_key) if select == "eb" else
+                  sorted(rest, key=lambda r: r["score"], reverse=True) if not min_round_trips else
                   sorted(rest, key=lambda r: (r["excluded"], -r["score"])))
         everything = [top] + others                            # `sorted` è stabile: a parità, l'ordine di valutazione
         rows = everything[:shown]
@@ -703,24 +769,36 @@ def holdout_validation(
     else:
         rows = []
         for c in candidates:
-            m = training_metrics(c, _candidate_strategy(strategy_cls, base, c))
+            candidate = _candidate_strategy(strategy_cls, base, c)
+            m, window = training_metrics(c, candidate)
             value = score(m)
             rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m),
-                         **sample_fields(int(m["round_trips"]), min_round_trips)})
+                         **sample_fields(int(m["round_trips"]), min_round_trips),
+                         **({"eb": eb_raw(_eb_trades(candidate, window))} if select == "eb" else {})})
         everything = rows
         eligible = [i for i, r in enumerate(rows) if not r.get("excluded")]
         if not eligible:
             raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
-        best = max(eligible, key=lambda i: rows[i]["score"])             # il primo vince a parità
+        if select == "eb":
+            eb_info = apply_eb(rows)
+            if eb_info is None:
+                raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=max(min_round_trips, EB_MIN_TRADES)))
+            best = eb_best(rows)                                         # il primo vince a parità
+        else:
+            best = max(eligible, key=lambda i: rows[i]["score"])         # il primo vince a parità
         chosen = candidates[best]
     everything = [r for r in everything if not r.get("excluded")]        # solo chi può essere scelto
     usable_count = sum(r["usable"] for r in everything)
-    if sum(r["score"] == rows[best]["score"] for r in everything) == 1:
+    if select == "eb":
+        top = rows[best]["eb"]["shrunk_pct"]
+        tied = sum(r["eb"]["shrunk_pct"] == top for r in everything if eb_eligible(r))
+        chosen_reason = "eb_best" if tied == 1 else "eb_tie_first_by_order"
+    elif sum(r["score"] == rows[best]["score"] for r in everything) == 1:
         chosen_reason = "best_score"
     else:
         chosen_reason = "tie_first_by_order" if rows[best]["usable"] else "first_by_order"
     chosen_strategy = _candidate_strategy(strategy_cls, base, chosen)
-    test_m, _ = _window_metrics(chosen_strategy, data, split, n, bars_per_year)
+    test_m, test_w = _window_metrics(chosen_strategy, data, split, n, bars_per_year)
     train, test = rows[best]["training"], subset(test_m)
     degraded, reason = _degradation(train["sharpe_ratio"], test["sharpe_ratio"], degrade_threshold)
     idx = data.index
@@ -746,6 +824,8 @@ def holdout_validation(
         "degrade_threshold": degrade_threshold,
         "genetic": ga_block,
         **({"min_round_trips": min_round_trips} if min_round_trips else {}),
+        **({"select": "eb", "eb": _eb_block(eb_info, rows[best], _eb_trades(chosen_strategy, test_w)[1])}
+           if select == "eb" else {}),
         **({"chosen_strategy": chosen_strategy.name,
             "strategy_counts": _strategy_counts([_candidate_strategy(strategy_cls, base, c).name for c in candidates],
                                                 [chosen_strategy.name]),
