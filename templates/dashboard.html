@@ -124,6 +124,7 @@
   table.study th { color:var(--muted); font-weight:500; } table.study th:first-child, table.study td:first-child { text-align:left; }
   table.study td.pos { color:#22c55e; } table.study td.neg { color:#f87171; }
   table.study tr.chosen td { background:rgba(59,130,246,.08); }
+  table.study tr.excluded td { color:var(--muted); }
   /* Calcolo in background (giro 7): fase, contatore e «Annulla»; sul telefono il pulsante è a tutta larghezza. */
   .job-cancel { margin-left:10px; padding:6px 12px; }
   /* Testo per gli screen reader, fuori dallo schermo (esiti finali degli studi). */
@@ -370,8 +371,9 @@
       <div class="row study-controls">
         <label>Scelta dei parametri sul training<select id="ho-method" aria-describedby="ho-method-note"></select></label>
         <label>Seme (solo ricerca genetica)<input id="ho-seed" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" value="12345"></label>
+        <label>Trade chiusi minimi (0–500; vuoto = 0, spento)<input id="ho-min-trades" type="text" inputmode="numeric" autocomplete="off" aria-describedby="ho-method-note" placeholder="0"></label>
       </div>
-      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica.</div>
+      <div class="bt-note" id="ho-method-note" style="margin:0 0 8px;">Griglia: tutte le coppie di SMA predefinite. Ricerca genetica: 16 individui × 10 generazioni tra le SMA brevi 5–50 e lunghe 50–200, sempre solo sul training; lo stesso seme dà lo stesso risultato. Nel sito senza server la pagina resta ferma qualche secondo durante la ricerca genetica. «Trade chiusi minimi»: le combinazioni con meno trade chiusi sul training restano in tabella ma non possono essere scelte.</div>
       <div id="study-holdout-body" class="scroll" tabindex="0" role="region" aria-label="Training e test"><small>—</small></div>
     </details>
     <div class="bt-note study-lock" id="study-holdout-lock" hidden></div>
@@ -1144,19 +1146,27 @@ function holdoutHtml(o, asked = {}) {
     (o.degrade_reason === "below_threshold" && isNum(o.degrade_threshold) ? ` (soglia ${esc(num(o.degrade_threshold * 100))}%)` : "") + ".</span></div>");
   else if (o.degraded === false && o.usable !== false) alerts.push(`<div class="bt-alert" style="color:var(--fg)"><span class="badge on">tenuto</span><span>Lo Sharpe di test ` +
     `resta sopra la soglia rispetto a quello di training.</span></div>`);
+  // Voce 88: campione piccolo (meno di 30 trade chiusi sul training) e righe escluse dalla soglia dei trade chiusi minimi.
+  const small = (c) => c && c.sample_warning === true ? ' <span class="badge warn">campione piccolo</span>' : "";
+  const chosenRow = rows[o.chosen_index];
+  if (chosenRow && chosenRow.sample_warning === true) alerts.push(`<div class="bt-alert"><span class="badge warn">campione piccolo</span>` +
+    `<span>La combinazione scelta ha meno di 30 trade chiusi sul training: le statistiche per trade sono poco affidabili.</span></div>`);
+  const minNote = isNum(o.min_round_trips) && o.min_round_trips > 0 ? `<p class="bt-note">Trade chiusi minimi nel training: ${esc(num(o.min_round_trips))}. ` +
+    `Le combinazioni con meno trade restano in tabella, escluse dalla scelta.</p>` : "";
   const cand = studyTable(["Candidato", "Punteggio", "Utilizzabile", "Sharpe training", "Rendimento training %", "Max DD training %", "Trade chiusi"],
     rows.map((c, i) => { const t = c && c.training || {};
-      return `<tr${i === o.chosen_index ? ' class="chosen"' : ""}><td>${esc(pair(c && c.parameters))}${i === o.chosen_index ? ' <span class="badge on">scelto</span>' : ""}</td>` +
+      const out = c && c.excluded === true ? ` <small>${esc(txt(c.excluded_reason || "esclusa"))}</small>` : "";
+      return `<tr${i === o.chosen_index ? ' class="chosen"' : c && c.excluded === true ? ' class="excluded"' : ""}><td>${esc(pair(c && c.parameters))}${i === o.chosen_index ? ' <span class="badge on">scelto</span>' : ""}${out}</td>` +
         `<td>${esc(num(c && c.score, 4))}</td><td>${c && c.usable === true ? "sì" : c && c.usable === false ? "no" : "—"}</td>` +
         `<td>${esc(num(t.sharpe_ratio, 3))}</td><td${tone(t.total_return_pct)}>${esc(signed(t.total_return_pct, 2))}</td>` +
-        `<td>${esc(num(t.max_drawdown_pct, 2))}</td><td>${esc(num(t.round_trips))}</td></tr>`; }));
+        `<td>${esc(num(t.max_drawdown_pct, 2))}</td><td>${esc(num(t.round_trips))}${small(c)}</td></tr>`; }));
   const tr = o.training || {}, te = o.test || {};
   const metric = (label, key, digits, sign = false) => `<tr><td>${esc(label)}</td>` + [tr, te].map(m =>
     `<td${sign ? tone(m[key], digits) : ""}>${esc(sign ? signed(m[key], digits) : num(m[key], digits))}</td>`).join("") + "</tr>";
   const vs = studyTable(["Parametri scelti", "Training", "Test"], [metric("Rendimento %", "total_return_pct", 2, true),
     metric("CAGR %", "cagr_pct", 2, true), metric("Sharpe", "sharpe_ratio", 3), metric("Sortino", "sortino_ratio", 3),
     metric("Max DD %", "max_drawdown_pct", 2), metric("Trade chiusi", "round_trips"), metric("Buy & Hold %", "buy_and_hold_return_pct", 2, true)]);
-  return gHead + head + fallback + alerts.join("") + listTitle + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
+  return gHead + head + minNote + fallback + alerts.join("") + listTitle + cand + vs + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +
     `${esc(sentence(typeof o.note === "string" && o.note ? o.note : "rilanciarlo con altri candidati equivale a scegliere sul test"))}</p>`;
 }
 // `engine`: motore del backtest sopra (assumptions.engine). La banda si disegna solo sull'equity vettorizzata.
@@ -1202,15 +1212,24 @@ function checkHorizons(text) {
   if (new Set(values).size !== values.length) return { error: "Orizzonti: senza ripetizioni." };
   return { value: t };
 }
-// Metodo e seme di «Training e test» (voce 16, contratto I15): con la griglia la richiesta resta quella di sempre
-// (nessun method né seed); con la ricerca genetica method e un seme intero tra 0 e 4294967295. { value } o { error, field }.
-const HOLDOUT_SEED_MAX = 4294967295;
-function checkHoldout(method, seedText) {
-  if (method !== "genetic") return { value: {} };
-  const t = typeof seedText === "string" ? seedText.trim() : "";
-  if (!/^\d{1,10}$/.test(t) || Number(t) > HOLDOUT_SEED_MAX)
-    return { error: `Seme: scrivi un numero intero tra 0 e ${HOLDOUT_SEED_MAX}.`, field: "ho-seed" };
-  return { value: { method: "genetic", seed: String(Number(t)) } };
+// Opzioni di «Training e test»: metodo e seme (voce 16, contratto I15: con la griglia la richiesta resta quella di sempre,
+// nessun method né seed; con la ricerca genetica method e un seme intero tra 0 e 4294967295) e trade chiusi minimi nel
+// training (voce 88: intero tra 0 e 500, vuoto o 0 = spento, nessuna chiave). { value } o { error, field }.
+const HOLDOUT_SEED_MAX = 4294967295, HOLDOUT_MIN_TRADES_MAX = 500;
+function checkHoldout(method, seedText, minText = "") {
+  const value = {}, m = typeof minText === "string" ? minText.trim() : "";
+  if (m !== "") {
+    if (!/^\d{1,3}$/.test(m) || Number(m) > HOLDOUT_MIN_TRADES_MAX)
+      return { error: `Trade chiusi minimi: scrivi un numero intero tra 0 e ${HOLDOUT_MIN_TRADES_MAX}.`, field: "ho-min-trades" };
+  }
+  if (method === "genetic") {
+    const t = typeof seedText === "string" ? seedText.trim() : "";
+    if (!/^\d{1,10}$/.test(t) || Number(t) > HOLDOUT_SEED_MAX)
+      return { error: `Seme: scrivi un numero intero tra 0 e ${HOLDOUT_SEED_MAX}.`, field: "ho-seed" };
+    value.method = "genetic"; value.seed = String(Number(t));
+  }
+  if (m !== "" && Number(m) > 0) value.min_round_trips = String(Number(m));
+  return { value };
 }
 // Banda Monte Carlo (I5) sui punti della curva: step 0 = inizio della curva, step k = il k-esimo trade chiuso
 // (round_trips in ordine), sulla barra della sua exit_time con next_open e sulla barra dopo con close (lì l'equity
@@ -3945,12 +3964,14 @@ fillSelect("mc-method", { shuffle: "ordine dei trade rimescolato", bootstrap: "t
 fillSelect("ho-method", { grid: "Griglia delle coppie", genetic: "Ricerca genetica (seme fisso)" }, "grid", false);
 // Il seme conta solo con la ricerca genetica: con la griglia il campo è spento.
 const syncHoldoutSeed = () => { $("ho-seed").disabled = $("ho-method").value !== "genetic"; };
+// Le opzioni lette dai campi della pagina, controllate come le vuole l'API.
+const holdoutCheck = () => checkHoldout($("ho-method").value, $("ho-seed").value, $("ho-min-trades").value || "");
 syncHoldoutSeed();
 const STUDIES = {
   // Giro 6 (voce 16, I15): griglia (richiesta di sempre) o ricerca genetica con il seme.
-  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed"],
-             check: () => checkHoldout($("ho-method").value, $("ho-seed").value), extra: () => checkHoldout($("ho-method").value, $("ho-seed").value).value,
-             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : null,
+  holdout: { title: "Training e test", box: "study-holdout", body: "study-holdout-body", path: "/api/backtest/holdout", fields: ["ho-seed", "ho-min-trades"],
+             check: () => holdoutCheck(), extra: () => holdoutCheck().value,
+             html: holdoutHtml, errField: (d) => /\bseed\b/.test(d) ? "ho-seed" : /min_round_trips|trade chiusi minimi/i.test(d) ? "ho-min-trades" : null,
              // Nella pagina le SMA dell'holdout sono quelle predefinite: l'unica cosa da cambiare è il seme.
              detail: (d) => /^Nessuna combinazione valida trovata dalla ricerca genetica/.test(d)
                ? "Nessuna combinazione valida trovata dalla ricerca genetica: prova un altro «Seme» (le SMA provate sono quelle predefinite)." : userNames(d) },
@@ -4240,7 +4261,7 @@ $("mc-method").addEventListener("change", () => { if ($("study-mc").open) queueS
 // uguale a quella già calcolata (o in fila) per questo backtest non manda una seconda richiesta.
 function holdoutChanged(fromSeed) {
   if (!$("study-holdout").open || (fromSeed && $("ho-method").value !== "genetic")) return;
-  const res = checkHoldout($("ho-method").value, $("ho-seed").value), last = studyAsked.holdout;
+  const res = holdoutCheck(), last = studyAsked.holdout;
   if (!res.error && last && last.bt === btSeq && last.key === JSON.stringify(res.value) &&
       (studyDone.holdout === btSeq || studyQueued.holdout === btSeq)) return;
   queueStudy("holdout");
@@ -4259,6 +4280,7 @@ $("ho-seed").addEventListener("focusout", (e) => {
   seedLeaving = false;
   if (e && e.relatedTarget === $("ho-method")) seedForMenu = true; else holdoutChanged(true);
 });
+$("ho-min-trades").addEventListener("change", () => holdoutChanged(false));
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
@@ -4279,9 +4301,11 @@ function gridHtml(o) {
     if (typeof c.value !== "number" || !Number.isFinite(c.value))
       return `<td class="cell" title="SMA ${esc(num(s))}/${esc(num(l))}: dati insufficienti per la SMA lunga">—</td>`;
     const isBest = best && best.short_window === s && best.long_window === l;
-    const tip = `SMA ${num(s)}/${num(l)}: rendimento ${signed(c.total_return_pct, 2)}%, Sharpe ${num(c.sharpe_ratio, 3)}, max DD ${num(c.max_drawdown_pct, 2)}%, ${num(c.num_trades)} ordini`;
+    const tip = `SMA ${num(s)}/${num(l)}: rendimento ${signed(c.total_return_pct, 2)}%, Sharpe ${num(c.sharpe_ratio, 3)}, max DD ${num(c.max_drawdown_pct, 2)}%, ${num(c.num_trades)} ordini` +
+      (typeof c.round_trips === "number" ? `, ${num(c.round_trips)} trade chiusi` : "");
+    const badge = c.sample_warning === true ? ' <span class="badge warn">campione piccolo</span>' : "";
     const style = heatColor(c.value, lo, hi);
-    return `<td class="cell${isBest ? " best" : ""}"${style ? ` style="${style}"` : ""} title="${esc(tip)}">${isBest ? "★ " : ""}${esc(num(c.value, digits))}</td>`;
+    return `<td class="cell${isBest ? " best" : ""}"${style ? ` style="${style}"` : ""} title="${esc(tip)}">${isBest ? "★ " : ""}${esc(num(c.value, digits))}${badge}</td>`;
   }).join("") + "</tr>").join("");
   const bh = o.buy_and_hold && typeof o.buy_and_hold === "object" ? o.buy_and_hold : {};
   const bhValue = { sharpe: bh.sharpe_ratio, total_return: bh.total_return_pct, cagr: bh.cagr_pct, max_drawdown: bh.max_drawdown_pct }[o.metric];

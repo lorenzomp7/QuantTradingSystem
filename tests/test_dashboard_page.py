@@ -8262,3 +8262,94 @@ def test_smoke_static_bot_month_cycles_use_the_page_number_format():
         for v in (0, 1, 7, 999, 1000, 1234, 1234567):
             assert scope["it"](v, 0) == run_js(f"num({v})"), (name, v)
         assert scope["it"](None, 0) == run_js("num(null)") == "—", name
+
+
+# ------------------------------------------- Voce 88: trade chiusi minimi e «campione piccolo» negli studi
+_EXCLUDED_HOLDOUT = {**HOLDOUT, "min_round_trips": 30, "chosen_index": 1, "chosen": {"short_window": 20, "long_window": 100},
+                     "candidates": [{"parameters": {"short_window": 5, "long_window": 50}, "score": 0.4, "usable": True, "excluded": True,
+                                     "excluded_reason": "esclusa: 2 trade chiusi", "sample_warning": True,
+                                     "training": {**_TRAIN, "round_trips": 2}},
+                                    {"parameters": {"short_window": 20, "long_window": 100}, "score": 0.2, "usable": True,
+                                     "excluded": False, "sample_warning": False, "training": {**_TRAIN, "round_trips": 41}}]}
+
+
+def test_holdout_panel_has_the_min_trades_field():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    m = re.search(r'<label>Trade chiusi minimi[^<]*<input id="ho-min-trades" type="text" inputmode="numeric" autocomplete="off"[^>]*>', box)
+    assert m, "campo «Trade chiusi minimi» mancante"
+    assert box.index('id="ho-min-trades"') < box.index('id="study-holdout-body"')
+
+
+@needs_node
+def test_check_holdout_sends_min_round_trips_only_when_positive():
+    u = run_js("""[checkHoldout("grid", "", ""), checkHoldout("grid", "", "0"), checkHoldout("grid", "", " 30 "),
+                   checkHoldout("grid", "", "500"), checkHoldout("grid", "", "501"), checkHoldout("grid", "", "-1"),
+                   checkHoldout("grid", "", "x"), checkHoldout("grid", "", "2,5"), checkHoldout("genetic", "7", "12")]""")
+    assert u[0] == {"value": {}} and u[1] == {"value": {}}, "vuoto e 0: la richiesta di sempre"
+    assert u[2] == {"value": {"min_round_trips": "30"}} and u[3] == {"value": {"min_round_trips": "500"}}
+    for bad in u[4:8]:
+        assert bad == {"error": "Trade chiusi minimi: scrivi un numero intero tra 0 e 500.", "field": "ho-min-trades"}, bad
+    assert u[8] == {"value": {"method": "genetic", "seed": "7", "min_round_trips": "12"}}
+
+
+@needs_node
+def test_holdout_html_marks_small_samples_and_excluded_rows():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_EXCLUDED_HOLDOUT), json.dumps(HOLDOUT)))
+    first, plain = h
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", first).group(0))
+    assert "excluded" in rows[0] and "esclusa: 2 trade chiusi" in rows[0] and "campione piccolo" in rows[0]
+    assert "excluded" not in rows[1] and "esclusa" not in rows[1] and "campione piccolo" not in rows[1] and "scelto" in rows[1]
+    assert "Trade chiusi minimi nel training: 30" in text_of(first)
+    assert "esclusa" not in plain and "Trade chiusi minimi" not in plain, "opzione spenta: la pagina di sempre"
+
+
+@needs_node
+def test_holdout_html_warns_when_the_chosen_row_is_a_small_sample():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    small = {**HOLDOUT, "candidates": [{**HOLDOUT["candidates"][0], "sample_warning": True}, HOLDOUT["candidates"][1]]}
+    h = run_js("(() => { %s; return holdoutHtml(%s); })()" % (esc, json.dumps(small)))
+    assert '<span class="badge warn">campione piccolo</span><span>La combinazione scelta ha meno di 30 trade chiusi sul training' in h
+
+
+def test_grid_html_marks_small_samples_on_the_cells(page):
+    cells = [dict(c) for c in GRID["cells"]]
+    cells[1].update(round_trips=3, sample_warning=True)
+    cells[0].update(round_trips=40, sample_warning=False)
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-grid").open = true; p.el("study-grid").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/grid", 200, {json.dumps({**GRID, "cells": cells})});
+      return p.el("study-grid-body").innerHTML;
+    """)
+    assert u.count("campione piccolo") == 1
+    assert "6 ordini, 3 trade chiusi" in u and "12 ordini, 40 trade chiusi" in u
+    assert 'class="badge warn">campione piccolo</span>' in u
+
+
+def test_page_min_trades_is_sent_checked_and_cleared(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("ho-min-trades").value = " 30 "; p.change("ho-min-trades", " 30 "); await p.settle();
+      const thirty = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_EXCLUDED_HOLDOUT)});
+      const html = p.el("study-holdout-body").innerHTML;
+      const before = p.sentTo("/api/backtest/holdout");
+      p.el("ho-min-trades").value = "501"; p.change("ho-min-trades", "501"); await p.settle();
+      const bad = {{ sent: p.sentTo("/api/backtest/holdout") - before, invalid: p.el("ho-min-trades").getAttribute("aria-invalid"),
+                    text: p.el("study-holdout-body").textContent }};
+      p.el("ho-min-trades").value = ""; p.change("ho-min-trades", ""); await p.settle();
+      const cleared = p.query("/api/backtest/holdout");
+      return {{ first, thirty, html, bad, cleared, valid: p.el("ho-min-trades").getAttribute("aria-invalid") }};
+    """)
+    assert u["first"] == FIRST_QUERY and u["cleared"] == FIRST_QUERY
+    assert u["thirty"] == {**FIRST_QUERY, "min_round_trips": "30"}
+    assert "esclusa: 2 trade chiusi" in u["html"]
+    assert u["bad"] == {"sent": 0, "invalid": "true", "text": "Errore: Trade chiusi minimi: scrivi un numero intero tra 0 e 500."}
+    assert u["valid"] is None
