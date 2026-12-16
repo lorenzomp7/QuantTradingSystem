@@ -5,7 +5,9 @@ strategie registrate per nome (**medie mobili**, predefinita, e **RSI/MACD fuzzy
 (Pandas/NumPy), paper broker e deploy automatico gratuito (0 €/mese) in due modi:
 - **senza server**: dashboard su **GitHub Pages**, bot eseguito ogni ora da **GitHub Actions**,
   backtest calcolato nel browser con Pyodide;
-- **con VM**: dashboard su GitHub Pages, bot e API sempre accesi su una **VM Oracle Cloud Always Free**.
+- **con VM**: dashboard su GitHub Pages, bot e API sempre accesi su una **VM Oracle Cloud Always Free**,
+  con un servizio **Render** gratuito di riserva (la dashboard passa da sola a Render e il bot gira lì a
+  staffetta se la VM non risponde, vedi «2c. Riserva su Render»).
 
 > ⚠️ Progetto a scopo didattico. Il broker di default è **simulato** (paper):
 > nessun ordine reale viene inviato finché non si implementa un broker reale.
@@ -395,7 +397,10 @@ QuantTradingSystem/
 ├── core/
 │   ├── __init__.py
 │   ├── engine.py            # Loop del bot: dati -> strategia -> broker
-│   └── pipeline.py          # Passi del ciclo: Target, RiskManager, Sizer, Executor
+│   ├── pipeline.py          # Passi del ciclo: Target, RiskManager, Sizer, Executor
+│   ├── bot_months.py        # Mesi del conto paper del bot (funzioni pure, GET /api/bot/equity/monthly)
+│   ├── standby.py           # Staffetta del bot fra la VM Oracle e la riserva su Render
+│   └── state_store.py       # Archivio SQLite facoltativo del bot (STATE_DB_PATH)
 ├── strategy/
 │   ├── __init__.py
 │   ├── quant_model.py       # registro delle strategie, Moving Average Crossover, backtest e metriche
@@ -404,11 +409,15 @@ QuantTradingSystem/
 │   ├── optimization.py      # Ricerca dei parametri: griglia o algoritmo genetico
 │   ├── metrics.py           # Barre/anno per mercato e intervallo, statistiche per trade
 │   ├── rating.py            # Consenso tecnico (21 votanti) e pivot classici e di Fibonacci
-│   └── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali
+│   ├── research.py          # Costi × slippage, walk-forward, holdout, Monte Carlo, studio dei segnali
+│   └── lookahead.py         # Controllo automatico del look-ahead per troncamento dei dati
 ├── utils/
 │   ├── __init__.py
 │   ├── data_fetcher.py      # Dati OHLCV: Yahoo Finance + fallback mock (GBM), provenienza
 │   ├── data_health.py       # Controllo della fonte dati con simboli canarino
+│   ├── candle_checks.py     # Qualità delle candele OHLCV (prezzi, volumi, buchi)
+│   ├── market_calendar.py   # Calendari delle borse per il controllo dei buchi
+│   ├── dataset_store.py     # Archivio dei dati delle ultime prove (dataset=<impronta>)
 │   └── logger.py            # Logging su stdout + buffer in memoria per /api/logs
 ├── backtest/
 │   ├── __init__.py
@@ -420,20 +429,35 @@ QuantTradingSystem/
 ├── templates/
 │   └── dashboard.html       # Dashboard web (stato, controlli, backtest, log); anche statica
 ├── web/
+│   ├── __init__.py
 │   ├── report.py            # Ipotesi del backtest, impronta dei dati, metriche del Buy & Hold
 │   ├── rating.py            # /api/rating: parametri e risposta, uguali per API e sito senza server
-│   └── static_api.py        # /api/backtest e /api/backtest/costs per Pyodide (sito senza server)
-├── tools/                   # bot_once (un ciclo, stato su file), data_snapshot, build_static_site,
-│                            # prove nel browser, confronti esterni, benchmark
-├── tests/
-│   ├── conftest.py
-│   ├── test_api.py
-│   └── test_quant_model.py
+│   ├── static_api.py        # /api/backtest e /api/backtest/costs per Pyodide (sito senza server)
+│   ├── studies.py           # Studi fuori campione, griglia e confronto fra simboli (API e sito senza server)
+│   ├── jobs.py              # Calcoli in background con stato e annullamento (/api/jobs), solo server
+│   └── job_worker.py        # Processo figlio dei calcoli in background, solo server
+├── tools/                   # bot_once (un ciclo, stato su file), data_snapshot, build_static_site, config_pages,
+│                            # compare_external (+ external_runners/), bench_grid, app_report e analyze_apps.sh,
+│                            # prove nel browser (smoke_dashboard.sh, smoke_static.sh)
+├── tests/                   # pytest: conftest.py (dati mock, nessuna rete), job_helpers.py, fixtures/
+│                            # e 66 file test_*.py (API, strategie, backtest, bot, broker, dashboard, deploy)
+├── docs/
+│   └── app-analizzate/      # Schede delle app di riferimento (REA)
 ├── requirements.txt         # Dipendenze di runtime
 ├── requirements-dev.txt     # Dipendenze di test (pytest, httpx)
+├── requirements-compare.txt # Dipendenze del confronto con Backtesting.py e Backtrader (ambiente separato)
+├── constraints-compare.txt  # Versioni fissate per quel confronto
+├── pytest.ini               # Marcatore `external` (confronti con librerie esterne)
 ├── Dockerfile               # Immagine di API + bot
+├── .dockerignore
+├── render.yaml              # Blueprint Render (riserva gratuita)
 ├── deploy/                  # compose, Caddy e guida della VM Oracle (deploy/README.md)
-├── .github/workflows/       # test, GitHub Pages, deploy sulla VM
+├── .github/workflows/       # test, pages (GitHub Pages e bot), deploy-backend, sentinella, guardia-sentinella,
+│                            # staffetta-render, chiavi-render
+├── .claude/                 # Agenti, skill, hook e server MCP (REA) per Claude Code
+├── AGENTS.md                # Istruzioni per gli agenti di programmazione
+├── CLAUDE.md                # Istruzioni specifiche per Claude Code
+├── .mcp.json                # Server MCP del progetto (REA)
 ├── .env.example             # Template variabili d'ambiente
 ├── .gitignore
 └── README.md
@@ -443,7 +467,7 @@ QuantTradingSystem/
 
 | File | Ruolo |
 |---|---|
-| `main.py` | App FastAPI: dashboard `/`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/bot/equity/monthly`, `/api/signals`, `/api/backtest`, `/api/backtest/costs`, `/api/rating`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
+| `main.py` | App FastAPI: dashboard `/` e `/config.js`, `/health`, `/api/status`, `/api/bot/{start,stop,run-once,equity}`, `/api/bot/equity/monthly`, `/api/signals`, `/api/strategies`, `/api/backtest` e le sue varianti (`/costs`, `/holdout`, `/monte-carlo`, `/signal-study`, `/grid`, `/multi`), `/api/jobs`, `/api/jobs/stats`, `/api/jobs/{job_id}`, `/api/rating`, `/api/data-health`, `/api/logs`, Swagger su `/docs` |
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
@@ -454,6 +478,13 @@ QuantTradingSystem/
 | `utils/data_health.py` | `python -m utils.data_health`: prova BTC-USD e SPY su Yahoo senza ripiego, esce con 1 se una fonte non risponde o è vecchia |
 | `core/engine.py` | `TradingEngine`: ciclo periodico asincrono che allinea la posizione al segnale |
 | `core/bot_months.py` | Mesi del conto paper del bot (giro 11, contratto I27): funzioni pure (`bot_monthly`, `month_digests`, `monthly_from_digests`) usate da `TradingEngine.equity_months` per `GET /api/bot/equity/monthly`; la pagina ha la stessa regola in JavaScript (`botMonthly`), provata sulla fixture condivisa `tests/fixtures/bot_months.json`. Non è nel sito senza server |
+| `core/standby.py` | Staffetta del bot su Render: controlla ogni minuto il `/health` della VM (`STANDBY_PRIMARY_URL`), avvia il bot quando la VM non risponde da 3 minuti e lo ferma quando risponde di nuovo da 2 (vedi «2c. Riserva su Render») |
+| `core/state_store.py` | Archivio SQLite facoltativo (`STATE_DB_PATH`, voce 14): conto, ordini, equity e segnali, una transazione per ciclo, così un riavvio non azzera il paper broker |
+| `strategy/lookahead.py` | `check_lookahead`: controllo automatico del look-ahead per troncamento dei dati (il valore di una colonna alla barra t non deve cambiare togliendo le barre successive) |
+| `utils/candle_checks.py` e `utils/market_calendar.py` | Qualità delle candele OHLCV (prezzi, volumi, buchi) con i calendari delle borse; funzioni pure, uguali nel bot e nel sito senza server (voce 25) |
+| `utils/dataset_store.py` | Archivio dei dati delle ultime prove: con `dataset=<impronta>` un backtest o uno studio si rifà sugli stessi dati senza scaricarli di nuovo (solo server) |
+| `web/studies.py` | Studi fuori campione, griglia SMA e stesso backtest su più simboli, per l'API e per il sito senza server |
+| `web/jobs.py` e `web/job_worker.py` | Calcoli in background con stato e annullamento (`/api/jobs`, voce 22): il calcolo gira in un processo figlio, uno alla volta, con una coda corta (solo server) |
 | `execution/broker.py` | `PaperBroker` in memoria; `AlpacaBroker` e `CcxtBroker` pronti da completare. Stati dell'ordine (`new`, `open`, `partially_filled`, `filled`, `canceled`, `rejected`, `pending_cancel`); un ordine senza liquidità è `rejected`, fuori dal registro: resta tra gli ultimi rifiutati (`rejected_orders`) |
 | `execution/reconcile.py` | `reconcile_broker(broker)`: rifà cassa, posizioni, costo medio e NAV in `Decimal` dagli ordini e segnala ogni campo del conto che non torna |
 
