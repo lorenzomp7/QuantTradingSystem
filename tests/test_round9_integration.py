@@ -12,6 +12,7 @@ import ast
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -489,16 +490,25 @@ class _Replay:
 
 
 def _close(a, b, path=""):
+    """
+    Confronto con tolleranza. `dataset_sha256` si controlla solo come impronta di 64 cifre esadecimali: è l'hash dei
+    byte esatti dei dati finti, e numpy calcola exp con istruzioni diverse a seconda della CPU (AVX512 o AVX2),
+    quindi l'ultimo bit cambia da una macchina all'altra. L'algoritmo ha il suo test su dati scritti a mano
+    (GOLDEN_SHA256 in tests/test_backtest_api.py). Tolleranza assoluta 1e-9: la cassa residua è nell'ordine di 1e-5.
+    """
     if isinstance(a, dict):
         assert set(a) == set(b), (path, sorted(set(a) ^ set(b)))
         for k in a:
+            if k == "dataset_sha256" and isinstance(a[k], str):
+                assert isinstance(b[k], str) and re.fullmatch(r"[0-9a-f]{64}", b[k]), (path, k, b[k])
+                continue
             _close(a[k], b[k], f"{path}.{k}")
     elif isinstance(a, list):
         assert len(a) == len(b), (path, len(a), len(b))
         for i, (x, y) in enumerate(zip(a, b)):
             _close(x, y, f"{path}[{i}]")
     elif isinstance(a, float) and isinstance(b, (int, float)) and not isinstance(b, bool):
-        assert math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12), (path, a, b)
+        assert math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-9), (path, a, b)
     else:
         assert a == b, (path, a, b)
 

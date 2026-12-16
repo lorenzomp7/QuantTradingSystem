@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -57,13 +58,21 @@ def _before_round11(body: dict) -> dict:
 
 
 def _canon(x):
-    """Numeri a 10 cifre significative (pandas e numpy di altre versioni), chiavi ordinate."""
+    """
+    Numeri a 10 cifre significative e a 8 decimali al massimo (pandas e numpy di altre versioni), chiavi ordinate. `dataset_sha256` si
+    sostituisce con un segnaposto (deve però essere un'impronta di 64 cifre esadecimali): è l'hash dei byte
+    esatti dei dati finti, e numpy calcola exp con istruzioni diverse a seconda della CPU (AVX512 o AVX2), quindi
+    l'ultimo bit cambia da una macchina all'altra. L'algoritmo dell'impronta ha il suo test su dati scritti a mano
+    (GOLDEN_SHA256 in tests/test_backtest_api.py).
+    """
     if isinstance(x, dict):
-        return {str(k): _canon(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        return {str(k): ("<sha256>" if k == "dataset_sha256" and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                         else _canon(v)) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
     if isinstance(x, (list, tuple)):
         return [_canon(v) for v in x]
     if isinstance(x, float):
-        return x if not math.isfinite(x) else float(f"{x:.10g}")
+        # Anche a 8 decimali: i residui nell'ordine di 1e-5 (la cassa a fine corsa) cambiano alla settima cifra con l'ultimo bit.
+        return x if not math.isfinite(x) else float(f"{round(x, 8):.10g}")
     return x
 
 
@@ -105,12 +114,13 @@ def _bot_cycles(cfg, data, strategy=None, risk=None):
 
 
 def _stable_signal(s: dict) -> dict:
-    """Il segnale senza ora del calcolo, id e ora dell'ordine e impronta del codice della strategia nella chiave."""
+    """Il segnale senza ora del calcolo, id e ora dell'ordine, impronta del codice della strategia e hash delle chiusure nella chiave."""
     out = {k: v for k, v in s.items() if k != "evaluated_at"}
     if isinstance(out.get("order"), dict):
         out["order"] = {k: v for k, v in out["order"].items() if k not in ("id", "timestamp")}
     if isinstance(out.get("signal_key"), dict):
-        out["signal_key"] = {k: v for k, v in out["signal_key"].items() if k != "code"}
+        # `closes` è l'hash dei byte esatti delle chiusure: come `dataset_sha256`, cambia con la CPU (vedi _canon).
+        out["signal_key"] = {k: v for k, v in out["signal_key"].items() if k not in ("code", "closes")}
     return out
 
 
@@ -176,7 +186,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "2848e006990fc3480650daa6d25cd75405d4284ef5af459383850864650044d6",
+   "digest": "25f47a3d550806c18e1e503977e8128a7329dd120b563f544e272f712407f17d",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "round_trips", "symbol", "trades", "warmup"
@@ -200,7 +210,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "a7d775cb310a138bffeceecfc705e8bcc96531275f6e21ea9347871fc3146dde",
+   "digest": "645efc0c7d39c4781bcd0641a7d570d84a712dae58d4dbbf2df5f97a3114dd2e",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "rejected", "rejected_total", "round_trips", "skipped",
@@ -222,7 +232,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "31ae8595054fb6ac00a7bdc1dafdb99ab652e36354b97633fb08b6eb30ca15a4",
+   "digest": "a40de0f298aad0a993e1b75f90cc6fe65a778010b810a7687e781566e149011a",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "rejected", "rejected_total", "round_trips", "skipped",
@@ -244,7 +254,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "4154a8300bdb5003c597c4142b9418254c8a90d0cacdcd726cf5f8a550ffe542",
+   "digest": "a4ec32620fc775a85ffcb19c4eef9e58863d440683aab8ab3ceeaa1e5133effc",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "round_trips", "symbol", "trades", "warmup"
@@ -265,7 +275,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "6ac300389907458807ed9bc88ec8a452b4db3bb0c589556a9ade0d29f6197d43",
+   "digest": "46cac9419d3dea3b81415638ffe29fb814dbe0563a9577283fc23a2340fbc483",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "round_trips", "symbol", "trades", "warmup"
@@ -286,7 +296,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "8fc66af0b877ee685faaa4a5483c44a01fec65c37b7dbd34b9e9c2fb65da9216",
+   "digest": "dba8dc3e630b9680a558dfee94951f3458f8ca7d2b118a8f0aae9c68f56a6299",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "rejected", "rejected_total", "round_trips", "skipped",
@@ -308,7 +318,7 @@ REFERENCE = json.loads(r"""{
      "dataset_sha256", "engine", "execution", "fee_bps", "initial_capital", "period_end", "period_start",
      "sizing", "slippage_bps", "stops", "warmup_bars"
    ],
-   "digest": "3083495e066446544366001614bd98f90127271200b9185f44009e71c46d1d2d",
+   "digest": "0685bd7daeff791f7757403549a243aa101664f635c2e6dcc6263a6ad2794769",
    "keys": [
      "assumptions", "bars", "benchmark_metrics", "costs_breakdown", "data_source", "equity_curve", "interval",
      "metrics", "monthly_returns", "period", "round_trips", "symbol", "trades", "warmup"
@@ -338,7 +348,7 @@ REFERENCE = json.loads(r"""{
     "action", "close", "crossover", "data_source", "evaluated_at", "order", "orders_blocked", "signal",
     "signal_bar_close", "signal_key", "signal_reused", "skipped", "sma_long", "sma_short", "timestamp"
   ],
-  "signals": "31015f286b916f595a76a749cda66812c0c8511996a5a1c9335301e3d2438e84",
+  "signals": "0a94a5c5ba629b5055d856605c9b21f2cb05371500a90605278e76f391f7f6d9",
   "status": {
    "params": {
     "atr_mult": 2.0,
@@ -377,14 +387,14 @@ REFERENCE = json.loads(r"""{
   ]
  },
  "site": {
-  "breakdown": "2848e006990fc3480650daa6d25cd75405d4284ef5af459383850864650044d6",
+  "breakdown": "25f47a3d550806c18e1e503977e8128a7329dd120b563f544e272f712407f17d",
   "costs": "9c9db21074b97cd57bc5bb46bbea1a676aa4620221b5e1636bce9e1058724ef8",
-  "events": "a7d775cb310a138bffeceecfc705e8bcc96531275f6e21ea9347871fc3146dde",
-  "fixed": "31ae8595054fb6ac00a7bdc1dafdb99ab652e36354b97633fb08b6eb30ca15a4",
-  "size60": "4154a8300bdb5003c597c4142b9418254c8a90d0cacdcd726cf5f8a550ffe542",
-  "stops": "6ac300389907458807ed9bc88ec8a452b4db3bb0c589556a9ade0d29f6197d43",
-  "stops_events": "8fc66af0b877ee685faaa4a5483c44a01fec65c37b7dbd34b9e9c2fb65da9216",
-  "vectorized": "3083495e066446544366001614bd98f90127271200b9185f44009e71c46d1d2d"
+  "events": "645efc0c7d39c4781bcd0641a7d570d84a712dae58d4dbbf2df5f97a3114dd2e",
+  "fixed": "a40de0f298aad0a993e1b75f90cc6fe65a778010b810a7687e781566e149011a",
+  "size60": "a4ec32620fc775a85ffcb19c4eef9e58863d440683aab8ab3ceeaa1e5133effc",
+  "stops": "46cac9419d3dea3b81415638ffe29fb814dbe0563a9577283fc23a2340fbc483",
+  "stops_events": "dba8dc3e630b9680a558dfee94951f3458f8ca7d2b118a8f0aae9c68f56a6299",
+  "vectorized": "0685bd7daeff791f7757403549a243aa101664f635c2e6dcc6263a6ad2794769"
  },
  "status": {
   "keys": [
@@ -436,7 +446,7 @@ def _close(a, b, path=""):
         for i, (x, y) in enumerate(zip(a, b)):
             _close(x, y, f"{path}[{i}]")
     elif isinstance(a, float) and isinstance(b, (int, float)) and not isinstance(b, bool):
-        assert math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12), (path, a, b)
+        assert math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-9), (path, a, b)
     else:
         assert a == b, (path, a, b)
 
