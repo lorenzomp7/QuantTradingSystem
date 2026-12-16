@@ -138,3 +138,18 @@ def test_holdout_job_with_strategies_and_select_equals_the_get(store, api_jobs):
         job = poll_done(client, post_job(client, "holdout", params).json()["id"])
     _same_json(job, get)
     assert job["result"]["chosen_strategy"] in ("moving_average_crossover", "rsi_macd_fuzzy")
+
+
+def test_holdout_strategies_ignore_the_rsi_params_of_the_request(store, api_jobs):
+    # Voce 76: con `strategies` la `strategy` della richiesta dà solo i campi comuni, non rsi_window.
+    api_jobs()
+    params = {**HOLDOUT, "strategies": "rsi_macd_fuzzy"}
+    with TestClient(main.app) as client:
+        plain = client.get("/api/backtest/holdout", params=params)
+        asked = client.get("/api/backtest/holdout", params={**{k: v for k, v in params.items() if k not in ("short_window", "long_window")},
+                                                          "strategy": "rsi_macd_fuzzy", "rsi_window": "7"})
+    assert plain.status_code == asked.status_code == 200
+    a, b = plain.json(), asked.json()
+    a.pop("base_params"), b.pop("base_params")      # l'eco della richiesta cambia, il risultato no
+    assert a == b
+    assert "rsi_window" not in json.dumps(a) or '"rsi_window": 7' not in json.dumps(b)

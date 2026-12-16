@@ -263,16 +263,14 @@ def _candidate_strategy(strategy_cls: type[BaseStrategy] | None, base, c: dict) 
     Strategia del candidato `c` (modifiche a `base`). Senza la chiave `"strategy"` è `strategy_cls`
     (se None, la strategia dei parametri di `base`) con `replace(base, **c)`: come è sempre stato. Con
     `"strategy": nome` (voce 76) è la classe registrata con quel nome (ValueError con l'elenco se sconosciuta),
-    e il resto di `c` modifica i suoi parametri: da `base` se è già della sua dataclass, altrimenti da
-    predefiniti più i campi comuni di `base` (capitale, costi, esecuzione, quota, uscite).
+    il resto di `c` modifica i suoi parametri predefiniti: da `base` prende solo i campi comuni (capitale, costi,
+    esecuzione, quota, uscite), mai i parametri specifici della sua strategia.
     """
     if "strategy" not in c:
         cls = strategy_cls if strategy_cls is not None else type(strategy_from_params(base))
         return cls(replace(base, **c))
     rest = {k: v for k, v in c.items() if k != "strategy"}
     cls = strategy_class(c["strategy"])
-    if type(base) is cls.params_class:
-        return cls(replace(base, **rest))
     return cls(cls.params_class(**{f: getattr(base, f) for f in COMMON_PARAM_FIELDS}, **rest))
 
 

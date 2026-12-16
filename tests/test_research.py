@@ -868,6 +868,20 @@ def test_76_1_helper_with_strategy_key_builds_the_named_strategy_with_the_common
         _candidate_strategy(None, base, {"strategy": "sconosciuta"})
 
 
+def test_76_1_candidate_never_takes_the_specific_params_of_the_base():
+    # Voce 76: con `strategy` nel candidato i parametri propri sono i predefiniti, mai quelli della base.
+    from strategy.research import _candidate_strategy
+    from strategy.rsi_macd import RsiMacdParams
+
+    base = RsiMacdParams(rsi_window=7, fee_bps=12, initial_capital=5000)
+    s = _candidate_strategy(None, base, _rsi())
+    assert s.params == RsiMacdParams(fee_bps=12, initial_capital=5000) and s.params.rsi_window == 14
+    s = _candidate_strategy(None, base, _rsi(threshold=0.2))
+    assert s.params.rsi_window == 14 and s.params.threshold == 0.2 and s.params.fee_bps == 12
+    ma = _candidate_strategy(None, StrategyParams(short_window=3, long_window=9, fee_bps=4), _ma())
+    assert ma.params.fee_bps == 4 and ma.params.short_window == StrategyParams().short_window
+
+
 def test_76_1_strategy_cls_none_gives_the_same_studies_as_the_moving_average_class(data):
     kw = dict(train_bars=400, test_bars=150, holdout_bars=100, max_folds=2, base_params=StrategyParams(fee_bps=5))
     assert walk_forward(None, data, CANDIDATES, **kw) == walk_forward(MovingAverageCrossover, data, CANDIDATES, **kw)
