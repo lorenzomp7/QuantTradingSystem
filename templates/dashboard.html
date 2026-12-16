@@ -1162,7 +1162,7 @@ function holdoutHtml(o, asked = {}, catalog = null) {
     return `<td${ok ? tone(e.raw_pct) : ""}>${ok ? esc(signed(e.raw_pct, 2)) : "—"}</td><td${ok ? tone(e.shrunk_pct) : ""}>${ok ? esc(signed(e.shrunk_pct, 2)) : "—"}</td>` +
       `<td>${ok ? esc(num(e.reduction_pct, 2)) : "—"}</td>`; };
   const cand = studyTable(["Candidato", "Punteggio", "Utilizzabile", "Sharpe training", "Rendimento training %", "Max DD training %", "Trade chiusi",
-                           ...(isEb ? ["Per trade grezzo %", "Per trade corretto %", "Riduzione %"] : [])],
+                           ...(isEb ? ["Per trade grezzo %", "Per trade corretto %", "Riduzione % (grezzo − corretto; negativa = alzato)"] : [])],
     rows.map((c, i) => { const t = c && c.training || {};
       const out = c && c.excluded === true ? ` <small>${esc(txt(c.excluded_reason || "esclusa"))}</small>` : "";
       return `<tr${i === o.chosen_index ? ' class="chosen"' : c && c.excluded === true ? ' class="excluded"' : ""}><td>${esc(pair(c && c.parameters))}${i === o.chosen_index ? ' <span class="badge on">scelto</span>' : ""}${out}</td>` +
@@ -1195,8 +1195,12 @@ function holdoutHtml(o, asked = {}, catalog = null) {
     const e = o.eb;
     ebNote = `<p class="bt-note">Scelta per rendimento medio per trade corretto (Empirical Bayes), non per punteggio: ${esc(num(e.pool))} candidati nel gruppo, ` +
       `media ${esc(signed(e.m_pct, 2))}%. Scelto: grezzo ${esc(signed(e.chosen_raw_pct, 2))}%, corretto ${esc(signed(e.chosen_shrunk_pct, 2))}% ` +
-      `(riduzione ${esc(num(e.chosen_reduction_pct, 2))}). Rendimento medio per trade nel test: ` +
+      (isNum(e.chosen_reduction_pct) && e.chosen_reduction_pct < 0
+        ? `(alzato dalla correzione di ${esc(num(-e.chosen_reduction_pct, 2))}: il grezzo è sotto la media). `
+        : `(riduzione ${esc(num(e.chosen_reduction_pct, 2))}). `) + `Rendimento medio per trade nel test: ` +
       `${isNum(e.test_avg_trade_pct) ? esc(signed(e.test_avg_trade_pct, 2)) + "%" : "— (nessun trade chiuso)"}.</p>` +
+      (e.tau2 === 0 || o.chosen_reason === "eb_tie_first_by_order"
+        ? `<p class="bt-note">τ²=0: tutti i candidati coincidono dopo la correzione, scelto il primo dell'elenco.</p>` : "") +
       `<p class="bt-note">${esc(sentence(e.note))}</p>`;
   }
   return gHead + head + minNote + fallback + alerts.join("") + listTitle + cand + vs + ebNote + multi + `<p class="bt-note"><strong>Non riscegliere dopo aver visto il test.</strong> ` +

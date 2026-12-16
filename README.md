@@ -1341,7 +1341,7 @@ scelto e `test_avg_trade_pct`, il rendimento medio per trade nel test (mai usato
 correzione ha bisogno di tutti i candidati e non può essere la fitness: la ricerca resta quella di sempre
 (stesso punteggio) e `select="eb"` sceglie, tra tutte le combinazioni valide valutate, quella col valore
 corretto più alto. **Cautela:** i candidati vicini (SMA 20/50 e 20/60) sono correlati, quindi la correzione è
-un'indicazione, non è esatta (`EB_NOTE`).
+un'indicazione, non è esatta (`EB_NOTE`). La pagina dice «τ²=0: tutti i candidati coincidono dopo la correzione, scelto il primo dell'elenco» quando τ² è 0 (`eb_tie_first_by_order`), e con riduzione negativa (grezzo sotto la media, la correzione lo alza) lo scrive al posto di «riduzione». Un errore standard di solo rumore di float (sotto 1e-9·max(1, |media|)) vale 0: il candidato resta fuori dal gruppo.
 
 Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
 

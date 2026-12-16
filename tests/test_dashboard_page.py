@@ -8462,6 +8462,21 @@ def test_holdout_html_shows_raw_corrected_reduction_the_test_and_the_note_with_e
     assert "Per trade grezzo" not in text_of(h[1]) and "Empirical" not in text_of(h[1]), "senza eb: la pagina di sempre"
 
 
+@needs_node
+def test_holdout_html_explains_tau2_zero_and_a_negative_reduction_with_eb():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    tie = {**_EB, "chosen_reason": "eb_tie_first_by_order", "eb": {**_EB["eb"], "tau2": 0.0}}
+    neg = {**_EB, "eb": {**_EB["eb"], "chosen_raw_pct": 0.1, "chosen_shrunk_pct": 0.3, "chosen_reduction_pct": -0.2}}
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s), holdoutHtml(%s)]; })()"
+               % (esc, json.dumps(tie), json.dumps(neg), json.dumps(_EB)))
+    t = [html.unescape(text_of(x)) for x in h]
+    assert "τ²=0: tutti i candidati coincidono dopo la correzione, scelto il primo dell'elenco" in t[0]
+    assert "τ²=0" not in t[1] and "τ²=0" not in t[2]
+    assert "alzato dalla correzione di 0,20" in t[1] and "il grezzo è sotto la media" in t[1]
+    assert "(riduzione 1,25)" in t[2] and "alzato" not in t[2], "riduzione positiva: come prima"
+    assert "negativa = alzato" in t[2], "intestazione della colonna"
+
+
 def test_page_select_eb_is_sent_and_back_to_score_sends_nothing(page):
     u = page(f"""
       const p = await loaded();
