@@ -1,5 +1,6 @@
 """Griglia SMA per l'API (voce 15, contratto I10): inizio comune e calcolo a blocchi."""
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -105,3 +106,102 @@ def test_88_1_vectorized_equals_grid_search_with_round_trips(research_data):
     loop = grid_search(MovingAverageCrossover, research_data, GRID, base)
     assert {_key(r): r for r in vec} == {_key(r): r for r in loop}
     assert all("round_trips" in r["metrics"] and "sample_warning" in r for r in vec)
+
+
+def _synthetic() -> pd.DataFrame:
+    """
+    600 barre: salita, discesa, salita, con un'ondina di 9 barre. Le medie lunghe (2,60) fanno 2 trade chiusi e
+    prendono quasi tutto il rialzo; le corte (2,4) seguono l'ondina con 59 trade e rendono meno.
+    """
+    t = np.arange(600)
+    trend = np.concatenate([np.linspace(0, np.log(2), 200), np.log(2) + np.linspace(0, np.log(0.6), 100),
+                            np.log(2) + np.log(0.6) + np.linspace(0, np.log(2), 300)])
+    close = 100 * np.exp(trend) * (1 + 0.02 * np.sin(2 * np.pi * t / 9))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) * 1.001,
+                         "low": np.minimum(open_, close) * 0.999, "close": close, "volume": 1e6},
+                        index=pd.bdate_range("2020-01-01", periods=600))
+
+
+SYN_GRID = {"short_window": [2, 3], "long_window": [4, 60]}
+
+
+def test_88_2_few_trades_win_without_the_option_and_lose_with_it():
+    data = _synthetic()
+    base = StrategyParams()
+    plain = grid_search(MovingAverageCrossover, data, SYN_GRID, base, objective="total_return")
+    assert plain[0]["parameters"]["long_window"] == 60 and plain[0]["metrics"]["round_trips"] < 5
+    rows = grid_search(MovingAverageCrossover, data, SYN_GRID, base, objective="total_return", min_round_trips=30)
+    assert rows[0]["parameters"] == {"short_window": 2, "long_window": 4}
+    assert rows[0]["metrics"]["round_trips"] >= 30 and rows[0]["excluded"] is False
+    assert [r["excluded"] for r in rows] == [False, False, True, True]          # le escluse vanno in fondo
+    assert len(rows) == len(plain) == 4                                         # restano nella lista
+    few = next(r for r in rows if r["parameters"] == {"short_window": 2, "long_window": 60})
+    assert few["excluded_reason"] == "esclusa: 2 trade chiusi" and few["metrics"]["round_trips"] == 2
+    assert "excluded_reason" not in rows[0]
+    # La riga esclusa ha lo stesso punteggio di prima: cambia solo la posizione.
+    assert few["score"] == next(r for r in plain if r["parameters"] == few["parameters"])["score"]
+
+
+def test_88_2_zero_is_identical_to_no_option(research_data):
+    base = StrategyParams(fee_bps=5)
+    assert grid_search(MovingAverageCrossover, research_data, GRID, base, min_round_trips=0) == \
+        grid_search(MovingAverageCrossover, research_data, GRID, base)
+
+
+def test_88_2_golden_default_grid_is_unchanged(research_data):
+    # Ordine e punteggi registrati con la versione precedente (4cfd724), commissione 5 bps.
+    rows = grid_search(MovingAverageCrossover, research_data, GRID, StrategyParams(fee_bps=5))
+    got = [(r["parameters"]["short_window"], r["parameters"]["long_window"], r["score"]) for r in rows]
+    assert got == [(5, 60, -0.437), (10, 30, -0.62), (10, 60, -0.705), (5, 30, -0.713), (20, 30, -0.714),
+                   (10, 100, -0.74), (5, 100, -0.75), (20, 60, -0.802), (20, 100, -0.919)]
+
+
+def test_88_2_unreachable_threshold_is_a_clear_error():
+    with pytest.raises(NotEnoughTrades, match="Nessuna combinazione ha almeno 400 trade chiusi nel training") as exc:
+        grid_search(MovingAverageCrossover, _synthetic(), SYN_GRID, StrategyParams(), objective="total_return",
+                    min_round_trips=400)
+    assert str(exc.value) == NOT_ENOUGH_TRADES.format(n=400) and isinstance(exc.value, ValueError)
+
+
+@pytest.mark.parametrize("bad", [-1, 501, 1.5, "10", True, None])
+def test_88_2_threshold_must_be_an_int_between_0_and_500(bad):
+    with pytest.raises(ValueError, match="min_round_trips deve essere un intero tra 0 e 500"):
+        grid_search(MovingAverageCrossover, _synthetic(), SYN_GRID, StrategyParams(), min_round_trips=bad)
+
+
+def test_88_3_genetic_default_is_unchanged(research_data):
+    out = genetic_search(MovingAverageCrossover, research_data, SPACE, StrategyParams(fee_bps=5), population=8,
+                         generations=4, seed=3)
+    assert (out["best"]["parameters"], out["best"]["score"], out["evaluations"], out["history"]) == \
+        ({"short_window": 5, "long_window": 66}, -0.572, 16, [-0.572] * 4)
+    zero = genetic_search(MovingAverageCrossover, research_data, SPACE, StrategyParams(fee_bps=5), population=8,
+                          generations=4, seed=3, min_round_trips=0)
+    assert zero == out
+
+
+def test_88_3_genetic_with_threshold_is_repeatable_and_respects_it():
+    data, base = _synthetic(), StrategyParams()
+    kw = dict(population=10, generations=5, seed=4, objective="total_return", min_round_trips=30)
+    space = {"short_window": (2, 3), "long_window": (4, 60)}
+    a = genetic_search(MovingAverageCrossover, data, space, base, **kw)
+    b = genetic_search(MovingAverageCrossover, data, space, base, **kw)
+    assert a == b
+    assert a["best"]["metrics"]["round_trips"] >= 30 and a["best"]["excluded"] is False
+    free = genetic_search(MovingAverageCrossover, data, space, base, **{**kw, "min_round_trips": 0})
+    assert free["best"]["score"] >= a["best"]["score"]
+
+
+def test_88_3_genetic_unreachable_threshold_is_not_enough_trades():
+    with pytest.raises(NotEnoughTrades, match="almeno 400 trade chiusi"):
+        genetic_search(MovingAverageCrossover, _synthetic(), {"short_window": (2, 3), "long_window": (4, 60)},
+                       StrategyParams(), population=6, generations=2, objective="total_return", min_round_trips=400)
+
+
+def test_88_3_genetic_external_evaluate_rows_with_excluded_never_win():
+    def evaluate(p):
+        return {"parameters": dict(p), "score": 100.0 - p["long_window"], "excluded": p["long_window"] < 40}
+
+    out = genetic_search(MovingAverageCrossover, _synthetic(), {"short_window": (2, 3), "long_window": (4, 60)},
+                         StrategyParams(), population=10, generations=5, seed=1, evaluate=evaluate)
+    assert out["best"]["parameters"]["long_window"] >= 40

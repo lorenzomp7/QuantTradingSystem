@@ -150,9 +150,17 @@ def grid_search(
     objective: str = "sharpe",
     bars_per_year: int | None = None,
     start: str | pd.Timestamp | None = None,
+    *,
+    min_round_trips: int = 0,
 ) -> list[dict]:
     """
     Prova tutte le combinazioni valide di `grid`; restituisce i risultati dal migliore.
+
+    `min_round_trips` (voce 88, predefinito 0 = spento, al massimo 500): le combinazioni con meno trade
+    chiusi hanno `excluded` e `excluded_reason` («esclusa: N trade chiusi») e vanno in fondo alla lista,
+    senza cambiare il loro punteggio; il migliore è tra le altre. Se tutte sono escluse: `NotEnoughTrades`.
+    Spento, ordine e righe sono quelli di sempre. Ogni riga ha `round_trips` nelle metriche e
+    `sample_warning` (meno di 30 trade chiusi).
 
     Tutte le combinazioni sono valutate sullo stesso periodo: l'inizio comune è
     la più tarda tra `start` (una data, facoltativa) e la fine del
@@ -163,6 +171,7 @@ def grid_search(
     il periodo valutato di tutte.
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
+    min_round_trips = check_min_round_trips(min_round_trips)
     _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
     # Valori effettivi per chiave: quelli della griglia se c'è, altrimenti quello della base
     # (una griglia `[None]` spegne lo stop della base).
@@ -173,10 +182,15 @@ def grid_search(
     common = _common_start(strategy_cls, base_params, data, combos, start)
     out = []
     for overrides in combos:
-        r = _evaluate(strategy_cls, base_params, data, overrides, objective, bars_per_year, common)
+        r = _evaluate(strategy_cls, base_params, data, overrides, objective, bars_per_year, common,
+                      min_round_trips)
         if r is not None:
             out.append(r)
-    return sorted(out, key=lambda r: r["score"], reverse=True)
+    if min_round_trips == 0:
+        return sorted(out, key=lambda r: r["score"], reverse=True)
+    if out and all(r["excluded"] for r in out):
+        raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
+    return sorted(out, key=lambda r: (r["excluded"], -r["score"]))      # stabile: a parità l'ordine della griglia
 
 
 def _space_decoder(space: Mapping[str, tuple[float, float]], base_params):
@@ -232,6 +246,8 @@ def genetic_search(
     bars_per_year: int | None = None,
     start: str | pd.Timestamp | None = None,
     evaluate: Callable[[dict], dict | None] | None = None,
+    *,
+    min_round_trips: int = 0,
 ) -> dict:
     """
     Algoritmo genetico sui parametri di `space` ({nome: (minimo, massimo)}).
@@ -255,8 +271,13 @@ def genetic_search(
     (`start` è None): periodo e dati li sceglie chi la passa (es.
     `research.holdout_validation`, solo sul training). Si chiama una volta per
     combinazione, come la valutazione interna. Senza `evaluate` niente cambia.
+
+    `min_round_trips` (voce 88, 0 = spento): una riga con `excluded` vero (anche quella di un `evaluate`
+    esterno) vale −∞ nella selezione, ma resta valutata e in cache. Se la ricerca non trova nessuna
+    combinazione non esclusa ma ne ha valutate di escluse: `NotEnoughTrades` (non `NoValidCombination`).
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)
+    min_round_trips = check_min_round_trips(min_round_trips)
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
     _require_open(data, [getattr(base_params, "execution", "next_open")])
@@ -274,11 +295,12 @@ def genetic_search(
         key = tuple(params.values())
         if key not in cache:
             if evaluate is None:
-                cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common)
+                cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common,
+                                       min_round_trips)
             else:
                 cache[key] = evaluate(dict(params))
         r = cache[key]
-        return (r["score"] if r else -np.inf), r
+        return (r["score"] if r and not r.get("excluded") else -np.inf), r
 
     pop = rng.uniform(lo, hi, size=(population, len(names)))
     scores = np.array([fitness(g)[0] for g in pop])
@@ -301,6 +323,9 @@ def genetic_search(
         history.append(float(scores.max()))
 
     best_score, best = fitness(pop[int(np.argmax(scores))])
+    if (best is not None and best.get("excluded")) or (
+            best is None and any(r and r.get("excluded") for r in cache.values())):
+        raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
     if best is None:
         raise NoValidCombination("Nessuna combinazione valida trovata nello spazio indicato.")
     return {"best": best, "history": history, "evaluations": len(cache), "objective": objective,
