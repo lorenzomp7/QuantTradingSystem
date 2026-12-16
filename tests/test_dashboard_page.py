@@ -13,9 +13,11 @@ tools/smoke_dashboard.sh e tools/smoke_static.sh.
 
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -131,7 +133,13 @@ const NOW = Date.parse("{NOW}");
 const back = (seconds) => new Date(NOW - seconds * 1000).toISOString();
 console.log(JSON.stringify({expression}));
 """
-    out = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
+    # Da un file e non con «node -e»: il blocco delle funzioni pure supera i 128 KB che un solo argomento può avere.
+    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as f:
+        f.write(code)
+    try:
+        out = subprocess.run(["node", f.name], capture_output=True, text=True, timeout=30)
+    finally:
+        os.unlink(f.name)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -242,13 +250,20 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
       attrs: {}, dataset: {}, hidden: false, className: "", value: "", style: {}, listeners: {}, type: "", disabled: false }); }
     get options() { return this.children; }   // <select>: le opzioni sono i figli aggiunti con append()
     get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._html ? this._html.replace(/<[^>]*>/g, "") : this._text; }
-    set textContent(v) { this.children = []; this._html = ""; this._text = String(v); }
+    set textContent(v) { this.children = []; this._html = ""; this._text = String(v);
+      if ([...(this.times || []), ...(this.inner || [])].includes(doc.activeElement)) doc.activeElement = null;
+      this.times = []; this.inner = []; }
     get innerHTML() { return this._html; }
     set innerHTML(v) { this.children = []; this._text = ""; this._html = String(v); this.writes = (this.writes || 0) + 1;
-      if ((this.times || []).includes(doc.activeElement)) doc.activeElement = null;   // l'elemento col fuoco non c'è più
+      // l'elemento col fuoco non c'è più
+      if ([...(this.times || []), ...(this.inner || [])].includes(doc.activeElement)) doc.activeElement = null;
       // Le date (<time class="ago">) del markup diventano elementi veri: servono al fuoco.
       this.times = [...this._html.matchAll(/<time class="ago"[^>]*datetime="([^"]*)"/g)].map(m => {
-        const t = new El("time"); t.attrs.datetime = m[1]; return t; }); }
+        const t = new El("time"); t.attrs.datetime = m[1]; return t; });
+      // Anche gli elementi del markup con un id (nuovi a ogni scrittura, scrollLeft 0): servono a scorrimento e fuoco.
+      this.inner = [...this._html.matchAll(/<(\w+)\b([^>]*)>/g)].filter(m => /\sid="[^"]*"/.test(m[2])).map(m => {
+        const e = new El(m[1], m[2].match(/\sid="([^"]*)"/)[1]), cls = m[2].match(/\sclass="([^"]*)"/);
+        e.className = cls ? cls[1] : ""; e.scrollLeft = 0; return e; }); }
     append(...kids) { this.children.push(...kids); }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
@@ -257,13 +272,15 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     click() { (this.listeners.click || []).forEach(f => f({})); }
     focus() { doc.activeElement = this; }
     closest() { return this.section || (this.section = new El("section")); }
-    contains(other) { return other === this || this.children.some(c => c.contains(other)) || (this.times || []).includes(other); }
+    contains(other) { return other === this || this.children.some(c => c.contains(other)) || (this.times || []).includes(other)
+      || (this.inner || []).includes(other); }
     querySelector(sel) {
       const hit = (e) => sel === "button" ? e.tagName === "BUTTON" : sel === "[role=alert]" ? e.attrs.role === "alert" : false;
       for (const c of this.children) { if (hit(c)) return c; const deep = c.querySelector(sel); if (deep) return deep; }
       return null;
     }
-    querySelectorAll(sel) { return sel === "time.ago" ? this.times || [] : []; }
+    querySelectorAll(sel) { return sel === "time.ago" ? this.times || [] : sel === "[id]" ? this.inner || []
+      : sel === ".scroll[id]" ? (this.inner || []).filter(e => /(^|\s)scroll(\s|$)/.test(e.className)) : []; }
   }
   const doc = { baseURI: "http://pagina.test/", activeElement: null, head: new El("head"), hidden: false, addEventListener() {},
     getElementById: (id) => els[id] || (els[id] = new El("div", id)),
@@ -289,13 +306,16 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
   // Finto Lightweight Charts: controlla ciò che la libreria vera rifiuterebbe (tempi non crescenti, marker fuori
   // ordine o su un tempo senza candela) e conserva serie, pannelli, marker e tratto visibile per le prove.
   const lwcCharts = [];
-  const FakeLWC = { CandlestickSeries: "Candlestick", LineSeries: "Line", AreaSeries: "Area",
+  // Linee orizzontali (pivot, giro 9): createPriceLine / removePriceLine come la libreria vera.
+  const FakeLWC = { CandlestickSeries: "Candlestick", LineSeries: "Line", AreaSeries: "Area", LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
     createChart(el, opts) {
       const c = { el, opts, series: [], removed: false, range: null, fitted: 0, factors: [],
         addSeries(type, o = {}, pane = 0) {
-          const s = { type, opts: o, pane, data: [], markers: null, setData(d) {
+          const s = { type, opts: o, pane, data: [], markers: null, priceLines: [], setData(d) {
             d.forEach((x, i) => { if (!Number.isInteger(x.time) || (i && x.time <= d[i - 1].time)) throw new Error("tempi non strettamente crescenti"); });
-            this.data = d; } };
+            this.data = d; },
+            createPriceLine(o) { if (!Number.isFinite(o.price)) throw new Error("prezzo non valido"); const l = { opts: o }; this.priceLines.push(l); return l; },
+            removePriceLine(l) { const i = this.priceLines.indexOf(l); if (i < 0) throw new Error("linea sconosciuta"); this.priceLines.splice(i, 1); } };
           c.series.push(s); return s; },
         panes() { const n = Math.max(0, ...c.series.map(s => s.pane)) + 1;
           return Array.from({ length: n }, (_, i) => ({ setStretchFactor: (f) => { c.factors[i] = f; } })); },
@@ -428,6 +448,7 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
     const candles = by("Candlestick")[0];
     return { live: live.length, made: lwcCharts.length, opts: c.opts, range: c.range, fitted: c.fitted, factors: c.factors,
       candles: candles ? candles.data : [], markers: candles ? candles.markers : null,
+      priceLines: candles ? candles.priceLines.map(l => l.opts) : [],
       lines: by("Line").map(s => ({ title: s.opts.title, pane: s.pane, data: s.data })),
       area: by("Area").map(s => ({ title: s.opts.title, pane: s.pane, data: s.data, tick: s.opts.priceFormat.formatter(-12.345) })),
       aria: el("price-box").getAttribute("aria-label") };
@@ -444,6 +465,8 @@ function makePage({ online = true, staticSite = false, chartLib = true, lwcLib =
   };
   return { ctx, el, look, respond, fail, settle, open, net, bt, backtested, chart, lwc, form, query, change, input, invalid, memory, asked, calls,
     localMap, quota, historyChart,
+    // Linee dei pivot rimaste su ogni grafico dei prezzi fatto finora (anche quelli tolti).
+    pivotLinesLeft: () => lwcCharts.map(c => { const k = c.series.find(x => x.type === "Candlestick"); return k ? k.priceLines.length : 0; }),
     sentTo: (part) => calls.filter(c => c.url.includes(part)).length,
     timers: () => timers.map(t => t.ms),
     run: (code) => vm.runInContext(code, ctx),
@@ -496,18 +519,42 @@ const BT = (metrics = {}, extra = {}) => ({
 const BARS = (curve, base = 100) => curve.map((p, i) => ({ date: p.date, open: base + i, high: base + i + 2, low: base + i - 2,
   close: base + i + 1, sma_short: base + i, sma_long: base + i - 1 }));
 
-// Pagina aperta con il primo caricamento già riuscito.
+// Catalogo delle strategie (giro 10, I21) nella forma di GET /api/strategies (web/report.strategies_response).
+const SPEC = (name, label, type, min, max, def, extra = {}) => ({ name, label, type, min, max, min_open: false, max_open: false, default: def, ...extra });
+const CATALOG = () => ({ default: "moving_average_crossover", strategies: [
+  { name: "moving_average_crossover", label: "Incrocio di medie mobili (SMA)", description: "Long quando la media mobile semplice breve è sopra quella lunga, altrimenti in liquidità; il segnale alla chiusura di una candela diventa un ordine sulla candela dopo.",
+    studies: ["holdout", "monte-carlo", "signal-study", "grid", "multi"],
+    params: [SPEC("short_window", "SMA breve", "int", 1, 400, 20), SPEC("long_window", "SMA lunga", "int", 2, 500, 50)] },
+  { name: "rsi_macd_fuzzy", label: "RSI + MACD + stocastico (regole fuzzy)", description: "Long-only: entra quando la forza delle regole Buy (RSI, istogramma MACD normalizzato e stocastico con appartenenze gaussiane) supera quella delle Sell di più della soglia, esce nel caso opposto; senza tutti gli indicatori validi mantiene lo stato.",
+    studies: ["monte-carlo", "signal-study", "multi"],
+    params: [SPEC("rsi_window", "RSI (candele)", "int", 2, 200, 14), SPEC("macd_fast", "MACD veloce", "int", 2, 200, 12),
+             SPEC("macd_slow", "MACD lenta", "int", 2, 400, 26), SPEC("macd_signal", "Segnale MACD", "int", 2, 200, 9),
+             SPEC("sto_k", "Stocastico %K (candele)", "int", 2, 200, 14), SPEC("sto_smooth", "Smussatura dello stocastico", "int", 1, 50, 3),
+             SPEC("norm_window", "Normalizzazione MACD (candele)", "int", 2, 500, 50),
+             SPEC("rsi_low", "RSI basso", "float", 0, 100, 30), SPEC("rsi_med", "RSI medio", "float", 0, 100, 50),
+             SPEC("rsi_high", "RSI alto", "float", 0, 100, 70), SPEC("sto_low", "Stocastico basso", "float", 0, 100, 20),
+             SPEC("sto_med", "Stocastico medio", "float", 0, 100, 50), SPEC("sto_high", "Stocastico alto", "float", 0, 100, 80),
+             SPEC("sigma", "Ampiezza delle gaussiane (σ)", "float", 0, 10, 1, { min_open: true }),
+             SPEC("threshold", "Soglia tra Buy e Sell", "float", 0, 1, 0.1, { max_open: true })] }] });
+
+// Pagina aperta con il primo caricamento già riuscito. Il riquadro del consenso tecnico (giro 9) chiede /api/rating
+// all'apertura: gli si risponde con un consenso vuoto, salvo `{ rating: "manual" }` (la risposta la dà la prova). Il
+// catalogo delle strategie (giro 10) arriva con CATALOG(), salvo `{ strategies: "manual" }`.
 async function loaded(options, status = STATUS(), logs = LOGS()) {
   const page = makePage(options);
   await page.settle();
   await page.respond("/api/status", 200, status);
   await page.respond("/api/logs", 200, logs);
+  if (!(options && options.rating === "manual") && page.open("/api/rating").length)
+    await page.respond("/api/rating", 200, { symbol: "SPY", evaluated_at: "2026-12-09T14:35:12", method: "", timeframes: {}, pivots: null });
+  if (!(options && options.strategies === "manual") && page.open("/api/strategies").length)
+    await page.respond("/api/strategies", 200, CATALOG());
   return page;
 }
 
 (async () => {
-  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", "BARS", `return (async () => { ${process.argv[3]} })();`);
-  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP, BARS)));
+  const scenario = new Function("makePage", "loaded", "STATUS", "LOGS", "BT", "TRIP", "BARS", "CATALOG", `return (async () => { ${process.argv[3]} })();`);
+  console.log(JSON.stringify(await scenario(makePage, loaded, STATUS, LOGS, BT, TRIP, BARS, CATALOG)));
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
@@ -1895,7 +1942,9 @@ def test_position_size_and_stop_fields_are_in_the_advanced_block():
         assert 'type="text"' in tag and 'inputmode="decimal"' in tag and f'value="{value}"' in tag, tag
         assert "bt-decimal-note" in tag and "bt-stops-help" in tag, tag
     help_text = re.search(r'<div[^>]*id="bt-stops-help"[^>]*>(.*?)</div>', block, re.S).group(1)
-    assert "vuoti" in help_text and "solo nel backtest" in help_text, help_text
+    # Giro 10 (I23): il bot applica gli stop se impostati, dalla candela dopo quella dell'acquisto.
+    assert "vuoti" in help_text and "STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT" in help_text and "dopo quella dell'acquisto" in help_text, help_text
+    assert "il bot non li applica" not in HTML
     # La nota del risultato con gli stop attivi è nella scheda, nascosta all'apertura, e non è una regione viva.
     tag = re.search(r'<div[^>]*id="bt-stops"[^>]*>', HTML).group(0)
     assert "hidden" in tag and "aria-live" not in tag and "role=" not in tag, tag
@@ -2396,7 +2445,7 @@ def test_daily_backtest_does_not_talk_about_utc(page):
 
 def test_bot_note_says_how_the_bot_sizes_positions(page):
     # La quota investita del bot va nel modulo e nella richiesta (Piano 13); con una quantità fissa
-    # (TRADE_QUANTITY) la riga lo dice; gli stop non sono del bot: «Usa la configurazione» li svuota.
+    # (TRADE_QUANTITY) la riga lo dice; un bot senza stop (giro 10: STOP_LOSS_PCT… spenti) li svuota nel modulo.
     half, full, odd, fixed, none, old = page("""
       const out = [];
       const base = { short_window: 12, long_window: 26, fee_bps: 5, slippage_bps: 0, initial_capital: 10000, interval: "5m", period: "5d" };
@@ -2412,13 +2461,13 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
       return out;
     """)
     assert half["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d, quota investita 50%. "
-                                           "Stop svuotati: il bot non li usa.")
+                                           "Stop svuotati: stop spenti nel bot.")
     assert half["query"]["position_size_pct"] == "50" and half["form"]["position_size_pct"] == "50"
     for view in (half, full, odd, fixed, none, old):
         assert view["sent"] == 1
         assert not {"stop_loss_pct", "take_profit_pct", "trailing_pct"} & set(view["query"]), view["query"]
         assert [view["form"][k] for k in ("stop_loss_pct", "take_profit_pct", "trailing_pct")] == ["", "", ""]
-    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. Stop svuotati: il bot non li usa."
+    assert full["bt-bot-note"]["text"] == "Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. Stop svuotati: stop spenti nel bot."
     assert full["query"]["position_size_pct"] == "100"
     # Quota illeggibile: il resto è caricato, la quota del modulo resta com'era (75) e la riga lo dice.
     assert odd["query"]["position_size_pct"] == "75"
@@ -2430,7 +2479,7 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
     assert (fixed["form"]["engine"], fixed["form"]["trade_quantity"]) == ("events", "2,5")
     assert fixed["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
         "Il bot compra una quantità fissa (2,5): il backtest usa il motore a eventi, con gli ordini veri del PaperBroker. "
-        "Stop svuotati: il bot non li usa.")
+        "Stop svuotati: stop spenti nel bot.")
     # Senza quantità fissa il motore torna vettorizzato e la quantità a 0: la richiesta è quella di sempre.
     for view in (half, full, odd, none, old):
         assert "engine" not in view["query"] and "trade_quantity" not in view["query"], view["query"]
@@ -2438,7 +2487,7 @@ def test_bot_note_says_how_the_bot_sizes_positions(page):
     # Il bot non investe (quota 0): il backtest non può usare 0, resta la quota del modulo.
     assert none["query"]["position_size_pct"] == "75"
     assert none["bt-bot-note"]["text"] == ("Configurazione del bot caricata: BTC-USD, candele 5m, periodo 5d. "
-        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%. Stop svuotati: il bot non li usa.")
+        "Il bot non investe (quota 0%): il backtest usa la quota del modulo, 75%. Stop svuotati: stop spenti nel bot.")
     # Uno stato scritto prima che /api/status limitasse la quota (150): il bot investiva il 100%.
     assert old["query"]["position_size_pct"] == "100"
 
@@ -2827,8 +2876,8 @@ def test_stops_and_position_size_are_said_next_to_the_results(page):
     assert stops["bt-params"]["text"] == ("Risultati per SPY · candele 1d · periodo 2y · SMA 20/50 · capitale 10.000 · "
                                           "commissione 5 bps · slippage 0 bps · quota investita 50%.")
     assert not stops["bt-stops"]["hidden"]
-    assert stops["bt-stops"]["text"] == ("Stop attivi: stop loss 1% · trailing stop 2,5%. "
-                                         "Gli stop valgono solo nel backtest: il bot non li applica.")
+    assert stops["bt-stops"]["text"] == ("Stop attivi: stop loss 1% · trailing stop 2,5%. Nel bot valgono solo se impostati "
+                                         "(STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla candela dopo quella dell'acquisto.")
     # Quota 100 e stop spenti: la riga resta quella di sempre e la nota sugli stop non c'è.
     assert plain["bt-params"]["text"].endswith("slippage 0 bps.") and plain["bt-stops"]["hidden"]
     assert "Gli stop" not in plain["bt-stops"]["text"]
@@ -3385,9 +3434,11 @@ def test_events_engine_goes_only_to_the_backtest_request(page):
       return [first, sent, costs, got];
     """)
     assert "engine" not in first and "trade_quantity" not in first, "col motore predefinito la richiesta è quella di sempre"
-    assert sent == {**FIRST_QUERY, "engine": "events", "trade_quantity": "2.5"}
+    # Giro 9 (I19): col motore a eventi il dimensionamento va sempre esplicito (fixed con la quantità, altrimenti percent):
+    # senza, l'API userebbe quello del bot (SIZER=volatility) e i numeri non sarebbero quelli del modulo.
+    assert sent == {**FIRST_QUERY, "engine": "events", "trade_quantity": "2.5", "sizer": "fixed"}
     assert costs == FIRST_QUERY, "costi (e studi) restano vettorizzati: niente motore né quantità"
-    assert static == {**FIRST_QUERY, "engine": "events", "trade_quantity": "0"}, "quantità vuota = 0, detto esplicitamente"
+    assert static == {**FIRST_QUERY, "engine": "events", "trade_quantity": "0", "sizer": "percent"}, "quantità vuota = 0, detto esplicitamente"
 
 
 def test_fixed_quantity_with_the_vectorized_engine_is_stopped_in_the_browser(page):
@@ -4600,8 +4651,9 @@ def test_page_bot_equity_loads_only_when_opened_and_refreshes_while_open(page):
         { timestamp: "2026-12-01T11:00:00", price: 102, equity: 10100, cash: 0, position: 99, action: "BUY", order_reason: null }] });
       const html = p.el("boteq").innerHTML, note = p.el("boteq-note").textContent;
       await p.tick();
-      const again = p.sentTo("/api/bot/equity");
-      await p.respond("/api/bot/equity", 500, {});
+      // «/api/bot/equity?»: dal giro 11 dopo l'andamento parte anche /api/bot/equity/monthly, che contiene lo stesso testo.
+      const again = p.sentTo("/api/bot/equity?");
+      await p.respond("/api/bot/equity?", 500, {});
       return { closed, q, html, note, again, kept: p.el("boteq").innerHTML === html, after: p.el("boteq-note").textContent };
     """)
     assert u["closed"] == 0 and u["q"] == {"limit": "1000"} and u["again"] == 2
@@ -6474,3 +6526,1739 @@ def test_smoke_scripts_cover_jobs_datasets_and_calendars():
     assert "Access-Control-Request-Headers: x-api-key" in d and "/api/jobs?kind=holdout" in d
     # Sito senza server: nessuna richiesta ai lavori e il calendario nel manifesto.
     assert 'getEntriesByType("resource")' in s and "/api/jobs" in s and "utils/market_calendar.py" in s
+
+
+# ------------------------------------------------------------------ Giro 9 (voci 39 e 42)
+# Dimensionamento per volatilità nel modulo del backtest (contratto I19), riquadro «Consenso tecnico» con /api/rating
+# (contratto I20), riga del filtro del bot (status.rating_filter) e pivot sul grafico dei prezzi.
+VOL = {**VALID, "engine": "events", "sizer": "volatility", "risk_pct": "0,5", "atr_mult": "3", "atr_window": "10"}
+STATIC_INTRADAY_REASON = "senza server ci sono solo le candele giornaliere: 15m e 1h si calcolano con l'API"
+PIVOTS = {"based_on": "2026-12-08", "high": 110, "low": 100, "close": 105,
+          "classic": {"P": 105, "R1": 110, "R2": 115, "R3": 120, "S1": 100, "S2": 95, "S3": 90},
+          "fibonacci": {"P": 105, "R1": 108.82, "R2": 111.18, "R3": 115, "S1": 101.18, "S2": 98.82, "S3": 95}}
+# Risposte di /api/rating con la forma del contratto I20 (voti e gruppi accorciati).
+RJS = """
+const TF = (tf, extra = {}) => ({ available: true, interval: tf, period: { "15m": "1mo", "1h": "3mo", "1d": "2y" }[tf],
+  data_source: "yahoo", data_warning: false,
+  bar: tf === "1d" ? "2026-12-08T00:00:00" : tf === "1h" ? "2026-12-09T13:00:00" : "2026-12-09T14:30:00", close: 600.5,
+  label: "strong_buy", label_text: "acquisto forte", score: 0.571429, buy: 14, sell: 2, neutral: 5, total: 21, missing: 0,
+  groups: {}, votes: [], ...extra });
+const PIVOTS = %s;
+const RATING = (frames = {}, extra = {}) => ({ symbol: "SPY", evaluated_at: "2026-12-09T14:35:12", method: "21 indicatori",
+  timeframes: { "15m": TF("15m"), "1h": TF("1h", { label: "buy", label_text: "acquisto", score: 0.333333, buy: 12, sell: 5, neutral: 4 }),
+                "1d": TF("1d", { label: "sell", label_text: "vendita", score: -0.238095, buy: 4, sell: 9, neutral: 8 }), ...frames },
+  pivots: PIVOTS, ...extra });
+const STATIC_REASON = %s;
+""" % (json.dumps(PIVOTS), json.dumps(STATIC_INTRADAY_REASON))
+FILTER = {"mode": "not_sell", "timeframe": "1d", "last": None, "last_note": None, "error": None}
+
+
+def r9(page, scenario: str):
+    return page(RJS + scenario)
+
+
+def rjs(expression: str):
+    """run_js con le risposte di /api/rating di RJS a disposizione."""
+    return run_js("(() => {" + RJS + " return " + expression + "; })()")
+
+
+def test_round9_places_are_in_the_page_once_with_labels_and_roles():
+    for element_id in ("bt-sizer", "bt-vol-fields", "bt-risk-pct", "bt-atr-mult", "bt-atr-window", "bt-sizer-help",
+                       "bt-rating-note", "rating-card", "rating-title", "rating-meta", "rating-badges", "rating-details",
+                       "rating-note", "rating-load", "price-pivots", "price-pivots-note"):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    for field in ("bt-sizer", "bt-risk-pct", "bt-atr-mult", "bt-atr-window", "price-pivots"):
+        assert f'<label for="{field}"' in HTML, f"{field} senza label for"
+    assert re.search(r'<div class="row" id="bt-vol-fields" hidden>', HTML), "campi del rischio fisso nascosti all'apertura"
+    assert re.search(r'<section class="card" id="rating-card" aria-labelledby="rating-title">', HTML)
+    assert re.search(r'<ul id="rating-badges"[^>]*role="list"', HTML)
+    assert re.search(r'<div[^>]*id="rating-note"[^>]*role="status"[^>]*aria-live="polite"', HTML)
+    assert 'value="1"' in re.search(r'<input id="bt-risk-pct"[^>]*>', HTML).group(0)
+    assert 'value="2"' in re.search(r'<input id="bt-atr-mult"[^>]*>', HTML).group(0)
+    assert 'value="14"' in re.search(r'<input id="bt-atr-window"[^>]*>', HTML).group(0)
+    # Senza server /api/rating passa da Python nel browser (web/static_api.rating).
+    assert '"/api/rating": "rating"' in function_body("staticGet")
+    # Il motore e la quantità non vanno mai negli studi; neanche il dimensionamento.
+    for k in ("sizer", "risk_pct", "atr_mult", "atr_window"):
+        assert f'"{k}"' in re.search(r"const JOB_BACKTEST_ONLY = \[(.*?)\];", SCRIPT).group(1)
+
+
+@needs_node
+def test_volatility_fields_are_checked_like_the_api_only_with_the_fixed_risk():
+    ok = run_js("checkValues(%s)" % json.dumps(VOL))
+    assert ok["errors"] == []
+    assert {k: ok["values"][k] for k in ("sizer", "risk_pct", "atr_mult", "atr_window")} == \
+        {"sizer": "volatility", "risk_pct": "0.5", "atr_mult": "3", "atr_window": "10"}
+    one = lambda **c: [(e["field"], e["text"]) for e in run_js("checkValues(%s)" % json.dumps({**VOL, **c}))["errors"]]
+    for bad in ("0", "101", "abc", "", "-1", "1e1"):
+        assert one(risk_pct=bad) == [("risk_pct", "Rischio per trade (%): scrivi un numero maggiore di 0 e al massimo 100.")], bad
+    for bad in ("0", "100,5", "x"):
+        assert one(atr_mult=bad) == [("atr_mult", "Stop teorico (× ATR): scrivi un numero maggiore di 0 e al massimo 100.")], bad
+    for bad in ("0", "501", "2,5", "", "14.0"):
+        assert one(atr_window=bad) == [("atr_window", "Finestra dell'ATR (candele): scrivi un numero intero tra 1 e 500.")], bad
+    assert one(trade_quantity="2") == [("trade_quantity", "Quantità fissa: con «Rischio fisso per trade» non vale. Scrivi 0, "
+                                                          "oppure scegli «Quota della cassa» in Dimensionamento.")]
+    assert one(engine="vectorized") == [("sizer", "Rischio fisso per trade: vale solo con il motore a eventi. Scegli «A eventi» "
+                                                  "in Motore del backtest, oppure «Quota della cassa» in Dimensionamento.")]
+    # Con la quota della cassa i tre campi non contano (nascosti) e non entrano nei valori.
+    pct = run_js("checkValues(%s)" % json.dumps({**VOL, "sizer": "percent", "risk_pct": "abc"}))
+    assert pct["errors"] == [] and not {"sizer", "risk_pct", "atr_mult", "atr_window"} & set(pct["values"])
+
+
+@needs_node
+def test_bot_config_reads_the_volatility_sizer():
+    status = {"symbol": "SPY", "params": {"short_window": 20, "long_window": 50, "position_size_pct": 100.0, "trade_quantity": 0,
+                                          "sizer": "volatility", "risk_pct": 0.5, "atr_mult": 3, "atr_window": 10}}
+    assert run_js("botConfig(%s)" % json.dumps(status)) == {"symbol": "SPY", "short_window": 20, "long_window": 50,
+        "position_size_pct": 100, "sizer": "volatility", "risk_pct": 0.5, "atr_mult": 3, "atr_window": 10}
+    # Quota o quantità fissa: nessuna chiave nuova (il modulo resta come per un bot di prima).
+    for sizer in ("percent", "fixed", "boh", None):
+        got = run_js("botConfig(%s)" % json.dumps({"symbol": "SPY", "params": {"sizer": sizer, "risk_pct": 0.5}}))
+        assert got == {"symbol": "SPY"}, sizer
+    # Numeri illeggibili: il sizer c'è, i numeri restano quelli del modulo.
+    odd = run_js("botConfig(%s)" % json.dumps({"symbol": "SPY", "params": {"sizer": "volatility", "risk_pct": "1", "atr_window": None}}))
+    assert odd == {"symbol": "SPY", "sizer": "volatility"}
+
+
+VOL_SIZING = {"sizer": "volatility", "position_size_pct": 100.0, "trade_quantity": 0.0, "trade_quantity_modeled": True,
+              "risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14,
+              "rule": "quantità = cassa × risk_pct / 100 / (atr_mult × ATR di Wilder della candela del segnale), al massimo "
+                      "position_size_pct% della cassa, per difetto a 6 decimali"}
+
+
+@needs_node
+def test_assumptions_say_the_fixed_risk_in_words():
+    rows = run_js("assumptionRows(%s)" % json.dumps({"sizing": VOL_SIZING}))
+    assert dict((r[0], r[2]) for r in rows)["sizing"] == ("rischio 1% della cassa per trade, stop teorico a 2 × ATR(14) della "
+                                                         "candela del segnale, al massimo 100% della cassa")
+    capped = run_js("assumptionRows(%s)" % json.dumps({"sizing": {**VOL_SIZING, "risk_pct": 0.5, "atr_mult": 2.5, "position_size_pct": 40}}))
+    assert dict((r[0], r[2]) for r in capped)["sizing"] == ("rischio 0,5% della cassa per trade, stop teorico a 2,5 × ATR(14) della "
+                                                           "candela del segnale, al massimo 40% della cassa")
+    # Le forme di prima non cambiano (sizer in più compreso).
+    old = run_js("assumptionRows(%s)" % json.dumps({"sizing": {"sizer": "percent", "position_size_pct": 40.0, "trade_quantity_modeled": False}}))
+    assert dict((r[0], r[2]) for r in old)["sizing"] == \
+        "40% della cassa a ogni acquisto; una quantità fissa (TRADE_QUANTITY) non è modellata in questo backtest"
+
+
+@needs_node
+def test_history_keeps_the_fixed_risk_only_when_it_was_used():
+    body = {"symbol": "SPY", "interval": "1d", "period": "2y", "equity_curve": [],
+            "metrics": {"params": {"short_window": 20, "long_window": 50, "position_size_pct": 100.0}},
+            "assumptions": {"engine": "events", "sizing": {**VOL_SIZING, "risk_pct": 0.5, "atr_mult": 3, "atr_window": 10}}}
+    p = run_js("historyEntry(%s, NOW, 'a-1').params" % json.dumps(body))
+    assert {k: p.get(k) for k in ("sizer", "risk_pct", "atr_mult", "atr_window")} == \
+        {"sizer": "volatility", "risk_pct": 0.5, "atr_mult": 3, "atr_window": 10}
+    plain_body = {**body, "assumptions": {"engine": "vectorized", "sizing": {"sizer": "percent", "position_size_pct": 100.0}}}
+    assert not {"sizer", "risk_pct", "atr_mult", "atr_window"} & set(run_js("historyEntry(%s, NOW, 'a-1').params" % json.dumps(plain_body)))
+    # Dal browser (dati non fidati): un sizer sconosciuto o numeri non finiti non diventano un rischio fisso.
+    entry = run_js("historyEntry(%s, NOW, 'a-1')" % json.dumps(body))
+    for bad in ({"sizer": "<b>"}, {"risk_pct": "1"}, {"atr_window": None}):
+        cleaned = run_js("cleanHistoryEntry(%s)" % json.dumps({**entry, "params": {**entry["params"], **bad}}))
+        assert not {"sizer", "risk_pct", "atr_mult", "atr_window"} & set(cleaned["params"]), bad
+    # La stessa prova con un rischio diverso è un'altra prova.
+    other = {**entry, "params": {**entry["params"], "risk_pct": 1}}
+    assert run_js("historyKey(%s) !== historyKey(%s)" % (json.dumps(entry), json.dumps(other))) is True
+
+
+@needs_node
+def test_rating_texts():
+    assert run_js('[ratingBarText("2026-12-09T14:30:00", "15m"), ratingBarText("2026-12-09T13:00:00", "1h"), '
+                  'ratingBarText("2026-12-08T00:00:00", "1d"), ratingBarText("2026-12-08", "1d"), ratingBarText("boh", "1d"), '
+                  'ratingBarText(null, "15m")]') == ["09/12 14:30 UTC", "09/12 13:00 UTC", "08/12/2026", "08/12/2026", "—", "—"]
+    f = lambda rf: run_js("ratingFilterText(%s)" % json.dumps(rf))
+    assert run_js("ratingFilterText(undefined)") is None, "stato di prima: nessuna riga"
+    assert f(None) == "spento (RATING_FILTER=off)"
+    assert f(FILTER) == "acceso: nuovi BUY solo se il consenso 1d non è «vendita» né «vendita forte» (RATING_FILTER=not_sell)"
+    assert f({**FILTER, "mode": "buy"}) == "acceso: nuovi BUY solo con consenso 1d «acquisto» o «acquisto forte» (RATING_FILTER=buy)"
+    last = {"label": "sell", "label_text": "vendita", "score": -0.238095, "bar": "2026-12-08T00:00:00", "data_source": "yahoo",
+            "checked_at": "2026-12-09T14:00:00"}
+    assert f({**FILTER, "last": last}) == ("acceso: nuovi BUY solo se il consenso 1d non è «vendita» né «vendita forte» "
+                                           "(RATING_FILTER=not_sell); ultimo consenso «vendita» (saldo -0,238, candela del 08/12/2026)")
+    assert f({**FILTER, "error": "dati di ripiego"}).endswith("; consenso non disponibile: dati di ripiego")
+
+
+@needs_node
+def test_rating_view_has_a_text_badge_and_a_detail_line_per_timeframe():
+    v = rjs("ratingView(RATING(), false)")
+    assert [b["text"] for b in v["badges"]] == ["15m · acquisto forte", "1h · acquisto", "1d · vendita"]
+    assert [b["kind"] for b in v["badges"]] == ["buy", "buy", "sell"]
+    assert v["details"] == ["15m: 14 compra · 2 vende · 5 neutri · saldo +0,571 · candela chiusa 09/12 14:30 UTC",
+                            "1h: 12 compra · 5 vende · 4 neutri · saldo +0,333 · candela chiusa 09/12 13:00 UTC",
+                            "1d: 4 compra · 9 vende · 8 neutri · saldo -0,238 · candela chiusa 08/12/2026"]
+    odd = rjs("""ratingView(RATING({ "15m": { available: false, interval: "15m", reason: "dati non disponibili: HTTPError: 429" },
+      "1h": TF("1h", { label: null, label_text: "dati insufficienti", score: null, buy: 3, sell: 1, neutral: 2, total: 6, missing: 15,
+                       reason: "dati insufficienti: 6 indicatori calcolabili su 21, ne servono almeno 8" }),
+      "1d": TF("1d", { label: "neutral", label_text: "neutro", score: 0, buy: 5, sell: 5, neutral: 10, total: 20, missing: 1,
+                       data_source: "mock", data_warning: true }) }), false)""")
+    assert [b["text"] for b in odd["badges"]] == ["15m · non disponibile", "1h · dati insufficienti", "1d · neutro"]
+    assert [b["kind"] for b in odd["badges"]] == ["none", "none", "neutral"]
+    assert odd["details"] == ["15m: dati non disponibili: HTTPError: 429",
+                              "1h: dati insufficienti: 6 indicatori calcolabili su 21, ne servono almeno 8",
+                              "1d: 5 compra · 5 vende · 10 neutri · saldo 0,000 · candela chiusa 08/12/2026 · 1 non calcolabile · dati simulati"]
+    # Senza server: 15m e 1h solo con il server; prima di Python il giornaliero è da calcolare.
+    s = rjs("""ratingView(RATING({ "15m": { available: false, interval: "15m", reason: STATIC_REASON },
+                                              "1h": { available: false, interval: "1h", reason: STATIC_REASON } }), true)""")
+    assert [b["text"] for b in s["badges"]] == ["15m · solo con il server", "1h · solo con il server", "1d · vendita"]
+    assert s["details"][:2] == ["15m: " + STATIC_INTRADAY_REASON, "1h: " + STATIC_INTRADAY_REASON]
+    placeholder = run_js("ratingView(null, true)")
+    assert [b["text"] for b in placeholder["badges"]] == ["15m · solo con il server", "1h · solo con il server", "1d · da calcolare"]
+    assert placeholder["details"][-1] == ("1d: si calcola con Python nel browser: premi «Calcola il consenso giornaliero (carica "
+                                          "Python)» oppure esegui un backtest.")
+    # Una risposta senza timeframe leggibili non rompe nulla: nessun badge.
+    assert run_js('ratingView({ timeframes: "x" }, false).badges') == []
+
+
+@needs_node
+def test_pivot_lines_and_legend():
+    lines = run_js("pivotLines(%s, 'classic')" % json.dumps(PIVOTS))
+    assert lines == [{"title": "R3", "price": 120}, {"title": "R2", "price": 115}, {"title": "R1", "price": 110},
+                     {"title": "P", "price": 105}, {"title": "S1", "price": 100}, {"title": "S2", "price": 95},
+                     {"title": "S3", "price": 90}]
+    assert [x["price"] for x in run_js("pivotLines(%s, 'fibonacci')" % json.dumps(PIVOTS))] == [115, 111.18, 108.82, 105, 101.18, 98.82, 95]
+    assert run_js("pivotLines(%s, 'none')" % json.dumps(PIVOTS)) == []
+    broken = {**PIVOTS, "classic": {**PIVOTS["classic"], "R2": None}}
+    assert run_js("[pivotLines(%s, 'classic'), pivotLines(null, 'classic')]" % json.dumps(broken)) == [[], []]
+    assert run_js("pivotLegend(%s, 'classic')" % json.dumps(PIVOTS)) == (
+        "Pivot classici dalla candela giornaliera del 08/12/2026 (H 110, L 100, C 105): linee tratteggiate, dall'alto R3, R2, R1, P, S1, S2, S3.")
+    assert run_js("pivotLegend(%s, 'fibonacci')" % json.dumps(PIVOTS)).startswith("Pivot di Fibonacci dalla candela giornaliera del 08/12/2026")
+    assert run_js("pivotLegend(%s, 'none')" % json.dumps(PIVOTS)) == ""
+
+
+VOL_QUERY = {**FIRST_QUERY, "engine": "events", "trade_quantity": "0", "sizer": "volatility", "risk_pct": "0.5", "atr_mult": "3",
+             "atr_window": "10"}
+
+
+def test_page_fixed_risk_shows_its_fields_moves_to_events_and_goes_only_to_the_backtest(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const hidden0 = p.el("bt-vol-fields").hidden;
+      p.change("bt-sizer", "volatility");
+      const shown = { fields: p.el("bt-vol-fields").hidden, engine: p.el("bt-engine").value };
+      p.el("bt-risk-pct").value = "0,5"; p.el("bt-atr-mult").value = "3"; p.el("bt-atr-window").value = "10";
+      p.el("bt-run").click(); await p.settle();
+      const sent = p.query("/api/backtest?");
+      await p.respond("/api/backtest", 200, BT());
+      const costs = p.query("/api/backtest/costs");
+      p.change("bt-sizer", "percent");
+      return { hidden0, shown, sent, costs, back: p.el("bt-vol-fields").hidden };
+    """)
+    assert u["hidden0"] is True and u["shown"] == {"fields": False, "engine": "events"}
+    assert u["sent"] == VOL_QUERY
+    assert u["costs"] == FIRST_QUERY, "costi e studi restano vettorizzati, senza dimensionamento"
+    assert u["back"] is True
+
+
+def test_page_wrong_fixed_risk_is_not_sent_and_says_why(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("bt-advanced").open = false;
+      p.change("bt-sizer", "volatility"); p.el("bt-atr-window").value = "2,5";
+      const before = p.sentTo("/api/backtest");
+      p.el("bt-run").click(); await p.settle();
+      return { ...p.bt(), sent: p.sentTo("/api/backtest") - before, bad: p.el("bt-atr-window").getAttribute("aria-invalid"),
+               focus: p.look().focus, advanced: p.el("bt-advanced").open };
+    """)
+    assert u["sent"] == 0 and u["bad"] == "true" and u["focus"] == "bt-atr-window" and u["advanced"] is True
+    assert u["bt-params"]["text"] == "Errore: Finestra dell'ATR (candele): scrivi un numero intero tra 1 e 500."
+
+
+def test_page_use_bot_config_loads_the_fixed_risk_of_the_bot(page):
+    u = page("""
+      const status = STATUS({ params: { short_window: 20, long_window: 50, fee_bps: 5, position_size_pct: 100, trade_quantity: 0,
+                                        sizer: "volatility", risk_pct: 0.5, atr_mult: 3, atr_window: 10 } });
+      const p = await loaded(undefined, status);
+      await p.backtested(BT());
+      p.el("bt-bot").click(); await p.settle();
+      const q = p.query("/api/backtest?");
+      return { q, sizer: p.el("bt-sizer").value, risk: p.el("bt-risk-pct").value, fields: p.el("bt-vol-fields").hidden,
+               engine: p.el("bt-engine").value, note: p.el("bt-bot-note").textContent };
+    """)
+    assert u["sizer"] == "volatility" and u["risk"] == "0,5" and u["fields"] is False and u["engine"] == "events"
+    assert u["q"] == {**VOL_QUERY, "fee_bps": "5"}
+    assert "Il bot usa il rischio fisso per trade (rischio 0,5% della cassa, stop teorico a 3 × ATR(10)): il backtest usa il motore a eventi." in u["note"]
+
+
+def test_page_use_bot_config_without_fixed_risk_goes_back_to_the_cash_share(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.change("bt-sizer", "volatility");
+      p.el("bt-bot").click(); await p.settle();
+      return { q: p.query("/api/backtest?"), sizer: p.el("bt-sizer").value, fields: p.el("bt-vol-fields").hidden };
+    """)
+    assert u["sizer"] == "percent" and u["fields"] is True and "sizer" not in u["q"]
+
+
+def test_page_fixed_risk_answer_says_how_it_bought_and_the_bot_filter_is_not_simulated(page):
+    vol, plain_ = page("""
+      const out = [];
+      for (const rf of [%s, undefined]) {
+        const p = await loaded(undefined, rf === undefined ? STATUS() : STATUS({ rating_filter: rf }));
+        const body = BT({ engine: "events", sizing: "volatility", volatility_sizing: { risk_pct: 1, atr_mult: 2, atr_window: 14 },
+                          position_size_pct: 100 }, { assumptions: { engine: "events", sizing: %s }, skipped_total: 3, rejected_total: 0 });
+        await p.backtested(body);
+        out.push({ engine: p.el("bt-engine-used").textContent, rating: p.el("bt-rating-note").textContent,
+                   ratingHidden: p.el("bt-rating-note").hidden, assumptions: p.el("bt-assumptions-body").textContent });
+      }
+      return out;
+    """ % (json.dumps(FILTER), json.dumps(VOL_SIZING)))
+    assert vol["engine"] == ("Motore a eventi: ordini veri del PaperBroker, rischio fisso per trade (rischio 1% della cassa, stop "
+                             "teorico a 2 × ATR(14)), al massimo 100% della cassa; ordini rifiutati 0, saltati 3. La sensibilità ai "
+                             "costi resta del motore vettorizzato.")
+    assert "rischio 1% della cassa per trade, stop teorico a 2 × ATR(14) della candela del segnale, al massimo 100% della cassa" in vol["assumptions"]
+    assert vol["ratingHidden"] is False and vol["rating"] == ("Il bot ha il filtro del consenso tecnico acceso (RATING_FILTER=not_sell): "
+                                                             "il filtro del consenso del bot non è simulato nel backtest.")
+    assert plain_["ratingHidden"] is True and plain_["rating"] == ""
+
+
+def test_page_redo_puts_the_fixed_risk_back(page):
+    sha = "ab" * 32
+    u = page("""
+      const p = await loaded();
+      const body = BT({ engine: "events" }, { assumptions: { engine: "events", dataset_sha256: "%s",
+                        sizing: { ...%s, risk_pct: 0.5, atr_mult: 3, atr_window: 10 } } });
+      await p.backtested(body);
+      p.change("bt-sizer", "percent"); p.change("bt-engine", "vectorized");
+      p.el("bt-same").click(); await p.settle();
+      return { q: p.query("/api/backtest?"), sizer: p.el("bt-sizer").value, fields: p.el("bt-vol-fields").hidden,
+               risk: p.el("bt-risk-pct").value, window: p.el("bt-atr-window").value };
+    """ % (sha, json.dumps(VOL_SIZING)))
+    assert u["sizer"] == "volatility" and u["fields"] is False and u["risk"] == "0,5" and u["window"] == "10"
+    assert u["q"] == {**VOL_QUERY, "dataset": sha}
+
+
+def test_page_rating_card_draws_text_badges_and_reloads_every_five_minutes(page):
+    u = r9(page, """
+      const p = await loaded({ rating: "manual" });
+      const q = p.query("/api/rating");
+      await p.respond("/api/rating", 200, RATING());
+      const first = { badges: p.el("rating-badges").innerHTML, details: p.el("rating-details").textContent,
+                      meta: p.el("rating-meta").textContent, note: p.el("rating-note").textContent, load: p.el("rating-load").hidden };
+      await p.tick(); const early = p.sentTo("/api/rating");
+      p.advance(301); await p.tick(); const late = p.sentTo("/api/rating");
+      return { q, first, early, late };
+    """)
+    assert u["q"] == {}, "sul server simbolo e timeframe predefiniti: quelli del bot, tutti e tre"
+    items = re.findall(r'<li role="listitem"[^>]*>(.*?)</li>', u["first"]["badges"])
+    assert [text_of(i).strip() for i in items] == ["15m · acquisto forte", "1h · acquisto", "1d · vendita"]
+    assert "12 compra · 5 vende · 4 neutri · saldo +0,333 · candela chiusa 09/12 13:00 UTC" in u["first"]["details"]
+    assert u["first"]["meta"].startswith("SPY · calcolato ") and u["first"]["note"] == "" and u["first"]["load"] is True
+    assert u["early"] == 1 and u["late"] == 2
+
+
+def test_page_rating_errors_have_a_retry_and_404_does_not(page):
+    u = r9(page, """
+      const p = await loaded({ rating: "manual" });
+      await p.respond("/api/rating", 500, { detail: "guasto" });
+      const note = p.el("rating-note"), b = note.querySelector("button");
+      const err = { text: note.textContent, button: b ? b.textContent : null, badges: p.el("rating-badges").textContent };
+      b.click(); await p.settle();
+      const sent = p.sentTo("/api/rating");
+      await p.respond("/api/rating", 200, RATING());
+      const ok = { text: note.textContent, hidden: note.hidden, button: !!note.querySelector("button"), focus: p.look().focus };
+      const q = await loaded({ rating: "manual" });
+      await q.respond("/api/rating", 404, { detail: "Not Found" });
+      const gone = { text: q.el("rating-note").textContent, button: !!q.el("rating-note").querySelector("button") };
+      return { err, sent, ok, gone };
+    """)
+    assert u["err"]["text"].startswith("Consenso tecnico: caricamento non riuscito (errore 500: guasto).")
+    assert u["err"]["button"] == "Riprova" and u["sent"] == 2
+    assert u["ok"] == {"text": "", "hidden": True, "button": False, "focus": "rating-badges"}
+    assert u["gone"] == {"text": "Consenso tecnico non disponibile: questo server non ha /api/rating.", "button": False}
+
+
+def test_page_rating_fields_are_never_markup(page):
+    u = r9(page, """
+      const p = await loaded({ rating: "manual" });
+      const evil = "<img src=x onerror=alert(1)>";
+      await p.respond("/api/rating", 200, RATING({ "1d": TF("1d", { label_text: evil, bar: evil, reason: evil }),
+        "15m": { available: false, interval: "15m", reason: evil } }, { symbol: evil }));
+      return p.look().markup;
+    """)
+    assert "<img" not in u and "&lt;img" in u
+
+
+def test_page_static_rating_waits_for_python_or_the_button(page):
+    u = r9(page, """
+      const s = makePage({ staticSite: true });
+      await s.settle();
+      await s.respond("state/status.json", 200, STATUS({ symbol: "QQQ" }));
+      await s.respond("state/logs.json", 200, LOGS());
+      const before = { badges: s.el("rating-badges").textContent, load: s.el("rating-load").hidden, api: s.sentTo("/api/") };
+      let got = null;
+      s.ctx.__rating = (params) => { got = params; return RATING({ "15m": { available: false, interval: "15m", reason: STATIC_REASON },
+                                                                   "1h": { available: false, interval: "1h", reason: STATIC_REASON } }); };
+      s.run(`loadPython = async () => { pyLoaded = true; return { py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: () => { throw new Error("no"); }, rating: (params) => __rating(params) }, index: { symbols: {} } }; }`);
+      s.el("rating-load").click(); await s.settle();
+      const after = { badges: [...s.el("rating-badges").innerHTML.matchAll(/<li role="listitem"[^>]*>(.*?)<\\/li>/g)].map(m => m[1].replace(/<[^>]*>/g, "")),
+                      load: s.el("rating-load").hidden, got };
+      return { before, after };
+    """)
+    assert "15m · solo con il server" in u["before"]["badges"] and "1d · da calcolare" in u["before"]["badges"]
+    assert u["before"]["load"] is False and u["before"]["api"] == 0
+    assert u["after"]["badges"] == ["15m · solo con il server", "1h · solo con il server", "1d · vendita"]
+    assert u["after"]["load"] is True and u["after"]["got"] == {"symbol": "QQQ"}
+
+
+def test_page_static_rating_is_computed_by_itself_once_python_is_there(page):
+    u = r9(page, """
+      const s = makePage({ staticSite: true });
+      await s.settle();
+      await s.respond("state/status.json", 200, STATUS());
+      s.ctx.__rating = () => RATING();
+      s.run(`pyReady = Promise.resolve({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: () => { throw new Error("no"); }, rating: (p) => __rating(p) }, index: { symbols: {} } }); pyLoaded = true;`);
+      await s.tick();
+      return s.el("rating-badges").textContent;
+    """)
+    assert "1d · vendita" in u
+
+
+def test_page_status_says_the_bot_rating_filter(page):
+    u = page("""
+      const out = [];
+      for (const extra of [{ rating_filter: %s }, { rating_filter: null }, {}]) {
+        const p = await loaded(undefined, STATUS(extra));
+        out.push(p.look().status);
+      }
+      return out;
+    """ % json.dumps({**FILTER, "error": "dati di ripiego"}))
+    assert "Filtro del consenso" in u[0] and "RATING_FILTER=not_sell" in u[0] and "consenso non disponibile: dati di ripiego" in u[0]
+    assert "Filtro del consensospento (RATING_FILTER=off)" in u[1]
+    assert "Filtro del consenso" not in u[2], "stato di un bot di prima: nessuna riga"
+
+
+PIVOT_SCENARIO = """
+  const curve = BT().equity_curve.concat([{ date: "2025-03-07", equity: 9900, benchmark: 9990, in_market: 0 }]);
+  const withBars = () => BT({}, { equity_curve: curve, bars: BARS(curve) });
+  const p = await loaded(%s);
+  await p.backtested(withBars());                        // il backtest dell'apertura disegna il grafico dei prezzi
+"""
+
+
+def test_page_pivots_are_dashed_price_lines_with_a_legend_and_a_choice(page):
+    u = r9(page, PIVOT_SCENARIO % "" + """
+      const q = p.query("/api/rating");
+      await p.respond("/api/rating", 200, RATING());
+      const classic = { lines: p.lwc().priceLines, legend: p.el("price-pivots-note").textContent, hidden: p.el("price-pivots-note").hidden };
+      p.change("price-pivots", "fibonacci");
+      const fib = { lines: p.lwc().priceLines, legend: p.el("price-pivots-note").textContent };
+      p.change("price-pivots", "none");
+      const none = { lines: p.lwc().priceLines, hidden: p.el("price-pivots-note").hidden };
+      const sent = p.sentTo("/api/rating");
+      p.change("price-pivots", "classic");
+      const again = p.lwc().priceLines.length;
+      p.el("bt-run").click(); await p.settle();
+      return { q, classic, fib, none, again, sent, left: p.pivotLinesLeft(), select: p.el("price-pivots").value };
+    """)
+    assert u["q"] == {"symbol": "SPY", "timeframes": "1d"}
+    lines = u["classic"]["lines"]
+    assert [(x["title"], x["price"]) for x in lines] == [("R3", 120), ("R2", 115), ("R1", 110), ("P", 105), ("S1", 100), ("S2", 95), ("S3", 90)]
+    assert all(x["lineStyle"] == 2 and x["lineWidth"] == 1 and x["axisLabelVisible"] is True for x in lines)
+    assert u["classic"]["hidden"] is False and u["classic"]["legend"].startswith(
+        "Pivot classici dalla candela giornaliera del 08/12/2026 (H 110, L 100, C 105)")
+    assert [x["price"] for x in u["fib"]["lines"]] == [115, 111.18, 108.82, 105, 101.18, 98.82, 95]
+    assert u["fib"]["legend"].startswith("Pivot di Fibonacci")
+    assert u["none"] == {"lines": [], "hidden": True}
+    assert u["again"] == 7
+    assert u["sent"] == 2, "cambiare la scelta non scarica di nuovo"
+    assert u["left"][0] == 0, "clearPriceChart toglie le linee prima di togliere il grafico"
+    assert u["select"] == "classic"
+
+
+def test_page_pivots_on_a_phone_have_no_titles_or_axis_labels(page):
+    u = r9(page, PIVOT_SCENARIO % "{ wide: false }" + """
+      await p.respond("/api/rating", 200, RATING());
+      return p.lwc().priceLines;
+    """)
+    assert len(u) == 7 and all(x["title"] == "" and x["axisLabelVisible"] is False for x in u)
+
+
+def test_page_pivots_of_an_old_backtest_or_missing_are_not_drawn(page):
+    u = r9(page, PIVOT_SCENARIO % "" + """
+      p.el("bt-run").click(); await p.settle();                  // nuovo backtest prima della risposta dei pivot
+      await p.respond("/api/rating", 200, RATING());             // risposta del vecchio: si scarta
+      const stale = { made: p.lwc().live, left: p.pivotLinesLeft() };
+      await p.backtested(withBars());
+      await p.respond("/api/rating", 200, RATING({ "1d": { available: false, interval: "1d", reason: "dati non disponibili: HTTPError: 429" } }, { pivots: null }));
+      const missing = { lines: p.lwc().priceLines, note: p.el("price-pivots-note").textContent };
+      return { stale, missing };
+    """)
+    assert all(n == 0 for n in u["stale"]["left"])
+    assert u["missing"]["lines"] == [] and u["missing"]["note"] == "Pivot non disponibili: dati non disponibili: HTTPError: 429."
+
+
+def test_smoke_scripts_cover_round9():
+    dash = (ROOT / "tools" / "smoke_dashboard.sh").read_text(encoding="utf-8")
+    static = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
+    for needle in ("rating-badges", "price-pivots", "bt-sizer", "rischio 1% della cassa per trade", "scrollWidth"):
+        assert needle in dash, needle
+    for needle in ("rating-badges", "solo con il server", "rating-load", "price-pivots"):
+        assert needle in static, needle
+
+
+def test_page_use_bot_config_with_percent_or_fixed_sizer_works_as_before(page):
+    # Lo stato del bot del giro 9 ha sempre params.sizer (percent, fixed o volatility) con i numeri del rischio: con percent e
+    # fixed la pagina fa ciò che faceva prima (vettorizzato con la quota; a eventi con la quantità fissa).
+    u = page("""
+      const out = {};
+      for (const [sizer, qty] of [["percent", 0], ["fixed", 3]]) {
+        const p = await loaded(undefined, STATUS({ params: { short_window: 20, long_window: 50, fee_bps: 5, position_size_pct: 100,
+          trade_quantity: qty, sizer, risk_pct: 1, atr_mult: 2, atr_window: 14 } }));
+        await p.backtested(BT());
+        p.el("bt-bot").click(); await p.settle();
+        out[sizer] = { q: p.query("/api/backtest?"), sizer: p.el("bt-sizer").value, engine: p.el("bt-engine").value,
+                       fields: p.el("bt-vol-fields").hidden };
+      }
+      return out;
+    """)
+    assert u["percent"] == {"q": FIRST_QUERY, "sizer": "percent", "engine": "vectorized", "fields": True}
+    assert u["fixed"] == {"q": {**FIRST_QUERY, "engine": "events", "trade_quantity": "3", "sizer": "fixed"}, "sizer": "percent",
+                          "engine": "events", "fields": True}
+
+
+def test_static_get_sends_rating_to_static_api_rating(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.ctx.__mode = "ok";
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: (sym) => sym + ".csv",
+               rating: (p, csv) => { if (__mode === "bad") throw new Error("ValueError: timeframes deve contenere solo 15m, 1h e 1d separati da virgola, ricevuto 'x'");
+                                     return { got: p, csv }; } },
+        index: { symbols: {} } })`);   // nessuno snapshot pubblicato: csv null, come per il backtest
+      const ok = await s.run(`staticGet("/api/rating", new URLSearchParams({ symbol: "SPY", timeframes: "1d" }))`);
+      s.ctx.__mode = "bad";
+      const bad = await s.run(`staticGet("/api/rating", new URLSearchParams({ timeframes: "x" }))`);
+      return { ok, bad };
+    """)
+    assert u["ok"]["ok"] is True and u["ok"]["status"] == 200
+    assert u["ok"]["body"] == {"got": {"symbol": "SPY", "timeframes": "1d"}, "csv": None}, "parametri passati come arrivano"
+    assert u["bad"] == {"ok": False, "status": 422,
+                        "body": {"detail": "timeframes deve contenere solo 15m, 1h e 1d separati da virgola, ricevuto 'x'"}}
+
+
+# ------------------------------------------- Giro 9, correzioni del contratto I20 (c8ccc02)
+BUSY = "Consenso tecnico occupato: già 2 richieste in corso (ognuna scarica fino a tre serie). Riprova tra qualche secondo."
+
+
+def test_static_rating_passes_the_snapshot_time_as_fetched_at(page):
+    # Senza server l'ultima candela giornaliera è chiusa solo se lo dice l'ora dello snapshot (data/index.json →
+    # symbols[SIMBOLO].updated_at): la pagina la passa a static_api.rating come fetched_at; senza snapshot o senza ora, None.
+    u = page("""
+      const out = {};
+      const index = { symbols: { SPY: { file: "SPY.csv", last: "2026-12-08", updated_at: "2026-12-09T06:12:00+00:00" },
+                                 QQQ: { file: "QQQ.csv", last: "2026-12-08" } } };
+      for (const sym of ["SPY", "QQQ", "BTC-USD"]) {
+        const s = makePage({ staticSite: true }); await s.settle();
+        s.ctx.__index = index;
+        s.run(`csvCache["SPY.csv"] = "date,open,high,low,close,volume\\\\n"; csvCache["QQQ.csv"] = "date,open,high,low,close,volume\\\\n";
+          loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+            api: { snapshot_name: (sym) => sym + ".csv", rating: (p, csv, now, fetched) => ({ p, csv: csv !== null, now: now ?? null, fetched: fetched ?? null }) },
+            index: __index })`);
+        out[sym] = (await s.run(`staticGet("/api/rating", new URLSearchParams({ symbol: "${sym}" }))`)).body;
+      }
+      return out;
+    """)
+    assert u["SPY"] == {"p": {"symbol": "SPY"}, "csv": True, "now": None, "fetched": "2026-12-09T06:12:00+00:00"}
+    assert u["QQQ"] == {"p": {"symbol": "QQQ"}, "csv": True, "now": None, "fetched": None}, "indice senza l'ora: candela aperta"
+    assert u["BTC-USD"] == {"p": {"symbol": "BTC-USD"}, "csv": False, "now": None, "fetched": None}, "serie mock: niente ora"
+
+
+def test_page_rating_503_shows_the_server_text_and_retries_once(page):
+    u = r9(page, """
+      const p = await loaded({ rating: "manual" });
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const note = p.el("rating-note");
+      const first = { text: note.textContent, button: !!note.querySelector("button"), timers: p.timers(), sent: p.sentTo("/api/rating") };
+      await p.fireTimersOf(5000);
+      const again = p.open("/api/rating").length;
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const second = { text: note.textContent, button: (note.querySelector("button") || {}).textContent || null, timers: p.timers() };
+      // Un 503 seguito da una risposta buona: badge e riga vuota.
+      const q = await loaded({ rating: "manual" });
+      await q.respond("/api/rating", 503, { detail: "%s" });
+      await q.fireTimersOf(5000);
+      await q.respond("/api/rating", 200, RATING());
+      return { first, again, second, ok: { text: q.el("rating-note").textContent, badges: q.el("rating-badges").textContent } };
+    """ % (BUSY, BUSY, BUSY))
+    assert u["first"] == {"text": BUSY + " Nuovo tentativo tra 5 secondi…", "button": False, "timers": u["first"]["timers"], "sent": 1}
+    assert 5000 in u["first"]["timers"] and u["again"] == 1
+    assert u["second"]["text"].startswith(f"Consenso tecnico: caricamento non riuscito (errore 503: {BUSY}).")
+    assert u["second"]["button"] == "Riprova" and 5000 not in u["second"]["timers"], "un solo tentativo automatico"
+    assert u["ok"]["text"] == "" and "1d · vendita" in u["ok"]["badges"]
+
+
+def test_page_pivots_503_retries_once_after_five_seconds(page):
+    u = r9(page, PIVOT_SCENARIO % "" + """
+      await p.respond("/api/rating", 503, { detail: "%s" });
+      const busy = { note: p.el("price-pivots-note").textContent, lines: p.lwc().priceLines.length, timers: p.timers() };
+      await p.fireTimersOf(5000);
+      const q = p.query("/api/rating");
+      await p.respond("/api/rating", 200, RATING());
+      return { busy, q, lines: p.lwc().priceLines.length, note: p.el("price-pivots-note").textContent };
+    """ % BUSY)
+    assert u["busy"]["note"] == "Pivot: server occupato, nuovo tentativo tra 5 secondi…" and u["busy"]["lines"] == 0
+    assert 5000 in u["busy"]["timers"]
+    assert u["q"] == {"symbol": "SPY", "timeframes": "1d"} and u["lines"] == 7 and u["note"].startswith("Pivot classici")
+
+
+# ---------------------------------------------- Giro 10: strategia per nome (voce 72, I21), lente (37, I22), uscite del bot (I23)
+RSI_DEFAULTS = {"rsi_window": "14", "macd_fast": "12", "macd_slow": "26", "macd_signal": "9", "sto_k": "14", "sto_smooth": "3",
+                "norm_window": "50", "rsi_low": "30", "rsi_med": "50", "rsi_high": "70", "sto_low": "20", "sto_med": "50",
+                "sto_high": "80", "sigma": "1", "threshold": "0.1"}
+RSI_QUERY = {k: v for k, v in FIRST_QUERY.items() if k not in ("short_window", "long_window")} | {"strategy": "rsi_macd_fuzzy", **RSI_DEFAULTS}
+# Metriche di una risposta RSI: tutti i campi della dataclass (RsiMacdParams), comuni compresi.
+RSI_PARAMS = {"rsi_window": 7, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9, "sto_k": 14, "sto_smooth": 3, "norm_window": 50,
+              "rsi_low": 30.0, "rsi_med": 50.0, "rsi_high": 70.0, "sto_low": 20.0, "sto_med": 50.0, "sto_high": 80.0, "sigma": 1.0,
+              "threshold": 0.1, "initial_capital": 10000.0, "fee_bps": 5.0, "risk_free_rate": 0.0, "execution": "next_open",
+              "slippage_bps": 0.0, "position_size_pct": 100.0, "stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}
+# Sceglie RSI nel modulo; `sp` legge i campi generati (non si cercano per id: vedi spInputs nella pagina).
+RSI_PICK = 'p.change("bt-strategy", "rsi_macd_fuzzy");'
+SP = "const sp = (k) => p.run(`spInputs[${JSON.stringify(k)}]`);"
+
+
+def test_round10_places_are_in_the_page_once_with_labels():
+    for element_id in ("bt-strategy", "bt-strategy-box", "bt-strategy-fields", "bt-strategy-main", "bt-strategy-more",
+                       "bt-strategy-more-fields", "bt-strategy-note", "bt-short-box", "bt-long-box", "bt-lens", "bt-lens-note",
+                       "bt-lens-off", *[f"study-{s}-{x}" for s in ("holdout", "mc", "signal", "grid", "multi") for x in ("summary", "lock")]):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    assert re.search(r'<label id="bt-strategy-box" for="bt-strategy">Strategia<select id="bt-strategy" aria-describedby="bt-strategy-note">', HTML)
+    # Le due SMA restano con i loro id (test e smoke), dentro il contenitore dei campi della strategia.
+    fields = re.search(r'<div class="row" id="bt-strategy-fields">(.*?)</div>', HTML, re.S).group(1)
+    assert 'id="bt-short"' in fields and 'id="bt-long"' in fields
+    assert re.search(r'<details id="bt-strategy-more" class="more" hidden>\s*<summary>Altri parametri della strategia</summary>', HTML)
+    # Lente: nelle opzioni avanzate, accanto agli stop, con etichetta e le due note.
+    block = re.search(r'<details id="bt-advanced"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label for="bt-lens">Lente sulle candele ambigue<select id="bt-lens" aria-describedby="bt-lens-note bt-lens-off">', block)
+    assert block.index('id="bt-trailing"') < block.index('id="bt-lens"')
+    assert "guarda le candele più fini per sapere quale è arrivato prima; senza, vale lo stop" in block
+    assert "Backtest — Moving Average Crossover" not in HTML
+    for name in ("cleanCatalog", "showStrategyFields", "strategySay", "useBotConfig", "drawStatus", "exitsText"):
+        assert "innerHTML" not in function_body(name), name
+
+
+@needs_node
+def test_clean_catalog_keeps_only_what_the_page_can_draw():
+    good = run_js("cleanCatalog(%s)" % json.dumps({"default": "moving_average_crossover", "strategies": [
+        {"name": "moving_average_crossover", "label": "Incrocio di medie mobili (SMA)", "studies": ["holdout", "grid", "x"],
+         "params": [{"name": "short_window", "label": "SMA breve", "type": "int", "min": 1, "max": 400, "default": 20}]},
+        {"name": "rsi_macd_fuzzy", "label": "<b>RSI</b>", "params": [{"name": "sigma", "label": "σ", "type": "float", "min": 0, "max": 10,
+                                                                     "min_open": True, "default": "x"}]},
+        {"name": "Bad Name", "params": []}, {"name": "dup_name", "params": [{"name": "a1", "type": "bool", "min": 0, "max": 1}]},
+        {"name": "rsi_macd_fuzzy", "label": "doppio", "params": []}, None, "x"]}))
+    assert [s["name"] for s in good["strategies"]] == ["moving_average_crossover", "rsi_macd_fuzzy"]
+    assert good["strategies"][0]["studies"] == ["holdout", "grid"], "solo studi conosciuti"
+    rsi = good["strategies"][1]
+    assert rsi["label"] == "<b>RSI</b>", "testo com'è: lo mostra textContent"
+    assert rsi["studies"] == ["monte-carlo", "signal-study", "multi"], "senza studi: la regola dell'API (niente holdout e griglia)"
+    assert rsi["params"] == [{"name": "sigma", "label": "σ", "type": "float", "min": 0, "max": 10, "min_open": True, "max_open": False, "default": None}]
+    assert run_js("[cleanCatalog(null), cleanCatalog({}), cleanCatalog({ strategies: [] }), cleanCatalog({ strategies: 'x' })]") == [None] * 4
+
+
+@needs_node
+def test_strategy_fields_are_checked_like_the_api_and_the_sma_are_left_out():
+    spec = run_js("cleanCatalog(%s).strategies[0]" % json.dumps({"strategies": [{"name": "rsi_macd_fuzzy", "params": [
+        {"name": "rsi_window", "label": "RSI (candele)", "type": "int", "min": 2, "max": 200, "default": 14},
+        {"name": "sigma", "label": "Ampiezza delle gaussiane (σ)", "type": "float", "min": 0, "max": 10, "min_open": True, "default": 0.5},
+        {"name": "threshold", "label": "Soglia tra Buy e Sell", "type": "float", "min": 0, "max": 1, "max_open": True, "default": 0.1}]}]}))
+    check = lambda **f: run_js("checkValues(%s, %s)" % (json.dumps({**VALID, "short_window": "abc", "long_window": "", "strategy_fields": f}),
+                                                       json.dumps(spec)))
+    ok = check(rsi_window=" 7 ", sigma="0,25", threshold="0")
+    assert ok["errors"] == [] and ok["values"]["strategy"] == "rsi_macd_fuzzy"
+    assert ok["values"]["strategy_fields"] == {"rsi_window": "7", "sigma": "0.25", "threshold": "0"}
+    bad = check(rsi_window="1", sigma="0", threshold="1")
+    assert [(e["field"], e["text"]) for e in bad["errors"]] == [
+        ("rsi_window", "RSI (candele): scrivi un numero intero tra 2 e 200."),
+        ("sigma", "Ampiezza delle gaussiane (σ): scrivi un numero maggiore di 0 e al massimo 10."),
+        ("threshold", "Soglia tra Buy e Sell: scrivi un numero almeno 0 e minore di 1.")]
+    assert [e["field"] for e in check(rsi_window="2,5", sigma="", threshold="x")["errors"]] == ["rsi_window", "sigma", "threshold"]
+    # Le due SMA (qui sbagliate) non contano con un'altra strategia; con le medie mobili i valori restano quelli di sempre.
+    assert "strategy" not in check_form() and "strategy_fields" not in check_form()["values"]
+
+
+@needs_node
+def test_strategy_texts_bot_strategy_and_exits():
+    assert run_js("""[strategyParamsText("moving_average_crossover", { short_window: 20, long_window: 50 }),
+      strategyParamsText("moving_average_crossover", { short_window: 20, long_window: 50 }, null, " / "),
+      strategyParamsText("rsi_macd_fuzzy", %s), strategyParamsText("altra", { b_x: 2, a_y: 1.5, fee_bps: 5 }),
+      strategyLabel("rsi_macd_fuzzy"), strategyLabel("ignota"), strategyStudies("rsi_macd_fuzzy"), strategyStudies("moving_average_crossover")]"""
+                  % json.dumps(RSI_PARAMS)) == [
+        "SMA 20/50", "SMA 20 / 50", "RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1", "a_y 1,5 · b_x 2",
+        "RSI + MACD + stocastico (regole fuzzy)", "ignota", ["monte-carlo", "signal-study", "multi"],
+        ["holdout", "monte-carlo", "signal-study", "grid", "multi"]]
+    bs = run_js("botStrategy(%s)" % json.dumps({"strategy": "rsi_macd_fuzzy", "strategy_params": {**RSI_PARAMS, "evil key": 1, "x1": "2"},
+                                                 "strategy_exits": {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None}}))
+    assert bs["name"] == "rsi_macd_fuzzy" and bs["params"]["rsi_window"] == 7 and "evil key" not in bs["params"] and "x1" not in bs["params"]
+    assert bs["stops"] == {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None}
+    # Stato di prima del giro 10 (nessuno strategy_exits): gli stop dai campi della strategia, spenti.
+    assert run_js("botStrategy({ strategy: 'moving_average_crossover', strategy_params: { stop_loss_pct: null } }).stops") == \
+        {"stop_loss_pct": None, "take_profit_pct": None, "trailing_pct": None}
+    assert run_js("[botStrategy(null), botStrategy([]), botStrategy({ strategy: '<b>' }).name]") == [None, None, None]
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "…",
+          "trade": {"entry_order_id": "o1", "entry_bar": "2026-12-01", "entry_price": 101.23, "stop_level": 96.1685, "target_level": 111.353,
+                    "trailing_level": None, "peak": 104, "checked_through": "2026-12-04", "rebuilt": False},
+          "stopped": False, "last_exit": None, "prudent_bars": 0, "note": None}
+    assert run_js("exitsText(%s)" % json.dumps(ex)) == ("stop 5% · target 10% · trailing spento; in posizione da 101,23 (candela 2026-12-01): "
+                                                        "stop 96,17, target 111,35; candele controllate fino al 2026-12-04")
+    flat = {**ex, "trade": None, "stopped": True, "prudent_bars": 2, "note": "uscita in attesa della staffetta"}
+    assert run_js("exitsText(%s)" % json.dumps(flat)) == ("stop 5% · target 10% · trailing spento; 2 candele con stop e target insieme: "
+        "vale lo stop; niente rientro finché il segnale non torna a 0; uscita in attesa della staffetta")
+    assert run_js("[exitsText(null), exitsText(undefined), exitsText([])]") == ["spente", None, None]
+    fired = {"bar": "2026-12-05", "reason": "stop_loss", "level_price": 96.1685, "fill_price": 96.12, "order_id": "o2", "at": "x"}
+    assert run_js("exitFiredText(%s)" % json.dumps(fired)) == "stop loss sulla candela 2026-12-05: livello 96,17, eseguita a 96,12"
+
+
+@needs_node
+def test_lens_choices_reasons_and_texts():
+    assert run_js("""[lensOptions("1d"), lensOptions("1h"), lensOptions("5m"), lensOptions("1m"), lensOptions("boh"),
+      lensWhy("1d", { take_profit_pct: "10", stop_loss_pct: "5", trailing_pct: "" }), lensWhy("1d", { take_profit_pct: "10", trailing_pct: "3" }),
+      lensWhy("1d", { take_profit_pct: "", stop_loss_pct: "5" }), lensWhy("1d", { take_profit_pct: "10" }), lensWhy("1m", { take_profit_pct: "1", stop_loss_pct: "1" })]""") == [
+        ["1m", "5m", "15m", "30m", "1h"], ["1m", "5m", "15m", "30m"], ["1m"], [], [], "", "",
+        "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli.",
+        "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli.",
+        "Lente non disponibile: non ci sono candele più fini di 1 minuto."]
+    used = {"requested": "5m", "used": True, "reason": None, "interval": "5m", "period": "60d", "data_source": "yfinance", "rows": 17280,
+            "start": "2026-10-01T13:30:00", "end": "2026-11-27T20:55:00", "sha256": "c" * 64}
+    unused = {**used, "used": False, "reason": "Lente non usata: le candele 5m non sono di mercato (serie simulata)", "rows": 0}
+    assert run_js("[lensText(%s), lensText(%s), lensText(null), lensBarsText({ used: true, ambiguous_bars: 3, resolved: 2, unresolved: 1 }), lensBarsText(null)]"
+                  % (json.dumps(used), json.dumps(unused))) == [
+        "5 minuti, 17.280 candele dal 2026-10-01 13:30 al 2026-11-27 20:55 (ora UTC) (periodo 60d)", unused["reason"], None,
+        "Barre ambigue 3 · decise dalla lente 2 · regola prudente 1", None]
+    rows = dict((r[0], r[2]) for r in run_js("assumptionRows(%s)" % json.dumps({"lens": unused, "stops": {"stop_loss_pct": 5}})))
+    assert rows["lens"] == unused["reason"]
+    assert rows["stops"] == "stop loss 5% (nel bot solo se impostati: STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT)"
+    assert "lens" not in dict((r[0], r[2]) for r in run_js("assumptionRows({})")), "senza lente chiesta nessuna riga"
+
+
+def test_page_strategy_menu_comes_from_the_catalog_and_ma_request_is_unchanged(page):
+    u = page("""
+      const p = await loaded({ strategies: "manual" });
+      const before = p.el("bt-strategy").options.map(o => [o.value, o.textContent]);
+      await p.backtested(BT());
+      const first = p.query("/api/backtest?");
+      await p.respond("/api/strategies", 200, CATALOG());
+      const after = p.el("bt-strategy").options.map(o => [o.value, o.textContent]);
+      p.el("bt-run").click(); await p.settle();
+      const ma = p.query("/api/backtest?");
+      await p.backtested(BT());
+      return { before, after, first, ma, costs: p.query("/api/backtest/costs"), sent: p.sentTo("/api/strategies"),
+               value: p.el("bt-strategy").value, note: p.el("bt-strategy-note").hidden, box: p.el("bt-strategy-box").hidden };
+    """)
+    assert u["before"] == [["moving_average_crossover", "Incrocio di medie mobili (SMA)"]], "prima del catalogo solo le medie mobili"
+    assert u["after"] == [["moving_average_crossover", "Incrocio di medie mobili (SMA)"], ["rsi_macd_fuzzy", "RSI + MACD + stocastico (regole fuzzy)"]]
+    assert u["first"] == FIRST_QUERY and u["ma"] == FIRST_QUERY and u["costs"] == FIRST_QUERY, "medie mobili: la richiesta di sempre"
+    assert u["sent"] == 1 and u["value"] == "moving_average_crossover" and u["note"] is True and u["box"] is False
+
+
+def test_page_old_api_without_strategies_hides_the_menu_and_other_errors_can_be_retried(page):
+    u = page("""
+      const out = {};
+      let p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 404, { detail: "Not Found" });
+      out.old = { box: p.el("bt-strategy-box").hidden, note: p.el("bt-strategy-note").textContent, button: !!p.el("bt-strategy-note").querySelector("button") };
+      p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 500, { detail: "<b>guasto</b>" });
+      const note = p.el("bt-strategy-note");
+      out.err = { text: note.textContent, html: note.innerHTML, button: note.querySelector("button").textContent, cls: note.className,
+                  options: p.el("bt-strategy").options.length };
+      note.querySelector("button").click(); await p.settle();
+      await p.respond("/api/strategies", 200, CATALOG());
+      out.retried = { note: note.hidden, options: p.el("bt-strategy").options.length, sent: p.sentTo("/api/strategies") };
+      p = await loaded({ strategies: "manual" });
+      await p.respond("/api/strategies", 200, { strategies: "boh" });
+      out.shape = p.el("bt-strategy-note").textContent;
+      return out;
+    """)
+    assert u["old"] == {"box": True, "note": "Strategie: solo medie mobili (questa API non ha /api/strategies).", "button": False}
+    assert u["err"]["text"] == "Strategie: catalogo non caricato (errore 500: <b>guasto</b>); per ora solo le medie mobili.Riprova"
+    assert u["err"]["html"] == "" and u["err"]["button"] == "Riprova" and "error" in u["err"]["cls"] and u["err"]["options"] == 1
+    assert u["retried"] == {"note": True, "options": 2, "sent": 2}
+    assert u["shape"].startswith("Strategie: catalogo non caricato (risposta non valida)")
+
+
+def test_page_rsi_fields_come_from_the_catalog_and_the_request_has_no_sma(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      """ + RSI_PICK + """
+      const main = p.el("bt-strategy-main").children, more = p.el("bt-strategy-more-fields").children;
+      const shape = { main: main.map(l => [l.attrs.for, l.children[0].textContent, l.children[1].id, l.children[1].type,
+                                           l.children[1].attrs.min, l.children[1].attrs.max]),
+                      more: more.map(l => l.attrs.for), moreHidden: p.el("bt-strategy-more").hidden, mainHidden: p.el("bt-strategy-main").hidden,
+                      sma: [p.el("bt-short-box").hidden, p.el("bt-long-box").hidden], sigma: [sp("sigma").type, sp("sigma").attrs.inputmode] };
+      p.el("bt-run").click(); await p.settle();
+      const q = p.query("/api/backtest?");
+      await p.backtested(BT({ strategy: "rsi_macd_fuzzy", params: %s }));
+      const costs = p.query("/api/backtest/costs"), params = p.el("bt-params").textContent;
+      // Torna alle medie mobili: i campi RSI spariscono, le SMA tornano, la richiesta è quella di sempre.
+      p.change("bt-strategy", "moving_average_crossover");
+      const back = { main: p.el("bt-strategy-main").children.length, hidden: p.el("bt-strategy-main").hidden, more: p.el("bt-strategy-more").hidden };
+      p.el("bt-run").click(); await p.settle();
+      return { shape, q, costs, back, ma: p.query("/api/backtest?"), params };
+    """ % json.dumps(RSI_PARAMS))
+    s = u["shape"]
+    assert s["main"] == [["bt-sp-rsi_window", "RSI (candele)", "bt-sp-rsi_window", "number", "2", "200"],
+                         ["bt-sp-macd_fast", "MACD veloce", "bt-sp-macd_fast", "number", "2", "200"],
+                         ["bt-sp-macd_slow", "MACD lenta", "bt-sp-macd_slow", "number", "2", "400"],
+                         ["bt-sp-macd_signal", "Segnale MACD", "bt-sp-macd_signal", "number", "2", "200"],
+                         ["bt-sp-sto_k", "Stocastico %K (candele)", "bt-sp-sto_k", "number", "2", "200"]]
+    assert len(s["more"]) == 10 and s["more"][0] == "bt-sp-sto_smooth" and s["moreHidden"] is False and s["mainHidden"] is False
+    assert s["sma"] == [True, True] and s["sigma"] == ["text", "decimal"]
+    assert u["q"] == RSI_QUERY and u["costs"] == RSI_QUERY, "strategia e soli suoi campi, mai le SMA"
+    assert u["back"] == {"main": 0, "hidden": True, "more": True} and u["ma"] == FIRST_QUERY
+    assert "strategia RSI + MACD + stocastico (regole fuzzy) (RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1)" in u["params"]
+
+
+def test_page_wrong_strategy_field_is_not_sent_and_opens_the_other_parameters(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      """ + RSI_PICK + """
+      sp("rsi_window").value = "1"; sp("sigma").value = "0";
+      const before = p.sentTo("/api/backtest");
+      p.el("bt-run").click(); await p.settle();
+      const out = { sent: p.sentTo("/api/backtest") - before, text: p.el("bt-params").textContent, focus: p.look().focus,
+                    invalid: [sp("rsi_window").attrs["aria-invalid"], sp("sigma").attrs["aria-invalid"], sp("macd_fast").attrs["aria-invalid"]] };
+      sp("rsi_window").value = "7";
+      p.el("bt-strategy-more").open = false;
+      p.el("bt-run").click(); await p.settle();
+      out.more = { open: p.el("bt-strategy-more").open, focus: p.look().focus, sent: p.sentTo("/api/backtest") - before };
+      // Valori scritti in RSI restano tornando a RSI dopo le medie mobili.
+      p.change("bt-strategy", "moving_average_crossover"); """ + RSI_PICK + """
+      out.kept = [sp("rsi_window").value, sp("sigma").value];
+      return out;
+    """)
+    assert u["sent"] == 0 and u["focus"] == "bt-sp-rsi_window"
+    assert u["text"] == ("Errore: RSI (candele): scrivi un numero intero tra 2 e 200. "
+                         "Ampiezza delle gaussiane (σ): scrivi un numero maggiore di 0 e al massimo 10.")
+    assert u["invalid"] == ["true", "true", None]
+    assert u["more"] == {"open": True, "focus": "bt-sp-sigma", "sent": 0}
+    assert u["kept"] == ["7", "0"]
+
+
+def test_page_ma_only_studies_are_locked_for_rsi_and_the_others_send_the_strategy(page):
+    u = page(SP + """
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => { p.el(id).open = true; (p.el(id).listeners.toggle || []).forEach(f => f({})); };
+      """ + RSI_PICK + """
+      p.el("bt-run").click(); await p.settle();
+      await p.backtested(BT({ strategy: "rsi_macd_fuzzy", params: %s }));
+      const sum = (s) => ({ disabled: p.el(`study-${s}-summary`).attrs["aria-disabled"] || null,
+                            described: p.el(`study-${s}-summary`).attrs["aria-describedby"] || null,
+                            lock: p.el(`study-${s}-lock`).hidden ? "" : p.el(`study-${s}-lock`).textContent });
+      const locks = Object.fromEntries(["holdout", "mc", "signal", "grid", "multi"].map(s => [s, sum(s)]));
+      // Clic sul titolo bloccato: non si apre; aperto lo stesso (da codice), nessuna richiesta e il motivo nel riquadro.
+      let prevented = false;
+      p.el("study-holdout-summary").listeners.click.forEach(f => f({ preventDefault: () => { prevented = true; } }));
+      open("study-holdout"); open("study-grid"); open("study-mc"); await p.settle();
+      const out = { locks, prevented, holdout: p.sentTo("/api/backtest/holdout"), grid: p.sentTo("/api/backtest/grid"),
+                    body: p.el("study-grid-body").textContent, mc: p.query("/api/backtest/monte-carlo") };
+      // Di nuovo le medie mobili: dopo il backtest gli studi si sbloccano.
+      p.change("bt-strategy", "moving_average_crossover");
+      p.el("bt-run").click(); await p.settle(); await p.backtested(BT());
+      out.after = sum("holdout");
+      return out;
+    """ % json.dumps(RSI_PARAMS))
+    lock = {"disabled": "true", "described": None, "lock": "Solo per «Incrocio di medie mobili»: cerca coppie di medie."}
+    assert u["locks"]["holdout"] == {**lock, "described": "study-holdout-lock"} and u["locks"]["grid"] == {**lock, "described": "study-grid-lock"}
+    for s in ("mc", "signal", "multi"):
+        assert u["locks"][s] == {"disabled": None, "described": None, "lock": ""}, s
+    assert u["prevented"] is True and u["holdout"] == 0 and u["grid"] == 0
+    assert u["body"] == "Solo per «Incrocio di medie mobili»: cerca coppie di medie."
+    assert u["mc"] == {**RSI_QUERY, "method": "shuffle"}, "gli altri studi mandano strategia e campi"
+    assert u["after"] == {"disabled": None, "described": None, "lock": ""}
+
+
+def test_page_lens_only_with_target_and_stop_only_finer_candles_and_only_in_the_backtest_request(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const lens = () => ({ disabled: p.el("bt-lens").disabled, value: p.el("bt-lens").value,
+        off: p.el("bt-lens-off").hidden ? "" : p.el("bt-lens-off").textContent,
+        on: p.el("bt-lens").options.filter(o => !o.disabled).map(o => o.value) });
+      const out = { start: lens(), labels: p.el("bt-lens").options.map(o => o.textContent) };
+      p.input("bt-target", "10"); out.target = lens();
+      p.input("bt-stop", "5"); out.both = lens();
+      p.change("bt-lens", "5m");
+      p.el("bt-run").click(); await p.settle();
+      out.q = p.query("/api/backtest?");
+      await p.backtested(BT());
+      out.costs = p.query("/api/backtest/costs");
+      // Candele da 1 ora: 1h non è più fine e non si sceglie; da 1 minuto nessuna lente.
+      p.change("bt-interval", "1h"); out.hour = lens();
+      p.change("bt-lens", "1h"); p.change("bt-interval", "1d"); p.change("bt-interval", "1h"); out.reset = lens();
+      p.change("bt-interval", "1m"); out.minute = lens();
+      // Stop svuotato dopo aver scelto la lente: la lente non parte.
+      p.change("bt-interval", "1d"); p.change("bt-lens", "15m"); p.input("bt-stop", "");
+      p.el("bt-run").click(); await p.settle();
+      out.noStop = p.query("/api/backtest?");
+      return out;
+    """)
+    assert u["labels"] == ["Nessuna (regola prudente)", "1 minuto", "5 minuti", "15 minuti", "30 minuti", "1 ora"]
+    spenta = "Lente spenta: servono take profit e stop loss (o trailing stop), altrimenti nessuna candela tocca due livelli."
+    assert u["start"] == {"disabled": True, "value": "off", "off": spenta, "on": ["off", "1m", "5m", "15m", "30m", "1h"]}
+    assert u["target"]["disabled"] is True and u["both"]["disabled"] is False and u["both"]["off"] == ""
+    assert u["q"] == {**FIRST_QUERY, "stop_loss_pct": "5", "take_profit_pct": "10", "lens": "5m"}
+    assert u["costs"] == {**FIRST_QUERY, "stop_loss_pct": "5", "take_profit_pct": "10"}, "i costi non usano la lente"
+    assert u["hour"]["on"] == ["off", "1m", "5m", "15m", "30m"] and u["reset"]["value"] == "off"
+    assert u["minute"] == {"disabled": True, "value": "off", "off": "Lente non disponibile: non ci sono candele più fini di 1 minuto.", "on": ["off"]}
+    assert "lens" not in u["noStop"]
+    assert '"lens"' in SCRIPT[SCRIPT.index("const JOB_BACKTEST_ONLY"):SCRIPT.index("const JOB_ID_RE")], "mai negli studi come lavoro"
+
+
+def test_page_lens_answer_shows_the_assumption_and_the_ambiguous_bars(page):
+    u = page("""
+      const p = await loaded();
+      const used = { requested: "5m", used: true, reason: null, interval: "5m", period: "60d", data_source: "yfinance", rows: 17280,
+                     start: "2026-10-01T13:30:00", end: "2026-11-27T20:55:00", sha256: "c".repeat(64) };
+      const v = await p.backtested(BT({ lens: { used: true, ambiguous_bars: 3, resolved: 2, unresolved: 1 } }, { assumptions: { lens: used } }));
+      return { assume: v["bt-assumptions-body"].html, more: v["more-stats-body"].html };
+    """)
+    assert '<span>Lente</span><span data-field="lens">5 minuti, 17.280 candele dal 2026-10-01 13:30 al 2026-11-27 20:55 (ora UTC) (periodo 60d)</span>' in u["assume"]
+    assert "Lente sulle barre ambigue" in u["more"] and "Barre ambigue 3 · decise dalla lente 2 · regola prudente 1" in u["more"]
+
+
+def test_page_status_shows_the_strategy_and_its_exits_in_the_bot(page):
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "regola",
+          "trade": {"entry_order_id": "o1", "entry_bar": "2026-12-01", "entry_price": 101.23, "stop_level": 96.1685, "target_level": 111.353,
+                    "trailing_level": None, "peak": 104, "checked_through": "2026-12-04", "rebuilt": False},
+          "stopped": True, "last_exit": None, "prudent_bars": 0, "note": None}
+    fired = {"bar": "2026-12-05", "reason": "take_profit", "level_price": 111.353, "fill_price": 111.3, "order_id": "o2", "at": "x"}
+    u = page("""
+      const rows = (p) => [...p.el("status").innerHTML.matchAll(/<span>(.*?)<\\/span><span>(.*?)<\\/span>/g)].map(m => [m[1], m[2]]);
+      const out = {};
+      let p = await loaded();
+      out.ma = rows(p);
+      p = await loaded({}, STATUS({ strategy: "rsi_macd_fuzzy", params: { short_window: null, long_window: null, fee_bps: 5 },
+        strategy_params: %s, strategy_exits: %s, last_signal: { action: "SELL", close: 111.3, strategy_exit: { state: {}, fired: %s } } }));
+      out.rsi = rows(p);
+      p = await loaded({}, STATUS({ strategy_exits: null }));
+      out.off = rows(p);
+      const evil = "<img src=x onerror=a()>";
+      p = await loaded({}, STATUS({ strategy_exits: { stop_loss_pct: 5, note: evil, trade: { entry_bar: evil, entry_price: 1 } } }));
+      out.evil = p.el("status").innerHTML;
+      return out;
+    """ % (json.dumps(RSI_PARAMS), json.dumps(ex), json.dumps(fired)))
+    ma = dict(u["ma"])
+    assert ma["Strategia"] == "Incrocio di medie mobili (SMA) · SMA 20 / 50" and "SMA" not in ma
+    assert "Uscite della strategia" not in ma, "stato senza la chiave (server di prima): nessuna riga"
+    rsi = dict(u["rsi"])
+    assert rsi["Strategia"] == "RSI + MACD + stocastico (regole fuzzy) · RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"
+    assert rsi["Uscite della strategia"] == ("stop 5% · target 10% · trailing spento; in posizione da 101,23 (candela 2026-12-01): "
+        "stop 96,17, target 111,35; candele controllate fino al 2026-12-04; niente rientro finché il segnale non torna a 0")
+    assert rsi["Ultima uscita della strategia"] == "take profit sulla candela 2026-12-05: livello 111,35, eseguita a 111,30"
+    assert dict(u["off"])["Uscite della strategia"] == "spente"
+    assert "<img" not in u["evil"] and "&lt;img" in u["evil"]
+
+
+def test_page_catalog_fixture_is_the_real_catalog(page):
+    """CATALOG() dei test è la risposta vera (15 campi di RSI: 5 in vista e 10 in «Altri parametri»), API e sito."""
+    from fastapi.testclient import TestClient
+
+    import main
+    from web import static_api
+    from web.report import strategies_response
+
+    fake = page("return CATALOG();")
+    assert fake == strategies_response(None) == static_api.strategies()
+    with TestClient(main.app) as client:
+        assert client.get("/api/strategies").json() == fake
+    rsi = fake["strategies"][1]
+    assert len(rsi["params"]) == 15 and run_js("STRATEGY_MAIN_FIELDS") == 5
+    u = page(f"""
+      const p = await loaded();
+      {RSI_PICK}
+      return {{ main: p.el("bt-strategy-main").children.length, more: p.el("bt-strategy-more-fields").children.length,
+               hidden: p.el("bt-strategy-more").hidden }};
+    """)
+    assert u == {"main": 5, "more": 10, "hidden": False}
+
+
+def test_page_lens_incomplete_reason_is_shown_in_the_lens_row(page):
+    """Candele della lente incomplete o illeggibili (I22, 200 con la regola prudente): la riga «Lente» dà il motivo dell'API."""
+    from web.report import LENS_INCOMPLETE_REASON
+
+    reason = LENS_INCOMPLETE_REASON.format(lens="5m")
+    lens = {"requested": "5m", "used": False, "reason": reason, "interval": "5m", "period": "60d", "data_source": None,
+            "rows": 0, "start": None, "end": None, "sha256": None}
+    u = page("""
+      const p = await loaded();
+      const v = await p.backtested(BT({}, { assumptions: { lens: %s } }));
+      return { assume: v["bt-assumptions-body"].html, more: v["more-stats-body"].html };
+    """ % json.dumps(lens))
+    assert f'<span>Lente</span><span data-field="lens">{html.escape(reason, quote=False)}</span>' in u["assume"]
+    assert "Lente sulle barre ambigue" not in u["more"], "senza metrics.lens nessuna riga delle barre ambigue"
+
+
+def test_page_status_with_only_the_exit_state_in_the_last_signal(page):
+    """status.json di bot_once con gli stop accesi e ancora nessun segnale: last_signal = {"strategy_exit": {...}} (I23)."""
+    state = {"version": 1, "trade": None, "stopped": False, "last_exit": None, "prudent_bars": 0}
+    ex = {"stop_loss_pct": 5, "take_profit_pct": 10, "trailing_pct": None, "rule": "regola", "trade": None, "stopped": False,
+          "last_exit": None, "prudent_bars": 0, "note": None}
+    u = page("""
+      const rows = (p) => [...p.el("status").innerHTML.matchAll(/<span>(.*?)<\\/span><span>(.*?)<\\/span>/g)].map(m => [m[1], m[2]]);
+      const p = await loaded({}, STATUS({ strategy_exits: %s, last_signal: { strategy_exit: { state: %s, fired: null } } }));
+      return { rows: rows(p), look: p.look(), badge: p.el("badge").textContent };
+    """ % (json.dumps(ex), json.dumps(state)))
+    rows = dict(u["rows"])
+    assert u["look"]["state"]["status"] == "ok" and u["look"]["note"]["status"]["hidden"], "nessun errore nella sezione"
+    assert rows["Ultimo segnale"] == "—" and "Ultima uscita della strategia" not in rows and "Ultimo ordine saltato" not in rows
+    assert rows["Uscite della strategia"] == "stop 5% · target 10% · trailing spento"
+    assert u["badge"] == "STOPPED"
+
+
+def test_page_use_bot_config_brings_the_strategy_its_fields_and_the_stops(page):
+    status = {"symbol": "BTC-USD", "strategy": "rsi_macd_fuzzy",
+              "params": {"short_window": None, "long_window": None, "fee_bps": 5, "slippage_bps": 0, "initial_capital": 10000,
+                         "position_size_pct": 100, "trade_quantity": 0, "sizer": "percent", "interval": "1d", "period": "2y"},
+              "strategy_params": {**RSI_PARAMS, "stop_loss_pct": 5.0, "take_profit_pct": 10.0},
+              "strategy_exits": {"stop_loss_pct": 5.0, "take_profit_pct": 10.0, "trailing_pct": None, "trade": None, "stopped": False,
+                                 "last_exit": None, "prudent_bars": 0, "note": None}}
+    u = page(SP + """
+      const p = await loaded({}, STATUS(%s));
+      await p.backtested(BT());
+      p.change("bt-target", "3"); p.input("bt-stop", "2"); p.change("bt-lens", "5m");
+      p.el("bt-bot").click(); await p.settle();
+      const out = { q: p.query("/api/backtest?"), note: p.el("bt-bot-note").textContent, strategy: p.el("bt-strategy").value,
+                    rsi: sp("rsi_window").value, lens: p.el("bt-lens").value, form: p.form() };
+      // Strategia che il menu non ha (catalogo non arrivato): il resto è caricato, il backtest non parte.
+      const q = await loaded({ strategies: "manual" }, STATUS(%s));
+      await q.backtested(BT());
+      const before = q.sentTo("/api/backtest?");
+      q.el("bt-bot").click(); await q.settle();
+      out.unknown = { note: q.el("bt-bot-note").textContent, sent: q.sentTo("/api/backtest?") - before, strategy: q.el("bt-strategy").value,
+                      symbol: q.el("bt-symbol").value };
+      return out;
+    """ % (json.dumps(status), json.dumps(status)))
+    assert u["strategy"] == "rsi_macd_fuzzy" and u["rsi"] == "7" and u["lens"] == "off"
+    assert u["q"] == {**RSI_QUERY, "symbol": "BTC-USD", "rsi_window": "7", "stop_loss_pct": "5", "take_profit_pct": "10"}
+    assert (u["form"]["stop_loss_pct"], u["form"]["take_profit_pct"], u["form"]["trailing_pct"]) == ("5", "10", "")
+    assert u["note"] == ("Configurazione del bot caricata: BTC-USD, candele 1d, periodo 2y, strategia RSI + MACD + stocastico (regole fuzzy). "
+                         "Stop del bot caricati: stop loss 5% · take profit 10%. Lente tolta: il bot non la usa.")
+    assert u["unknown"]["sent"] == 0 and u["unknown"]["strategy"] == "moving_average_crossover" and u["unknown"]["symbol"] == "BTC-USD"
+    assert u["unknown"]["note"] == ("Il bot usa la strategia «RSI + MACD + stocastico (regole fuzzy)», che il modulo non ha (catalogo delle "
+        "strategie in caricamento): simbolo, candele, periodo, capitale e costi sono caricati; scegli la strategia ed esegui il backtest. "
+        "Stop del bot caricati: stop loss 5% · take profit 10%.")
+
+
+@needs_node
+def test_history_keeps_strategy_and_lens_and_reads_old_entries_as_moving_averages():
+    body = {**HBODY, "metrics": {**HBODY["metrics"], "strategy": "rsi_macd_fuzzy", "params": RSI_PARAMS},
+            "assumptions": {**HASSUME, "lens": {"requested": "5m", "used": False, "reason": "x"}}}
+    e = run_js(f"historyEntry({json.dumps(body)}, 0, 'r1')")
+    assert e["strategy"] == "rsi_macd_fuzzy" and e["lens"] == "5m"
+    assert e["strategy_params"] == {k: v for k, v in RSI_PARAMS.items() if k not in
+                                    ("initial_capital", "fee_bps", "risk_free_rate", "execution", "slippage_bps", "position_size_pct",
+                                     "stop_loss_pct", "take_profit_pct", "trailing_pct")}
+    ma = run_js(f"historyEntry({json.dumps({**HBODY, 'metrics': {**HBODY['metrics'], 'strategy': 'moving_average_crossover'}})}, 0, 'm1')")
+    assert "strategy" not in ma and "lens" not in ma, "medie mobili: la voce di sempre"
+    hostile = {**hist_entry(1), "strategy": "rsi_macd_fuzzy", "strategy_params": {"rsi_window": 7, "<b>": 1, "fee_bps": 5, "sigma": "x"}, "lens": "2m"}
+    clean = run_js(f"historySanitize([{json.dumps(hostile)}]).entries[0]")
+    assert clean["strategy_params"] == {"rsi_window": 7} and "lens" not in clean
+    keys = run_js(f"""(() => {{ const a = historyEntry({json.dumps(body)}, 0, 'a'), b = historyEntry({json.dumps(HBODY)}, 0, 'b');
+      const c = {{ ...a, lens: undefined }}; return [historyKey(a) === historyKey(b), historyKey(a) === historyKey(c),
+      historyKey(b) === historyKey(historyEntry({json.dumps(HBODY)}, 5, 'z'))]; }})()""")
+    assert keys == [False, False, True]
+    cmp = run_js(f"historyCompare([{json.dumps(hist_entry(1))}, historyEntry({json.dumps(body)}, 0, 'r1')])")
+    rows = {r["label"]: [c["text"] for c in r["cells"]] for g in cmp["groups"] for r in g["rows"]}
+    assert rows["Strategia"] == ["Incrocio di medie mobili (SMA)", "RSI + MACD + stocastico (regole fuzzy)"]
+    assert rows["Parametri della strategia"] == ["—", "RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"]
+    assert rows["SMA breve / lunga"] == ["6 / 50", "—"] and rows["Lente"] == ["nessuna", "5 minuti"]
+    assert cmp["heads"][1]["sub"] == "SPY 1d · RSI 7 · MACD 12/26/9 · stocastico 14/3 · soglia 0,1"
+
+
+def test_page_history_redo_puts_strategy_fields_and_lens_back(page):
+    rsi_entry = {**hist_entry(1, params={"stop_loss_pct": 5.0, "take_profit_pct": 10.0}), "strategy": "rsi_macd_fuzzy",
+                 "strategy_params": {"rsi_window": 7, "sigma": 0.25}, "lens": "15m"}
+    stored = json.dumps([rsi_entry, {**hist_entry(2), "strategy": "ignota_x", "strategy_params": {}}])
+    u = page(SP + f"""
+      const p = await loaded({{ local: "real", localSaved: {{ "{HKEY}": {json.dumps(stored)} }} }});
+      await p.backtested(BT());
+      {OPEN_HISTORY}
+      const redo = (id) => p.el("history-table").listeners.click.forEach(f => f({{ target: {{ closest: (sel) =>
+        sel === "button[data-redo]" ? {{ dataset: {{ redo: id }} }} : null }} }}));
+      const table = p.el("history-table").innerHTML;
+      redo("k1-x"); await p.settle();
+      const out = {{ table, q: p.query("/api/backtest", -1), strategy: p.el("bt-strategy").value, sigma: sp("sigma").value, lens: p.el("bt-lens").value }};
+      await p.backtested(BT());
+      const before = p.sentTo("/api/backtest?");
+      redo("k2-x"); await p.settle();
+      out.unknown = {{ sent: p.sentTo("/api/backtest?") - before, text: p.el("bt-params").textContent }};
+      return out;
+    """)
+    assert u["strategy"] == "rsi_macd_fuzzy" and u["sigma"] == "0,25" and u["lens"] == "15m"
+    assert u["q"]["strategy"] == "rsi_macd_fuzzy" and u["q"]["rsi_window"] == "7" and u["q"]["sigma"] == "0.25" and u["q"]["lens"] == "15m"
+    assert "short_window" not in u["q"] and u["q"]["dataset"] == SHA_A
+    assert "<th scope=\"col\">Strategia</th>" in u["table"] and "RSI 7 · MACD —/—/— · stocastico —/— · soglia —" in u["table"]
+    assert u["unknown"]["sent"] == 0 and u["unknown"]["text"].startswith("Errore: la prova usa la strategia «ignota_x», che il modulo non ha")
+
+
+def test_page_static_site_reads_the_catalog_from_python(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { strategies: () => ({ default: "moving_average_crossover", strategies: [] }) }, index: { symbols: {} } })`);
+      const ok = await s.run('staticGet("/api/strategies", new URLSearchParams())');
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) }, api: {}, index: { symbols: {} } })`);
+      const old = await s.run('staticGet("/api/strategies", new URLSearchParams())');
+      return { ok, old, asked: s.sentTo("/api/") };
+    """)
+    assert u["ok"] == {"ok": True, "status": 200, "body": {"default": "moving_average_crossover", "strategies": []}}
+    assert u["old"]["status"] == 404 and "non disponibile senza server" in u["old"]["body"]["detail"]
+    assert u["asked"] == 0
+    # Senza server il catalogo si chiede quando Python c'è (dopo il primo backtest), mai all'apertura.
+    assert 'if (STATIC && pyLoaded && strategyState === "idle") loadStrategies();' in function_body("backtest")
+    assert re.search(r"\nif \(!STATIC\) loadStrategies\(\);", SCRIPT)
+
+
+def test_smoke_scripts_cover_round10():
+    dash = (ROOT / "tools" / "smoke_dashboard.sh").read_text(encoding="utf-8")
+    static = (ROOT / "tools" / "smoke_static.sh").read_text(encoding="utf-8")
+    for text in (dash, static):
+        for needle in ('set("bt-strategy", "rsi_macd_fuzzy")', 'set("bt-lens", "5m")', "Uscite della strategia", "exitsText(",
+                       "STOP_LOSS_PCT=5 TAKE_PROFIT_PCT=10", "Stop del bot caricati", "study-${s}-summary", "scrollWidth"):
+            assert needle in text, needle
+        assert "il bot non li applica" not in text and "Stop svuotati: il bot non li usa." not in text
+    assert "$API_URL/api/strategies" in dash and "check_round10 \"[$W×$H]\"" in dash
+    assert "static_api.strategies()" in static and "check_round10_static \"[$W×$H]\"" in static
+    assert 'header access-control-allow-origin -H "Origin: $PAGE_ORIGIN" "$API_URL/api/strategies"' in dash, "CORS della GET con PAGES=1"
+    # I23: status.json di bot_once con il solo stato delle uscite in last_signal (stop accesi, nessun segnale ancora).
+    assert 's["last_signal"] = {"strategy_exit": {"state":' in static and 'assert u["signal"] == "—" and u["fired"] is None' in static
+
+
+# ------------------------------------------- Giro 11: metriche relative, profilo di rischio, mesi (voci 30, 44 e 60)
+# I casi dei mesi del bot (Piano del giro 11, 3.6) sono quelli della fixture condivisa del Lotto D,
+# tests/fixtures/bot_months.json (10 casi, con «extreme» ed «extreme_sums» aggiunti in revisione): la pagina deve dare
+# esattamente il loro `expected`, cioè core.bot_months.bot_monthly sulle stesse righe. La regola è quella del server.
+from core.bot_months import BOT_MONTHS_RULE as BOT_MONTHS_RULE_TEXT, bot_monthly  # noqa: E402
+
+FIXTURE_BOT_MONTHS = Path(__file__).resolve().parent / "fixtures" / "bot_months.json"
+BOT_MONTH_FIXTURE = json.loads(FIXTURE_BOT_MONTHS.read_text(encoding="utf-8"))
+BOT_MONTH_NAMES = ("base", "gap", "mock", "invalid", "same_month", "empty", "zero_equity", "formats", "extreme", "extreme_sums")
+BOT_MONTH_CASES = [(c["name"], c["rows"]) for c in BOT_MONTH_FIXTURE]
+BOT_MONTH_EXPECTED = {c["name"]: c["expected"] for c in BOT_MONTH_FIXTURE}
+
+
+def _row(ts, equity, price, source="yahoo"):
+    return {"timestamp": ts, "equity": equity, "price": price, "data_source": source}
+
+
+# Righe che JSON e CSV possono dare e che la regola scarta o accetta allo stesso modo in Python e in JS (I27 dopo le
+# revisioni): booleani e testi non sono numeri, il timestamp vale solo se la regex copre tutto il testo (niente «\n»
+# finale), equity 0 valida e prezzo 0 no, fusi diversi da UTC scartati.
+BOT_MONTH_EDGE_ROWS = [
+    _row("2026-01-02T10:00:00+00:00", 10000, 100), _row("2026-01-03T10:00:00+00:00", True, 100),
+    _row("2026-01-04T10:00:00+00:00", 10010, False), _row("2026-01-05T10:00:00+00:00", "10020", 100),
+    _row("2026-01-06T10:00:00+00:00", 10030, "100"), _row("2026-01-07T10:00:00+00:00\n", 10040, 100),
+    _row("2026-01-08T10:00:00-00:00", 10050, 100), _row(" 2026-01-09T10:00:00Z", 10060, 100),
+    _row("2026-01-10T10:00:00.1234567890Z", 10070, 100), _row(20260111, 10080, 100), _row(None, 10090, 100),
+    _row("2026-01-31T10:00:00Z", 10100, 101), {"timestamp": "2026-02-01T10:00:00Z", "equity": 10150},
+    _row("2026-02-27T10:00:00Z", 0, 100), _row("2026-03-31T10:00:00Z", 10, 100, None), ["2026-03-31T11:00:00Z", 10, 100],
+    "testo", None, _row("2026-04-30T10:00:00Z", 12, 99.5, "mock"),
+]
+
+
+def test_bot_month_fixture_has_the_ten_cases_of_the_lot_d():
+    assert tuple(c["name"] for c in BOT_MONTH_FIXTURE) == BOT_MONTH_NAMES
+    for name, rows in BOT_MONTH_CASES:   # la fixture è proprio la funzione del server
+        assert bot_monthly(rows) == BOT_MONTH_EXPECTED[name], name
+
+
+def _same_json(a, b) -> bool:
+    """Stesso JSON a meno di 1 contro 1.0 (JSON.stringify non scrive «.0»): numeri uguali, booleani mai uguali a 0/1."""
+    def norm(x):
+        if isinstance(x, bool) or x is None or isinstance(x, str):
+            return x
+        if isinstance(x, (int, float)):
+            return ("n", float(x))
+        if isinstance(x, list):
+            return [norm(v) for v in x]
+        return {k: norm(v) for k, v in x.items()}
+    return norm(a) == norm(b)
+
+
+def _js_bot_monthly_all(cases):
+    return run_js("[" + ", ".join(f"botMonthly({json.dumps(rows)})" for _, rows in cases) + "]")
+
+
+@needs_node
+def test_bot_monthly_in_the_page_is_exactly_the_shared_rule():
+    got = _js_bot_monthly_all(BOT_MONTH_CASES)
+    assert len(got) == len(BOT_MONTH_NAMES) == 10
+    for (name, _), g in zip(BOT_MONTH_CASES, got):
+        # Uguaglianza esatta (stessi numeri bit per bit, stesse chiavi, null dove Python ha None).
+        assert _same_json(g, BOT_MONTH_EXPECTED[name]), (name, g, BOT_MONTH_EXPECTED[name])
+    # Righe al limite fuori dalla fixture: stessa risposta della funzione del server.
+    edge = run_js(f"botMonthly({json.dumps(BOT_MONTH_EDGE_ROWS)})")
+    ref = bot_monthly(BOT_MONTH_EDGE_ROWS)
+    assert _same_json(edge, ref), (edge, ref)
+    assert ref["summary"]["skipped_rows"] == 14 and ref["cycles"] == 5 and ref["months"][2]["return_pct"] is None
+
+
+@needs_node
+def test_bot_monthly_hand_checked_values_of_the_plan():
+    by = dict(zip([c[0] for c in BOT_MONTH_CASES], _js_bot_monthly_all(BOT_MONTH_CASES)))
+    b = by["base"]
+    assert [m["month"] for m in b["months"]] == ["2026-01", "2026-02", "2026-04"]
+    jan, feb, apr = b["months"]
+    assert jan["return_pct"] == (10100 / 10000 - 1) * 100 and jan["buy_hold_pct"] == (101 / 100 - 1) * 100 and jan["partial"]
+    assert feb["return_pct"] == (10302.01 / 10100 - 1) * 100 and abs(feb["return_pct"] - 2.0) < 1e-3
+    assert feb["buy_hold_pct"] == (100 / 101 - 1) * 100 and not feb["partial"] and not feb["simulated"]
+    assert apr["gap_before"] and apr["partial"] and apr["simulated"] and apr["mock_cycles"] == 1 and apr["cycles"] == 2
+    s = b["summary"]
+    assert s["full_months"] == 1 and s["simulated_months"] == 1 and s["mean_full_pct"] == feb["return_pct"]
+    assert s["compounded_pct"] == (10404 / 10000 - 1) * 100 and abs(s["compounded_pct"] - 4.04) < 1e-9
+    assert (b["first"], b["last"], b["cycles"]) == ("2026-01-15T10:00:00+00:00", "2026-04-30T10:00:00+00:00", 6)
+    # Mesi composti = rendimento totale (test del Piano), anche con un mese di pausa.
+    for name in ("base", "gap", "mock"):
+        prod = 1.0
+        for m in by[name]["months"]:
+            prod *= 1 + m["return_pct"] / 100
+        assert abs((prod - 1) * 100 - by[name]["summary"]["compounded_pct"]) <= 1e-12 * 100, name
+    assert by["invalid"]["summary"]["skipped_rows"] == 5 and by["invalid"]["cycles"] == 3
+    assert by["same_month"]["months"][0]["partial"] and not by["same_month"]["months"][0]["gap_before"]
+    assert by["same_month"]["summary"]["mean_full_pct"] is None and by["same_month"]["summary"]["full_months"] == 0
+    assert by["empty"] == {"first": None, "last": None, "cycles": 0, "months": [], "summary": {
+        "months": 0, "full_months": 0, "simulated_months": 0, "mean_full_pct": None, "buy_hold_mean_full_pct": None,
+        "positive_full_months": 0, "compounded_pct": None, "buy_hold_compounded_pct": None, "skipped_rows": 0}}
+    z = by["zero_equity"]["months"]
+    assert z[1]["return_pct"] == -100.0 and z[2]["return_pct"] is None and by["zero_equity"]["summary"]["compounded_pct"] is None
+    f = by["formats"]
+    assert f["months"][0]["cycles"] == 4 and f["months"][0]["start"] == "2026-01-31T23:59:59Z" and f["summary"]["skipped_rows"] == 0
+    assert by["gap"]["months"][2]["gap_before"] and by["gap"]["summary"]["full_months"] == 2   # febbraio e maggio
+    assert by["mock"]["months"][2]["simulated"] and by["mock"]["summary"]["full_months"] == 2   # febbraio e aprile
+    # Numeri estremi (I27 dopo le revisioni): un rendimento, una media o un composto non finito è null, mai Infinity.
+    e, es = by["extreme"], by["extreme_sums"]
+    assert e["months"][1]["return_pct"] is None and e["months"][3]["buy_hold_pct"] is None
+    assert e["summary"]["full_months"] == 3 and e["summary"]["mean_full_pct"] == 5e305   # media dei 2 mesi interi con un rendimento
+    assert e["summary"]["compounded_pct"] is None and e["summary"]["buy_hold_compounded_pct"] is None
+    assert es["summary"]["buy_hold_mean_full_pct"] is None and es["summary"]["buy_hold_compounded_pct"] == 1e308
+
+
+def test_bot_months_rule_in_the_page_is_the_one_of_the_server():
+    m = re.search(r'const BOT_MONTHS_RULE = ((?:"[^"]*"\s*\+?\s*)+);', SCRIPT)
+    assert m, "BOT_MONTHS_RULE non trovato"
+    page_rule = "".join(json.loads(x) for x in re.findall(r'"[^"]*"', m.group(1)))
+    try:
+        from core.bot_months import BOT_MONTHS_RULE
+    except ImportError:
+        BOT_MONTHS_RULE = BOT_MONTHS_RULE_TEXT   # prima del merge del Lotto D: il testo del Piano (3.2)
+    assert page_rule == BOT_MONTHS_RULE
+
+
+def flat(markup: str) -> str:
+    """Testo del markup con gli spazi ridotti a uno e le entità sciolte, come lo legge chi guarda la pagina."""
+    return re.sub(r"\s+", " ", html.unescape(text_of(markup))).strip()
+
+
+R11_REL = {"method": "Rendimenti per barra…", "bars": 454, "dropped_bars": 0, "few_bars": False, "beta": 0.4703,
+       "alpha_annual_pct": -3.06, "correlation": 0.6854, "tracking_error_pct": 14.74, "information_ratio": -0.541,
+       "active_return_annual_pct": -7.97, "notes": []}
+
+
+def _profile(**extra):
+    p = {"bars": 455, "max_drawdown_pct": -14.65, "annual_volatility_pct": 13.88, "total_return_pct": -6.21,
+         "recovery_factor": -0.424, "time_under_water_bars": None, "time_under_water_days": None,
+         "time_under_water_text": "non recuperato (sotto il massimo da 185 barre)",
+         "worst_drawdown": {"depth_pct": -14.65, "peak": "2025-05-02", "trough": "2025-09-18", "recovery": None,
+                            "recovered": False, "bars_under_water": 185},
+         "avg_time_under_water_bars": 6.4, "drawdowns": 17, "recovered_drawdowns": 16, "level": "intermedio",
+         "level_text": "intermedio (né prudente né aggressivo)", "recovery": "non recuperato",
+         "recovery_text": "non recuperato: a fine periodo l'equity è ancora sotto il massimo prima del drawdown peggiore"}
+    p.update(extra)
+    return p
+
+
+R11_RULES = ("Soglie nostre, da tarare: prudente se max drawdown < 10% e volatilità annua < 15%; aggressivo se max drawdown > 25%; "
+         "altrimenti intermedio.")
+R11_RISK = {"thresholds": {"prudent_max_drawdown_pct": 10.0, "prudent_max_volatility_pct": 15.0, "aggressive_max_drawdown_pct": 25.0,
+                       "fast_recovery_bars": 20, "slow_recovery_bars": 100, "min_bars": 30},
+        "rules": R11_RULES, "strategy": _profile(),
+        "benchmark": _profile(level="aggressivo", level_text="aggressivo (max drawdown oltre il 25%)", time_under_water_bars=40,
+                              time_under_water_days=58.0, time_under_water_text="40 barre", recovery="medio",
+                              recovery_text="medio (da 20 a 100 barre)", max_drawdown_pct=-26.1)}
+R11_SUMMARY = {"rule": "…", "months": 4, "full_months": 2, "partial_months": ["2024-11", "2025-03"], "mean_full_pct": 4.998,
+           "benchmark_mean_full_pct": 6.5, "mean_all_pct": 0.37, "benchmark_mean_all_pct": None, "positive_full_months": 1,
+           "benchmark_positive_full_months": 2, "compounded_pct": 0.1, "benchmark_compounded_pct": None, "note": None}
+
+
+@needs_node
+def test_relative_view_rows_notes_and_old_api():
+    v = run_js(f"relativeView({json.dumps(R11_REL)})")
+    assert v["rows"] == [["beta", "Beta", "0,4703"], ["alpha_annual_pct", "Alfa annua %", "-3,06"],
+                         ["correlation", "Correlazione", "0,6854"], ["tracking_error_pct", "Tracking error %", "14,74"],
+                         ["information_ratio", "Information ratio", "-0,541"]]
+    assert v["notes"] == [] and v["method"] == "Rendimenti per barra…" and v["few"] is False
+    flat = run_js(f'relativeView({json.dumps({**R11_REL, "beta": None, "correlation": None, "information_ratio": None, "few_bars": True, "notes": ["Buy & Hold senza variazioni", 3]})})')
+    assert [r[2] for r in flat["rows"]] == ["—", "-3,06", "—", "14,74", "—"] and flat["notes"] == ["Buy & Hold senza variazioni"]
+    assert flat["few"] is True
+    assert run_js("[relativeView(undefined), relativeView(null), relativeView([]), relativeView('x')]") == [None] * 4
+
+
+@needs_node
+def test_risk_view_line_sides_and_missing_profile():
+    v = run_js(f"riskView({json.dumps(R11_RISK)})")
+    assert v["line"] == ("Profilo di rischio: intermedio · Buy & Hold: aggressivo · recupero del drawdown peggiore: non recuperato")
+    assert v["rules"] == R11_RULES
+    s, b = v["strategy"], v["benchmark"]
+    assert s["tuw"] == "non recuperato (sotto il massimo da 185 barre)" and b["tuw"] == "40 barre (58 giorni)"
+    assert (s["avg"], s["factor"], s["maxDD"], s["vol"], s["drawdowns"]) == ("6,4 barre", "-0,424", "-14,65", "13,88", "17 (recuperati 16)")
+    assert s["levelText"] == "intermedio (né prudente né aggressivo)" and b["recoveryText"] == "medio (da 20 a 100 barre)"
+    # Meno di 30 barre: nessuna classe; una classe che la pagina non conosce non diventa un colore (e si scrive com'è).
+    few = run_js(f'riskView({json.dumps({**R11_RISK, "strategy": _profile(level=None, level_text="non classificato: meno di 30 barre", recovery=None, recovery_text="non classificato: meno di 30 barre"), "benchmark": _profile(level="estremo", level_text="")})})')
+    assert few["line"] == "Profilo di rischio: non classificato · Buy & Hold: non classificato · recupero del drawdown peggiore: non classificato"
+    assert few["strategy"]["levelText"] == "non classificato: meno di 30 barre" and few["benchmark"]["level"] is None
+    assert few["benchmark"]["levelText"] == "estremo"
+    assert run_js("[riskView(undefined), riskView({}), riskView({ strategy: null }), riskView([])]") == [None] * 4
+
+
+MONTHS_SUM_JS = f"monthBars({MONTHS_JS}, {json.dumps(R11_SUMMARY)})"
+
+
+@needs_node
+def test_month_bars_from_the_backtest_and_from_the_bot():
+    v = run_js(MONTHS_SUM_JS)
+    assert [(b["month"], b["s"], b["b"], b["partial"]) for b in v["bars"]] == [
+        ("2024-11", 1.5, -2, True), ("2024-12", -0.004, 3, False), ("2025-01", 10, 10, False), ("2025-03", -10, None, True)]
+    assert (v["mean"], v["benchMean"], v["lo"], v["hi"]) == (4.998, 6.5, -10, 10)
+    old = run_js(f"monthBars({MONTHS_JS})")
+    assert old["mean"] is None and old["benchMean"] is None and not any(b["partial"] for b in old["bars"])
+    bot = run_js("monthBars(" + json.dumps(BOT_MONTH_EXPECTED["base"]["months"]) + ", " +
+                 json.dumps(BOT_MONTH_EXPECTED["base"]["summary"]) + ")")
+    assert [(b["month"], b["partial"], b["simulated"], b["gap"]) for b in bot["bars"]] == [
+        ("2026-01", True, False, False), ("2026-02", False, False, False), ("2026-04", True, True, True)]
+    assert bot["bars"][1]["b"] == (100 / 101 - 1) * 100 and bot["mean"] == bot["bars"][1]["s"]
+    assert run_js("[monthBars(null), monthBars(undefined)]") == [None, None]
+    assert run_js("monthBars([], null)") == {"bars": [], "mean": None, "benchMean": None, "lo": 0, "hi": 0}
+
+
+def _bars(svg):
+    return [dict(re.findall(r'(data-[\w-]+|fill|stroke)="([^"]*)"', r.group(1)), title=html.unescape(r.group(2)))
+            for r in re.finditer(r'<rect class="mb-bar"([^>]*)><title>(.*?)</title></rect>', svg)]
+
+
+@needs_node
+def test_month_bars_svg_marks_partial_and_simulated_months_and_draws_the_means():
+    svg = run_js(f'monthBarsSvg({MONTHS_SUM_JS}, {{ id: "t", series: "Strategia", bench: "Buy & Hold" }})')
+    bars = _bars(svg)
+    assert len(bars) == 7, "due barre a mese, nessuna per il Buy & Hold senza numero"
+    assert [b["data-series"] for b in bars] == ["s", "b", "s", "b", "s", "b", "s"]
+    partial = [b for b in bars if b.get("data-partial") == "1"]
+    assert {b["data-month"] for b in partial} == {"2024-11", "2025-03"} and all(b["fill"].startswith("url(#t-p") for b in partial)
+    assert all("parziale" in b["title"] for b in partial) and bars[2]["title"] == "2024-12 · Strategia 0,00%"
+    assert bars[1]["title"] == "2024-11 · Buy & Hold -2,00% · parziale" and bars[1]["fill"] == "url(#t-pb)"
+    assert re.search(r'<text class="mb-mean-label" data-series="s"[^>]*>media mesi interi \+5,00%</text>', svg)
+    assert re.search(r'<text class="mb-mean-label" data-series="b"[^>]*>B&amp;H \+6,50%</text>', svg)
+    assert len(re.findall(r'<line class="mb-mean"[^>]*stroke-dasharray', svg)) == 2
+    aria = html.unescape(re.search(r'role="img" aria-label="([^"]*)"', svg).group(1))
+    assert aria == ("4 mesi, 2 parziali; media dei mesi interi: Strategia +5,00%, Buy & Hold +6,50%; "
+                    "migliore 2025-01 +10,00%, peggiore 2025-03 -10,00%")
+    assert re.search(r'<svg class="month-bars" width="600" height="200" viewBox="0 0 600 200"', svg)
+    old = run_js(f'monthBarsSvg(monthBars({MONTHS_JS}), {{ id: "t" }})')
+    assert "mb-mean" not in old and "media dei mesi interi non disponibile" in old and "data-partial" not in old
+    # Mesi del bot simulati: bordo rosso e «dati simulati» nel titolo; due anni di mesi: 22 px a mese (la regione scorre).
+    ref = BOT_MONTH_EXPECTED["base"]
+    bot = run_js(f'monthBarsSvg(monthBars({json.dumps(ref["months"])}, {json.dumps(ref["summary"])}), {{ id: "b", series: "Bot" }})')
+    sim = [b for b in _bars(bot) if b.get("data-simulated") == "1"]
+    assert len(sim) == 2 and all(b["stroke"] == "#ef4444" and b["title"].endswith("· parziale, dopo una pausa · dati simulati") for b in sim)
+    long = [{"month": f"{2024 + i // 12}-{i % 12 + 1:02d}", "return_pct": 1, "benchmark_pct": -1} for i in range(40)]
+    assert re.search(r'width="880" height="200"', run_js(f"monthBarsSvg(monthBars({json.dumps(long)}), {{ width: 340 }})"))
+    assert re.search(r'width="1200"', run_js(f"monthBarsSvg(monthBars({json.dumps(long)}), {{ width: 1200 }})"))
+
+
+def test_round11_places_are_in_the_page_once_and_the_charts_scroll_inside_their_region():
+    for element_id in ("bt-risk", "more-stats-relative", "more-stats-relative-body", "more-stats-relative-note", "more-stats-risk",
+                       "more-stats-risk-body", "more-stats-risk-rules", "monthly-chart", "boteq-months", "boteq-months-title",
+                       "boteq-months-note", "boteq-months-body"):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    assert re.search(r'<div class="bt-note" id="bt-risk" role="note" hidden>', HTML)
+    assert re.search(r'<div id="monthly-chart" class="scroll" tabindex="0" role="region" aria-label="[^"]+" hidden>', HTML)
+    assert re.search(r'<div id="more-stats-risk-body" class="scroll" tabindex="0" role="region" aria-labelledby="more-stats-risk-title">', HTML)
+    # Il grafico dei mesi del bot sta in una regione che scorre, con il nome del titolo «Mesi del bot».
+    assert '<div id="boteq-months-chart" class="scroll" tabindex="0" role="region" aria-labelledby="boteq-months-title">' in SCRIPT
+    # Colore della classe sempre con la parola (mai solo colore): le tre classi hanno un colore e la parola scritta.
+    assert re.search(r"\.risk-prudente \{ color:#22c55e; \} \.risk-intermedio \{ color:#fcd34d; \} \.risk-aggressivo \{ color:#f87171; \}", HTML)
+
+
+def test_page_backtest_shows_relative_metrics_risk_profile_and_month_bars(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ monthly_returns: {MONTHS_JS}, monthly_summary: {json.dumps(R11_SUMMARY)},
+                                     relative_metrics: {json.dumps(R11_REL)}, risk_profile: {json.dumps(R11_RISK)} }}));
+      const get = (id) => ({{ html: p.el(id).innerHTML, text: p.el(id).textContent, hidden: !!p.el(id).hidden }});
+      const out = Object.fromEntries(["more-stats-relative", "more-stats-relative-body", "more-stats-relative-note", "more-stats-risk",
+        "more-stats-risk-body", "more-stats-risk-rules", "bt-risk", "monthly-chart", "monthly-note", "monthly", "bt-params"].map(id => [id, get(id)]));
+      p.run("backtest()"); await p.settle();
+      await p.backtested(BT({{}}, {{ monthly_returns: {MONTHS_JS} }}));
+      const old = Object.fromEntries(["more-stats-relative", "more-stats-risk", "bt-risk", "monthly-chart", "monthly-note", "bt-params"].map(id => [id, get(id)]));
+      return {{ out, old }};
+    """)
+    o, old = u["out"], u["old"]
+    assert not o["more-stats-relative"]["hidden"] and not o["more-stats-risk"]["hidden"] and not o["bt-risk"]["hidden"]
+    tiles = {f: re.sub(r"\s+", " ", text_of(t)).strip() for f, t in re.findall(r'<div class="stat" data-field="([\w]+)">(.*?)</div>', o["more-stats-relative-body"]["html"])}
+    assert tiles == {"beta": "Beta 0,4703", "alpha_annual_pct": "Alfa annua % -3,06", "correlation": "Correlazione 0,6854",
+                     "tracking_error_pct": "Tracking error % 14,74", "information_ratio": "Information ratio -0,541"}
+    assert o["more-stats-relative-note"]["text"] == "Metodo: Rendimenti per barra…"
+    rows = {f: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+            for f, r in re.findall(r'<tr data-field="(\w+)">(.*?)</tr>', o["more-stats-risk-body"]["html"])}
+    assert rows["level"] == ["Classe", "intermedio (né prudente né aggressivo)", "aggressivo (max drawdown oltre il 25%)"]
+    assert rows["time_under_water"] == ["Tempo sotto il massimo (drawdown peggiore)", "non recuperato (sotto il massimo da 185 barre)",
+                                        "40 barre (58 giorni)"]
+    assert rows["recovery_factor"][1:] == ["-0,424", "-0,424"] and rows["max_drawdown_pct"][1:] == ["-14,65", "-26,10"]
+    assert '<span class="risk-word risk-aggressivo">aggressivo (max drawdown oltre il 25%)</span>' in o["more-stats-risk-body"]["html"]
+    assert o["more-stats-risk-rules"]["text"] == R11_RULES
+    assert flat(o["bt-risk"]["html"]) == "Profilo di rischio: intermedio · Buy & Hold: aggressivo · recupero del drawdown peggiore: non recuperato"
+    assert '<span class="risk-word risk-intermedio">intermedio</span>' in o["bt-risk"]["html"]
+    assert not o["monthly-chart"]["hidden"] and len(_bars(o["monthly-chart"]["html"])) == 7
+    assert "mb-mean-label" in o["monthly-chart"]["html"] and "tratteggiate = mesi parziali" in o["monthly-note"]["text"]
+    assert not o["monthly"]["hidden"] and "<table" in o["monthly"]["html"], "la tabella resta: alternativa testuale del grafico"
+    # API più vecchia (senza le chiavi del giro 11): nessun blocco nuovo, barre senza medie, nessun errore.
+    assert old["more-stats-relative"]["hidden"] and old["more-stats-risk"]["hidden"] and old["bt-risk"]["hidden"]
+    assert not old["monthly-chart"]["hidden"] and "mb-mean" not in old["monthly-chart"]["html"]
+    assert "media non disponibile con questa API" in old["monthly-note"]["text"] and "Errore" not in old["bt-params"]["text"]
+
+
+def test_page_round11_server_texts_are_never_inserted_as_markup(page):
+    bad = "<img src=x onerror=alert(1)>"
+    rel = {**R11_REL, "beta": None, "notes": [bad], "method": bad}
+    risk = {**R11_RISK, "rules": bad, "strategy": _profile(level=bad, level_text=bad, recovery=bad, recovery_text=bad, time_under_water_text=bad)}
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT({{}}, {{ relative_metrics: {json.dumps(rel)}, risk_profile: {json.dumps(risk)},
+        monthly_returns: [{{ month: "2025-01", return_pct: 1, benchmark_pct: 2 }}], monthly_summary: {{ note: {json.dumps(bad)} }} }}));
+      // Il markup scritto con innerHTML (le note e le soglie vanno con textContent: lì il testo resta testo).
+      return {{ markup: ["more-stats-relative-body", "more-stats-risk-body", "bt-risk", "monthly-chart"].map(id => p.el(id).innerHTML).join("\\n"),
+               text: ["more-stats-relative-note", "more-stats-risk-rules", "monthly-note"].map(id => [p.el(id).innerHTML, p.el(id).textContent]) }};
+    """)
+    assert "<img" not in u["markup"] and "&lt;img" in u["markup"], u["markup"]
+    assert all(h == "" and bad in t for h, t in u["text"]), u["text"]
+
+
+BOT_I27 = {"symbol": "SPY", "initial_capital": 10000.0, "source": "state_db", "reserve": False, "rule": BOT_MONTHS_RULE_TEXT,
+           **BOT_MONTH_EXPECTED["base"], "notes": []}
+
+
+def test_page_bot_months_after_the_equity_with_chart_table_and_notes(page):
+    u = page(f"""
+      const p = await loaded();
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      const before = p.sentTo("/api/bot/equity/monthly");
+      await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [
+        {{ timestamp: "2026-12-01T10:00:00", price: 100, equity: 10000, data_source: "yahoo" }}] }});
+      const q = p.calls.filter(c => c.url.includes("/api/bot/equity/monthly")).map(c => c.url);
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      const ok = {{ hidden: p.el("boteq-months").hidden, note: p.el("boteq-months-note").textContent, html: p.el("boteq-months-body").innerHTML }};
+      // Aggiornamento con il riquadro aperto: andamento e poi mesi; un 500 lascia i mesi di prima e dà «Riprova».
+      await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS());
+      await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] }});
+      await p.respond("/api/bot/equity/monthly", 500, {{}});
+      const err = {{ note: p.el("boteq-months-note").textContent, kept: p.el("boteq-months-body").innerHTML === ok.html,
+        button: (p.el("boteq-months-note").querySelector("button") || {{}}).textContent }};
+      p.el("boteq-months-note").querySelector("button").click(); await p.settle();
+      const retried = p.open("/api/bot/equity/monthly").length;
+      return {{ before, q, ok, err, retried }};
+    """)
+    assert u["before"] == 0, "i mesi si chiedono dopo l'andamento, non insieme"
+    assert len(u["q"]) == 1 and u["q"][0].endswith("/api/bot/equity/monthly"), u["q"]
+    ok = u["ok"]
+    assert not ok["hidden"] and ok["note"].startswith(BOT_MONTHS_RULE_TEXT) and "Fonte: dall'archivio del server" in ok["note"]
+    assert "riserva" not in ok["note"]
+    assert '<span class="badge danger">dati simulati</span>' in ok["html"] and "1 mese con cicli su dati simulati" in text_of(ok["html"])
+    rows = {m: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+            for m, r in re.findall(r'<tr data-month="([\d-]+)">(.*?)</tr>', ok["html"])}
+    assert rows == {"2026-01": ["2026-01", "+1,00", "+1,00", "2", "parziale"], "2026-02": ["2026-02", "+2,00", "-0,99", "2", "intero"],
+                    "2026-04": ["2026-04", "+0,99", "+2,00", "2", "parziale: dopo una pausa · dati simulati (1 ciclo)"]}
+    t = flat(ok["html"])
+    assert "Mesi interi su dati veri 1 di 3" in t and "Media dei mesi interi bot +2,00% · B&H -0,99%" in t
+    assert "Composto" in t and "bot +4,04% · B&H +2,00%" in t
+    assert len(_bars(ok["html"])) == 6 and 'aria-labelledby="boteq-months-title"' in ok["html"]
+    e = u["err"]
+    assert e["kept"] and e["button"] == "Riprova" and e["note"].startswith("Mesi non disponibili (errore 500). Mesi mostrati: quelli di prima.")
+    assert u["retried"] == 1
+
+
+def test_page_bot_months_404_reserve_and_empty(page):
+    u = page(f"""
+      const open = async (p, prefix = "") => {{ p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+        await p.respond(prefix + "/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "memory", rows: [] }}); }};
+      const a = await loaded(); await open(a);
+      await a.respond("/api/bot/equity/monthly", 404, {{ detail: "Not Found" }});
+      const notFound = {{ note: a.el("boteq-months-note").textContent, body: a.el("boteq-months-body").textContent }};
+      const b = await loaded(); await open(b);
+      await b.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, "reserve": True, "source": "memory", "notes": ["Dalla memoria del server: solo gli ultimi cicli (al massimo 2000), si azzera al riavvio"]})});
+      const reserve = b.el("boteq-months-note").textContent;
+      const c = await loaded(); await open(c);
+      await c.respond("/api/bot/equity/monthly", 200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
+      const c2 = await loaded(); await open(c2);
+      await c2.respond("/api/bot/equity/monthly", 200, {{ months: "x" }});
+      return {{ notFound, reserve, empty: c.el("boteq-months-body").textContent, bad: c2.el("boteq-months-note").textContent }};
+    """)
+    assert u["notFound"]["note"].startswith("Mesi non disponibili: il server non ha ancora /api/bot/equity/monthly.")
+    assert u["notFound"]["body"] == ""
+    assert "Conto di riserva (Render), separato da quello della VM: i mesi sono di quel conto." in u["reserve"]
+    assert "Fonte: dalla memoria del server: solo gli ultimi cicli." in u["reserve"] and "al massimo 2000" in u["reserve"]
+    assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
+    assert u["bad"].startswith("Mesi non disponibili: risposta non valida.")
+
+
+def test_page_bot_months_say_how_many_months_the_means_use(page):
+    # full_months conta anche i mesi interi senza rendimento: la pagina non deve far credere che la media sia su quelli.
+    bodies = {name: {**BOT_I27, **BOT_MONTH_EXPECTED[name]} for name in ("base", "extreme", "extreme_sums")}
+    bodies["edge"] = {**BOT_I27, **bot_monthly(BOT_MONTH_EDGE_ROWS)}
+    u = page(f"""
+      const out = {{}};
+      for (const [name, body] of Object.entries({json.dumps(bodies)})) {{
+        const p = await loaded();
+        p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({{}})); await p.settle();
+        await p.respond("/api/bot/equity?", 200, {{ symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] }});
+        await p.respond("/api/bot/equity/monthly", 200, body);
+        out[name] = p.el("boteq-months-body").innerHTML;
+      }}
+      return out;
+    """)
+    t = {k: flat(v) for k, v in u.items()}
+    assert "Media dei mesi interi bot +2,00% · B&H -0,99% Composto" in t["base"] and "media su" not in t["base"]
+    # extreme: 3 mesi interi, febbraio senza rendimento del bot e aprile senza quello del B&H; composti null.
+    assert "Mesi interi su dati veri 3 di 5" in t["extreme"]
+    assert "(media su 2 mesi: gli altri mesi interi non hanno un rendimento)" in t["extreme"]
+    assert "Composto bot — · B&H —" in t["extreme"] and "—%" not in t["extreme"]
+    # extreme_sums: tutti i mesi interi hanno un rendimento, ma la somma del B&H supera 1.8e308: media null, nessun conteggio.
+    assert "media su" not in t["extreme_sums"] and "B&H — " in t["extreme_sums"] and "Infinity" not in t["extreme_sums"]
+    assert "(media su 1 mese per il bot e 2 mesi per il B&H: gli altri mesi interi non hanno un rendimento)" in t["edge"]
+    assert "Righe scartate 14" in t["edge"]
+
+
+def test_page_static_bot_months_use_every_row_of_the_csv(page):
+    # 1 500 righe orarie dal 1° gennaio: con le ultime 1000 (come l'andamento) gennaio sparirebbe.
+    lines = ["timestamp,price,cash,equity,position,action,data_source,orders_blocked"]
+    for i in range(1500):
+        day, hour = divmod(i, 24)
+        month, dom = (1, day + 1) if day < 31 else (2, day - 30) if day < 59 else (3, day - 58)
+        lines.append(f"2026-{month:02d}-{dom:02d}T{hour:02d}:00:00+00:00,{100 + i / 100},0,{10000 + i},1,HOLD,yahoo,false")
+    csv = "\\n".join(lines)
+    u = page(f"""
+      const s = makePage({{ staticSite: true }}); await s.settle();
+      const got = s.run('staticGet("/api/bot/equity/monthly", new URLSearchParams())');
+      await s.settle();
+      const call = s.calls.find(c => c.url.includes("state/equity.csv"));
+      call.done = true; call.resolve({{ ok: true, status: 200, text: async () => "{csv}" }});
+      const missing = s.run('staticGet("/api/bot/equity/monthly", new URLSearchParams())');
+      await s.settle();
+      const call2 = s.calls.filter(c => c.url.includes("state/equity.csv"))[1];
+      call2.done = true; call2.resolve({{ ok: false, status: 404, text: async () => "" }});
+      return {{ got: await got, missing: await missing }};
+    """)
+    b = u["got"]["body"]
+    assert u["got"]["status"] == 200 and b["source"] == "equity.csv" and b["reserve"] is False and b["rule"] == BOT_MONTHS_RULE_TEXT
+    assert [m["month"] for m in b["months"]] == ["2026-01", "2026-02", "2026-03"] and b["cycles"] == 1500
+    assert b["first"] == "2026-01-01T00:00:00+00:00" and b["notes"] == [] and b["initial_capital"] is None
+    m = u["missing"]
+    assert m["status"] == 200 and m["body"]["months"] == [] and m["body"]["summary"]["months"] == 0
+
+
+# ------------------------------------------------ Correzioni della revisione del giro 11 (Lotto C)
+BOT_OPEN_JS = """
+      p.el("boteq-box").open = true; p.el("boteq-box").listeners.toggle.forEach(f => f({})); await p.settle();
+      const round = async (status, body) => {
+        await p.respond("/api/bot/equity?", 200, { symbol: "SPY", initial_capital: 10000, source: "state_db", rows: [] });
+        await p.respond("/api/bot/equity/monthly", status, body);
+      };
+      const tick = async () => { await p.tick(); await p.respond("/api/status", 200, STATUS()); await p.respond("/api/logs", 200, LOGS()); };
+"""
+
+
+def test_page_bot_months_same_answer_does_not_redraw_the_scrolling_regions(page):
+    # Con il riquadro aperto refresh() richiede i mesi ogni 10 s: con la stessa risposta il corpo non si riscrive (le
+    # regioni #boteq-months-chart e #boteq-months-table restano gli stessi nodi: scorrimento di lato e fuoco non si
+    # perdono). Una risposta diversa, o i mesi di nuovo dopo «Nessun ciclo», si disegnano.
+    other = {**BOT_I27, "months": BOT_I27["months"][:2]}
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(200, {json.dumps(BOT_I27)});
+      const box = p.el("boteq-months-body"), html = box.innerHTML, first = box.writes;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      const same = {{ writes: box.writes, html: box.innerHTML === html }};
+      await tick(); await round(200, {json.dumps(other)});
+      const changed = {{ writes: box.writes, html: box.innerHTML !== html }};
+      await tick(); await round(200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
+      const empty = box.textContent;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      const back = {{ writes: box.writes, html: box.innerHTML === html }};
+      // I27 → «Nessun ciclo» → lo stesso I27: l'ultimo disegno è proprio I27, eppure il corpo (ora testo) va riscritto.
+      await tick(); await round(200, {json.dumps({**BOT_I27, **BOT_MONTH_EXPECTED["empty"]})});
+      const empty2 = box.textContent;
+      await tick(); await round(200, {json.dumps(BOT_I27)});
+      return {{ first, same, changed, empty, back, empty2, again: {{ writes: box.writes, html: box.innerHTML === html,
+                table: box.innerHTML.includes('id="boteq-months-table"') && box.textContent.includes("2026-") }} }};
+    """)
+    assert u["first"] == 1 and u["same"] == {"writes": 1, "html": True}, u
+    assert u["changed"] == {"writes": 2, "html": True}, u
+    assert u["empty"] == "Nessun ciclo registrato: i mesi compaiono dopo il primo ciclo del bot."
+    assert u["back"] == {"writes": 3, "html": True}, "dopo il testo «Nessun ciclo» i mesi uguali a prima si ridisegnano"
+    assert u["empty2"] == u["empty"], u["empty2"]
+    assert u["again"] == {"writes": 4, "html": True, "table": True}, "I27 → «Nessun ciclo» → I27: il corpo torna alla tabella"
+    assert '<div id="boteq-months-body" tabindex="-1"></div>' in HTML
+
+
+def test_page_bot_months_new_cycles_keep_side_scroll_and_focus(page):
+    # Sulla VM il mese in corso cambia a ogni ciclo (cycles, rendimenti): il corpo si riscrive e le regioni che scorrono
+    # sono nodi nuovi. Scorrimento di lato e fuoco su #boteq-months-table devono restare, non tornare a zero / sul body.
+    more = {**BOT_I27, "months": [*BOT_I27["months"][:-1], {**BOT_I27["months"][-1], "cycles": BOT_I27["months"][-1]["cycles"] + 1}]}
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(200, {json.dumps(BOT_I27)});
+      const box = p.el("boteq-months-body"), region = (id) => box.querySelectorAll(".scroll[id]").find(e => e.id === id);
+      const table0 = region("boteq-months-table"), chart0 = region("boteq-months-chart");
+      table0.scrollLeft = 140; chart0.scrollLeft = 75; table0.focus();
+      const writes0 = box.writes;
+      await tick(); await round(200, {json.dumps(more)});
+      const doc = p.ctx.document, table1 = region("boteq-months-table"), chart1 = region("boteq-months-chart");
+      return {{ redrawn: box.writes - writes0, fresh: table1 !== table0 && chart1 !== chart0,
+                table: table1.scrollLeft, chart: chart1.scrollLeft, focus: doc.activeElement === table1,
+                focusId: doc.activeElement && doc.activeElement.id }};
+    """)
+    assert u["redrawn"] == 1 and u["fresh"], "i cicli nuovi dell'ultimo mese riscrivono il corpo (nodi nuovi)"
+    assert u["table"] == 140 and u["chart"] == 75, u
+    assert u["focus"] and u["focusId"] == "boteq-months-table", u
+
+
+def test_page_bot_months_retry_says_retrying_and_keeps_the_focus(page):
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(500, {{}});
+      const note = p.el("boteq-months-note"), first = note.querySelector("button");
+      first.focus(); first.click(); await p.settle();
+      const during = {{ text: first.textContent, aria: first.getAttribute("aria-disabled"), open: p.open("/api/bot/equity/monthly").length }};
+      first.click(); await p.settle();   // un secondo clic durante l'attesa non fa partire un'altra richiesta
+      const twice = p.open("/api/bot/equity/monthly").length;
+      await p.respond("/api/bot/equity/monthly", 503, {{}});
+      const second = note.querySelector("button"), active = p.run("document.activeElement");
+      const failed = {{ fresh: second !== first, focused: active === second, text: second.textContent, aria: second.getAttribute("aria-disabled") }};
+      second.click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      const ok = {{ focus: p.run("document.activeElement && document.activeElement.id"), button: !!note.querySelector("button") }};
+      // Nell'attesa la persona va su un campo del backtest: il fuoco resta lì, sia se va male sia se va bene.
+      await tick(); await round(500, {{}});
+      note.querySelector("button").focus(); note.querySelector("button").click(); await p.settle();
+      p.el("bt-symbol").focus();
+      await p.respond("/api/bot/equity/monthly", 500, {{}});
+      const away1 = p.run("document.activeElement.id");
+      note.querySelector("button").click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 200, {json.dumps(BOT_I27)});
+      return {{ during, twice, failed, ok, away1, away2: p.run("document.activeElement.id") }};
+    """)
+    assert u["during"] == {"text": "Riprovo…", "aria": "true", "open": 1} and u["twice"] == 1, u
+    assert u["failed"] == {"fresh": True, "focused": True, "text": "Riprova", "aria": None}, u["failed"]
+    assert u["ok"] == {"focus": "boteq-months-body", "button": False}, "riuscito: il fuoco va sul contenuto, non sul body"
+    assert u["away1"] == "bt-symbol" and u["away2"] == "bt-symbol", u
+
+
+def test_page_bot_months_same_error_keeps_the_retry_button_and_its_focus(page):
+    # Con il riquadro aperto refresh() richiede i mesi ogni 10 s. Se l'errore resta lo stesso, la nota non si riscrive
+    # (come setState() con noteKey): il pulsante «Riprova» che ha il fuoco resta lo stesso nodo, il fuoco non cade sul
+    # body. Un errore diverso aggiorna la nota (pulsante nuovo).
+    u = page(f"""
+      const p = await loaded();
+      {BOT_OPEN_JS}
+      await round(500, {{}});
+      const note = p.el("boteq-months-note"), first = note.querySelector("button");
+      first.focus(); first.click(); await p.settle();
+      await p.respond("/api/bot/equity/monthly", 500, {{}});        // «Riprova» con lo stesso errore
+      const retried = note.querySelector("button");
+      const afterRetry = {{ same: retried === first, focused: p.run("document.activeElement") === retried,
+                           text: retried.textContent, aria: retried.getAttribute("aria-disabled") }};
+      await tick(); await round(500, {{}});                           // giro automatico, stesso errore
+      const kept = note.querySelector("button");
+      const round2 = {{ same: kept === retried, focused: p.run("document.activeElement") === kept, text: kept.textContent,
+                        label: kept.getAttribute("aria-label"), note: note.textContent }};
+      await tick(); await round(503, {{}});                           // errore diverso: la nota si aggiorna
+      const changed = note.querySelector("button");
+      return {{ afterRetry, round2, other: {{ fresh: changed !== kept, note: note.textContent, text: changed.textContent,
+                                            label: changed.getAttribute("aria-label") }} }};
+    """)
+    assert u["afterRetry"] == {"same": True, "focused": True, "text": "Riprova", "aria": None}, u["afterRetry"]
+    r = u["round2"]
+    assert r["same"] and r["focused"], "stesso errore al giro dopo: stesso pulsante, fuoco ancora lì"
+    assert r["text"] == "Riprova" and r["label"] == "Riprova: mesi del bot", r
+    assert r["note"].startswith("Mesi non disponibili (errore 500).") and r["note"].count("Mesi non disponibili") == 1, r
+    o = u["other"]
+    assert o["fresh"] and o["note"].startswith("Mesi non disponibili (errore 503).") and "errore 500" not in o["note"], o
+    assert o["text"] == "Riprova" and o["label"] == "Riprova: mesi del bot", o
+
+
+def test_page_risk_class_of_buy_and_hold_without_profile_is_a_dash(page):
+    u = page(f"""
+      const out = [];
+      for (const bench of [null, "x", [1]]) {{
+        const p = await loaded();
+        await p.backtested(BT({{}}, {{ risk_profile: {{ ...{json.dumps(R11_RISK)}, benchmark: bench }} }}));
+        out.push({{ body: p.el("more-stats-risk-body").innerHTML, line: p.el("bt-risk").innerHTML }});
+      }}
+      return out;
+    """)
+    for o in u:
+        rows = {f: [text_of(c).strip() for c in re.findall(r"<t[hd][^>]*>.*?</t[hd]>", r)]
+                for f, r in re.findall(r'<tr data-field="(\w+)">(.*?)</tr>', o["body"])}
+        assert rows["level"] == ["Classe", "intermedio (né prudente né aggressivo)", "—"], rows["level"]
+        assert "null" not in o["body"] and "Buy &amp; Hold:" not in o["line"], o
+
+
+def test_page_relative_note_few_bars_once_and_notes_end_with_a_period(page):
+    # Riproduzione: SPY 1d, period=1mo, short_window=2, long_window=3 (dati mock): 18 barre, few_bars e la nota del server.
+    from fastapi.testclient import TestClient
+
+    import main
+    from web.report import REL_FLAT_STRATEGY_TEXT, RELATIVE_METHOD
+
+    with TestClient(main.app) as client:
+        rel = client.get("/api/backtest", params={"symbol": "SPY", "interval": "1d", "period": "1mo", "short_window": 2,
+                                                  "long_window": 3}).json()["relative_metrics"]
+    assert rel["few_bars"] is True and rel["notes"] == ["Meno di 30 barre: stime poco affidabili"], rel
+    two = {**rel, "notes": rel["notes"] + [REL_FLAT_STRATEGY_TEXT]}
+    old = {**rel, "notes": []}   # API senza la nota: la pagina dice lei «Poche barre»
+    u = page(f"""
+      const out = [];
+      for (const rel of {json.dumps([rel, two, old])}) {{
+        const p = await loaded();
+        await p.backtested(BT({{}}, {{ relative_metrics: rel }}));
+        out.push(p.el("more-stats-relative-note").textContent);
+      }}
+      return out;
+    """)
+    assert u[0] == "Meno di 30 barre: stime poco affidabili. Metodo: " + RELATIVE_METHOD, u[0]
+    assert u[1] == ("Meno di 30 barre: stime poco affidabili. " + REL_FLAT_STRATEGY_TEXT + ". Metodo: " + RELATIVE_METHOD), u[1]
+    assert u[2] == "Poche barre: stime poco affidabili. Metodo: " + RELATIVE_METHOD, u[2]
+    assert all(t.count("poco affidabili") == 1 for t in u), u
+
+
+@needs_node
+def test_month_bars_aria_label_singular_and_plural_partial():
+    one = [{"month": "2025-01", "return_pct": 1, "benchmark_pct": 2}, {"month": "2025-02", "return_pct": -1, "benchmark_pct": 1}]
+    a1 = run_js(f'monthBarsSvg(monthBars({json.dumps(one)}, {{ partial_months: ["2025-01"] }}), {{ id: "t" }})')
+    a2 = run_js(f'monthBarsSvg(monthBars({json.dumps(one)}, {{ partial_months: ["2025-01", "2025-02"] }}), {{ id: "t" }})')
+    assert 'aria-label="2 mesi, 1 parziale;' in a1, a1[:300]
+    assert 'aria-label="2 mesi, 2 parziali;' in a2, a2[:300]
+
+
+@needs_node
+def test_smoke_static_bot_month_cycles_use_the_page_number_format():
+    # La pagina scrive i cicli con num() (separatore delle migliaia): lo smoke li confronta nello stesso formato.
+    # Anche i cicli simulati (mock_cycles) nelle note, e in entrambi gli smoke (con e senza server).
+    for name in ("smoke_static.sh", "smoke_dashboard.sh"):
+        s = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        assert 'str(m["cycles"])' not in s and 'it(m["cycles"], 0)' in s, name
+        assert '%d %s)" % (m["mock_cycles"]' not in s and 'it(m["mock_cycles"], 0)' in s, name
+        src = re.search(r"^def it\(v, d=2, sign=False\):\n(?:    .*\n)+", s, re.M).group(0)
+        scope = {}
+        exec(src, scope)
+        for v in (0, 1, 7, 999, 1000, 1234, 1234567):
+            assert scope["it"](v, 0) == run_js(f"num({v})"), (name, v)
+        assert scope["it"](None, 0) == run_js("num(null)") == "—", name

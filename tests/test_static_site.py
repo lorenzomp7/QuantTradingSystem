@@ -144,7 +144,8 @@ def test_static_and_api_position_size_equal(monkeypatch):
         api_whole = client.get("/api/backtest", params=whole).json()
     mine = static_api.backtest(q, None)
     assert mine == api and mine["metrics"]["params"]["position_size_pct"] == 40.0
-    assert mine["assumptions"]["sizing"] == api["assumptions"]["sizing"] == {"position_size_pct": 40.0,
+    assert mine["assumptions"]["sizing"] == api["assumptions"]["sizing"] == {"sizer": "percent",
+                                                                             "position_size_pct": 40.0,
                                                                              "trade_quantity_modeled": False}
     assert static_api.costs(q, None) == api_costs
     assert mine["metrics"]["total_return_pct"] != api_whole["metrics"]["total_return_pct"]
@@ -321,7 +322,10 @@ def test_static_modules_do_not_import_server_only_packages():
 
 # ------------------------------------------------- Motore a eventi nel sito senza server (giro 4)
 @pytest.mark.parametrize("extra", [{"trade_quantity": "0"}, {"trade_quantity": "2.5"}, {"execution": "close"},
-                                   {"position_size_pct": "40"}])
+                                   {"position_size_pct": "40"},
+                                   # Rischio fisso per trade (giro 9, contratto I19), anche con il tetto e close.
+                                   {"sizer": "volatility", "risk_pct": "0.5", "atr_mult": "3", "atr_window": "10"},
+                                   {"sizer": "volatility", "position_size_pct": "30", "execution": "close"}])
 def test_static_event_backtest_matches_the_api(extra):
     import main
 
@@ -357,6 +361,10 @@ def test_browser_modules_run_the_event_backtest_without_config(tmp_path):
         "out = static_api.backtest({'symbol': 'SPY', 'period': '1y', 'short_window': '10', 'long_window': '30',"
         " 'engine': 'events', 'trade_quantity': '1'}, None)\n"
         "assert out['trades'] and 'config' not in [m for m in sys.modules if sys.modules[m] is not None]\n"
+        "vol = static_api.backtest({'symbol': 'SPY', 'period': '1y', 'short_window': '10', 'long_window': '30',"
+        " 'sizer': 'volatility'}, None)\n"
+        "assert vol['trades'] and vol['assumptions']['sizing']['sizer'] == 'volatility'\n"
+        "assert 'config' not in [m for m in sys.modules if sys.modules[m] is not None]\n"
         "print('ok')\n"
     )
     r = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)

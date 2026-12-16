@@ -10,6 +10,7 @@ stesso codice gira identico in locale (file `.env`) e sulla VM Oracle
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -67,6 +68,17 @@ _TRUE_WORDS = {"1", "true", "yes", "on"}
 _FALSE_WORDS = {"0", "false", "no", "off"}
 
 
+def _env_strict_float(name: str, default: float) -> float:
+    """Numero di configurazione: vuoto o assente = predefinito; un testo non numerico è un errore all'avvio."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero, ricevuto {raw!r}") from exc
+
+
 def _env_strict_bool(name: str, default: bool) -> bool:
     """Interruttore rigido: 1/true/yes/on, 0/false/no/off (maiuscole e spazi ai bordi non contano) o vuoto =
     predefinito; ogni altro testo è un errore all'avvio, non un «false» silenzioso."""
@@ -120,6 +132,34 @@ def _env_limit(name: str, default: int, lo: int, hi: int) -> int:
     return value
 
 
+_SIZERS = ("auto", "percent", "fixed", "volatility")
+
+
+def _exit_level(name: str, raw, hi: float, inclusive: bool) -> float | None:
+    """
+    Livello d'uscita della strategia nel bot (STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT), dalla variabile
+    grezza o da un numero: None, vuota o 0 = spento (None); altrimenti numero finito in (0, hi) o (0, hi]
+    (gli stessi limiti di `strategy.quant_model.EXIT_LIMITS`). Ogni altro valore è un errore all'avvio.
+    """
+    value = raw
+    if isinstance(raw, str):
+        value = None if not raw.strip() else raw
+        if value is not None:
+            try:
+                value = float(value)
+            except ValueError:
+                value = math.nan          # non numerico: lo rifiuta il controllo sotto, con il testo ricevuto
+    if value is None:
+        return None
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if ok and value == 0:
+        return None
+    if not (ok and value > 0 and (value <= hi if inclusive else value < hi)):
+        bound = f"{hi:g} (compreso)" if inclusive else f"{hi:g} (escluso)"
+        raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e {bound}, ricevuto {raw!r}")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Applicazione -------------------------------------------------------
@@ -147,6 +187,14 @@ class Settings:
     # --- Strategia ----------------------------------------------------------
     short_window: int = field(default_factory=lambda: _env_int("SHORT_WINDOW", 20))
     long_window: int = field(default_factory=lambda: _env_int("LONG_WINDOW", 50))
+    # Strategia del bot per nome (giro 10, voce 72, contratto I21): vuota = moving_average_crossover (le medie
+    # mobili di SHORT_WINDOW e LONG_WINDOW, il bot di sempre); rsi_macd_fuzzy = RSI + MACD + stocastico.
+    # STRATEGY_PARAMS = oggetto JSON con i soli campi specifici della strategia scelta (es. {"rsi_window": 7});
+    # vuota = predefiniti. Capitale, costi e quota restano le variabili di sempre. Lette grezze e normalizzate
+    # in __post_init__ (strategy in minuscolo, strategy_params come dict); un valore sbagliato è un errore
+    # all'avvio. Con i predefiniti config.py non importa strategy/.
+    strategy: str = field(default_factory=lambda: os.getenv("STRATEGY") or "")
+    strategy_params: dict = field(default_factory=lambda: os.getenv("STRATEGY_PARAMS") or "")
     initial_capital: float = field(default_factory=lambda: _env_float("INITIAL_CAPITAL", 10_000.0))
     fee_bps: float = field(default_factory=lambda: _env_bps("FEE_BPS", 5.0))
     # Slippage sul prezzo eseguito, a sfavore: acquisti a prezzo × (1 + s), vendite a
@@ -159,6 +207,15 @@ class Settings:
     position_size_pct: float = field(default_factory=lambda: _env_float("POSITION_SIZE_PCT", 100.0))
     # Quantità fissa (es. 10 azioni). Se > 0 ha la precedenza su POSITION_SIZE_PCT.
     trade_quantity: float = field(default_factory=lambda: _env_float("TRADE_QUANTITY", 0.0))
+    # Dimensionamento (voce 39, contratto I19). SIZER vuota = auto: quantità fissa con TRADE_QUANTITY > 0,
+    # altrimenti POSITION_SIZE_PCT (il bot di sempre); percent e fixed li scelgono in modo esplicito;
+    # volatility = rischio fisso per trade: a ogni BUY si rischia SIZER_RISK_PCT % della cassa con uno stop
+    # teorico a SIZER_ATR_MULT × ATR(SIZER_ATR_WINDOW) della candela del segnale, al massimo
+    # POSITION_SIZE_PCT % della cassa (core.pipeline.VolatilitySizer). Spento per predefinito.
+    sizer: str = field(default_factory=lambda: (os.getenv("SIZER") or "").strip().lower() or "auto")
+    sizer_risk_pct: float = field(default_factory=lambda: _env_strict_float("SIZER_RISK_PCT", 1.0))
+    sizer_atr_mult: float = field(default_factory=lambda: _env_strict_float("SIZER_ATR_MULT", 2.0))
+    sizer_atr_window: int = field(default_factory=lambda: _env_strict_int("SIZER_ATR_WINDOW", 14))
 
     # --- Bot ----------------------------------------------------------------
     # Intervallo (secondi) tra un ciclo e l'altro del bot.
@@ -178,6 +235,21 @@ class Settings:
     # della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si compra a metà di un trend già
     # iniziato. Spento per predefinito.
     entry_after_new_cross: bool = field(default_factory=lambda: _env_bool("ENTRY_AFTER_NEW_CROSS", False))
+
+    # --- Uscite della strategia nel bot (voce 37b, contratto I23): tutte spente per predefinito ----------
+    # Stop loss, take profit e trailing stop in % del prezzo d'ingresso eseguito, con la regola del backtest
+    # (core.pipeline.EXIT_BOT_RULE): dalla candela chiusa dopo quella dell'acquisto, vendita al livello. Diversi
+    # da RISK_STOP_LOSS_PCT (stop delle protezioni, al prezzo del ciclo). Vuota o 0 = spento (None). Si leggono
+    # grezze e si validano in __post_init__, così l'errore mostra il valore ricevuto.
+    stop_loss_pct: float | None = field(default_factory=lambda: os.getenv("STOP_LOSS_PCT"))
+    take_profit_pct: float | None = field(default_factory=lambda: os.getenv("TAKE_PROFIT_PCT"))
+    trailing_pct: float | None = field(default_factory=lambda: os.getenv("TRAILING_PCT"))
+
+    # Filtro del consenso tecnico giornaliero (voce 42, contratto I20): off (vuota, predefinito: nessun download),
+    # not_sell (BUY solo se il consenso 1d non è «vendita» né «vendita forte») o buy (BUY solo con «acquisto» o
+    # «acquisto forte»). Solo i nuovi BUY: vendite e stop passano sempre. Valore sconosciuto = errore all'avvio.
+    # Si legge grezza e si normalizza in __post_init__, così l'errore mostra il valore ricevuto.
+    rating_filter: str = field(default_factory=lambda: os.getenv("RATING_FILTER") or "")
 
     # --- Qualità delle candele (voce 25) --------------------------------------
     # Il controllo (utils/candle_checks.py) gira sempre e va in /api/status["data"]["quality"]; con true gli
@@ -276,6 +348,27 @@ class Settings:
         ok = isinstance(capital, (int, float)) and not isinstance(capital, bool)
         if not (ok and math.isfinite(capital) and 1 <= capital <= 1e12):
             raise ValueError(f"INITIAL_CAPITAL deve essere un numero finito tra 1 e 1e12, ricevuto {capital!r}")
+        # Strategia del bot (contratto I21): validata qui, così un refuso ferma l'avvio invece di ogni ciclo.
+        name, params = _strategy_setting(self.strategy, self.strategy_params)
+        object.__setattr__(self, "strategy", name)
+        object.__setattr__(self, "strategy_params", params)
+        # Dimensionamento (contratto I19): validato sempre, anche con un altro SIZER, così un refuso si vede
+        # all'avvio e non il giorno in cui si accende il rischio fisso.
+        if self.sizer not in _SIZERS:
+            raise ValueError(f"SIZER deve essere auto, percent, fixed o volatility (vuota = auto), "
+                             f"ricevuto {self.sizer!r}")
+        for name, value in (("SIZER_RISK_PCT", self.sizer_risk_pct), ("SIZER_ATR_MULT", self.sizer_atr_mult)):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (ok and math.isfinite(value) and 0 < value <= 100):
+                raise ValueError(f"{name} deve essere un numero finito maggiore di 0 e al massimo 100, "
+                                 f"ricevuto {value!r}")
+        window = self.sizer_atr_window
+        if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= 500:
+            raise ValueError(f"SIZER_ATR_WINDOW deve essere un intero tra 1 e 500, ricevuto {window!r}")
+        if self.sizer == "fixed" and not self.trade_quantity > 0:
+            raise ValueError("SIZER=fixed richiede TRADE_QUANTITY > 0")
+        if self.sizer in ("percent", "volatility") and self.trade_quantity > 0:
+            raise ValueError(f"TRADE_QUANTITY > 0 vale solo con SIZER=auto o fixed, ricevuto SIZER={self.sizer}")
         # Protezioni: soglie in [0, 100), candele intere ≥ 0; il drawdown senza pausa non farebbe nulla.
         for name, value in (("RISK_MAX_DRAWDOWN_PCT", self.risk_max_drawdown_pct),
                             ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct)):
@@ -289,6 +382,12 @@ class Settings:
         if self.risk_max_drawdown_pct > 0 and bars < 1:
             raise ValueError("RISK_MAX_DRAWDOWN_PCT > 0 richiede RISK_COOLDOWN_BARS ≥ 1 "
                              "(candele di pausa dopo il drawdown)")
+        # Uscite della strategia nel bot (voce 37b): vuota o 0 = spento (None); testo non numerico, non finito o fuori
+        # dai limiti di EXIT_LIMITS = errore all'avvio, mai uno stop spento in silenzio per un refuso.
+        for attr, name, hi, inclusive in (("stop_loss_pct", "STOP_LOSS_PCT", 100.0, False),
+                                          ("take_profit_pct", "TAKE_PROFIT_PCT", 1000.0, True),
+                                          ("trailing_pct", "TRAILING_PCT", 100.0, False)):
+            object.__setattr__(self, attr, _exit_level(name, getattr(self, attr), hi, inclusive))
         # Calcoli in background: un valore sbagliato è un errore all'avvio, non un ripiego silenzioso.
         if self.jobs_runner not in ("process", "thread"):
             raise ValueError(f"JOBS_RUNNER deve essere process o thread, ricevuto {self.jobs_runner!r}")
@@ -296,5 +395,101 @@ class Settings:
                                     ("JOBS_MAX_QUEUED", self.jobs_max_queued, 0, 10)):
             if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
                 raise ValueError(f"{name} deve essere un intero tra {lo} e {hi}, ricevuto {value!r}")
+        # Filtro del consenso tecnico (voce 42): spazi ai bordi e maiuscole tollerati, vuota = off; un valore
+        # sconosciuto non diventa «spento» in silenzio (l'errore mostra il valore ricevuto, non quello ripulito).
+        raw = self.rating_filter
+        mode = (raw.strip().lower() or "off") if isinstance(raw, str) else raw
+        if mode not in ("off", "not_sell", "buy"):
+            raise ValueError(f"RATING_FILTER deve essere off, not_sell o buy (vuota = off), ricevuto {raw!r}")
+        object.__setattr__(self, "rating_filter", mode)
+
+_DEFAULT_STRATEGY = "moving_average_crossover"     # = strategy.quant_model.DEFAULT_STRATEGY (un test lo controlla)
+_STRATEGY_PARAMS_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto {raw}"
+
+
+_ECHO = 40                                          # caratteri del valore ricevuto nei messaggi (come l'API)
+
+
+def _short_repr(value) -> str:
+    """Testo ricevuto nei messaggi: repr, troncato a 40 caratteri con «…» (come STRATEGY_CHOICE_TEXT)."""
+    text = value if isinstance(value, str) else str(value)
+    return repr(text if len(text) <= _ECHO else text[:_ECHO] + "…")
+
+
+def _short_value(value) -> str:
+    """
+    Valore JSON di STRATEGY_PARAMS nei messaggi: un testo come `_short_repr`, gli altri con il loro repr
+    troncato a 40 caratteri con «…» (liste lunghissime, interi enormi, annidamenti profondi: mai un traceback).
+    """
+    if isinstance(value, str):
+        return _short_repr(value)
+    try:
+        text = repr(value)
+    except (RecursionError, ValueError):                # annidato troppo / intero oltre il limite di str()
+        text = type(value).__name__
+    return text if len(text) <= _ECHO else text[:_ECHO] + "…"
+
+
+def _strategy_setting(raw_name, raw_params) -> tuple[str, dict]:
+    """
+    STRATEGY e STRATEGY_PARAMS normalizzati: (nome, campi specifici convertiti). Spazi e maiuscole del nome
+    tollerati, vuota = moving_average_crossover; STRATEGY_PARAMS vuota = {} (accetta anche un dict). Con i
+    predefiniti non importa nulla; altrimenti `strategy.quant_model` (dentro la funzione: nessun ciclo
+    d'import, strategy/ non importa config). Valori JSON: interi per i campi interi (7.0 vale 7), numeri per
+    gli altri, booleani e testi rifiutati; limiti di `param_specs` e vincoli di `__post_init__`.
+    """
+    name = (raw_name.strip().lower() or _DEFAULT_STRATEGY) if isinstance(raw_name, str) else raw_name
+    if isinstance(raw_params, dict):
+        parsed = dict(raw_params)
+    elif isinstance(raw_params, str):
+        text = raw_params.strip()
+        try:
+            parsed = json.loads(text) if text else {}
+        except (ValueError, RecursionError):           # JSON non valido o annidato troppo in profondità
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise ValueError(_STRATEGY_PARAMS_TEXT.format(raw=_short_repr(raw_params)))
+    else:
+        raise ValueError(_STRATEGY_PARAMS_TEXT.format(raw=_short_repr(raw_params)))
+    if name == _DEFAULT_STRATEGY and not parsed:
+        return name, {}
+    from strategy.quant_model import STRATEGY_FIELDS_TEXT, make_strategy, strategy_class, strategy_names
+
+    names = strategy_names()
+    if not isinstance(name, str) or name not in names:
+        raise ValueError(f"STRATEGY deve essere uno di {list(names)} (vuota = {_DEFAULT_STRATEGY}), "
+                         f"ricevuto {_short_repr(raw_name) if isinstance(raw_name, str) else repr(raw_name)}")
+    if name == _DEFAULT_STRATEGY:
+        raise ValueError("STRATEGY_PARAMS: per moving_average_crossover le finestre si impostano con SHORT_WINDOW "
+                         "e LONG_WINDOW")
+    specs = strategy_class(name).param_specs
+    allowed = [s.name for s in specs]
+    # Nomi lunghissimi troncati, come i valori: il messaggio finisce nei log e nella pagina.
+    unknown = sorted(k if len(k) <= _ECHO else k[:_ECHO] + "…" for k in map(str, parsed) if k not in allowed)
+    if unknown:
+        raise ValueError("STRATEGY_PARAMS: " + STRATEGY_FIELDS_TEXT.format(strategy=name, unknown=unknown,
+                                                                         allowed=sorted(allowed)))
+    values = {}
+    try:
+        for spec in specs:
+            if spec.name not in parsed:
+                continue
+            value = parsed[spec.name]
+            if spec.kind == "int":
+                integral = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)
+                                                      and value.is_integer())
+                if isinstance(value, bool) or not integral:
+                    raise ValueError(f"{spec.name} deve essere un intero, ricevuto {_short_value(value)}")
+                values[spec.name] = spec.check(int(value))
+            else:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{spec.name} deve essere un numero")
+                # Limiti controllati sul valore JSON (anche un intero enorme), poi float: niente OverflowError.
+                values[spec.name] = float(spec.check(value))
+        make_strategy(name, values)                     # vincoli tra campi (__post_init__)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"STRATEGY_PARAMS: {exc}") from exc
+    return name, values
+
 
 settings = Settings()

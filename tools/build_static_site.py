@@ -25,7 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # Moduli eseguiti nel browser: solo numpy e pandas, niente server, rete né `config`.
-# backtest/, core/pipeline.py ed execution/ servono al backtest a eventi (`engine=events`).
+# backtest/, core/pipeline.py ed execution/ servono al backtest a eventi (`engine=events`);
+# strategy/rating.py e web/rating.py al consenso tecnico (/api/rating).
 PY_FILES = [
     "strategy/__init__.py", "strategy/quant_model.py", "strategy/metrics.py", "strategy/research.py",
     "strategy/indicators.py", "strategy/rsi_macd.py", "strategy/optimization.py",
@@ -33,6 +34,8 @@ PY_FILES = [
     "backtest/__init__.py", "backtest/event_driven.py", "core/__init__.py", "core/pipeline.py",
     "execution/__init__.py", "execution/broker.py", "execution/reconcile.py",
     "web/__init__.py", "web/report.py", "web/static_api.py",
+    # Consenso tecnico e pivot (voce 42, contratto I20).
+    "strategy/rating.py", "web/rating.py",
 ]
 # Moduli che possono mancare (arrivano con un altro branch): entrano in PY_FILES, e quindi nel sito e
 # nel manifesto, solo se ci sono; senza, la pagina dice che quella funzione non è disponibile.

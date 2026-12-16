@@ -689,3 +689,27 @@ def test_malformed_saved_quality_restarts_from_zero_with_a_warning(env, monkeypa
     assert rewritten["written_at"] != status["written_at"]
     assert bot_once.main(["--state-dir", str(env)]) == 0
     assert _status(env)["cycles"] == status["cycles"] + 2
+
+
+# ------------------------------------------------- Strategia nei log (giro 10, contratto I21)
+@pytest.mark.parametrize("strategy, params, expected", [
+    ("", "", "Strategia del bot: 'moving_average_crossover', parametri short_window=20, long_window=50"),
+    ("rsi_macd_fuzzy", '{"rsi_window": 7}',
+     "Strategia del bot: 'rsi_macd_fuzzy', parametri rsi_window=7, macd_fast=12, macd_slow=26, macd_signal=9, sto_k=14, "
+     "sto_smooth=3, norm_window=50, rsi_low=30.0, rsi_med=50.0, rsi_high=70.0, sto_low=20.0, sto_med=50.0, sto_high=80.0, "
+     "sigma=1.0, threshold=0.1"),
+])
+def test_logs_say_which_strategy_runs_like_the_loop(env, monkeypatch, strategy, params, expected):
+    """Anche senza VM i log dicono quale strategia gira: la stessa riga INFO di `_loop`, subito dopo il motore."""
+    monkeypatch.setenv("STRATEGY", strategy)
+    monkeypatch.setenv("STRATEGY_PARAMS", params)
+    monkeypatch.setenv("SHORT_WINDOW", "20")
+    monkeypatch.setenv("LONG_WINDOW", "50")
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    logs = json.loads((env / "logs.json").read_text())
+    lines = [l for l in logs if l["message"].startswith("Strategia del bot: ")]
+    assert [(l["level"], l["message"]) for l in lines] == [("INFO", expected)]
+    # Stessa riga del ciclo continuo (`_loop`), dalla stessa strategia.
+    from config import Settings
+    from core.engine import TradingEngine, strategy_log_line
+    assert strategy_log_line(TradingEngine(Settings())) == expected

@@ -1,8 +1,9 @@
 """
 backtest/event_driven.py
 ========================
-Backtest a eventi con lo stesso `PaperBroker` del bot (punto 8 del Piano) e
-quantità fissa (`TRADE_QUANTITY`, punto 13).
+Backtest a eventi con lo stesso `PaperBroker` del bot (punto 8 del Piano),
+quantità fissa (`TRADE_QUANTITY`, punto 13) e rischio fisso per trade con l'ATR
+della candela del segnale (`volatility=`, `SIZER=volatility`, voce 39, contratto I19).
 
 Come Zipline Reloaded e Backtrader, le barre si elaborano in ordine: la
 strategia vede solo i dati fino alla barra corrente e ogni ordine passa dal
@@ -54,8 +55,11 @@ inviato al broker (eseguito a X·(1 − s), con commissione, motivo `stop_loss`,
 come un ordine di stop già al broker). Dopo un'uscita protettiva nessun rientro
 finché il segnale non torna a 0. Livelli dal prezzo eseguito del BUY, picco del
 trailing dai massimi delle barre precedenti. Con `lens` le barre ambigue si
-decidono con le sottocandele, come nel vettorizzato. Il bot non applica gli stop
-della strategia (`stop_loss_pct` dei parametri); lo stop delle protezioni del bot
+decidono con le sottocandele, come nel vettorizzato. Il bot applica gli stop della
+strategia (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`, voce 37b) con la
+regola del percorso `close` (`core.pipeline.StrategyExits`, senza lente: le barre
+ambigue vanno sullo stop): con un ciclo per candela bot e backtest coincidono
+ordine per ordine (`tests/test_bot_exits.py`). Lo stop delle protezioni del bot
 (`RISK_STOP_LOSS_PCT`) è al ciclo, al prezzo di mercato: qui è un `RiskManager`
 che chiede la vendita, e il SELL porta il motivo del target (`risk_stop_loss`).
 """
@@ -75,12 +79,14 @@ from core.pipeline import (
     DataGuard,
     Executor,
     FixedQuantitySizer,
+    MarketView,
     NoRisk,
     OrderIntent,
     PercentOfCashSizer,
     RiskContext,
     RiskManager,
     Target,
+    VolatilitySizer,
     account_view,
     exit_intent,
     target_from_signal,
@@ -108,6 +114,10 @@ from strategy.quant_model import (
 )
 
 ENGINE = "events"
+# Contratto I19 (giro 9, voce 39): quantità per volatilità (`volatility=` di `run_event_backtest`).
+VOLATILITY_FIXED_TEXT = "trade_quantity > 0 e il dimensionamento per volatilità si escludono"
+VOLATILITY_PARITY_TEXT = ("sizer=volatility: il vettorizzato non modella la quantità in base alla volatilità, "
+                          "nessun confronto.")
 TRADE_COLUMNS = ["side", "price", "quantity", "fee", "reason", "order_id"]
 REJECTED_COLUMNS = ["side", "price", "quantity", "reason", "order_id"]
 SKIPPED_COLUMNS = ["side", "price", "quantity", "reason"]
@@ -253,6 +263,7 @@ def run_event_backtest(
     strict: bool = True,
     lens: pd.DataFrame | None = None,
     lens_interval=None,
+    volatility: dict | None = None,
 ) -> EventBacktestResult:
     """
     Backtest a eventi di `strategy` su `data` con un `PaperBroker` nuovo
@@ -294,6 +305,15 @@ def run_event_backtest(
     Regola delle decisioni, la stessa di `run_cycle`: BUY se il peso del
     target è > 0 e non c'è posizione; SELL di tutta la posizione se il peso è
     0; un BUY rifiutato non si ripete con la stessa cassa (`Executor`).
+
+    `volatility` (contratto I19, `SIZER=volatility` del bot): dizionario con `risk_pct`, `atr_mult` e
+    `atr_window` per il rischio fisso per trade (`VolatilitySizer`, tetto = `position_size_pct`). L'ATR di
+    Wilder si calcola una volta sulla serie intera dalla barra 0 e si legge alla **barra del segnale**: t − 1
+    con `next_open` (mai la barra d'esecuzione), t con `close`. Wilder è causale: stesso valore sulla stessa
+    serie; con finestre che partono da barre diverse (il periodo scaricato dal bot e quello del backtest) la
+    differenza si riduce di un fattore (w−1)/w a ogni barra, con w = `atr_window`. Senza ATR su quella barra
+    il BUY salta con il motivo. Con `trade_quantity` > 0 è un `ValueError`; servono `high`, `low` e `close`. Metriche:
+    `sizing` = "volatility", `position_size_pct` = il tetto, `volatility_sizing` = i tre parametri.
     """
     p = strategy.params
     execution = check_execution(getattr(p, "execution", "next_open"))
@@ -312,6 +332,8 @@ def run_event_backtest(
                          "usa NoRisk o un RiskManager che non legga context.data_info.")
     fixed = _check_quantity(trade_quantity)
     pct = _check_pct(p.position_size_pct if position_size_pct is None else position_size_pct)
+    if volatility is not None and fixed > 0:
+        raise ValueError(VOLATILITY_FIXED_TEXT)
 
     n = len(data)
     warmup = int(strategy.warmup_bars())
@@ -355,7 +377,16 @@ def run_event_backtest(
 
     fee_bps, slippage_bps = float(p.fee_bps), float(getattr(p, "slippage_bps", 0.0))
     broker = PaperBroker(initial_cash=p.initial_capital, fee_bps=fee_bps, slippage_bps=slippage_bps)
-    sizer = FixedQuantitySizer(fixed) if fixed > 0 else PercentOfCashSizer(pct)
+    atr_all = None
+    if volatility is not None:
+        sizer = VolatilitySizer(**volatility, cap_pct=pct)
+        # Una volta sulla serie intera, dalla barra 0. Stesso valore del bot sulla stessa serie; con finestre che
+        # partono da barre diverse la differenza si riduce di un fattore (w−1)/w a ogni barra (w = atr_window).
+        atr_all = sizer.atr_series(data).to_numpy(dtype=float)
+    elif fixed > 0:
+        sizer = FixedQuantitySizer(fixed)
+    else:
+        sizer = PercentOfCashSizer(pct)
     executor = Executor(broker)
     risk = risk or NoRisk()
 
@@ -461,7 +492,14 @@ def run_event_backtest(
         if side == "BUY":
             account = account_view(broker, symbol, read_position=False, fee_bps=fee_bps, slippage_bps=slippage_bps,
                                    read_cash=getattr(sizer, "needs_cash", True))
-            sizing = sizer.size(target, price, account)
+            if atr_all is not None:
+                # Candela del segnale: quella prima dell'esecuzione con next_open, la stessa con close.
+                sig = t - 1 if execution == "next_open" else t
+                value = float(atr_all[sig])
+                sizing = sizer.size(target, price, account,
+                                    MarketView(value if math.isfinite(value) else None, index[sig].isoformat()))
+            else:
+                sizing = sizer.size(target, price, account)
             if sizing.intent is None:
                 skip(t, "BUY", price, 0.0, sizing.skipped or f"BUY saltato: quantità nulla per {symbol}")
                 return
@@ -542,7 +580,7 @@ def run_event_backtest(
     metrics.update({
         "engine": ENGINE,
         "strict": bool(strict),
-        "sizing": "fixed" if fixed > 0 else "percent",
+        "sizing": "volatility" if volatility is not None else "fixed" if fixed > 0 else "percent",
         "position_size_pct": None if fixed > 0 else pct,
         "trade_quantity": fixed,
         "rejected_orders": len(rejected),
@@ -561,6 +599,9 @@ def run_event_backtest(
         metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EVENT_EXIT_REASONS}
     if lens is not None:
         metrics["lens"] = {"used": bool(levels), **lens_stats}
+    if volatility is not None:
+        metrics["volatility_sizing"] = {"risk_pct": sizer.risk_pct, "atr_mult": sizer.atr_mult,
+                                        "atr_window": sizer.atr_window}
     return EventBacktestResult(
         metrics=metrics, equity_curve=equity_curve, trades=trades_df,
         rejected=_frame(rejected, REJECTED_COLUMNS, index, rejected_bars), skipped=skipped_df,
@@ -719,10 +760,12 @@ def parity_report(strategy: BaseStrategy, data: pd.DataFrame, **kw) -> dict:
     broker arrotonda per difetto al milionesimo come deve), `fee_factor_final`
     (atteso con ρ = 1 / vettorizzato sull'ultima barra), `entries`,
     `pending_order` dei due e `same_pending`, le equity finali. La quantità
-    fissa non ha un equivalente nel vettorizzato: `ValueError`.
+    fissa e la quantità per volatilità (`volatility`) non hanno un equivalente nel vettorizzato: `ValueError`.
     """
     if _check_quantity(kw.get("trade_quantity", 0.0)) > 0:
         raise ValueError("trade_quantity > 0: il vettorizzato non modella la quantità fissa, nessun confronto.")
+    if kw.get("volatility") is not None:
+        raise ValueError(VOLATILITY_PARITY_TEXT)
     ev = run_event_backtest(strategy, data, **kw)
     twin = strategy
     pct = kw.get("position_size_pct")

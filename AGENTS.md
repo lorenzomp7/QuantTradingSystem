@@ -1,7 +1,7 @@
 # QuantTradingSystem
 
-Sistema didattico di trading quantitativo in Python ≥ 3.10: strategia Moving
-Average Crossover, backtest vettorizzato (pandas/NumPy), paper broker e dashboard
+Sistema didattico di trading quantitativo in Python ≥ 3.10: strategie registrate
+per nome (medie mobili, RSI/MACD fuzzy), backtest vettorizzato (pandas/NumPy), paper broker e dashboard
 FastAPI. Dashboard su GitHub Pages; bot ogni ora su GitHub Actions (stato nel branch
 `bot-state`, backtest nel browser con Pyodide) oppure, con la variabile `USA_VM` = `true` (IP dal secret `VM_HOST`), API e bot in Docker su una VM Oracle
 Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), con Render di riserva come in BoatRadar
@@ -9,7 +9,8 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), c
 
 ## Struttura
 
-- `strategy/quant_model.py`: segnali, backtest e metriche. È il cuore del progetto.
+- `strategy/quant_model.py`: segnali, backtest, metriche e registro delle strategie (`strategy_names`,
+  `make_strategy`, `strategy_from_params`; `/api/strategies`). È il cuore del progetto.
 - `core/engine.py`: ciclo asincrono dati → strategia → broker.
 - `execution/broker.py`: `PaperBroker` (predefinito); Alpaca e ccxt sono segnaposto.
 - `utils/data_fetcher.py`: Yahoo Finance con cache e serie mock deterministica (GBM).
@@ -21,7 +22,7 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), c
 | Scopo | Comando |
 |---|---|
 | Dipendenze | `python -m pip install -r requirements-dev.txt` |
-| **Verifica standard** | `python -m pytest -q` (circa 50 s, gira anche in CI) |
+| **Verifica standard** | `python -m pytest -q` (alcuni minuti: circa 4 sulla macchina del cloud; gira anche in CI) |
 | Avvio locale | `cp .env.example .env` poi `uvicorn main:app --reload --port 10000` |
 | Dati senza rete | `DATA_SOURCE=mock` |
 | Salute della fonte dati | `python -m utils.data_health` (usa la rete; esce con 1 se Yahoo non risponde) |
@@ -47,6 +48,10 @@ comandi davvero eseguiti e i loro esiti.
   il benchmark Buy & Hold sullo stesso capitale e periodo.
 - Il broker predefinito è e resta `paper`: non abilitare ordini reali, non
   aggiungere chiavi API ai file e non cambiare `deploy/compose.yml` né i workflow di deploy senza richiesta.
+- Gli stop della strategia nel bot (`STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`, spenti di norma) usano la
+  regola del backtest a eventi con `execution="close"` (`_bar_exit`, dalla candela chiusa dopo quella
+  dell'acquisto): una modifica a quella regola vale per entrambi e va con il test di parità
+  (`tests/test_bot_exits.py`). `RISK_STOP_LOSS_PCT` è un'altra cosa: stop delle protezioni al prezzo del ciclo.
 - I test non devono usare la rete: usa i dati mock.
 - Per confrontare il backtest con librerie esterne (Vibe-Trading, Backtesting.py, Backtrader)
   usa stessi dati, commissioni, capitale, inizio e regole di esecuzione, e riporta le differenze:

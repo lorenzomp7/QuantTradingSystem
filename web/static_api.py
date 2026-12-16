@@ -23,19 +23,32 @@ import pandas as pd
 
 from strategy.quant_model import (
     EXECUTIONS,
-    MovingAverageCrossover,
     StrategyParams,
     resolve_position_size,
+    strategy_from_params,
 )
 from utils.data_fetcher import (
     BACKTEST_PERIODS,
     backtest_bars_per_year,
     check_bar_count,
     generate_mock_ohlcv,
+    max_period,
     normalize_ohlcv,
     resolve_backtest_range,
 )
-from web.report import backtest_response, check_dataset, parse_dataset, parse_flag
+from web.report import (
+    LENS_MOCK_REASON,
+    backtest_response,
+    check_dataset,
+    check_lens_request,
+    lens_levels,
+    lens_spec,
+    parse_dataset,
+    parse_flag,
+    parse_strategy_query,
+    strategies_response,
+)
+from web.rating import STATIC_INTRADAY_REASON, parse_rating_query, rating_response
 
 # Predefiniti: gli stessi di `config.Settings` senza variabili d'ambiente, cioè la
 # configurazione di partenza del bot (un test li confronta). Nel browser `config.py` non c'è.
@@ -49,6 +62,11 @@ DEFAULT_FEE_BPS = 5.0
 DEFAULT_SLIPPAGE_BPS = 0.0
 DEFAULT_POSITION_SIZE_PCT = 100.0
 DEFAULT_TRADE_QUANTITY = 0.0          # TRADE_QUANTITY di Settings: 0 = quota della cassa
+# Dimensionamento (contratto I19): SIZER, SIZER_RISK_PCT, SIZER_ATR_MULT, SIZER_ATR_WINDOW di Settings.
+DEFAULT_SIZER = "auto"
+DEFAULT_RISK_PCT = 1.0
+DEFAULT_ATR_MULT = 2.0
+DEFAULT_ATR_WINDOW = 14
 MIN_INITIAL_CAPITAL = 1.0
 MAX_INITIAL_CAPITAL = 1e12
 PERIODS = set(BACKTEST_PERIODS)
@@ -70,7 +88,11 @@ def _int(params: dict, name: str, default: int, lo: int, hi: int) -> int:
 
 
 def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
-    """Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri)."""
+    """
+    Stessi limiti e stessi predefiniti dei Query di main.py: (simbolo, periodo, intervallo, parametri).
+    I parametri sono la dataclass della strategia scelta con `strategy` (contratto I21, `parse_strategy_query`):
+    senza, `StrategyParams` delle medie mobili come sempre.
+    """
     raw_symbol = str(params.get("symbol", DEFAULT_SYMBOL))
     symbol = raw_symbol.strip()
     # Come l'API: la lunghezza si conta sul valore ricevuto, poi si tolgono gli spazi ai bordi.
@@ -123,16 +145,14 @@ def parse_params(params: dict) -> tuple[str, str, str, StrategyParams]:
     execution = str(params.get("execution", "next_open"))      # nessuna pulizia, come il Query dell'API
     if execution not in EXECUTIONS:
         raise ValueError(f"execution deve essere uno di {list(EXECUTIONS)}, ricevuto {execution!r}")
-    strat = StrategyParams(
-        short_window=_int(params, "short_window", DEFAULT_SHORT_WINDOW, 1, 400),
-        long_window=_int(params, "long_window", DEFAULT_LONG_WINDOW, 2, 500),
-        initial_capital=capital,
-        fee_bps=fee,
-        execution=execution,
-        slippage_bps=slippage,
-        position_size_pct=resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT),
-        **exits,
-    )
+    common = {"initial_capital": capital, "fee_bps": fee, "execution": execution, "slippage_bps": slippage,
+              "position_size_pct": resolve_position_size(size, DEFAULT_POSITION_SIZE_PCT), **exits}
+    # Finestre SMA con `_int` come sempre (l'API le converte con i Query di pydantic), solo se presenti: con
+    # un'altra strategia una finestra è un parametro sconosciuto (`parse_strategy_query`).
+    windows = {name: _int(params, name, 0, lo, hi)
+               for name, lo, hi in (("short_window", 1, 400), ("long_window", 2, 500)) if name in params}
+    strat = parse_strategy_query(params, common, mapped=windows, defaults={
+        "moving_average_crossover": {"short_window": DEFAULT_SHORT_WINDOW, "long_window": DEFAULT_LONG_WINDOW}})
     return symbol, period, interval, strat
 
 
@@ -169,35 +189,91 @@ def _run(params: dict, csv_text: str | None):
     check_dataset(dataset, data, symbol.upper(), interval, period)
     bpy = backtest_bars_per_year(symbol, interval, source)
     tail = {"symbol": symbol.upper(), "interval": interval, "period": period, "data_source": source}
-    return MovingAverageCrossover(strat), data, bpy, tail
+    return strategy_from_params(strat), data, bpy, tail
 
 
-def parse_engine(params: dict) -> tuple[str, float]:
+# Interi come li accetta il Query `int` dell'API (pydantic, modalità lax, da testo): spazi ai bordi, segno,
+# cifre ASCII con «_» tra una cifra e l'altra, al più una parte decimale di soli zeri («10.0», «10.00»).
+# Niente «10.», «1e1», «10.5» né cifre non ASCII («١٠», «１０»), che int() di Python accetterebbe.
+_INT_TEXT = re.compile(r"[+-]?[0-9](?:_?[0-9])*(?:\.0+)?")
+
+
+def _window(raw) -> int:
+    """`atr_window` come lo converte il Query `int` dell'API (pydantic): altrimenti ValueError."""
+    text = str(raw).strip()
+    if not _INT_TEXT.fullmatch(text):
+        raise ValueError(f"atr_window deve essere un intero, ricevuto {raw!r}")
+    return int(text.split(".")[0])
+
+
+def _float(raw, name: str) -> float:
     """
-    `engine` e `trade_quantity` di GET /api/backtest (solo lì: costi e studi restano
-    vettorizzati). Motore predefinito `auto` (events con una quantità > 0), nessuna pulizia
-    del testo, come il Query dell'API; la quantità predefinita è `DEFAULT_TRADE_QUANTITY`,
-    come `Settings` senza variabili d'ambiente.
-    I limiti li controlla `web.report.check_engine`, lo stesso codice dell'API.
+    Numero come lo converte il Query `float` dell'API: float() di Python, ma solo con caratteri ASCII dopo
+    aver tolto gli spazi ai bordi (pydantic rifiuta le cifre non ASCII, che float() accetterebbe).
+    """
+    text = str(raw).strip()
+    try:
+        if not text.isascii():
+            raise ValueError(text)
+        return float(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} deve essere un numero") from exc
+
+
+def parse_engine(params: dict) -> tuple[str, float, dict, str | None]:
+    """
+    `engine`, `trade_quantity` e dimensionamento (contratto I19: `sizer`, `risk_pct`, `atr_mult`,
+    `atr_window`) di GET /api/backtest (solo lì: costi e studi restano vettorizzati). Motore
+    predefinito `auto` (events con una quantità > 0 o con sizer=volatility), nessuna pulizia del testo
+    di engine e sizer, come i Query dell'API; i predefiniti sono quelli di `Settings` senza variabili
+    d'ambiente (`DEFAULT_*`). Un testo che non è un numero è un errore qui (l'API dà il 422 di pydantic);
+    i limiti e le combinazioni li controlla `web.report.check_sizing`, lo stesso codice dell'API.
+    Restituisce (engine, quantità, dimensionamento grezzo per `backtest_response`, lente): la lente
+    (contratto I22) è il testo grezzo di `lens` (None se assente), che controlla `web.report.check_lens_request`.
     """
     engine = str(params.get("engine", "auto"))
     raw = params.get("trade_quantity")
-    if raw is None:
-        return engine, DEFAULT_TRADE_QUANTITY
-    try:
-        quantity = float(raw)
-    except ValueError as exc:
-        raise ValueError("trade_quantity deve essere un numero") from exc
-    return engine, quantity
+    quantity = DEFAULT_TRADE_QUANTITY
+    if raw is not None:
+        quantity = _float(raw, "trade_quantity")
+    sizing = {"sizer": str(params.get("sizer", DEFAULT_SIZER)), "risk_pct": DEFAULT_RISK_PCT,
+              "atr_mult": DEFAULT_ATR_MULT, "atr_window": DEFAULT_ATR_WINDOW}
+    for name in ("risk_pct", "atr_mult"):
+        if params.get(name) is not None:
+            sizing[name] = _float(params[name], name)
+    if params.get("atr_window") is not None:
+        sizing["atr_window"] = _window(params["atr_window"])
+    lens = params.get("lens")
+    return engine, quantity, sizing, (None if lens is None else str(lens))
+
+
+def _lens(params: dict, lens: str | None) -> dict | None:
+    """
+    `LensSpec` della lente chiesta (contratto I22), controllata come l'API: dopo i parametri del backtest e
+    `dataset`, prima dei dati (stessi testi dei 422). Senza server non ci sono candele intraday vere: una lente
+    usabile ha sempre il motivo `LENS_MOCK_REASON`, senza generare dati, come l'API con `DATA_SOURCE=mock`.
+    """
+    if lens is None or lens == "off":                 # nessuna lente: niente da controllare (risposta di prima)
+        return None
+    _, period, interval, strat = parse_params(params)
+    parse_dataset(params.get("dataset"))
+    lens_interval, reason = check_lens_request(lens, interval, lens_levels(strat))
+    if lens_interval is None and reason is None:
+        return None
+    if lens_interval is None:
+        return lens_spec(lens, max_period(period, lens), reason=reason)
+    return lens_spec(lens_interval, max_period(period, lens_interval),
+                     reason=LENS_MOCK_REASON.format(lens=lens_interval))
 
 
 def backtest(params: dict, csv_text: str | None) -> dict:
-    """Come GET /api/backtest (anche con `engine=events`)."""
-    engine, quantity = parse_engine(params)
+    """Come GET /api/backtest (anche con `engine=events` e con la lente `lens`)."""
+    engine, quantity, sizing, lens = parse_engine(params)
     costs = parse_flag(params.get("costs_breakdown"), "costs_breakdown")   # dettaglio dei costi solo a richiesta
+    spec = _lens(params, lens)
     strategy, data, bpy, tail = _run(params, csv_text)
     # Come /api/backtest: risultato del motore scelto, ipotesi, impronta, Buy & Hold e barre del grafico.
-    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs)
+    return backtest_response(strategy, data, bpy, tail, engine, quantity, costs, sizing, lens=spec)
 
 
 def costs(params: dict, csv_text: str | None) -> dict:
@@ -208,6 +284,36 @@ def costs(params: dict, csv_text: str | None) -> dict:
     out = cost_sensitivity(strategy, data, bars_per_year=bpy)
     out.update(tail)
     return out
+
+
+def strategies() -> dict:
+    """Come GET /api/strategies (contratto I21), con i predefiniti delle dataclass (nel browser non c'è config)."""
+    return strategies_response(None)
+
+
+# Consenso tecnico (voce 42, contratto I20): solo il giornaliero, dallo snapshot o dalla serie mock.
+RATING_DAILY_PERIOD = "2y"            # = strategy.rating.TIMEFRAME_PERIODS["1d"] (un test lo controlla)
+
+
+def rating(params: dict, csv_text: str | None, now=None, fetched_at=None) -> dict:
+    """
+    Come GET /api/rating. Senza server ci sono solo le candele giornaliere (snapshot pubblicato o
+    serie mock, come il backtest): 15m e 1h restano `available: false` con il motivo. Una candela vota
+    se è chiusa sia a `now` (UTC senza fuso; predefinito: adesso) sia a `fetched_at`, l'ora dello
+    snapshot (`updated_at` di data/index.json, ISO con fuso, o secondi dal 1970): senza, l'ultima
+    candela resta aperta, come nel bot. A parità di `fetched_at` la risposta è quella dell'API.
+    """
+    symbol, timeframes = parse_rating_query(params.get("symbol"), params.get("timeframes"), DEFAULT_SYMBOL)
+    frames = {}
+    for tf in timeframes:
+        if tf == "1d":
+            data, source = load_data(symbol, RATING_DAILY_PERIOD, csv_text, "1d")
+            frames[tf] = (data, source, RATING_DAILY_PERIOD, fetched_at)
+        else:
+            frames[tf] = STATIC_INTRADAY_REASON
+    if now is None:
+        now = pd.Timestamp.now("UTC").tz_localize(None)
+    return rating_response(symbol, frames, now)
 
 
 def snapshot_name(symbol: str) -> str:

@@ -42,6 +42,7 @@ from strategy.quant_model import (
     EXIT_LIMITS,
     BaseStrategy,
     InsufficientDataError,
+    ParamSpec,
     check_bps,
     check_execution,
     check_exit_level,
@@ -122,6 +123,30 @@ class RsiMacdFuzzy(BaseStrategy):
     """
 
     name = "rsi_macd_fuzzy"
+    label = "RSI + MACD + stocastico (regole fuzzy)"
+    description = ("Long-only: entra quando la forza delle regole Buy (RSI, istogramma MACD normalizzato e "
+                   "stocastico con appartenenze gaussiane) supera quella delle Sell di più della soglia, esce nel "
+                   "caso opposto; senza tutti gli indicatori validi mantiene lo stato.")
+    params_class = RsiMacdParams
+    # Registro (contratto I21): campi specifici nell'ordine della dataclass. I vincoli tra campi
+    # (macd_fast < macd_slow, low < med < high) restano in `RsiMacdParams.__post_init__`.
+    param_specs = (
+        ParamSpec("rsi_window", "RSI (candele)", "int", 2, 200),
+        ParamSpec("macd_fast", "MACD veloce", "int", 2, 200),
+        ParamSpec("macd_slow", "MACD lenta", "int", 2, 400),
+        ParamSpec("macd_signal", "Segnale MACD", "int", 2, 200),
+        ParamSpec("sto_k", "Stocastico %K (candele)", "int", 2, 200),
+        ParamSpec("sto_smooth", "Smussatura dello stocastico", "int", 1, 50),
+        ParamSpec("norm_window", "Normalizzazione MACD (candele)", "int", 2, 500),
+        ParamSpec("rsi_low", "RSI basso", "float", 0, 100),
+        ParamSpec("rsi_med", "RSI medio", "float", 0, 100),
+        ParamSpec("rsi_high", "RSI alto", "float", 0, 100),
+        ParamSpec("sto_low", "Stocastico basso", "float", 0, 100),
+        ParamSpec("sto_med", "Stocastico medio", "float", 0, 100),
+        ParamSpec("sto_high", "Stocastico alto", "float", 0, 100),
+        ParamSpec("sigma", "Ampiezza delle gaussiane (σ)", "float", 0, 10, lo_open=True),
+        ParamSpec("threshold", "Soglia tra Buy e Sell", "float", 0, 1, hi_open=True),
+    )
     # Per `warmup_report`: le forze Buy/Sell valgono 0 dove un indicatore manca, non sono indicatori.
     indicator_columns = ("rsi", "macd_z", "sto")
 

@@ -371,6 +371,14 @@ def _clamped(period: str, interval: str) -> str:
     return max_period if _PERIOD_TO_DAYS.get(period, max_days + 1) > max_days else period
 
 
+def max_period(period: str, interval: str) -> str:
+    """
+    Il periodo più lungo che la fonte dà per `interval` entro `period` (come `_clamped`, senza log): il periodo
+    delle candele della lente di un backtest (giro 10, contratto I22; 5m -> al massimo 60d, 1h -> al massimo 2y).
+    """
+    return _clamped(period, interval)
+
+
 def clamp_period(period: str, interval: str) -> str:
     """
     Riduce `period` al massimo consentito da Yahoo per l'intervallo intraday

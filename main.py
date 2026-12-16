@@ -13,6 +13,7 @@ Avvia un server FastAPI che espone:
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
+    GET  /api/bot/equity/monthly -> mesi del conto paper del bot, Buy & Hold e medie dei mesi interi (reserve)
     GET  /api/backtest        -> backtest della strategia (senza parametri: configurazione del bot;
                                  engine=events: backtest a eventi con il PaperBroker)
     GET  /api/backtest/costs  -> stesso backtest con commissioni ×1/×2/×3 e slippage 0/5 bps
@@ -52,7 +53,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -61,21 +62,40 @@ from config import settings
 from core.engine import CycleBusy, TradingEngine
 from core.standby import StandbyOptions, StandbyRelay
 from strategy.quant_model import (
-    MovingAverageCrossover,
-    StrategyParams,
+    DEFAULT_STRATEGY,
     resolve_position_size,
+    strategy_from_params,
 )
 from utils.data_fetcher import (
     BACKTEST_INTERVALS,
     BACKTEST_PERIODS,
     backtest_bars_per_year,
     check_bar_count,
+    max_period,
     resolve_backtest_range,
 )
 from utils.dataset_store import DatasetStore
 from utils.logger import get_logger, memory_handler, setup_logging
 from web.jobs import error_for
-from web.report import DatasetUnavailableError, backtest_response, check_dataset, dataset_sha256, parse_dataset
+from web.report import (
+    LENS_EMPTY_REASON,
+    LENS_ERROR_CHARS,
+    LENS_FETCH_REASON,
+    LENS_INCOMPLETE_REASON,
+    LENS_MOCK_REASON,
+    DatasetUnavailableError,
+    LensSpec,
+    backtest_response,
+    check_dataset,
+    check_lens_request,
+    dataset_sha256,
+    lens_frame,
+    lens_levels,
+    lens_spec as make_lens_spec,
+    parse_dataset,
+    parse_strategy_query,
+    strategies_response,
+)
 
 __version__ = "1.0.0"
 
@@ -377,6 +397,30 @@ async def get_bot_equity(limit: int = Query(500, ge=1, le=5000)) -> dict:
     return await run_job(lambda: engine.equity(limit), "Storia dell'equity")
 
 
+@app.get("/api/bot/equity/monthly", tags=["bot"])
+async def get_bot_equity_monthly() -> dict:
+    """
+    Mesi del conto paper del bot (voce 60, contratto I27): rendimento di ogni mese (UTC) dall'ultimo ciclo del mese
+    contro l'ultimo del mese prima con cicli, Buy & Hold dal prezzo, mesi parziali e simulati segnalati, medie
+    dei soli mesi interi su dati veri (regola in `rule`, core/bot_months.py). `source` = "state_db" (tutti i cicli
+    dell'archivio) o "memory" (ultimi cicli del processo); cache di 60 s. `reserve` = questo è il server di
+    riserva (Render): i mesi sono quelli del suo conto, non della VM.
+    """
+    body = await run_job(engine.equity_months, "Mesi del bot")
+    return {**body, "reserve": relay is not None}
+
+
+def _strategy_defaults() -> dict:
+    """
+    Predefiniti dei campi delle strategie nell'API (contratto I21, decisione 9): finestre SHORT_WINDOW e
+    LONG_WINDOW per le medie mobili, STRATEGY_PARAMS per la strategia del bot se è un'altra.
+    """
+    out = {DEFAULT_STRATEGY: {"short_window": settings.short_window, "long_window": settings.long_window}}
+    if settings.strategy != DEFAULT_STRATEGY:
+        out[settings.strategy] = dict(settings.strategy_params)
+    return out
+
+
 class BacktestRequest:
     """
     Parametri comuni a /api/backtest e /api/backtest/costs.
@@ -386,8 +430,13 @@ class BacktestRequest:
     backtest senza parametri è quello della strategia che gira. `position_size_pct`
     è la quota della cassa investita a ogni BUY: senza, vale `POSITION_SIZE_PCT`
     del bot limitata a [0, 100]; se il bot non investe (0) va indicata (422).
-    `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti)
-    valgono solo per il backtest: il bot non li applica. Periodo e
+    `stop_loss_pct`, `take_profit_pct` e `trailing_pct` (predefinito: spenti) sono gli
+    stop della strategia nel backtest; nel bot valgono solo se impostati (STOP_LOSS_PCT,
+    TAKE_PROFIT_PCT, TRAILING_PCT, contratto I23), dalla candela chiusa dopo quella
+    dell'acquisto con la regola del backtest a eventi `close`. `strategy` (contratto I21) sceglie la
+    strategia per nome, con i suoi campi nella query (elenco in /api/strategies); senza è
+    `moving_average_crossover` anche se il bot usa un'altra strategia, e i campi di un'altra strategia
+    sono un 422. Periodo e
     intervallo seguono `resolve_backtest_range`: senza nessuno dei due valgono
     quelli del bot; con il solo periodo le candele sono giornaliere (come prima
     che esistesse `interval`); con il solo intervallo il periodo è quello del
@@ -397,6 +446,8 @@ class BacktestRequest:
 
     def __init__(
         self,
+        # La richiesta (FastAPI la inietta): serve a leggere i campi della strategia scelta (contratto I21).
+        request: Request,
         symbol: str | None = Query(None, min_length=1, max_length=20, description="Predefinito: simbolo del bot"),
         short_window: int | None = Query(None, ge=1, le=400, description="Predefinito: SHORT_WINDOW del bot"),
         long_window: int | None = Query(None, ge=2, le=500, description="Predefinito: LONG_WINDOW del bot"),
@@ -411,17 +462,21 @@ class BacktestRequest:
         execution: str = Query(default="next_open", pattern=r"^(next_open|close)$"),
         slippage_bps: float | None = Query(None, ge=0, le=500, description="Predefinito: SLIPPAGE_BPS del bot"),
         stop_loss_pct: float | None = Query(None, gt=0, lt=100, description="Stop loss in % dal prezzo"
-                                            " d'ingresso eseguito (solo backtest: il bot non lo applica)"),
+                                            " d'ingresso eseguito (nel bot solo con STOP_LOSS_PCT)"),
         take_profit_pct: float | None = Query(None, gt=0, le=1000, description="Take profit in % dal prezzo"
-                                              " d'ingresso eseguito (solo backtest)"),
+                                              " d'ingresso eseguito (nel bot solo con TAKE_PROFIT_PCT)"),
         trailing_pct: float | None = Query(None, gt=0, lt=100, description="Trailing stop in % dal massimo"
-                                           " delle barre precedenti del trade (solo backtest)"),
+                                           " delle barre precedenti del trade (nel bot solo con TRAILING_PCT)"),
         position_size_pct: float | None = Query(None, gt=0, le=100,
                                                 description="Quota della cassa investita a ogni BUY, in %."
                                                             " Predefinito: POSITION_SIZE_PCT del bot"),
         # Niente pattern/max_length: il 422 deve avere lo stesso testo del sito senza server (parse_dataset).
         dataset: str | None = Query(None, description="Impronta assumptions.dataset_sha256 di una prova: rifà il"
                                                       " calcolo sugli stessi dati (404 se non più disponibili)"),
+        # Niente max_length: il 422 deve avere lo stesso testo (troncato) del sito senza server. Il valore si
+        # legge da `request.query_params` (parse_strategy_query, con i campi della strategia): qui per la doc.
+        strategy: str | None = Query(None, description="moving_average_crossover (predefinita) o rsi_macd_fuzzy:"
+                                                       " elenco e parametri in /api/strategies"),
     ) -> None:
         cfg = settings
         # Spazi ai bordi tolti, come nel sito senza server (la risposta riporta il simbolo pulito).
@@ -430,18 +485,21 @@ class BacktestRequest:
             if not self.symbol:
                 raise ValueError("Il simbolo deve avere da 1 a 20 caratteri.")
             self.period, self.interval = resolve_backtest_range(period, interval, cfg.data_period, cfg.data_interval)
-            self.params = StrategyParams(
-                short_window=cfg.short_window if short_window is None else short_window,
-                long_window=cfg.long_window if long_window is None else long_window,
-                initial_capital=cfg.initial_capital if initial_capital is None else initial_capital,
-                fee_bps=cfg.fee_bps if fee_bps is None else fee_bps,
-                execution=execution,
-                slippage_bps=cfg.slippage_bps if slippage_bps is None else slippage_bps,
-                position_size_pct=resolve_position_size(position_size_pct, cfg.position_size_pct),
-                stop_loss_pct=stop_loss_pct,
-                take_profit_pct=take_profit_pct,
-                trailing_pct=trailing_pct,
-            )
+            common = {
+                "initial_capital": cfg.initial_capital if initial_capital is None else initial_capital,
+                "fee_bps": cfg.fee_bps if fee_bps is None else fee_bps,
+                "execution": execution,
+                "slippage_bps": cfg.slippage_bps if slippage_bps is None else slippage_bps,
+                "position_size_pct": resolve_position_size(position_size_pct, cfg.position_size_pct),
+                "stop_loss_pct": stop_loss_pct,
+                "take_profit_pct": take_profit_pct,
+                "trailing_pct": trailing_pct,
+            }
+            # Strategia scelta (contratto I21) e suoi campi, letti dalla query con la funzione del sito; le
+            # finestre SMA arrivano già convertite dai Query. Senza `strategy`: le medie mobili di sempre.
+            self.params = parse_strategy_query(dict(request.query_params), common,
+                                               mapped={"short_window": short_window, "long_window": long_window},
+                                               defaults=_strategy_defaults())
             # Dopo i parametri del backtest, come static_api._run (stesso ordine degli errori).
             self.dataset = parse_dataset(dataset)
         except ValueError as exc:
@@ -493,12 +551,93 @@ def _save_dataset(data, meta: dict) -> None:
                            "(altri errori dello stesso tipo non si ripetono nel log)", kind, str(exc)[:200])
 
 
-def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None) -> float:
-    """`trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot."""
+def _bot_market(req: BacktestRequest) -> bool:
+    """Simbolo e candele della richiesta sono quelli del bot (2 BTC non sono 2 azioni SPY)."""
+    return req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
+
+
+def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float | None,
+                       sizer: str | None = None) -> float:
+    """
+    `trade_quantity` del backtest: senza, quella del bot solo con engine=events su simbolo e candele del bot,
+    e solo se la richiesta non chiede un dimensionamento che la esclude (sizer=percent o volatility).
+    """
     if trade_quantity is not None:
         return trade_quantity
-    bot_market = req.symbol.upper() == settings.symbol.strip().upper() and req.interval == settings.data_interval
-    return max(settings.trade_quantity, 0.0) if engine == "events" and bot_market else 0.0
+    if sizer is not None and sizer not in ("auto", "fixed"):
+        return 0.0
+    return max(settings.trade_quantity, 0.0) if engine == "events" and _bot_market(req) else 0.0
+
+
+def _backtest_sizing(req: BacktestRequest, engine: str, sizer: str | None, risk_pct: float | None,
+                     atr_mult: float | None, atr_window: int | None, trade_quantity: float | None = None) -> dict:
+    """
+    Dimensionamento chiesto (contratto I19), da controllare con `web.report.check_sizing`. Senza `sizer`:
+    `volatility` solo con engine=events su simbolo e candele del bot che usa SIZER=volatility (la regola di
+    `_backtest_quantity`) e senza una `trade_quantity` > 0 nella richiesta, altrimenti `auto`. È la regola
+    simmetrica di `_backtest_quantity`: ciò che la richiesta dice (quantità o sizer) vince su ciò che il bot
+    usa, così engine=events&trade_quantity=2 resta una quantità fissa anche con un bot a volatilità. I numeri
+    mancanti sono i SIZER_* del bot.
+    """
+    if sizer is None:
+        asked_quantity = trade_quantity is not None and trade_quantity > 0
+        own = (engine == "events" and _bot_market(req) and settings.sizer == "volatility"
+               and not asked_quantity)
+        sizer = "volatility" if own else "auto"
+    return {"sizer": sizer,
+            "risk_pct": settings.sizer_risk_pct if risk_pct is None else risk_pct,
+            "atr_mult": settings.sizer_atr_mult if atr_mult is None else atr_mult,
+            "atr_window": settings.sizer_atr_window if atr_window is None else atr_window}
+
+
+def _check_lens(req: BacktestRequest, lens: str | None) -> None:
+    """`check_lens_request` prima di caricare i dati: 422 con lo stesso testo del sito senza server."""
+    try:
+        check_lens_request(lens, req.interval, lens_levels(req.params))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _lens_spec(req: BacktestRequest, lens: str | None) -> LensSpec | None:
+    """
+    `LensSpec` della lente chiesta (contratto I22), nel thread del calcolo dopo `req.load()`: None senza lente o con
+    `off`; con un motivo di `check_lens_request` (nessuna barra può essere ambigua) lo spec col motivo, senza
+    scaricare nulla; altrimenti le candele della lente (`_load_lens`).
+    """
+    lens_interval, reason = check_lens_request(lens, req.interval, lens_levels(req.params))
+    if lens_interval is None and reason is None:
+        return None
+    if lens_interval is None:
+        return make_lens_spec(lens, max_period(req.period, lens), reason=reason)
+    return _load_lens(req, lens_interval)
+
+
+def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
+    """
+    Candele `lens_interval` del simbolo della richiesta per il periodo più lungo che la fonte dà entro quello del
+    backtest (`max_period`). Anche con `dataset=` si scaricano oggi (decisione 7 del giro 10). Mai un errore: un
+    download fallito (`LENS_FETCH_REASON`), la serie simulata (chiesta o di ripiego), nessuna candela o candele
+    scaricate senza high e low numerici o con un indice di date illeggibile (`lens_frame`;
+    `LENS_INCOMPLETE_REASON`, senza dettagli interni) danno lo spec col
+    motivo, e il backtest usa la regola prudente (stop). Nel log simbolo ed errore vanno con %r (niente righe finte).
+    """
+    period = max_period(req.period, lens_interval)
+    try:
+        frame, info = engine.fetcher.get_ohlcv_with_info(req.symbol, period, lens_interval)
+    except Exception as exc:  # noqa: BLE001 — rete, Yahoo: la lente non si usa
+        error = f"{type(exc).__name__}: {exc}"[:LENS_ERROR_CHARS]
+        logger.warning("Lente %s per %r non scaricata (%r): regola prudente", lens_interval, req.symbol, error)
+        return make_lens_spec(lens_interval, period, reason=LENS_FETCH_REASON.format(lens=lens_interval, error=error))
+    if info.source == "mock" or info.fallback:
+        return make_lens_spec(lens_interval, period, reason=LENS_MOCK_REASON.format(lens=lens_interval))
+    if frame is None or not len(frame):
+        return make_lens_spec(lens_interval, period, reason=LENS_EMPTY_REASON.format(lens=lens_interval))
+    try:
+        frame = lens_frame(frame)
+    except ValueError as exc:
+        logger.warning("Lente %s per %r: %s, regola prudente", lens_interval, req.symbol, exc)
+        return make_lens_spec(lens_interval, period, reason=LENS_INCOMPLETE_REASON.format(lens=lens_interval))
+    return make_lens_spec(lens_interval, period, frame, data_source=info.source)
 
 
 @app.get("/api/backtest", tags=["strategy"])
@@ -514,6 +653,23 @@ async def run_backtest(
                                                            "candele sono quelli del bot; altrimenti 0"),
     costs_breakdown: bool = Query(False, description="true: dettaglio dei costi (lordo, commissioni, slippage), "
                                                      "che costa fino a due backtest in più; senza, null"),
+    # Dimensionamento (contratto I19): nessun limite qui, così il 422 ha lo stesso testo del sito senza server.
+    sizer: str | None = Query(None, max_length=20,
+                              description="auto (predefinito: quantità fissa con trade_quantity > 0, altrimenti quota "
+                                          "della cassa), percent, fixed o volatility (rischio fisso per trade con "
+                                          "l'ATR della candela del segnale; solo col motore a eventi). Predefinito "
+                                          "con engine=events: SIZER del bot, se simbolo e candele sono quelli del "
+                                          "bot"),
+    risk_pct: float | None = Query(None, description="Rischio per trade in % della cassa (0 < x <= 100). "
+                                                     "Predefinito: SIZER_RISK_PCT del bot"),
+    atr_mult: float | None = Query(None, description="Stop teorico in multipli dell'ATR (0 < x <= 100). "
+                                                     "Predefinito: SIZER_ATR_MULT del bot"),
+    atr_window: int | None = Query(None, description="Candele dell'ATR di Wilder (1-500). "
+                                                     "Predefinito: SIZER_ATR_WINDOW del bot"),
+    lens: str | None = Query(None, max_length=10,
+                             description="Candele più fini per le barre ambigue (stop e target nella stessa candela): "
+                                         "off, 1m, 5m, 15m, 30m o 1h. Servono take profit e stop o trailing; senza, "
+                                         "regola prudente (stop)"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
@@ -524,14 +680,28 @@ async def run_backtest(
     `trade_quantity`) sono una richiesta valida. Con `engine=events` senza quantità vale quella del
     bot (`TRADE_QUANTITY`, <= 0 = quota) solo se simbolo e candele sono quelli del bot: 2 BTC non
     sono 2 azioni. Con `engine=vectorized` una quantità > 0 è un 422.
+
+    `sizer`, `risk_pct`, `atr_mult`, `atr_window` (contratto I19, `web.report.check_sizing`): con
+    sizer=volatility il backtest a eventi compra rischiando `risk_pct`% della cassa con uno stop teorico a
+    `atr_mult` × ATR(`atr_window`) della candela del segnale, al massimo `position_size_pct`% della cassa.
+
+    `lens` (contratto I22, `web.report.check_lens_request`): candele più fini (off, 1m, 5m, 15m, 30m, 1h) che
+    decidono le sole barre in cui una candela tocca stop e target; senza, o con `off`, risposta di prima. Una scelta
+    sconosciuta o una lente non più fine delle candele è un 422, prima di caricare i dati. Si scaricano per il periodo
+    più lungo che la fonte dà entro quello del backtest; con la serie simulata, un download fallito, nessuna candela
+    o senza take profit e stop (o trailing) la lente non si usa: 200, regola prudente e motivo in
+    `assumptions.lens.reason`. Le varianti di `costs_breakdown` usano la stessa lente.
     """
-    trade_quantity = _backtest_quantity(req, engine, trade_quantity)
+    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity)
+    trade_quantity = _backtest_quantity(req, engine, trade_quantity, sizer)
+    _check_lens(req, lens)
 
     def _job() -> dict:
         data, bpy, tail = req.load()
+        lens_spec = _lens_spec(req, lens)      # None senza lente, altrimenti LensSpec (download o motivo)
         # Motore, quantità, ipotesi, impronta dei dati, Buy & Hold e barre del grafico (web/report.py, come il sito statico).
-        return backtest_response(MovingAverageCrossover(req.params), data, bpy, tail, engine, trade_quantity,
-                                 costs_breakdown)
+        return backtest_response(strategy_from_params(req.params), data, bpy, tail, engine, trade_quantity,
+                                 costs_breakdown, sizing, lens=lens_spec)
 
     return await run_job(_job, "Backtest")
 
@@ -543,7 +713,7 @@ async def backtest_costs(req: BacktestRequest = Depends()) -> dict:
 
     def _job() -> dict:
         data, bpy, tail = req.load()
-        out = cost_sensitivity(MovingAverageCrossover(req.params), data, bars_per_year=bpy)
+        out = cost_sensitivity(strategy_from_params(req.params), data, bars_per_year=bpy)
         out.update(tail)
         return out
 
@@ -580,7 +750,16 @@ def _study_options(request: Request, parse) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str) -> dict:
+def _check_study_strategy(kind: str, req: BacktestRequest) -> None:
+    """Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio."""
+    try:
+        studies.check_study_strategy(kind, req.params)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str, kind: str) -> dict:
+    _check_study_strategy(kind, req)
     options = _study_options(request, parse)
 
     def _work() -> dict:
@@ -617,7 +796,8 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
     visto il test equivale a scegliere sul test.
     """
-    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout")
+    return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout",
+                            "holdout")
 
 
 @app.get("/api/backtest/monte-carlo", tags=["strategy"])
@@ -626,7 +806,8 @@ async def backtest_monte_carlo(request: Request, req: BacktestRequest = Depends(
     Monte Carlo sui trade chiusi del backtest (punto 17): n (1–2000; 1000), seed (12345), method
     (shuffle|bootstrap), bands (true): percentili dell'equity dopo ogni trade, al massimo 200 punti.
     """
-    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo")
+    return await _run_study(req, request, studies.parse_mc_options, studies.run_monte_carlo, "Monte Carlo",
+                            "monte-carlo")
 
 
 @app.get("/api/backtest/signal-study", tags=["strategy"])
@@ -636,7 +817,7 @@ async def backtest_signal_study(request: Request, req: BacktestRequest = Depends
     1,5,20), entry (close|next_open; predefinito: execution). Qualità del segnale, non un rendimento.
     """
     return await _run_study(req, request, studies.parse_signal_options, studies.run_signal_study,
-                            "Studio del segnale")
+                            "Studio del segnale", "signal-study")
 
 
 @app.get("/api/backtest/grid", tags=["strategy"])
@@ -647,7 +828,7 @@ async def backtest_grid(request: Request, req: BacktestRequest = Depends()) -> d
     celle sullo stesso periodo, con il Buy & Hold di quel periodo; la migliore è una scelta in campione,
     da verificare in «Training e test» (/api/backtest/holdout).
     """
-    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia")
+    return await _run_study(req, request, studies.parse_grid_options, studies.run_grid, "Griglia", "grid")
 
 
 def _multi_load(req: BacktestRequest, symbol: str):
@@ -669,6 +850,7 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
     parametri del backtest (`symbol` non conta). Una riga per simbolo con le metriche di /api/backtest, il
     suo Buy & Hold e lo scarto, più la media semplice; un simbolo che fallisce ha `error` e non ferma gli altri.
     """
+    _check_study_strategy("multi", req)
     options = _study_options(request, studies.parse_multi_options)
 
     def _work() -> dict:
@@ -716,18 +898,22 @@ def _with_tail(state: dict):
 
 
 def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
-    from web.report import check_engine
+    from web.report import check_sizing
 
-    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"])
+    sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"],
+                              bt["trade_quantity"])
+    quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"], bt["sizer"])
+    _check_lens(req, bt["lens"])                           # come la GET: prima del dimensionamento e dei dati
     try:
-        check_engine(bt["engine"], quantity)        # stesso 422 della GET, ma prima di caricare i dati
+        check_sizing(bt["engine"], quantity, **sizing)     # stesso 422 della GET, ma prima di caricare i dati
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def load(ctx):
         data, bpy, tail = req.load()
-        return (MovingAverageCrossover(req.params), data, bpy, tail, bt["engine"], quantity,
-                bt["costs_breakdown"]), {}
+        lens_spec = _lens_spec(req, bt["lens"])            # le candele della lente vanno al figlio col pickle
+        return (strategy_from_params(req.params), data, bpy, tail, bt["engine"], quantity,
+                bt["costs_breakdown"]), {"sizing": sizing, "lens": lens_spec}
 
     return JobSpec(what="Backtest", func="web.report:backtest_response", load=load)
 
@@ -737,14 +923,15 @@ def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 
     def load(ctx):
         data, bpy, state["tail"] = req.load()
-        return (MovingAverageCrossover(req.params), data), {"bars_per_year": bpy}
+        return (strategy_from_params(req.params), data), {"bars_per_year": bpy}
 
     return JobSpec(what="Backtest dei costi", func="strategy.research:cost_sensitivity", load=load,
                    finish=_with_tail(state))
 
 
-def _study_kind(parse, func: str, what: str):
+def _study_kind(parse, func: str, what: str, kind: str):
     def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
+        _check_study_strategy(kind, req)          # 422 sincrono, niente lavoro in coda
         options = _study_options(request, parse)
         state: dict = {}
 
@@ -759,6 +946,7 @@ def _study_kind(parse, func: str, what: str):
 def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
     from web.job_worker import preloaded_error
 
+    _check_study_strategy("multi", req)
     options = _study_options(request, studies.parse_multi_options)
 
     def load(ctx):
@@ -787,10 +975,12 @@ def _prepare_multi(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 JOB_KINDS = {
     "backtest": _prepare_backtest,
     "costs": _prepare_costs,
-    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout"),
-    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo"),
-    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale"),
-    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia"),
+    "holdout": _study_kind(studies.parse_holdout_options, "web.studies:run_holdout", "Studio holdout", "holdout"),
+    "monte-carlo": _study_kind(studies.parse_mc_options, "web.studies:run_monte_carlo", "Monte Carlo",
+                               "monte-carlo"),
+    "signal-study": _study_kind(studies.parse_signal_options, "web.studies:run_signal_study", "Studio del segnale",
+                                "signal-study"),
+    "grid": _study_kind(studies.parse_grid_options, "web.studies:run_grid", "Griglia", "grid"),
     "multi": _prepare_multi,
 }
 
@@ -811,18 +1001,27 @@ def _jobs_on() -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOBS_OFF_DETAIL)
 
 
-# Come i Query di GET /api/backtest (engine max 20 caratteri, trade_quantity float, costs_breakdown bool):
-# stessa validazione di FastAPI (pydantic in modalità python) e stesso corpo del 422.
+# Come i Query di GET /api/backtest (engine e sizer max 20 caratteri, trade_quantity, risk_pct e atr_mult float,
+# costs_breakdown bool, atr_window int, lens max 10 caratteri), nello stesso ordine: stessa validazione di FastAPI (pydantic in modalità
+# python) e stesso corpo del 422.
 _BACKTEST_EXTRAS = {
     "engine": (TypeAdapter(Annotated[str, Field(max_length=20)]), "auto"),
     "trade_quantity": (TypeAdapter(float | None), None),
     "costs_breakdown": (TypeAdapter(bool), False),
+    "sizer": (TypeAdapter(Annotated[str, Field(max_length=20)]), None),
+    "risk_pct": (TypeAdapter(float | None), None),
+    "atr_mult": (TypeAdapter(float | None), None),
+    "atr_window": (TypeAdapter(int | None), None),
+    "lens": (TypeAdapter(Annotated[str, Field(max_length=10)]), None),
 }
 
 
-def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None) -> dict:
+def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None,
+                     sizer: str | None = None, risk_pct: str | None = None, atr_mult: str | None = None,
+                     atr_window: str | None = None, lens: str | None = None) -> dict:
     """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
-    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown}
+    raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown,
+           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window, "lens": lens}
     out, errors = {}, []
     for name, (adapter, default) in _BACKTEST_EXTRAS.items():
         if raw[name] is None:
@@ -850,17 +1049,24 @@ async def submit_job(
     engine: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (predefinito auto)"),
     trade_quantity: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     costs_breakdown: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    sizer: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (contratto I19)"),
+    risk_pct: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    atr_mult: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    atr_window: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
+    lens: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (contratto I22)"),
 ) -> JSONResponse:
     """
     Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
     cancelled; il risultato è il JSON della GET corrispondente. 503 con Retry-After se la coda è piena.
-    `engine`, `trade_quantity` e `costs_breakdown` arrivano come testo e si controllano solo con
-    kind=backtest, con le regole e gli errori della GET; gli altri kind li ignorano, come le loro GET.
+    `engine`, `trade_quantity`, `costs_breakdown` e il dimensionamento (`sizer`, `risk_pct`, `atr_mult`,
+    `atr_window`) e la lente (`lens`) arrivano come testo e si controllano solo con kind=backtest, con le regole e gli errori della
+    GET; gli altri kind li ignorano, come le loro GET.
     """
     prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
     if prepare is None:
         raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
-    bt = _backtest_extras(engine, trade_quantity, costs_breakdown) if kind == "backtest" else {}
+    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window, lens)
+          if kind == "backtest" else {})
     spec = prepare(req, request, bt)
     try:
         view = jobs.submit(kind, spec)
@@ -902,6 +1108,73 @@ async def job_cancel(job_id: str) -> dict:
     if out is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=jobs_api.JOB_UNKNOWN_DETAIL)
     return out
+
+
+# Consenso tecnico: ogni richiesta può scaricare tre serie nello stesso pool di thread del bot. Al massimo
+# RATING_MAX_CONCURRENT insieme; oltre, 503 con Retry-After (posto preso e lasciato nel thread del calcolo,
+# come gli studi: una richiesta annullata non lo libera prima che i download finiscano).
+from web.rating import RATING_BUSY_DETAIL, RATING_MAX_CONCURRENT  # noqa: E402
+
+_RATING_GATE = threading.BoundedSemaphore(RATING_MAX_CONCURRENT)
+_rating_errors: set[str] = set()     # tipi d'errore dei download del consenso già scritti nel log (uno per tipo)
+
+
+@app.get("/api/rating", tags=["strategy"])
+async def technical_rating(
+    symbol: str | None = Query(None, description="Simbolo (1-20 caratteri). Predefinito: simbolo del bot"),
+    timeframes: str | None = Query(None, description="15m, 1h e/o 1d separati da virgola. Vuoto: tutti"),
+) -> dict:
+    """
+    Riepilogo tecnico a consenso (voce 42, contratto I20): 21 indicatori votano sull'ultima candela
+    chiusa di ogni timeframe, più i pivot dall'ultima candela giornaliera chiusa. Calcolo leggero:
+    fuori dal blocco degli studi, ma al massimo 2 richieste insieme (oltre: 503 con Retry-After). I dati
+    vengono da un fetcher a parte (`engine.rating_fetcher`, cache di 5 minuti), così la fonte
+    dell'ultimo download del bot non cambia. Un timeframe che non si scarica resta `available: false`
+    con il motivo; parametri non validi → 422 con lo stesso testo del sito senza server (`web/rating.py`).
+    """
+    from strategy.rating import TIMEFRAME_PERIODS
+    from web.rating import download_reason, parse_rating_query, rating_response
+
+    def _job() -> dict:
+        sym, wanted = parse_rating_query(symbol, timeframes, settings.symbol)
+        if not _RATING_GATE.acquire(blocking=False):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=RATING_BUSY_DETAIL,
+                                headers={"Retry-After": "5"})
+        try:
+            return _rate(sym, wanted)
+        finally:
+            _RATING_GATE.release()
+
+    def _rate(sym: str, wanted: list) -> dict:
+        now = engine._now()
+        frames: dict = {}
+        for tf in wanted:
+            period = TIMEFRAME_PERIODS[tf]
+            try:
+                data, info = engine.rating_fetcher.get_ohlcv_with_info(sym, period, tf)
+                frames[tf] = (data, info.source, period, info.fetched_at)
+            except Exception as exc:       # rete, Yahoo, dati illeggibili: solo quel timeframe manca
+                kind = type(exc).__name__
+                if kind not in _rating_errors:
+                    # Un WARNING per tipo (endpoint pubblico, la pagina lo chiede ogni 5 minuti); simbolo e
+                    # messaggio con %r: un a capo nel simbolo non crea righe finte in /api/logs.
+                    _rating_errors.add(kind)
+                    logger.warning("Consenso tecnico: %r %s non disponibile (%s: %r); altri errori dello stesso "
+                                   "tipo non si ripetono nel log", sym.upper(), tf, kind, str(exc)[:200])
+                frames[tf] = download_reason(exc)
+        return rating_response(sym, frames, now)
+
+    return await run_job(_job, "Consenso tecnico")
+
+
+@app.get("/api/strategies", tags=["strategy"])
+async def list_strategies() -> dict:
+    """
+    Strategie che il backtest, gli studi e il bot sanno usare (contratto I21): nome per il parametro
+    `strategy`, etichetta, descrizione, studi che la accettano e parametri con tipo, limiti e predefinito
+    (quelli del bot: SHORT_WINDOW e LONG_WINDOW, STRATEGY_PARAMS per la strategia del bot). Nessun calcolo.
+    """
+    return strategies_response(_strategy_defaults())
 
 
 @app.get("/api/data-health", tags=["system"])
