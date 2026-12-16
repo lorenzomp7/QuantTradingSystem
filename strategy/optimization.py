@@ -50,6 +50,7 @@ class NotEnoughTrades(ValueError):
 
 
 SELECTS = ("score", "eb")
+EB_SE_REL_TOL = 1e-9       # errore standard sotto 1e-9·max(1, |media|): rumore di float, trattato come 0
 EB_MIN_TRADES = 2          # servono almeno 2 trade chiusi per una deviazione standard per trade
 
 
@@ -71,7 +72,7 @@ def eb_shrink(estimates, std_errors) -> dict:
 
     Con τ² = 0 tutte le stime valgono m (anche con s_i = 0: 0/0 si legge come «nessuna informazione sulla
     dispersione»). Restituisce `{"m", "tau2", "shrunk"}` con `shrunk` un array numpy. Input non validi (lunghezze
-    diverse, vuoto, valori non finiti o con più dimensioni, s_i < 0): ValueError. Solo numpy, stessi numeri sul
+    diverse, vuoto, valori non finiti o con più dimensioni, s_i < 0, risultato non finito): ValueError. Solo numpy, stessi numeri sul
     server e nel browser. I candidati vicini sono correlati, quindi la correzione è un'indicazione, non è esatta.
     """
     x = np.asarray(estimates, dtype=float)
@@ -81,16 +82,20 @@ def eb_shrink(estimates, std_errors) -> dict:
     if not (np.all(np.isfinite(x)) and np.all(np.isfinite(s))) or np.any(s < 0):
         raise ValueError("estimates e std_errors devono essere finiti e std_errors >= 0.")
     positive = s > 0
-    if positive.any():
-        w = 1.0 / s[positive] ** 2
-        m = float(np.sum(w * x[positive]) / np.sum(w))
-    else:
-        m = float(np.mean(x))
-    tau2 = max(0.0, float(np.var(x)) - float(np.mean(s ** 2)))
+    with np.errstate(all="ignore"):                  # overflow con errori standard minuscoli: lo dice il ValueError sotto
+        if positive.any():
+            w = 1.0 / s[positive] ** 2
+            m = float(np.sum(w * x[positive]) / np.sum(w))
+        else:
+            m = float(np.mean(x))
+        tau2 = max(0.0, float(np.var(x)) - float(np.mean(s ** 2)))
     denom = tau2 + s ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         factor = np.where(denom > 0, tau2 / np.where(denom > 0, denom, 1.0), 0.0)
-    return {"m": m, "tau2": tau2, "shrunk": m + factor * (x - m)}
+    shrunk = m + factor * (x - m)
+    if not (np.isfinite(m) and np.isfinite(tau2) and np.all(np.isfinite(shrunk))):
+        raise ValueError("La correzione non è finita: errori standard troppo piccoli o valori troppo grandi.")
+    return {"m": m, "tau2": tau2, "shrunk": shrunk}
 
 
 def _pnl_stats(pnl) -> tuple[int, float | None, float | None]:
@@ -112,9 +117,9 @@ def _trade_stats(trades: pd.DataFrame, index, fee_bps: float) -> tuple[int, floa
 
 
 def eb_raw(stats: tuple[int, float | None, float | None]) -> dict | None:
-    """Blocco `eb` di una riga prima della correzione; None con meno di 2 trade chiusi o deviazione 0."""
+    """Blocco `eb` di una riga prima della correzione; None con meno di 2 trade chiusi o deviazione 0 (o solo rumore di float)."""
     n, mean, se = stats
-    if n < EB_MIN_TRADES or se is None or se <= 0:
+    if n < EB_MIN_TRADES or se is None or se <= EB_SE_REL_TOL * max(1.0, abs(mean)):
         return None
     return {"raw_pct": mean, "std_error_pct": se, "shrunk_pct": None, "reduction_pct": None, "n": n}
 

@@ -8,6 +8,7 @@ from strategy.metrics import MIN_TRADES_FOR_STATS
 from strategy.optimization import (
     NOT_ENOUGH_TRADES,
     NotEnoughTrades,
+    eb_shrink,
     genetic_search,
     grid_search,
     sma_grid_in_blocks,
@@ -366,3 +367,19 @@ def test_95_5_genetic_eb_without_valid_pool_is_not_enough_trades():
     with pytest.raises(NotEnoughTrades, match="almeno 2 trade chiusi"):
         genetic_search(MovingAverageCrossover, flat, {"short_window": (2, 3), "long_window": (4, 60)}, StrategyParams(),
                        population=6, generations=2, objective="total_return", select="eb")
+
+
+def test_eb_raw_leaves_out_a_float_noise_standard_error():
+    from strategy.optimization import _pnl_stats, eb_raw
+
+    n, mean, se = _pnl_stats([0.3, 0.1 + 0.2, 0.3 + 1e-15])          # trade uguali a meno del rumore di float
+    assert n == 3 and 0 < se < 1e-9
+    assert eb_raw((n, mean, se)) is None
+    assert eb_raw((3, 1e6, 5e-4)) is None                              # relativo alla media
+    assert eb_raw((3, 0.3, 7e-15)) is None
+    assert eb_raw((3, 0.3, 0.01))["std_error_pct"] == 0.01             # errore vero: resta nel gruppo
+
+
+def test_eb_shrink_raises_when_the_result_is_not_finite():
+    with pytest.raises(ValueError):
+        eb_shrink([1.0, 2.0], [1e-200, 1e-200])                        # 1/s² va in overflow
