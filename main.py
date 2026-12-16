@@ -750,20 +750,16 @@ def _study_options(request: Request, parse) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def _check_study_strategy(kind: str, req: BacktestRequest, request: Request | None = None) -> None:
-    """
-    Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio. Il
-    training/test con `strategies` nella query (voce 76) sceglie tra le strategie elencate e non è bloccato.
-    """
-    query = studies.query_items(request.query_params.multi_items()) if request is not None else None
+def _check_study_strategy(kind: str, req: BacktestRequest) -> None:
+    """Training/test e griglia solo per le medie mobili (contratto I21): 422 prima delle opzioni dello studio."""
     try:
-        studies.check_study_strategy(kind, req.params, query)
+        studies.check_study_strategy(kind, req.params)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _run_study(req: BacktestRequest, request: Request, parse, study, what: str, kind: str) -> dict:
-    _check_study_strategy(kind, req, request)
+    _check_study_strategy(kind, req)
     options = _study_options(request, parse)
 
     def _work() -> dict:
@@ -797,14 +793,7 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     (jesse|sharpe|total_return), degrade_threshold (0,5), method (grid|genetic; grid). Con method=genetic
     (contratto I15) le liste danno gli intervalli min–max e la ricerca genetica sceglie solo sul training
     (16 individui × 10 generazioni, al massimo 176 valutazioni; seed 0–4294967295, predefinito 12345);
-    la risposta ha "method" e "genetic". `min_round_trips` (0–500; 0 = spento): trade chiusi minimi nel
-    training per poter essere scelti (le altre righe restano, con "excluded"; nessuna che la raggiunge: 422
-    «Nessuna combinazione ha almeno N trade chiusi nel training»). Ogni riga ha "sample_warning" (meno di 30
-    trade chiusi). `strategies` (da 1 a 4 nomi registrati separati da virgole, solo con grid): sceglie anche tra
-    strategie, con i parametri predefiniti di ognuna (le medie mobili con le coppie di sempre; al massimo 40
-    candidati in tutto); la richiesta non è più limitata alle medie mobili e `strategy` dà solo i campi comuni.
-    `select` (score|eb; score): con eb il migliore è quello con il rendimento medio per trade corretto con
-    Empirical Bayes, sempre solo sul training (risposta con "select" e "eb"). Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
+    la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
     visto il test equivale a scegliere sul test.
     """
     return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout",
@@ -942,7 +931,7 @@ def _prepare_costs(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
 
 def _study_kind(parse, func: str, what: str, kind: str):
     def prepare(req: BacktestRequest, request: Request, bt: dict) -> JobSpec:
-        _check_study_strategy(kind, req, request)          # 422 sincrono, niente lavoro in coda
+        _check_study_strategy(kind, req)          # 422 sincrono, niente lavoro in coda
         options = _study_options(request, parse)
         state: dict = {}
 
