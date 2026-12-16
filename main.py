@@ -800,7 +800,11 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     la risposta ha "method" e "genetic". `min_round_trips` (0–500; 0 = spento): trade chiusi minimi nel
     training per poter essere scelti (le altre righe restano, con "excluded"; nessuna che la raggiunge: 422
     «Nessuna combinazione ha almeno N trade chiusi nel training»). Ogni riga ha "sample_warning" (meno di 30
-    trade chiusi). Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
+    trade chiusi). `strategies` (da 1 a 4 nomi registrati separati da virgole, solo con grid): sceglie anche tra
+    strategie, con i parametri predefiniti di ognuna (le medie mobili con le coppie di sempre; al massimo 40
+    candidati in tutto); la richiesta non è più limitata alle medie mobili e `strategy` dà solo i campi comuni.
+    `select` (score|eb; score): con eb il migliore è quello con il rendimento medio per trade corretto con
+    Empirical Bayes, sempre solo sul training (risposta con "select" e "eb"). Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
     visto il test equivale a scegliere sul test.
     """
     return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout",

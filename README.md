@@ -447,7 +447,7 @@ QuantTradingSystem/
 | `strategy/quant_model.py` | `MovingAverageCrossover` (SMA breve vs SMA lunga), backtest senza look-ahead bias, costi in bps, metriche (CAGR, Sharpe, Sortino, Max Drawdown, win rate) |
 | `strategy/metrics.py` | Barre per anno per mercato (crypto 24/7, azioni, forex) e intervallo, oppure misurate dalle date; profit factor e altre statistiche per trade |
 | `strategy/rsi_macd.py` | `RsiMacdFuzzy`: seconda strategia, stessa interfaccia di `MovingAverageCrossover`. Regole fuzzy su RSI, istogramma MACD (z-score mobile) e stocastico, dalla tesi THESIS-fuzzylogic-stocks (codice riscritto) |
-| `strategy/optimization.py` | `grid_search` e `genetic_search` (torneo, incrocio uniforme, mutazione, elitismo; obiettivo Sharpe, rendimento o 0,7·guadagno + 0,3·Sharpe come nella tesi). Ogni riga ha `round_trips` e `sample_warning`; `min_round_trips` (voce 88) esclude le combinazioni con pochi trade chiusi. Risultati in campione: per la scelta vera usare `walk_forward` |
+| `strategy/optimization.py` | `grid_search` e `genetic_search` (torneo, incrocio uniforme, mutazione, elitismo; obiettivo Sharpe, rendimento o 0,7·guadagno + 0,3·Sharpe come nella tesi). Ogni riga ha `round_trips` e `sample_warning`; `min_round_trips` (voce 88) esclude le combinazioni con pochi trade chiusi; `select="eb"` (voce 95) sceglie per rendimento medio per trade corretto con Empirical Bayes. Risultati in campione: per la scelta vera usare `walk_forward` |
 | `strategy/research.py` | `cost_sensitivity` (commissioni ×1/×2/×3 e slippage 0/5 bps, `/api/backtest/costs` e tabella in dashboard), `walk_forward` (parametri scelti solo sul training, test fuori campione, periodo finale riservato), `holdout_validation` (un taglio training/test), `monte_carlo` (trade rimescolati o ricampionati) e `signal_study` (rendimento a 1, 5 e 20 barre dopo ogni ingresso) |
 | `tools/compare_external.py` | Confronto con Vibe-Trading sugli stessi dati, commissioni e prezzi di esecuzione |
 | `utils/data_fetcher.py` | `MarketDataFetcher` con cache TTL; Yahoo Finance via `yfinance`, fallback su serie GBM deterministica, sempre dichiarato (`DataInfo`) |
@@ -1320,6 +1320,29 @@ risposta `strategy_counts` (fold vinti da ciascuna), `candidates_count` e `selec
 `chosen_strategy`, `strategy_counts` (la scelta vale 1) e `selection_note` («Più candidati rendono più ottimista
 il punteggio di training: conta solo il test»). Senza la chiave l'output è quello di prima.
 
+**Correzione del vincitore con Empirical Bayes (voce 95).** Scegliere il migliore tra molti candidati
+gonfia il risultato: il vincitore è spesso solo il più fortunato. `select="eb"` (solo parola chiave, in
+`optimization.grid_search`, `optimization.genetic_search`, `research.walk_forward` e
+`research.holdout_validation`; predefinito `"score"` = la scelta di sempre) sceglie invece il rendimento
+medio per trade corretto. `research.eb_shrink(stime, errori_standard)` (solo numpy) calcola
+`m` = media pesata con pesi 1/s², `τ²` = max(0, var(x) − media(s²)) con la varianza a ddof=0 e
+`x̂ᵢ = m + τ²/(τ² + sᵢ²) · (xᵢ − m)`; con τ² = 0 tutti valgono m. Le stime sono, per ogni candidato, la media
+dei rendimenti netti dei trade chiusi del **training** (in punti percentuali, al netto delle commissioni) e
+l'errore standard s/√n con la deviazione per trade a ddof=1. Restano fuori dal gruppo i candidati con meno di
+2 trade chiusi o deviazione 0 (`eb: null`, non scegliibili), quelli esclusi da `min_round_trips` e quelli che
+non hanno un punteggio valido; senza nessun candidato nel gruppo: `NotEnoughTrades` («Nessuna combinazione ha
+almeno N trade chiusi nel training», N = max(soglia, 2)). Con `eb` la scelta segue il rendimento medio per
+trade, **non** lo Sharpe né il punteggio di Jesse (che restano nelle righe); `usable`, `degraded` e il resto
+sono calcolati come sempre sul candidato scelto. Ogni riga ha `eb` (`raw_pct`, `std_error_pct`, `shrunk_pct`,
+`reduction_pct` = grezzo − corretto, `n`); `walk_forward` ha il blocco `eb` in ogni fold e `select` nella
+risposta, `holdout_validation` li ha nella risposta con `chosen_reason` = `"eb_best"` o
+`"eb_tie_first_by_order"`. Il blocco `eb` riporta `m_pct`, `tau2`, `pool`, grezzo, corretto e riduzione dello
+scelto e `test_avg_trade_pct`, il rendimento medio per trade nel test (mai usato nella scelta). Nel genetico la
+correzione ha bisogno di tutti i candidati e non può essere la fitness: la ricerca resta quella di sempre
+(stesso punteggio) e `select="eb"` sceglie, tra tutte le combinazioni valide valutate, quella col valore
+corretto più alto. **Cautela:** i candidati vicini (SMA 20/50 e 20/60) sono correlati, quindi la correzione è
+un'indicazione, non è esatta (`EB_NOTE`).
+
 Altri tre studi in `strategy/research.py`, anche come endpoint (sotto):
 
 - `holdout_validation` (punto 16): un solo taglio training/test (70/30 di norma), scelta dei
@@ -1392,7 +1415,7 @@ studio, e solo con il motore vettorizzato:
 
 | Endpoint | Opzioni (predefinito) | Limiti |
 |---|---|---|
-| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `method` (`grid` o `genetic`), `seed` (12345, solo con `genetic`), `min_round_trips` (0, spento: trade chiusi minimi nel training per poter essere scelti), `strategies` (nomi separati da virgole, da 1 a 4, solo con `grid`) | `min_round_trips` 0–500; `strategies` al massimo 4 nomi registrati e 40 candidati in tutto; `train_frac` 0,5–0,9; con `grid` candidati = coppie con corta < lunga, da 1 a 40; con `genetic` le liste danno gli intervalli (serve corta minima < lunga massima), al massimo 176 valutazioni, `seed` 0–4294967295 |
+| `GET /api/backtest/holdout` | `train_frac` (0,7), `objective` (`jesse`, `sharpe`, `total_return`), `degrade_threshold` (0,5), `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `method` (`grid` o `genetic`), `seed` (12345, solo con `genetic`), `min_round_trips` (0, spento: trade chiusi minimi nel training per poter essere scelti), `strategies` (nomi separati da virgole, da 1 a 4, solo con `grid`), `select` (`score` o `eb`, `score`: con `eb` vince il rendimento medio per trade corretto con Empirical Bayes, solo sul training) | `min_round_trips` 0–500; `strategies` al massimo 4 nomi registrati e 40 candidati in tutto; `train_frac` 0,5–0,9; con `grid` candidati = coppie con corta < lunga, da 1 a 40; con `genetic` le liste danno gli intervalli (serve corta minima < lunga massima), al massimo 176 valutazioni, `seed` 0–4294967295 |
 | `GET /api/backtest/monte-carlo` | `n` (1000), `seed` (12345), `method` (`shuffle` o `bootstrap`), `bands` (true) | `n` 1–2000; bande se n · (trade + 1) ≤ 2 000 000; `exposure` = `position_size_pct` / 100 |
 | `GET /api/backtest/signal-study` | `horizons` (1,5,20), `entry` (= `execution`) | al massimo 5 orizzonti, ognuno ≤ 250 |
 | `GET /api/backtest/grid` | `short_windows` (5,10,20,30,50), `long_windows` (50,100,150,200), `metric` (`sharpe`, `total_return`, `cagr`, `max_drawdown`) | celle = coppie con corta < lunga, da 1 a 400; al massimo 40 con stop o quota diversa da 100 |

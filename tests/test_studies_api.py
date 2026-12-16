@@ -54,6 +54,10 @@ PARITY = [
     ("holdout", {"method": "genetic", "min_round_trips": "5"}),
     ("holdout", {"strategies": "moving_average_crossover,rsi_macd_fuzzy"}),             # voce 76
     ("holdout", {"strategies": "rsi_macd_fuzzy", "min_round_trips": "3", "objective": "sharpe"}),
+    ("holdout", {"select": "eb"}),                                                       # voce 95
+    ("holdout", {"select": "score"}),
+    ("holdout", {"select": "eb", "method": "genetic", "seed": "7"}),
+    ("holdout", {"select": "eb", "min_round_trips": "5", "strategies": "moving_average_crossover,rsi_macd_fuzzy"}),
     ("monte_carlo", {}),
     ("monte_carlo", {"n": "300", "seed": "7", "method": "bootstrap"}),
     ("monte_carlo", {"bands": "false", "position_size_pct": "40", "fee_bps": "10"}),
@@ -107,6 +111,9 @@ BAD = [
     ("holdout", {"strategies": "moving_average_crossover", "method": "genetic"}),
     ("holdout", {"strategies": "moving_average_crossover,rsi_macd_fuzzy", "min_round_trips": "500"}),
     ("holdout", {"strategy": "rsi_macd_fuzzy"}),                                          # senza strategies: come prima
+    ("holdout", {"select": "bayes"}),                                                     # voce 95
+    ("holdout", {"select": ""}),
+    ("holdout", {"select": "eb", "min_round_trips": "500"}),
     ("monte_carlo", {"n": "0"}),
     ("monte_carlo", {"n": "2001"}),
     ("monte_carlo", {"n": "1.5"}),
@@ -1381,3 +1388,29 @@ def test_76_4_holdout_with_strategies_and_rsi_parameters_is_identical_in_api_and
     with pytest.raises(ValueError) as exc:
         studies.holdout(bad, None)
     assert api.json()["detail"] == str(exc.value)
+
+
+# ================================================================ Voce 95: Empirical Bayes
+def test_95_6_parse_select():
+    assert studies.parse_holdout_options({})["select"] == "score"
+    assert studies.parse_holdout_options({"select": "eb"})["select"] == "eb"
+    with pytest.raises(ValueError, match="select deve essere uno di score, eb, ricevuto 'bayes'"):
+        studies.parse_holdout_options({"select": "bayes"})
+
+
+def test_95_6_select_score_gives_the_same_json_as_no_option_and_eb_adds_only_the_new_keys():
+    plain = studies.holdout(BASE, None)
+    assert _dump(studies.holdout({**BASE, "select": "score"}, None)) == _dump(plain)
+    assert "select" not in plain and "eb" not in plain
+    out = studies.holdout({**BASE, "select": "eb"}, None)
+    assert out["select"] == "eb" and out["eb"]["note"] == (
+        "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta")
+    assert {k for k in out if k not in plain} == {"select", "eb"}
+    assert out["chosen_reason"] in ("eb_best", "eb_tie_first_by_order")
+    assert all(set(r) - {"eb"} == set(plain["candidates"][0]) for r in out["candidates"])
+    _python_types_only(out)
+
+
+def test_95_6_a_misspelled_select_gets_the_suggestion():
+    with pytest.raises(ValueError, match="forse 'select'"):
+        studies.holdout({**BASE, "selec": "eb"}, None)

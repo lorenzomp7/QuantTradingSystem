@@ -143,6 +143,7 @@ MAX_CANDIDATES = 40
 METHODS = ("grid", "genetic")
 HOLDOUT_SEED_DEFAULT = 12345
 MIN_ROUND_TRIPS_RANGE = (0, 500)      # trade chiusi minimi nel training (voce 88); 0 = spento
+SELECTS = ("score", "eb")             # scelta del migliore nell'holdout (voce 95)
 MAX_STRATEGIES = 4                    # strategie da confrontare nell'holdout (voce 76)
 STRATEGIES_GENETIC_TEXT = ("strategies vale solo con method=grid: la ricerca genetica cerca numeri in un intervallo "
                            "e non sceglie tra strategie")
@@ -169,7 +170,7 @@ BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval"
                    "position_size_pct", "dataset", "strategy")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
                  "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols", "min_round_trips",
-                 "strategies")
+                 "strategies", "select")
 # Anche i campi delle strategie (contratto I21): `rsi_windw` → «forse 'rsi_window'?».
 _KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS + tuple(sorted(all_strategy_fields()))
 # Studi che cercano coppie di medie mobili (= web.report.MA_ONLY_STUDIES) e il loro nome nei messaggi.
@@ -392,6 +393,9 @@ def parse_holdout_options(raw: dict) -> dict:
 
     `min_round_trips` (voce 88, intero 0–500, predefinito 0 = spento): trade chiusi minimi nel
     training per poter essere scelti; la risposta ha `min_round_trips` solo se è > 0.
+
+    `select` (voce 95, score o eb, predefinito score): con eb il migliore è quello con il rendimento medio per
+    trade corretto con Empirical Bayes (solo sul training); la risposta ha `select` e `eb` solo con eb.
     """
     method = _choice(raw, "method", "grid", METHODS)
     genetic = method == "genetic"
@@ -438,6 +442,7 @@ def parse_holdout_options(raw: dict) -> dict:
         "objective": _choice(raw, "objective", "jesse", OBJECTIVES),
         "degrade_threshold": _float(raw, "degrade_threshold", DEGRADE_THRESHOLD_DEFAULT, 0.0, 1.0),
         "min_round_trips": _int(raw, "min_round_trips", 0, *MIN_ROUND_TRIPS_RANGE),
+        "select": _choice(raw, "select", "score", SELECTS),
         "candidates": candidates,
     }
 
@@ -565,9 +570,10 @@ def run_holdout(params: StrategyParams, data: pd.DataFrame, bars_per_year: int |
                "population": GENETIC_POPULATION, "generations": GENETIC_GENERATIONS, "shown": GENETIC_SHOWN}
               if genetic else {"method": "grid"})
     out = research.holdout_validation(
-        None if options.get("strategies") else MovingAverageCrossover, data, options["candidates"], train_frac=options["train_frac"],
-        objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
-        bars_per_year=bars_per_year, min_round_trips=options.get("min_round_trips", 0), **search,
+        None if options.get("strategies") else MovingAverageCrossover, data, options["candidates"],
+        train_frac=options["train_frac"], objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
+        bars_per_year=bars_per_year, min_round_trips=options.get("min_round_trips", 0),
+        select=options.get("select", "score"), **search,
     )
     out["candidates_count"] = out["genetic"]["valid"] if genetic else len(options["candidates"])
     out["note"] = HOLDOUT_NOTE

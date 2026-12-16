@@ -8420,3 +8420,63 @@ def test_page_strategies_are_listed_from_the_catalog_sent_and_off_with_the_genet
     assert u["both"] == {**FIRST_QUERY, "strategies": "moving_average_crossover,rsi_macd_fuzzy"}
     assert "Strategia scelta: " in text_of(u["html"])
     assert u["genetic"] == {**FIRST_QUERY, "method": "genetic", "seed": "12345"} and u["off"] is True and u["on"] is False
+
+
+# ------------------------------------------- Voce 95: «Scelta del migliore» (punteggio o Empirical Bayes)
+_EB_ROW = lambda raw, se, shr, n: {"raw_pct": raw, "std_error_pct": se, "shrunk_pct": shr,
+                                   "reduction_pct": None if shr is None else raw - shr, "n": n}
+_EB = {**HOLDOUT, "select": "eb", "chosen_reason": "eb_best",
+       "eb": {"m_pct": 0.4, "tau2": 1.5, "pool": 2, "chosen_raw_pct": 2.5, "chosen_shrunk_pct": 1.25, "chosen_reduction_pct": 1.25,
+              "test_avg_trade_pct": -0.75, "note": "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta"},
+       "candidates": [{**HOLDOUT["candidates"][0], "eb": _EB_ROW(2.5, 1.0, 1.25, 8)},
+                      {**HOLDOUT["candidates"][1], "eb": None}]}
+
+
+def test_holdout_panel_has_the_choice_of_the_best():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label>Scelta del migliore[^<]*<select id="ho-select"', box)
+    assert 'fillSelect("ho-select", { score: "Punteggio (Jesse, Sharpe o rendimento)", eb: "Rendimento per trade corretto (Empirical Bayes)" }, "score", false)' in SCRIPT
+
+
+@needs_node
+def test_check_holdout_sends_select_only_for_eb():
+    u = run_js("""[checkHoldout("grid", "", "", [], "eb"), checkHoldout("grid", "", "", [], "score"), checkHoldout("grid", "", "", []),
+                   checkHoldout("genetic", "7", "", [], "eb")]""")
+    assert u[0] == {"value": {"select": "eb"}} and u[1] == {"value": {}} and u[2] == {"value": {}}
+    assert u[3] == {"value": {"method": "genetic", "seed": "7", "select": "eb"}}
+
+
+@needs_node
+def test_holdout_html_shows_raw_corrected_reduction_the_test_and_the_note_with_eb():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_EB), json.dumps(HOLDOUT)))
+    t = html.unescape(text_of(h[0]))
+    for head in ("Per trade grezzo %", "Per trade corretto %", "Riduzione %"):
+        assert head in t, head
+    rows = [text_of(r) for r in re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", h[0], re.S).group(0))]
+    assert "+2,50" in rows[0] and "+1,25" in rows[0] and "1,25" in rows[0], rows[0]
+    assert "—" in rows[1] and "scelto" in rows[0]
+    assert "Scelta per rendimento medio per trade corretto (Empirical Bayes), non per punteggio" in t
+    assert "Rendimento medio per trade nel test: -0,75%" in t, "il test accanto al corretto"
+    assert "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta." in t
+    assert "Per trade grezzo" not in text_of(h[1]) and "Empirical" not in text_of(h[1]), "senza eb: la pagina di sempre"
+
+
+def test_page_select_eb_is_sent_and_back_to_score_sends_nothing(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.change("ho-select", "eb"); await p.settle();
+      const eb = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_EB)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-select", "score"); await p.settle();
+      return {{ first, eb, back: p.query("/api/backtest/holdout"), html }};
+    """)
+    assert u["first"] == FIRST_QUERY and u["back"] == FIRST_QUERY
+    assert u["eb"] == {**FIRST_QUERY, "select": "eb"}
+    assert "Empirical Bayes" in text_of(u["html"])
