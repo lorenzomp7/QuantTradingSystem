@@ -8473,7 +8473,7 @@ def test_holdout_html_explains_tau2_zero_and_a_negative_reduction_with_eb():
     assert "τ²=0: tutti i candidati coincidono dopo la correzione, scelto il primo dell'elenco" in t[0]
     assert "τ²=0" not in t[1] and "τ²=0" not in t[2]
     assert "alzato dalla correzione di 0,20" in t[1] and "il grezzo è sotto la media" in t[1]
-    assert "(riduzione 1,25)" in t[2] and "alzato" not in t[2], "riduzione positiva: come prima"
+    assert "(riduzione 1,25)" in t[2] and "alzato dalla" not in t[2], "riduzione positiva: come prima"
     assert "negativa = alzato" in t[2], "intestazione della colonna"
 
 
