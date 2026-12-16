@@ -47,6 +47,7 @@ import numpy as np
 import pandas as pd
 
 from strategy.metrics import time_formatter
+from strategy.optimization import NOT_ENOUGH_TRADES, NotEnoughTrades, check_min_round_trips, sample_fields
 from strategy.quant_model import (
     BaseStrategy,
     StrategyParams,
@@ -257,9 +258,17 @@ def walk_forward(
     training: str = "rolling",
     base_params: StrategyParams | None = None,
     bars_per_year: int | None = None,
+    *,
+    min_round_trips: int = 0,
 ) -> dict:
     """
     Scelta dei parametri sul training, poi test fuori campione con parametri congelati.
+
+    `min_round_trips` (voce 88, 0 = spento, al massimo 500): in ogni fold le combinazioni con meno trade
+    chiusi sul training sono `excluded` (con `excluded_reason`), restano nell'elenco e non possono essere
+    scelte; vince la migliore delle altre. Se in un fold nessuna combinazione raggiunge la soglia,
+    `NotEnoughTrades` ferma tutto il walk-forward (nessun test). Ogni riga di training ha `round_trips` e
+    `sample_warning` (meno di 30 trade chiusi); la scelta resta solo sul training.
 
     Come in `holdout_validation`, in ogni fold tutti i candidati si valutano sullo
     stesso tratto del training, da `training_evaluated_from`: max(inizio del
@@ -285,6 +294,7 @@ def walk_forward(
         raise ValueError("training deve essere 'rolling' o 'expanding'")
     if min(train_bars, test_bars) <= 0 or holdout_bars < 0 or max_folds < 1:
         raise ValueError("train_bars e test_bars devono essere > 0, holdout_bars >= 0, max_folds >= 1.")
+    min_round_trips = check_min_round_trips(min_round_trips)
     candidates = [dict(c) for c in candidates]
     if not candidates:
         raise ValueError("Serve almeno un candidato.")
@@ -319,8 +329,12 @@ def walk_forward(
                 raise ValueError(f"Il candidato {c} non ha un punteggio finito sul training.")
             results.append({"parameters": c, "score": score,
                             "metrics": {k: m[k] for k in ("total_return_pct", "sharpe_ratio",
-                                                          "max_drawdown_pct", "num_trades")}})
-        chosen = max(results, key=lambda r: r["score"])["parameters"]  # il primo vince a parità
+                                                          "max_drawdown_pct", "num_trades", "round_trips")},
+                            **sample_fields(int(m["round_trips"]), min_round_trips)})
+        pool = [r for r in results if not r.get("excluded")]
+        if not pool:
+            raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
+        chosen = max(pool, key=lambda r: r["score"])["parameters"]  # il primo vince a parità
         test_m, test_w = _window_metrics(strategy_cls(replace(base, **chosen)), data, boundary, end, bars_per_year)
         return {
             "training_start": fmt(idx[start]), "training_evaluated_from": fmt(idx[first]),
@@ -451,6 +465,7 @@ def holdout_validation(
     population: int = 16,
     generations: int = 10,
     shown: int = 20,
+    min_round_trips: int = 0,
 ) -> dict:
     """
     Scelta dei parametri sul training, verifica sul test con parametri congelati
@@ -511,6 +526,14 @@ def holdout_validation(
     è stata trovata; con l'elitismo poi non scende), `evaluations` (combinazioni
     provate), `valid` (quelle valide) e `shown` (righe in `candidates`). Se in tutta
     la ricerca non c'è nessuna combinazione valida: ValueError `NO_GENETIC_VALID`.
+
+    `min_round_trips` (voce 88, 0 = spento, al massimo 500, solo parola chiave): ogni riga ha
+    `sample_warning` (meno di 30 trade chiusi sul training); con soglia > 0 le righe con meno trade
+    chiusi sul training hanno `excluded` (e `excluded_reason`), restano nell'elenco, non possono essere
+    scelte e non contano per `usable_candidates` né per `chosen_reason`; la risposta riporta
+    `min_round_trips`. Nessuna riga che la raggiunge: `NotEnoughTrades` (un `ValueError`). Con il
+    genetico le escluse valgono −∞ nella selezione e in `candidates` vanno dopo le altre. La soglia
+    conta solo i trade del training.
     """
     if method not in _HOLDOUT_METHODS:
         raise ValueError(f"method deve essere uno di {', '.join(_HOLDOUT_METHODS)}.")
@@ -522,6 +545,7 @@ def holdout_validation(
         raise ValueError("degrade_threshold deve essere tra 0 e 1.")
     if objective == "jesse":
         jesse_score({}, optimal_trades, jesse_ratio)          # valida optimal_trades e ratio
+    min_round_trips = check_min_round_trips(min_round_trips)
     genetic = method == "genetic"
     candidates = [dict(c) for c in candidates] if candidates is not None else []
     base = base_params or StrategyParams()
@@ -604,18 +628,21 @@ def holdout_validation(
             value = raw_score(m)
             if value is None or not np.isfinite(value):
                 return None
-            row = {"parameters": dict(p), "score": value, "usable": usable(m, value), "training": subset(m)}
+            row = {"parameters": dict(p), "score": value, "usable": usable(m, value), "training": subset(m),
+                   **sample_fields(int(m["round_trips"]), min_round_trips)}
             evaluated.append(row)
             return row
 
         try:
             ga = optimization.genetic_search(strategy_cls, data.iloc[:split], space, base, population=population,
                                              generations=generations, seed=seed, evaluate=evaluate,
-                                             **_GENETIC_FIXED)
+                                             min_round_trips=min_round_trips, **_GENETIC_FIXED)
         except optimization.NoValidCombination:
             raise ValueError(NO_GENETIC_VALID) from None
         top = ga["best"]
-        others = sorted((r for r in evaluated if r is not top), key=lambda r: r["score"], reverse=True)
+        rest = (r for r in evaluated if r is not top)
+        others = (sorted(rest, key=lambda r: r["score"], reverse=True) if not min_round_trips else
+                  sorted(rest, key=lambda r: (r["excluded"], -r["score"])))
         everything = [top] + others                            # `sorted` è stabile: a parità, l'ordine di valutazione
         rows = everything[:shown]
         best = 0
@@ -630,10 +657,15 @@ def holdout_validation(
         for c in candidates:
             m = training_metrics(c, replace(base, **c))
             value = score(m)
-            rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m)})
+            rows.append({"parameters": c, "score": value, "usable": usable(m, value), "training": subset(m),
+                         **sample_fields(int(m["round_trips"]), min_round_trips)})
         everything = rows
-        best = max(range(len(rows)), key=lambda i: rows[i]["score"])     # il primo vince a parità
+        eligible = [i for i, r in enumerate(rows) if not r.get("excluded")]
+        if not eligible:
+            raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
+        best = max(eligible, key=lambda i: rows[i]["score"])             # il primo vince a parità
         chosen = candidates[best]
+    everything = [r for r in everything if not r.get("excluded")]        # solo chi può essere scelto
     usable_count = sum(r["usable"] for r in everything)
     if sum(r["score"] == rows[best]["score"] for r in everything) == 1:
         chosen_reason = "best_score"
@@ -664,6 +696,7 @@ def holdout_validation(
         "degrade_reason": reason,
         "degrade_threshold": degrade_threshold,
         "genetic": ga_block,
+        **({"min_round_trips": min_round_trips} if min_round_trips else {}),
     }
 
 
