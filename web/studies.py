@@ -135,6 +135,7 @@ MAX_CANDIDATES = 40
 # esposte (al massimo 16 × 11 = 176 valutazioni sul training); seme come il Monte Carlo.
 METHODS = ("grid", "genetic")
 HOLDOUT_SEED_DEFAULT = 12345
+MIN_ROUND_TRIPS_RANGE = (0, 500)      # trade chiusi minimi nel training (voce 88); 0 = spento
 GENETIC_POPULATION = 16
 GENETIC_GENERATIONS = 10
 GENETIC_SHOWN = 20
@@ -157,7 +158,7 @@ BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval"
                    "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
                    "position_size_pct", "dataset", "strategy")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
-                 "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols")
+                 "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols", "min_round_trips")
 # Anche i campi delle strategie (contratto I21): `rsi_windw` → «forse 'rsi_window'?».
 _KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS + tuple(sorted(all_strategy_fields()))
 # Studi che cercano coppie di medie mobili (= web.report.MA_ONLY_STUDIES) e il loro nome nei messaggi.
@@ -184,7 +185,8 @@ GRID_SLOW_MAX_MATRIX = 40 * 20_000
 GRID_METRICS = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct", "cagr": "cagr_pct",
                 "max_drawdown": "max_drawdown_pct"}
 GRID_NOTE = 'scelta in campione: verificala in "Training e test"'
-GRID_CELL_METRICS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
+GRID_CELL_METRICS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades",
+                     "round_trips")
 MULTI_MAX_SYMBOLS = 6
 MULTI_ROW_METRICS = ("start", "end", "bars", "bars_per_year", "final_equity", "total_return_pct", "cagr_pct",
                      "annual_volatility_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct", "num_trades",
@@ -349,6 +351,9 @@ def parse_holdout_options(raw: dict) -> dict:
     ciascuna, ristretti alle coppie che possono essere valide: corte fino a lunga massima
     − 1, lunghe da corta minima + 1; nessun limite sul numero di coppie), serve corta
     minima < lunga massima e `seed` (0 – 2**32 − 1, predefinito 12345) fissa la ricerca.
+
+    `min_round_trips` (voce 88, intero 0–500, predefinito 0 = spento): trade chiusi minimi nel
+    training per poter essere scelti; la risposta ha `min_round_trips` solo se è > 0.
     """
     method = _choice(raw, "method", "grid", METHODS)
     genetic = method == "genetic"
@@ -380,6 +385,7 @@ def parse_holdout_options(raw: dict) -> dict:
         "train_frac": _float(raw, "train_frac", TRAIN_FRAC_DEFAULT, TRAIN_FRAC_MIN, TRAIN_FRAC_MAX),
         "objective": _choice(raw, "objective", "jesse", OBJECTIVES),
         "degrade_threshold": _float(raw, "degrade_threshold", DEGRADE_THRESHOLD_DEFAULT, 0.0, 1.0),
+        "min_round_trips": _int(raw, "min_round_trips", 0, *MIN_ROUND_TRIPS_RANGE),
         "candidates": candidates,
     }
 
@@ -509,7 +515,7 @@ def run_holdout(params: StrategyParams, data: pd.DataFrame, bars_per_year: int |
     out = research.holdout_validation(
         MovingAverageCrossover, data, options["candidates"], train_frac=options["train_frac"],
         objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
-        bars_per_year=bars_per_year, **search,
+        bars_per_year=bars_per_year, min_round_trips=options.get("min_round_trips", 0), **search,
     )
     out["candidates_count"] = out["genetic"]["valid"] if genetic else len(options["candidates"])
     out["note"] = HOLDOUT_NOTE
@@ -591,14 +597,15 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
                          f"massimo a {max_long}, per avere almeno {GRID_MIN_BARS} barre valutate.")
     start = sma_grid_start(data, shorts, usable)
     objective = "total_return" if metric == "total_return" else "sharpe"
-    found = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r["metrics"]
-             for r in sma_grid_in_blocks(data, shorts, usable, params, objective, bars_per_year,
-                                         max_matrix=GRID_MAX_MATRIX)}
+    rows = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r
+            for r in sma_grid_in_blocks(data, shorts, usable, params, objective, bars_per_year,
+                                        max_matrix=GRID_MAX_MATRIX)}
     cells, best = [], None
     for s, lw in options["pairs"]:
-        m = found.get((s, lw))
+        row = rows.get((s, lw))
+        m = row["metrics"] if row else None
         cell = {"short_window": s, "long_window": lw, **{k: (m[k] if m else None) for k in GRID_CELL_METRICS},
-                "value": m[key] if m else None}
+                "sample_warning": row["sample_warning"] if row else None, "value": m[key] if m else None}
         cells.append(cell)
         if cell["value"] is not None and (best is None or cell["value"] > best["value"]):
             best = cell

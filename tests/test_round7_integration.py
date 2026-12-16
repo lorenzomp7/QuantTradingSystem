@@ -116,3 +116,14 @@ def test_data_health_is_503_with_a_recent_gap_and_the_block_on_while_jobs_are_on
     assert q["block_reasons"] == ["recent_gaps"] and q["blocked_since"].endswith("+00:00")
     assert q["window"]["recent_gaps"]["gaps"] == 1 and "calendar" in q
     assert "buchi nelle candele dell'ultima ora" in body["orders_blocked"]
+
+
+def test_holdout_job_with_min_round_trips_equals_the_get(store, api_jobs):
+    # Voce 88: le opzioni nuove passano dal lavoro in background come dalla GET.
+    api_jobs()
+    params = {**HOLDOUT, "min_round_trips": "3"}
+    with TestClient(main.app) as client:
+        get = client.get("/api/backtest/holdout", params=params)
+        job = poll_done(client, post_job(client, "holdout", params).json()["id"])
+    _same_json(job, get)
+    assert job["result"]["min_round_trips"] == 3

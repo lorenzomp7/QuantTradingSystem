@@ -793,7 +793,10 @@ async def backtest_holdout(request: Request, req: BacktestRequest = Depends()) -
     (jesse|sharpe|total_return), degrade_threshold (0,5), method (grid|genetic; grid). Con method=genetic
     (contratto I15) le liste danno gli intervalli min–max e la ricerca genetica sceglie solo sul training
     (16 individui × 10 generazioni, al massimo 176 valutazioni; seed 0–4294967295, predefinito 12345);
-    la risposta ha "method" e "genetic". Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
+    la risposta ha "method" e "genetic". `min_round_trips` (0–500; 0 = spento): trade chiusi minimi nel
+    training per poter essere scelti (le altre righe restano, con "excluded"; nessuna che la raggiunge: 422
+    «Nessuna combinazione ha almeno N trade chiusi nel training»). Ogni riga ha "sample_warning" (meno di 30
+    trade chiusi). Uno studio alla volta (503 se occupato). Rilanciarlo dopo aver
     visto il test equivale a scegliere sul test.
     """
     return await _run_study(req, request, studies.parse_holdout_options, studies.run_holdout, "Studio holdout",

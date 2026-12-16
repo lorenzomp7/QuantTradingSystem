@@ -50,6 +50,8 @@ PARITY = [
     ("holdout", {"method": "genetic"}),
     ("holdout", {"method": "genetic", "seed": "7", "objective": "sharpe", "train_frac": "0.6",
                  "short_windows": "5,30", "long_windows": "40,150"}),
+    ("holdout", {"min_round_trips": "10"}),                                              # voce 88
+    ("holdout", {"method": "genetic", "min_round_trips": "5"}),
     ("monte_carlo", {}),
     ("monte_carlo", {"n": "300", "seed": "7", "method": "bootstrap"}),
     ("monte_carlo", {"bands": "false", "position_size_pct": "40", "fee_bps": "10"}),
@@ -90,6 +92,12 @@ BAD = [
     ("holdout", {"method": "genetic", "seed": str(2**32)}),
     ("holdout", {"method": "genetic", "short_windows": "100", "long_windows": "50"}),
     ("holdout", {"method": "genetic", "short_windows": "10", "long_windows": "500", "period": "1y"}),
+    ("holdout", {"min_round_trips": "501"}),                                             # voce 88
+    ("holdout", {"min_round_trips": "-1"}),
+    ("holdout", {"min_round_trips": "x"}),
+    ("holdout", {"min_round_trips": "2.5"}),
+    ("holdout", {"min_round_trips": "500"}),                      # nessuna combinazione la raggiunge: 422, mai 500
+    ("holdout", {"method": "genetic", "min_round_trips": "500"}),
     ("monte_carlo", {"n": "0"}),
     ("monte_carlo", {"n": "2001"}),
     ("monte_carlo", {"n": "1.5"}),
@@ -353,7 +361,7 @@ def test_studies_module_is_pure_for_pyodide():
 
 # =========================================================== Giro 5: contratti I10 e I11
 GRID_CELL_KEYS = {"short_window", "long_window", "total_return_pct", "cagr_pct", "sharpe_ratio",
-                  "max_drawdown_pct", "num_trades", "value"}
+                  "max_drawdown_pct", "num_trades", "round_trips", "sample_warning", "value"}
 BH_KEYS = {"total_return_pct", "cagr_pct", "annual_volatility_pct", "sharpe_ratio", "max_drawdown_pct"}
 GRID_KEYS = {"metric", "metric_key", "short_windows", "long_windows", "cells_count", "evaluated_count", "cells",
              "best", "start", "end", "bars", "bars_per_year", "buy_and_hold", "params", "note",
@@ -424,6 +432,8 @@ def _same_metrics(cell: dict, metrics: dict) -> None:
         assert cell[k] == pytest.approx(metrics[k], abs=0.011), k
     assert cell["sharpe_ratio"] == pytest.approx(metrics["sharpe_ratio"], abs=1e-3)
     assert cell["num_trades"] == metrics["num_trades"]
+    assert cell["round_trips"] == metrics["round_trips"]                  # voce 88
+    assert cell["sample_warning"] is metrics["sample_warning"] is (metrics["round_trips"] < 30)
 
 
 @pytest.mark.parametrize("extra", [{}, {"execution": "close", "fee_bps": "12"}, {"slippage_bps": "4"},
@@ -1122,6 +1132,8 @@ def test_holdout_grid_is_byte_identical_to_round_5_plus_method(monkeypatch, toda
     ]:
         out = studies.holdout({**BASE, **extra}, None)
         assert out.pop("method") == "grid" and out.pop("genetic") is None
+        for row in out["candidates"]:         # voce 88 (decisione E1): unica chiave in più, sempre presente
+            assert row.pop("sample_warning") is (row["training"]["round_trips"] < 30)
         dates = {k: out["split"][k] for k in dates_at_2026_12_08}
         if today is not None and today.startswith("2026-12-08"):
             assert dates == dates_at_2026_12_08                            # nessuna sostituzione
@@ -1233,3 +1245,37 @@ def test_holdout_genetic_without_valid_combinations_is_422_with_the_contract_tex
     detail = _both_reject("holdout", GENETIC, GENETIC)
     assert detail == ("Nessuna combinazione valida trovata dalla ricerca genetica: allarga gli intervalli di "
                       "short_windows e long_windows (serve corta < lunga) o cambia seed.")
+
+
+# ====================================================== Voce 88: trade chiusi minimi
+def test_88_6_parse_holdout_reads_min_round_trips():
+    assert studies.parse_holdout_options({})["min_round_trips"] == 0
+    assert studies.parse_holdout_options({"min_round_trips": "30"})["min_round_trips"] == 30
+    assert studies.parse_holdout_options({"min_round_trips": " 500 "})["min_round_trips"] == 500
+
+
+def test_88_6_holdout_response_has_the_key_only_when_the_option_is_on():
+    assert "min_round_trips" not in studies.holdout(BASE, None)
+    out = studies.holdout({**BASE, "min_round_trips": "5"}, None)
+    assert out["min_round_trips"] == 5
+    assert all(set(r) >= {"sample_warning", "excluded"} for r in out["candidates"])
+    assert out["training"]["round_trips"] >= 5 and out["candidates"][out["chosen_index"]]["excluded"] is False
+    assert any(r["excluded"] and r["excluded_reason"].startswith("esclusa: ") for r in out["candidates"])
+
+
+def test_88_6_unreachable_threshold_is_422_with_the_text_and_never_500():
+    r = _api(ENDPOINTS["holdout"], {**BASE, "min_round_trips": "500"})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "Nessuna combinazione ha almeno 500 trade chiusi nel training"
+
+
+def test_88_6_a_misspelled_option_gets_the_suggestion():
+    with pytest.raises(ValueError, match="forse 'min_round_trips'"):
+        studies.holdout({**BASE, "min_round_trip": "5"}, None)
+
+
+def test_88_7_grid_cells_have_round_trips_and_a_small_sample_badge():
+    out = studies.grid({**BASE, "short_windows": "5,20", "long_windows": "50,100"}, None)
+    for c in out["cells"]:
+        assert isinstance(c["round_trips"], int) and c["sample_warning"] is (c["round_trips"] < 30)
+    assert out["best"]["round_trips"] == max(out["cells"], key=lambda c: c["value"])["round_trips"]
