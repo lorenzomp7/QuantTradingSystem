@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from strategy.metrics import MIN_TRADES_FOR_STATS, time_formatter
+from strategy.metrics import MIN_TRADES_FOR_STATS, round_trip_rows, time_formatter
 from strategy.quant_model import (
     EXIT_LIMITS,
     BaseStrategy,
@@ -47,6 +47,108 @@ class NoValidCombination(ValueError):
 
 class NotEnoughTrades(ValueError):
     """Nessuna combinazione raggiunge `min_round_trips` trade chiusi sul training (voce 88)."""
+
+
+SELECTS = ("score", "eb")
+EB_MIN_TRADES = 2          # servono almeno 2 trade chiusi per una deviazione standard per trade
+
+
+def check_select(value) -> str:
+    """`select`: "score" (il punteggio, come sempre) o "eb" (Empirical Bayes, voce 95)."""
+    if value not in SELECTS:
+        raise ValueError(f"select deve essere uno di {', '.join(SELECTS)}, ricevuto {value!r}")
+    return value
+
+
+def eb_shrink(estimates, std_errors) -> dict:
+    """
+    Correzione Empirical Bayes del vincitore (voce 95): ogni stima viene avvicinata alla media di tutte, tanto
+    più quanto è rumorosa. Con x_i le stime e s_i i loro errori standard:
+
+        m   = Σ x_i / s_i² / Σ 1 / s_i²                (media pesata con pesi 1/s²; con tutti gli s_i = 0, la media semplice)
+        τ²  = max(0, var(x) − mean(s²))                (varianza con ddof=0: parte «vera» della dispersione)
+        x̂_i = m + τ² / (τ² + s_i²) · (x_i − m)
+
+    Con τ² = 0 tutte le stime valgono m (anche con s_i = 0: 0/0 si legge come «nessuna informazione sulla
+    dispersione»). Restituisce `{"m", "tau2", "shrunk"}` con `shrunk` un array numpy. Input non validi (lunghezze
+    diverse, vuoto, valori non finiti o con più dimensioni, s_i < 0): ValueError. Solo numpy, stessi numeri sul
+    server e nel browser. I candidati vicini sono correlati, quindi la correzione è un'indicazione, non è esatta.
+    """
+    x = np.asarray(estimates, dtype=float)
+    s = np.asarray(std_errors, dtype=float)
+    if x.ndim != 1 or s.ndim != 1 or len(x) != len(s) or len(x) == 0:
+        raise ValueError("estimates e std_errors devono essere due elenchi della stessa lunghezza, non vuoti.")
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(s))) or np.any(s < 0):
+        raise ValueError("estimates e std_errors devono essere finiti e std_errors >= 0.")
+    positive = s > 0
+    if positive.any():
+        w = 1.0 / s[positive] ** 2
+        m = float(np.sum(w * x[positive]) / np.sum(w))
+    else:
+        m = float(np.mean(x))
+    tau2 = max(0.0, float(np.var(x)) - float(np.mean(s ** 2)))
+    denom = tau2 + s ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        factor = np.where(denom > 0, tau2 / np.where(denom > 0, denom, 1.0), 0.0)
+    return {"m": m, "tau2": tau2, "shrunk": m + factor * (x - m)}
+
+
+def _pnl_stats(pnl) -> tuple[int, float | None, float | None]:
+    """(n, media, errore standard della media) dei rendimenti netti per trade, in punti percentuali."""
+    values = np.asarray(list(pnl), dtype=float)
+    n = len(values)
+    if n == 0:
+        return 0, None, None
+    mean = float(values.mean())
+    if n < EB_MIN_TRADES:
+        return n, mean, None
+    return n, mean, float(values.std(ddof=1)) / float(np.sqrt(n))     # deviazione per trade con ddof=1
+
+
+def _trade_stats(trades: pd.DataFrame, index, fee_bps: float) -> tuple[int, float | None, float | None]:
+    """`_pnl_stats` dei trade chiusi di `round_trip_rows` (BUY → SELL, `net_pct` al netto delle commissioni)."""
+    rows = round_trip_rows(trades, index, fee_bps)
+    return _pnl_stats(r["net_pct"] for r in rows if r["status"] == "closed")
+
+
+def eb_raw(stats: tuple[int, float | None, float | None]) -> dict | None:
+    """Blocco `eb` di una riga prima della correzione; None con meno di 2 trade chiusi o deviazione 0."""
+    n, mean, se = stats
+    if n < EB_MIN_TRADES or se is None or se <= 0:
+        return None
+    return {"raw_pct": mean, "std_error_pct": se, "shrunk_pct": None, "reduction_pct": None, "n": n}
+
+
+def eb_eligible(row: dict) -> bool:
+    """Riga che può entrare nel gruppo della correzione e essere scelta: non esclusa e con il blocco `eb`."""
+    return row.get("eb") is not None and not row.get("excluded", False)
+
+
+def apply_eb(rows: Sequence[dict]) -> dict | None:
+    """
+    Corregge in place le righe `eb_eligible` (`shrunk_pct` e `reduction_pct` = grezzo − corretto, in punti
+    percentuali) e restituisce `{"m_pct", "tau2", "pool"}`; None se nessuna riga è nel gruppo. Le altre righe
+    restano come sono: il loro `eb` ha `shrunk_pct` None.
+    """
+    pool = [r for r in rows if eb_eligible(r)]
+    if not pool:
+        return None
+    out = eb_shrink([r["eb"]["raw_pct"] for r in pool], [r["eb"]["std_error_pct"] for r in pool])
+    for r, value in zip(pool, out["shrunk"]):
+        r["eb"]["shrunk_pct"] = float(value)
+        r["eb"]["reduction_pct"] = r["eb"]["raw_pct"] - float(value)
+    return {"m_pct": out["m"], "tau2": out["tau2"], "pool": len(pool)}
+
+
+def eb_order_key(row: dict) -> tuple:
+    """Ordine di `select="eb"`: prima il gruppo, per valore corretto decrescente; poi le altre (sorted è stabile)."""
+    ok = eb_eligible(row) and row["eb"]["shrunk_pct"] is not None
+    return (not ok, -row["eb"]["shrunk_pct"] if ok else 0.0)
+
+
+def eb_best(rows: Sequence[dict]) -> int:
+    """Indice della riga del gruppo con il valore corretto più alto (la prima a parità)."""
+    return max((i for i, r in enumerate(rows) if eb_eligible(r)), key=lambda i: rows[i]["eb"]["shrunk_pct"])
 
 
 def _score(metrics: dict, objective: str) -> float:
@@ -126,20 +228,26 @@ def check_min_round_trips(value) -> int:
 
 
 def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, start=None,
-              min_round_trips=0) -> dict | None:
+              min_round_trips=0, select="score") -> dict | None:
     try:
         params = replace(base, **overrides)
     except ValueError:
         return None                                  # combinazione non valida
     try:
-        m = strategy_cls(params).backtest(data, bars_per_year=bars_per_year, start=start).metrics
+        result = strategy_cls(params).backtest(data, bars_per_year=bars_per_year, start=start)
     except ValueError:
         return None                                  # es. dati insufficienti per le finestre
+    m = result.metrics
     score = _score(m, objective)
     if not np.isfinite(score):
         return None
-    return {"parameters": dict(overrides), "score": round(score, 6), "metrics": {k: m[k] for k in _KEPT},
-            **sample_fields(int(m["round_trips"]), min_round_trips)}
+    row = {"parameters": dict(overrides), "score": round(score, 6), "metrics": {k: m[k] for k in _KEPT},
+           **sample_fields(int(m["round_trips"]), min_round_trips)}
+    if select == "eb":                               # trade chiusi del backtest (net_pct, in punti percentuali)
+        table = result.round_trips
+        closed = table.loc[table["status"] == "closed", "net_pct"] if table is not None else []
+        row["eb"] = eb_raw(_pnl_stats(closed))
+    return row
 
 
 def grid_search(
@@ -152,9 +260,17 @@ def grid_search(
     start: str | pd.Timestamp | None = None,
     *,
     min_round_trips: int = 0,
+    select: str = "score",
 ) -> list[dict]:
     """
     Prova tutte le combinazioni valide di `grid`; restituisce i risultati dal migliore.
+
+    `select` (voce 95): "score" (predefinito) ordina per punteggio; "eb" ordina per rendimento medio per trade
+    corretto con Empirical Bayes (`eb_shrink`, sui trade chiusi di ogni combinazione), il migliore corretto in
+    testa. Ogni riga ha `eb` (`raw_pct`, `std_error_pct`, `shrunk_pct`, `reduction_pct`, `n`; None con meno di
+    2 trade chiusi o deviazione 0: queste righe e le escluse non si possono scegliere e vanno in fondo). Con
+    "eb" la scelta segue il rendimento medio per trade, non lo Sharpe: il punteggio resta in ogni riga. Nessuna
+    riga nel gruppo: `NotEnoughTrades` (almeno max(min_round_trips, 2) trade chiusi).
 
     `min_round_trips` (voce 88, predefinito 0 = spento, al massimo 500): le combinazioni con meno trade
     chiusi hanno `excluded` e `excluded_reason` («esclusa: N trade chiusi») e vanno in fondo alla lista,
@@ -172,6 +288,7 @@ def grid_search(
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)   # valida l'obiettivo
     min_round_trips = check_min_round_trips(min_round_trips)
+    check_select(select)
     _require_open(data, grid.get("execution", [getattr(base_params, "execution", "next_open")]))
     # Valori effettivi per chiave: quelli della griglia se c'è, altrimenti quello della base
     # (una griglia `[None]` spegne lo stop della base).
@@ -183,13 +300,17 @@ def grid_search(
     out = []
     for overrides in combos:
         r = _evaluate(strategy_cls, base_params, data, overrides, objective, bars_per_year, common,
-                      min_round_trips)
+                      min_round_trips, select)
         if r is not None:
             out.append(r)
+    if min_round_trips and out and all(r["excluded"] for r in out):
+        raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
+    if select == "eb":
+        if apply_eb(out) is None and out:
+            raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=max(min_round_trips, EB_MIN_TRADES)))
+        return sorted(out, key=eb_order_key)                            # stabile: a parità l'ordine della griglia
     if min_round_trips == 0:
         return sorted(out, key=lambda r: r["score"], reverse=True)
-    if out and all(r["excluded"] for r in out):
-        raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=min_round_trips))
     return sorted(out, key=lambda r: (r["excluded"], -r["score"]))      # stabile: a parità l'ordine della griglia
 
 
@@ -248,6 +369,7 @@ def genetic_search(
     evaluate: Callable[[dict], dict | None] | None = None,
     *,
     min_round_trips: int = 0,
+    select: str = "score",
 ) -> dict:
     """
     Algoritmo genetico sui parametri di `space` ({nome: (minimo, massimo)}).
@@ -275,9 +397,17 @@ def genetic_search(
     `min_round_trips` (voce 88, 0 = spento): una riga con `excluded` vero (anche quella di un `evaluate`
     esterno) vale −∞ nella selezione, ma resta valutata e in cache. Se la ricerca non trova nessuna
     combinazione non esclusa ma ne ha valutate di escluse: `NotEnoughTrades` (non `NoValidCombination`).
+
+    `select` (voce 95, "score" = come sempre): con "eb" la ricerca è la stessa, con lo stesso punteggio (la
+    correzione ha bisogno di tutti i candidati e non può essere la fitness); alla fine `best` è, tra tutte le
+    combinazioni valide valutate (la cache) con almeno 2 trade chiusi e non escluse, quella con il rendimento
+    medio per trade corretto più alto (`eb_shrink`; a parità la prima valutata), e il risultato ha `eb`
+    (`m_pct`, `tau2`, `pool`). Le righe di un `evaluate` esterno portano il loro blocco `eb` grezzo. Nessuna
+    riga nel gruppo: `NotEnoughTrades`.
     """
     _score({"sharpe_ratio": 0.0, "total_return_pct": 0.0}, objective)
     min_round_trips = check_min_round_trips(min_round_trips)
+    check_select(select)
     if population < 4 or generations < 1 or not 0 <= mutation_rate <= 1 or not 1 <= elite < population:
         raise ValueError("Parametri dell'algoritmo genetico non validi.")
     _require_open(data, [getattr(base_params, "execution", "next_open")])
@@ -296,7 +426,7 @@ def genetic_search(
         if key not in cache:
             if evaluate is None:
                 cache[key] = _evaluate(strategy_cls, base_params, data, params, objective, bars_per_year, common,
-                                       min_round_trips)
+                                       min_round_trips, select)
             else:
                 cache[key] = evaluate(dict(params))
         r = cache[key]
@@ -322,6 +452,17 @@ def genetic_search(
         scores = np.array([fitness(g)[0] for g in pop])
         history.append(float(scores.max()))
 
+    eb = None
+    if select == "eb":
+        valid = [r for r in cache.values() if r is not None]       # tutte le combinazioni valide, nell'ordine di valutazione
+        if not valid:
+            raise NoValidCombination("Nessuna combinazione valida trovata nello spazio indicato.")
+        eb = apply_eb(valid)
+        if eb is None:
+            raise NotEnoughTrades(NOT_ENOUGH_TRADES.format(n=max(min_round_trips, EB_MIN_TRADES)))
+        best = valid[eb_best(valid)]
+        return {"best": best, "history": history, "evaluations": len(cache), "objective": objective,
+                "start": None if common is None else time_formatter(data.index)(common), "eb": eb}
     best_score, best = fitness(pop[int(np.argmax(scores))])
     if (best is not None and best.get("excluded")) or (
             best is None and any(r and r.get("excluded") for r in cache.values())):
