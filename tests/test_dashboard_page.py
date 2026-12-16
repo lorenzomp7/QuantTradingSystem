@@ -8262,3 +8262,236 @@ def test_smoke_static_bot_month_cycles_use_the_page_number_format():
         for v in (0, 1, 7, 999, 1000, 1234, 1234567):
             assert scope["it"](v, 0) == run_js(f"num({v})"), (name, v)
         assert scope["it"](None, 0) == run_js("num(null)") == "—", name
+
+
+# ------------------------------------------- Voce 88: trade chiusi minimi e «campione piccolo» negli studi
+_EXCLUDED_HOLDOUT = {**HOLDOUT, "min_round_trips": 30, "chosen_index": 1, "chosen": {"short_window": 20, "long_window": 100},
+                     "candidates": [{"parameters": {"short_window": 5, "long_window": 50}, "score": 0.4, "usable": True, "excluded": True,
+                                     "excluded_reason": "esclusa: 2 trade chiusi", "sample_warning": True,
+                                     "training": {**_TRAIN, "round_trips": 2}},
+                                    {"parameters": {"short_window": 20, "long_window": 100}, "score": 0.2, "usable": True,
+                                     "excluded": False, "sample_warning": False, "training": {**_TRAIN, "round_trips": 41}}]}
+
+
+def test_holdout_panel_has_the_min_trades_field():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    m = re.search(r'<label>Trade chiusi minimi[^<]*<input id="ho-min-trades" type="text" inputmode="numeric" autocomplete="off"[^>]*>', box)
+    assert m, "campo «Trade chiusi minimi» mancante"
+    assert box.index('id="ho-min-trades"') < box.index('id="study-holdout-body"')
+
+
+@needs_node
+def test_check_holdout_sends_min_round_trips_only_when_positive():
+    u = run_js("""[checkHoldout("grid", "", ""), checkHoldout("grid", "", "0"), checkHoldout("grid", "", " 30 "),
+                   checkHoldout("grid", "", "500"), checkHoldout("grid", "", "501"), checkHoldout("grid", "", "-1"),
+                   checkHoldout("grid", "", "x"), checkHoldout("grid", "", "2,5"), checkHoldout("genetic", "7", "12")]""")
+    assert u[0] == {"value": {}} and u[1] == {"value": {}}, "vuoto e 0: la richiesta di sempre"
+    assert u[2] == {"value": {"min_round_trips": "30"}} and u[3] == {"value": {"min_round_trips": "500"}}
+    for bad in u[4:8]:
+        assert bad == {"error": "Trade chiusi minimi: scrivi un numero intero tra 0 e 500.", "field": "ho-min-trades"}, bad
+    assert u[8] == {"value": {"method": "genetic", "seed": "7", "min_round_trips": "12"}}
+
+
+@needs_node
+def test_holdout_html_marks_small_samples_and_excluded_rows():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_EXCLUDED_HOLDOUT), json.dumps(HOLDOUT)))
+    first, plain = h
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", first).group(0))
+    assert "excluded" in rows[0] and "esclusa: 2 trade chiusi" in rows[0] and "campione piccolo" in rows[0]
+    assert "excluded" not in rows[1] and "esclusa" not in rows[1] and "campione piccolo" not in rows[1] and "scelto" in rows[1]
+    assert "Trade chiusi minimi nel training: 30" in text_of(first)
+    assert "esclusa" not in plain and "Trade chiusi minimi" not in plain, "opzione spenta: la pagina di sempre"
+
+
+@needs_node
+def test_holdout_html_warns_when_the_chosen_row_is_a_small_sample():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    small = {**HOLDOUT, "candidates": [{**HOLDOUT["candidates"][0], "sample_warning": True}, HOLDOUT["candidates"][1]]}
+    h = run_js("(() => { %s; return holdoutHtml(%s); })()" % (esc, json.dumps(small)))
+    assert '<span class="badge warn">campione piccolo</span><span>La combinazione scelta ha meno di 30 trade chiusi sul training' in h
+
+
+def test_grid_html_marks_small_samples_on_the_cells(page):
+    cells = [dict(c) for c in GRID["cells"]]
+    cells[1].update(round_trips=3, sample_warning=True)
+    cells[0].update(round_trips=40, sample_warning=False)
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("study-grid").open = true; p.el("study-grid").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      await p.respond("/api/backtest/grid", 200, {json.dumps({**GRID, "cells": cells})});
+      return p.el("study-grid-body").innerHTML;
+    """)
+    assert u.count("campione piccolo") == 1
+    assert "6 ordini, 3 trade chiusi" in u and "12 ordini, 40 trade chiusi" in u
+    assert 'class="badge warn">campione piccolo</span>' in u
+
+
+def test_page_min_trades_is_sent_checked_and_cleared(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("ho-min-trades").value = " 30 "; p.change("ho-min-trades", " 30 "); await p.settle();
+      const thirty = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_EXCLUDED_HOLDOUT)});
+      const html = p.el("study-holdout-body").innerHTML;
+      const before = p.sentTo("/api/backtest/holdout");
+      p.el("ho-min-trades").value = "501"; p.change("ho-min-trades", "501"); await p.settle();
+      const bad = {{ sent: p.sentTo("/api/backtest/holdout") - before, invalid: p.el("ho-min-trades").getAttribute("aria-invalid"),
+                    text: p.el("study-holdout-body").textContent }};
+      p.el("ho-min-trades").value = ""; p.change("ho-min-trades", ""); await p.settle();
+      const cleared = p.query("/api/backtest/holdout");
+      return {{ first, thirty, html, bad, cleared, valid: p.el("ho-min-trades").getAttribute("aria-invalid") }};
+    """)
+    assert u["first"] == FIRST_QUERY and u["cleared"] == FIRST_QUERY
+    assert u["thirty"] == {**FIRST_QUERY, "min_round_trips": "30"}
+    assert "esclusa: 2 trade chiusi" in u["html"]
+    assert u["bad"] == {"sent": 0, "invalid": "true", "text": "Errore: Trade chiusi minimi: scrivi un numero intero tra 0 e 500."}
+    assert u["valid"] is None
+
+
+# ------------------------------------------- Voce 76: «Strategie da confrontare» in «Training e test»
+_TWO = {**HOLDOUT, "chosen": {"strategy": "rsi_macd_fuzzy"}, "chosen_strategy": "rsi_macd_fuzzy", "chosen_index": 1,
+        "strategy_counts": {"moving_average_crossover": 0, "rsi_macd_fuzzy": 1}, "candidates_count": 2,
+        "selection_note": "Più candidati rendono più ottimista il punteggio di training: conta solo il test",
+        "candidates": [{"parameters": {"strategy": "moving_average_crossover", "short_window": 5, "long_window": 50}, "score": 0.0001,
+                        "usable": False, "training": _TRAIN, "sample_warning": True},
+                       {"parameters": {"strategy": "rsi_macd_fuzzy"}, "score": 0.0001, "usable": False, "training": _TRAIN,
+                        "sample_warning": True}]}
+
+
+def test_holdout_panel_has_the_strategies_to_compare():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label>Strategie da confrontare[^<]*<select id="ho-strategies" multiple', box), "scelta multipla mancante"
+    assert box.index('id="ho-strategies"') < box.index('id="study-holdout-body"')
+
+
+@needs_node
+def test_check_holdout_sends_strategies_only_with_the_grid():
+    u = run_js("""[checkHoldout("grid", "", "", ["moving_average_crossover", "rsi_macd_fuzzy"]), checkHoldout("grid", "", "", []),
+                   checkHoldout("grid", "", "", ["a", "b", "c", "d", "e"]), checkHoldout("genetic", "7", "", ["rsi_macd_fuzzy"]),
+                   checkHoldout("grid", "", "20", ["rsi_macd_fuzzy"])]""")
+    assert u[0] == {"value": {"strategies": "moving_average_crossover,rsi_macd_fuzzy"}}
+    assert u[1] == {"value": {}}, "nessuna scelta: la richiesta di sempre (solo medie mobili)"
+    assert u[2] == {"error": "Strategie da confrontare: al massimo 4.", "field": "ho-strategies"}
+    assert u[3] == {"value": {"method": "genetic", "seed": "7"}}, "con la ricerca genetica le strategie non si mandano"
+    assert u[4] == {"value": {"min_round_trips": "20", "strategies": "rsi_macd_fuzzy"}}
+
+
+@needs_node
+def test_holdout_html_shows_the_chosen_strategy_the_fold_table_and_the_note():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_TWO), json.dumps(HOLDOUT)))
+    t = text_of(h[0])
+    assert "Strategia scelta: RSI + MACD + stocastico (regole fuzzy)." in t
+    assert ("Scelte per strategia: Incrocio di medie mobili (SMA) 0, RSI + MACD + stocastico (regole fuzzy) 1" in t)
+    assert "Più candidati rendono più ottimista il punteggio di training: conta solo il test." in t
+    assert "Per taglio" in t and "taglio unico" in t, "tabella per fold: l'holdout è un taglio solo"
+    assert "SMA 5/50" in t and "RSI + MACD" in text_of(re.search(r"<tbody>.*?</tbody>", h[0], re.S).group(0))
+    assert "Strategia scelta" not in text_of(h[1]) and "Per taglio" not in text_of(h[1]), "senza strategie: la pagina di sempre"
+
+
+def test_page_strategies_are_listed_from_the_catalog_sent_and_off_with_the_genetic_search(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const names = p.el("ho-strategies").options.map(o => o.value);
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.el("ho-strategies").options.forEach(o => {{ o.selected = true; }});
+      (p.el("ho-strategies").listeners.change || []).forEach(f => f({{}})); await p.settle();
+      const both = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_TWO)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-method", "genetic"); await p.settle();
+      const genetic = p.query("/api/backtest/holdout"), off = p.el("ho-strategies").disabled;
+      p.change("ho-method", "grid"); await p.settle();
+      return {{ names, first, both, html, genetic, off, on: p.el("ho-strategies").disabled }};
+    """)
+    assert u["names"] == ["moving_average_crossover", "rsi_macd_fuzzy"]
+    assert u["first"] == FIRST_QUERY
+    assert u["both"] == {**FIRST_QUERY, "strategies": "moving_average_crossover,rsi_macd_fuzzy"}
+    assert "Strategia scelta: " in text_of(u["html"])
+    assert u["genetic"] == {**FIRST_QUERY, "method": "genetic", "seed": "12345"} and u["off"] is True and u["on"] is False
+
+
+# ------------------------------------------- Voce 95: «Scelta del migliore» (punteggio o Empirical Bayes)
+_EB_ROW = lambda raw, se, shr, n: {"raw_pct": raw, "std_error_pct": se, "shrunk_pct": shr,
+                                   "reduction_pct": None if shr is None else raw - shr, "n": n}
+_EB = {**HOLDOUT, "select": "eb", "chosen_reason": "eb_best",
+       "eb": {"m_pct": 0.4, "tau2": 1.5, "pool": 2, "chosen_raw_pct": 2.5, "chosen_shrunk_pct": 1.25, "chosen_reduction_pct": 1.25,
+              "test_avg_trade_pct": -0.75, "note": "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta"},
+       "candidates": [{**HOLDOUT["candidates"][0], "eb": _EB_ROW(2.5, 1.0, 1.25, 8)},
+                      {**HOLDOUT["candidates"][1], "eb": None}]}
+
+
+def test_holdout_panel_has_the_choice_of_the_best():
+    box = re.search(r'<details id="study-holdout"[^>]*>(.*?)</details>', HTML, re.S).group(1)
+    assert re.search(r'<label>Scelta del migliore[^<]*<select id="ho-select"', box)
+    assert 'fillSelect("ho-select", { score: "Punteggio (Jesse, Sharpe o rendimento)", eb: "Rendimento per trade corretto (Empirical Bayes)" }, "score", false)' in SCRIPT
+
+
+@needs_node
+def test_check_holdout_sends_select_only_for_eb():
+    u = run_js("""[checkHoldout("grid", "", "", [], "eb"), checkHoldout("grid", "", "", [], "score"), checkHoldout("grid", "", "", []),
+                   checkHoldout("genetic", "7", "", [], "eb")]""")
+    assert u[0] == {"value": {"select": "eb"}} and u[1] == {"value": {}} and u[2] == {"value": {}}
+    assert u[3] == {"value": {"method": "genetic", "seed": "7", "select": "eb"}}
+
+
+@needs_node
+def test_holdout_html_shows_raw_corrected_reduction_the_test_and_the_note_with_eb():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s)]; })()" % (esc, json.dumps(_EB), json.dumps(HOLDOUT)))
+    t = html.unescape(text_of(h[0]))
+    for head in ("Per trade grezzo %", "Per trade corretto %", "Riduzione %"):
+        assert head in t, head
+    rows = [text_of(r) for r in re.findall(r"<tr[^>]*>.*?</tr>", re.search(r"<tbody>.*?</tbody>", h[0], re.S).group(0))]
+    assert "+2,50" in rows[0] and "+1,25" in rows[0] and "1,25" in rows[0], rows[0]
+    assert "—" in rows[1] and "scelto" in rows[0]
+    assert "Scelta per rendimento medio per trade corretto (Empirical Bayes), non per punteggio" in t
+    assert "Rendimento medio per trade nel test: -0,75%" in t, "il test accanto al corretto"
+    assert "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta." in t
+    assert "Per trade grezzo" not in text_of(h[1]) and "Empirical" not in text_of(h[1]), "senza eb: la pagina di sempre"
+
+
+@needs_node
+def test_holdout_html_explains_tau2_zero_and_a_negative_reduction_with_eb():
+    esc = re.search(r"^const esc = .*$", SCRIPT, re.M).group(0).replace("const esc", "globalThis.esc")
+    tie = {**_EB, "chosen_reason": "eb_tie_first_by_order", "eb": {**_EB["eb"], "tau2": 0.0}}
+    neg = {**_EB, "eb": {**_EB["eb"], "chosen_raw_pct": 0.1, "chosen_shrunk_pct": 0.3, "chosen_reduction_pct": -0.2}}
+    h = run_js("(() => { %s; return [holdoutHtml(%s), holdoutHtml(%s), holdoutHtml(%s)]; })()"
+               % (esc, json.dumps(tie), json.dumps(neg), json.dumps(_EB)))
+    t = [html.unescape(text_of(x)) for x in h]
+    assert "τ²=0: tutti i candidati coincidono dopo la correzione, scelto il primo dell'elenco" in t[0]
+    assert "τ²=0" not in t[1] and "τ²=0" not in t[2]
+    assert "alzato dalla correzione di 0,20" in t[1] and "il grezzo è sotto la media" in t[1]
+    assert "(riduzione 1,25)" in t[2] and "alzato dalla" not in t[2], "riduzione positiva: come prima"
+    assert "negativa = alzato" in t[2], "intestazione della colonna"
+
+
+def test_page_select_eb_is_sent_and_back_to_score_sends_nothing(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => {{ p.el(id).open = true; p.el(id).listeners.toggle.forEach(f => f({{}})); }};
+      open("study-holdout"); await p.settle();
+      const first = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(HOLDOUT)});
+      p.change("ho-select", "eb"); await p.settle();
+      const eb = p.query("/api/backtest/holdout");
+      await p.respond("/api/backtest/holdout", 200, {json.dumps(_EB)});
+      const html = p.el("study-holdout-body").innerHTML;
+      p.change("ho-select", "score"); await p.settle();
+      return {{ first, eb, back: p.query("/api/backtest/holdout"), html }};
+    """)
+    assert u["first"] == FIRST_QUERY and u["back"] == FIRST_QUERY
+    assert u["eb"] == {**FIRST_QUERY, "select": "eb"}
+    assert "Empirical Bayes" in text_of(u["html"])

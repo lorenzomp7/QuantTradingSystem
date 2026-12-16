@@ -120,7 +120,14 @@ import numpy as np
 import pandas as pd
 
 from strategy import research
-from strategy.quant_model import MovingAverageCrossover, StrategyParams, all_strategy_fields, strategy_from_params
+from strategy.quant_model import (
+    DEFAULT_STRATEGY,
+    MovingAverageCrossover,
+    StrategyParams,
+    all_strategy_fields,
+    strategy_class,
+    strategy_from_params,
+)
 
 # ------------------------------------------------------------- Limiti e predefiniti
 TRAIN_FRAC_DEFAULT, TRAIN_FRAC_MIN, TRAIN_FRAC_MAX = 0.7, 0.5, 0.9
@@ -135,6 +142,11 @@ MAX_CANDIDATES = 40
 # esposte (al massimo 16 × 11 = 176 valutazioni sul training); seme come il Monte Carlo.
 METHODS = ("grid", "genetic")
 HOLDOUT_SEED_DEFAULT = 12345
+MIN_ROUND_TRIPS_RANGE = (0, 500)      # trade chiusi minimi nel training (voce 88); 0 = spento
+SELECTS = ("score", "eb")             # scelta del migliore nell'holdout (voce 95)
+MAX_STRATEGIES = 4                    # strategie da confrontare nell'holdout (voce 76)
+STRATEGIES_GENETIC_TEXT = ("strategies vale solo con method=grid: la ricerca genetica cerca numeri in un intervallo "
+                           "e non sceglie tra strategie")
 GENETIC_POPULATION = 16
 GENETIC_GENERATIONS = 10
 GENETIC_SHOWN = 20
@@ -157,7 +169,8 @@ BACKTEST_PARAMS = ("symbol", "short_window", "long_window", "period", "interval"
                    "execution", "slippage_bps", "stop_loss_pct", "take_profit_pct", "trailing_pct",
                    "position_size_pct", "dataset", "strategy")
 STUDY_OPTIONS = ("train_frac", "objective", "degrade_threshold", "short_windows", "long_windows",
-                 "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols")
+                 "n", "seed", "method", "bands", "horizons", "entry", "metric", "symbols", "min_round_trips",
+                 "strategies", "select")
 # Anche i campi delle strategie (contratto I21): `rsi_windw` → «forse 'rsi_window'?».
 _KNOWN = BACKTEST_PARAMS + STUDY_OPTIONS + tuple(sorted(all_strategy_fields()))
 # Studi che cercano coppie di medie mobili (= web.report.MA_ONLY_STUDIES) e il loro nome nei messaggi.
@@ -184,7 +197,8 @@ GRID_SLOW_MAX_MATRIX = 40 * 20_000
 GRID_METRICS = {"sharpe": "sharpe_ratio", "total_return": "total_return_pct", "cagr": "cagr_pct",
                 "max_drawdown": "max_drawdown_pct"}
 GRID_NOTE = 'scelta in campione: verificala in "Training e test"'
-GRID_CELL_METRICS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
+GRID_CELL_METRICS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades",
+                     "round_trips")
 MULTI_MAX_SYMBOLS = 6
 MULTI_ROW_METRICS = ("start", "end", "bars", "bars_per_year", "final_equity", "total_return_pct", "cagr_pct",
                      "annual_volatility_pct", "sharpe_ratio", "sortino_ratio", "max_drawdown_pct", "num_trades",
@@ -241,13 +255,18 @@ def check_query(raw: dict) -> dict:
     return flat
 
 
-def check_study_strategy(study: str, params) -> None:
+def check_study_strategy(study: str, params, query: dict | None = None) -> None:
     """
     Training/test (`holdout`) e griglia (`grid`) provano coppie di medie mobili: con parametri di un'altra
     strategia ValueError STUDY_MA_ONLY_TEXT (422 nell'API, prima delle opzioni dello studio). Gli altri studi
-    accettano ogni strategia.
+    accettano ogni strategia. Fa eccezione l'holdout con `strategies` nella query (voce 76, `query` è la query
+    grezza): sceglie tra le strategie elencate, e `params` dà solo i campi comuni (capitale, costi, uscite).
     """
     label = _MA_ONLY_LABELS.get(study)
+    asked = (query or {}).get("strategies")
+    asked = asked[-1] if isinstance(asked, (list, tuple)) and asked else asked
+    if study == "holdout" and asked not in (None, ""):
+        return
     if label is not None and type(params) is not StrategyParams:
         name = strategy_from_params(params).name
         raise ValueError(STUDY_MA_ONLY_TEXT.format(label=label, strategy=name))
@@ -335,6 +354,23 @@ def _int_list(raw: dict, name: str, default: tuple[int, ...], lo: int, hi: int,
     return values
 
 
+def _strategy_names(raw: dict) -> list[str] | None:
+    """`strategies`: da 1 a 4 nomi registrati, separati da virgole, senza ripetizioni; None se manca."""
+    text = _text(raw, "strategies")
+    if text is None:
+        return None
+    names = [p.strip() for p in text.split(",")]
+    if not text or any(not n for n in names):
+        raise ValueError(f"strategies: nomi separati da virgole, ricevuto {_echo(text)}")
+    if len(names) > MAX_STRATEGIES:
+        raise ValueError(f"strategies: al massimo {MAX_STRATEGIES} nomi, ricevuti {len(names)}")
+    if len(set(names)) != len(names):
+        raise ValueError(f"strategies non deve avere ripetizioni, ricevuto {_echo(text)}")
+    for name in names:
+        strategy_class(name)                   # ValueError con l'elenco dei nomi validi
+    return names
+
+
 def parse_holdout_options(raw: dict) -> dict:
     """
     Opzioni di /api/backtest/holdout: `method` (grid o genetic, predefinito grid),
@@ -349,9 +385,23 @@ def parse_holdout_options(raw: dict) -> dict:
     ciascuna, ristretti alle coppie che possono essere valide: corte fino a lunga massima
     − 1, lunghe da corta minima + 1; nessun limite sul numero di coppie), serve corta
     minima < lunga massima e `seed` (0 – 2**32 − 1, predefinito 12345) fissa la ricerca.
+
+    `strategies` (voce 76, solo con grid): da 1 a 4 nomi di strategie registrate, separati da virgole e senza
+    ripetizioni. Candidati nell'ordine dei nomi: per `moving_average_crossover` le coppie come sopra, per ogni
+    altra una sola combinazione con i suoi parametri predefiniti; ogni candidato ha la chiave `strategy`.
+    In tutto al massimo 40. Senza `strategies` si provano le sole medie mobili, come sempre.
+
+    `min_round_trips` (voce 88, intero 0–500, predefinito 0 = spento): trade chiusi minimi nel
+    training per poter essere scelti; la risposta ha `min_round_trips` solo se è > 0.
+
+    `select` (voce 95, score o eb, predefinito score): con eb il migliore è quello con il rendimento medio per
+    trade corretto con Empirical Bayes (solo sul training); la risposta ha `select` e `eb` solo con eb.
     """
     method = _choice(raw, "method", "grid", METHODS)
     genetic = method == "genetic"
+    names = _strategy_names(raw)
+    if names is not None and genetic:
+        raise ValueError(STRATEGIES_GENETIC_TEXT)
     limit = None if genetic else MAX_CANDIDATES
     shorts = _int_list(raw, "short_windows", SHORT_WINDOWS_DEFAULT, *SHORT_WINDOW_RANGE, limit)
     longs = _int_list(raw, "long_windows", LONG_WINDOWS_DEFAULT, *LONG_WINDOW_RANGE, limit)
@@ -365,7 +415,7 @@ def parse_holdout_options(raw: dict) -> dict:
         space = {"short_window": (min(shorts), min(max(shorts), max(longs) - 1)),
                  "long_window": (max(min(longs), min(shorts) + 1), max(longs))}
         extra = {"seed": _int(raw, "seed", HOLDOUT_SEED_DEFAULT, 0, 2**32 - 1), "space": space}
-    else:
+    elif names is None:
         candidates = [{"short_window": s, "long_window": lw} for s in shorts for lw in longs if s < lw]
         if not candidates:
             raise ValueError("Nessun candidato: serve almeno una coppia con finestra corta < lunga "
@@ -374,12 +424,25 @@ def parse_holdout_options(raw: dict) -> dict:
             raise ValueError(f"Troppi candidati: {len(candidates)} coppie con corta < lunga, al massimo "
                              f"{MAX_CANDIDATES}; riduci short_windows o long_windows.")
         extra = {}
+    else:
+        pairs = [{"short_window": s, "long_window": lw} for s in shorts for lw in longs if s < lw]
+        if DEFAULT_STRATEGY in names and not pairs:
+            raise ValueError("Nessun candidato: serve almeno una coppia con finestra corta < lunga "
+                             "(short_windows e long_windows).")
+        candidates = [{"strategy": name, **pair} for name in names
+                      for pair in (pairs if name == DEFAULT_STRATEGY else [{}])]
+        if len(candidates) > MAX_CANDIDATES:
+            raise ValueError(f"Troppi candidati: {len(candidates)} (coppie con corta < lunga e altre strategie), "
+                             f"al massimo {MAX_CANDIDATES}; riduci short_windows, long_windows o strategies.")
+        extra = {"strategies": names}
     return {
         "method": method,
         **extra,
         "train_frac": _float(raw, "train_frac", TRAIN_FRAC_DEFAULT, TRAIN_FRAC_MIN, TRAIN_FRAC_MAX),
         "objective": _choice(raw, "objective", "jesse", OBJECTIVES),
         "degrade_threshold": _float(raw, "degrade_threshold", DEGRADE_THRESHOLD_DEFAULT, 0.0, 1.0),
+        "min_round_trips": _int(raw, "min_round_trips", 0, *MIN_ROUND_TRIPS_RANGE),
+        "select": _choice(raw, "select", "score", SELECTS),
         "candidates": candidates,
     }
 
@@ -507,9 +570,10 @@ def run_holdout(params: StrategyParams, data: pd.DataFrame, bars_per_year: int |
                "population": GENETIC_POPULATION, "generations": GENETIC_GENERATIONS, "shown": GENETIC_SHOWN}
               if genetic else {"method": "grid"})
     out = research.holdout_validation(
-        MovingAverageCrossover, data, options["candidates"], train_frac=options["train_frac"],
-        objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
-        bars_per_year=bars_per_year, **search,
+        None if options.get("strategies") else MovingAverageCrossover, data, options["candidates"],
+        train_frac=options["train_frac"], objective=options["objective"], base_params=params, degrade_threshold=options["degrade_threshold"],
+        bars_per_year=bars_per_year, min_round_trips=options.get("min_round_trips", 0),
+        select=options.get("select", "score"), **search,
     )
     out["candidates_count"] = out["genetic"]["valid"] if genetic else len(options["candidates"])
     out["note"] = HOLDOUT_NOTE
@@ -591,14 +655,15 @@ def run_grid(params: StrategyParams, data: pd.DataFrame, bars_per_year: int | No
                          f"massimo a {max_long}, per avere almeno {GRID_MIN_BARS} barre valutate.")
     start = sma_grid_start(data, shorts, usable)
     objective = "total_return" if metric == "total_return" else "sharpe"
-    found = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r["metrics"]
-             for r in sma_grid_in_blocks(data, shorts, usable, params, objective, bars_per_year,
-                                         max_matrix=GRID_MAX_MATRIX)}
+    rows = {(r["parameters"]["short_window"], r["parameters"]["long_window"]): r
+            for r in sma_grid_in_blocks(data, shorts, usable, params, objective, bars_per_year,
+                                        max_matrix=GRID_MAX_MATRIX)}
     cells, best = [], None
     for s, lw in options["pairs"]:
-        m = found.get((s, lw))
+        row = rows.get((s, lw))
+        m = row["metrics"] if row else None
         cell = {"short_window": s, "long_window": lw, **{k: (m[k] if m else None) for k in GRID_CELL_METRICS},
-                "value": m[key] if m else None}
+                "sample_warning": row["sample_warning"] if row else None, "value": m[key] if m else None}
         cells.append(cell)
         if cell["value"] is not None and (best is None or cell["value"] > best["value"]):
             best = cell
@@ -697,7 +762,7 @@ def _static(params: dict, csv_text: str | None, parse, study, kind: str | None =
     symbol, period, interval, strat = parse_params(last)
     dataset = parse_dataset(last.get("dataset"))           # contratto I17: dopo i parametri, come l'API
     if kind is not None:
-        check_study_strategy(kind, strat)                  # contratto I21: prima delle opzioni, come l'API
+        check_study_strategy(kind, strat, params)          # contratto I21: prima delle opzioni, come l'API
     options = parse(check_query(params))
     data, source = load_data(symbol, period, csv_text, interval)
     check_bar_count(len(data), period, interval)

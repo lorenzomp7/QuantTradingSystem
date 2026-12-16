@@ -671,3 +671,448 @@ def test_holdout_genetic_type_error_in_parameters_means_invalid(data, monkeypatc
     out = _ga(data, shown=1000)
     assert out["candidates"] and all(r["parameters"]["short_window"] % 2 == 0 for r in out["candidates"])
     assert out["genetic"]["evaluations"] > out["genetic"]["valid"]
+
+
+# ================================================== Voce 88: trade chiusi minimi
+def _synthetic() -> pd.DataFrame:
+    """Salita, discesa, salita con un'ondina di 9 barre: (2,60) fa pochi trade e rende di più di (2,4)."""
+    t = np.arange(600)
+    trend = np.concatenate([np.linspace(0, np.log(2), 200), np.log(2) + np.linspace(0, np.log(0.6), 100),
+                            np.log(2) + np.log(0.6) + np.linspace(0, np.log(2), 300)])
+    close = 100 * np.exp(trend) * (1 + 0.02 * np.sin(2 * np.pi * t / 9))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) * 1.001,
+                         "low": np.minimum(open_, close) * 0.999, "close": close, "volume": 1e6},
+                        index=pd.bdate_range("2020-01-01", periods=600))
+
+
+FEW, MANY = {"short_window": 2, "long_window": 60}, {"short_window": 2, "long_window": 4}
+SYN_CANDIDATES = [MANY, FEW]
+SYN_WF = dict(train_bars=250, test_bars=100, max_folds=2, objective="total_return", base_params=StrategyParams())
+
+
+def test_88_4_walk_forward_rows_have_round_trips_and_sample_warning():
+    out = walk_forward(MovingAverageCrossover, _synthetic(), SYN_CANDIDATES, **SYN_WF)
+    for fold in out["folds"]:
+        for row in fold["training"]:
+            assert row["sample_warning"] is (row["metrics"]["round_trips"] < 30)
+            assert "excluded" not in row
+        assert "min_round_trips" not in out
+
+
+def test_88_4_walk_forward_chooses_only_among_combinations_with_enough_trades():
+    data = _synthetic()
+    free = walk_forward(MovingAverageCrossover, data, SYN_CANDIDATES, **SYN_WF)
+    assert [f["chosen"] for f in free["folds"]] == [FEW, FEW]
+    out = walk_forward(MovingAverageCrossover, data, SYN_CANDIDATES, min_round_trips=10, **SYN_WF)
+    assert [f["chosen"] for f in out["folds"]] == [MANY, MANY]
+    for fold in out["folds"]:
+        by = {tuple(r["parameters"].values()): r for r in fold["training"]}
+        few, many = by[(2, 60)], by[(2, 4)]
+        assert few["excluded"] is True and few["excluded_reason"] == f"esclusa: {few['metrics']['round_trips']} trade chiusi"
+        assert many["excluded"] is False and "excluded_reason" not in many
+        assert few["score"] > many["score"]                              # il punteggio non cambia
+        assert len(fold["training"]) == 2                                # la riga esclusa resta nell'elenco
+
+
+def test_88_4_walk_forward_zero_is_identical_to_no_option():
+    data = _synthetic()
+    assert walk_forward(MovingAverageCrossover, data, SYN_CANDIDATES, min_round_trips=0, **SYN_WF) == \
+        walk_forward(MovingAverageCrossover, data, SYN_CANDIDATES, **SYN_WF)
+
+
+def test_88_4_walk_forward_stops_when_a_fold_has_no_combination_with_enough_trades():
+    from strategy.optimization import NotEnoughTrades
+
+    with pytest.raises(NotEnoughTrades) as exc:
+        walk_forward(MovingAverageCrossover, _synthetic(), SYN_CANDIDATES, min_round_trips=200, **SYN_WF)
+    assert str(exc.value) == "Nessuna combinazione ha almeno 200 trade chiusi nel training"
+
+
+def test_88_4_walk_forward_choice_with_threshold_ignores_test_bars():
+    data = _synthetic()
+    kw = dict(train_bars=250, test_bars=100, max_folds=3, objective="total_return", base_params=StrategyParams(),
+              min_round_trips=10)
+    a = walk_forward(MovingAverageCrossover, data, SYN_CANDIDATES, **kw)
+    changed = data.copy()
+    changed.iloc[250:, :] = changed.iloc[250:, :].to_numpy()[::-1] * 0.6      # dal test del primo fold in poi
+    b = walk_forward(MovingAverageCrossover, changed, SYN_CANDIDATES, **kw)
+    assert a["folds"][0]["chosen"] == b["folds"][0]["chosen"]
+    assert a["folds"][0]["training"] == b["folds"][0]["training"]
+    assert a["folds"][0]["test"] != b["folds"][0]["test"]
+
+
+def test_88_4_walk_forward_rejects_a_bad_threshold():
+    for bad in (-1, 501, 2.5, "x"):
+        with pytest.raises(ValueError, match="min_round_trips deve essere un intero tra 0 e 500"):
+            walk_forward(MovingAverageCrossover, _synthetic(), SYN_CANDIDATES, min_round_trips=bad, **SYN_WF)
+
+
+def test_88_5_walk_forward_golden_default_choices_are_unchanged(data):
+    cands = [{"short_window": s, "long_window": lg} for s in (5, 10, 20) for lg in (30, 60, 100)]
+    out = walk_forward(MovingAverageCrossover, data, cands, 400, 150, holdout_bars=100, max_folds=3,
+                       base_params=StrategyParams(fee_bps=5))
+    assert [f["chosen"] for f in out["folds"]] == [{"short_window": 5, "long_window": 30},
+                                                   {"short_window": 5, "long_window": 60},
+                                                   {"short_window": 5, "long_window": 60}]
+    assert [r["score"] for r in out["folds"][0]["training"]] == [0.051, -0.315, -1.255, -0.505, -1.165, -1.215,
+                                                                 -0.629, -0.696, -0.629]
+    assert [f["test"]["total_return_pct"] for f in out["folds"]] == [-15.7, 4.78, 1.31]
+    assert out["holdout"]["chosen"] == {"short_window": 10, "long_window": 30}
+    assert out["oos"]["total_return_pct"] == -10.52
+
+
+HOLD = dict(objective="total_return", base_params=StrategyParams())
+
+
+def test_88_5_holdout_grid_chooses_among_enough_trades_and_marks_the_others():
+    data = _synthetic()
+    free = holdout_validation(MovingAverageCrossover, data, SYN_CANDIDATES, **HOLD)
+    assert free["chosen"] == FEW and all("excluded" not in r for r in free["candidates"])
+    assert all(r["sample_warning"] is (r["training"]["round_trips"] < 30) for r in free["candidates"])
+    out = holdout_validation(MovingAverageCrossover, data, SYN_CANDIDATES, min_round_trips=10, **HOLD)
+    assert out["chosen"] == MANY and out["chosen_index"] == 0 and out["min_round_trips"] == 10
+    assert out["candidates"][0]["excluded"] is False and out["candidates"][1]["excluded"] is True
+    assert out["candidates"][1]["excluded_reason"].startswith("esclusa: ")
+    assert out["usable_candidates"] == 1 and out["chosen_reason"] == "best_score"
+    assert out["training"]["round_trips"] >= 10
+    assert "min_round_trips" not in free
+
+
+def test_88_5_holdout_zero_is_identical_to_no_option(data):
+    cands = [{"short_window": s, "long_window": lg} for s in (5, 10, 20) for lg in (30, 60, 100)]
+    a = holdout_validation(MovingAverageCrossover, data, cands, base_params=StrategyParams(fee_bps=5))
+    assert holdout_validation(MovingAverageCrossover, data, cands, base_params=StrategyParams(fee_bps=5),
+                              min_round_trips=0) == a
+    assert (a["chosen"], a["chosen_index"], a["chosen_reason"], a["test"]["total_return_pct"], a["usable"]) == \
+        ({"short_window": 5, "long_window": 30}, 0, "first_by_order", -24.78, False)
+    assert {r["score"] for r in a["candidates"]} == {0.0001}
+
+
+def test_88_5_holdout_genetic_golden_default_is_unchanged(data):
+    out = holdout_validation(MovingAverageCrossover, data, None, base_params=StrategyParams(fee_bps=5),
+                             method="genetic", space={"short_window": (5, 30), "long_window": (40, 150)},
+                             population=8, generations=4, seed=3)
+    assert (out["chosen"], out["chosen_reason"], out["test"]["total_return_pct"], out["genetic"]["evaluations"]) == \
+        ({"short_window": 7, "long_window": 66}, "first_by_order", -22.74, 20)
+
+
+def test_88_5_holdout_genetic_with_threshold():
+    data = _synthetic()
+    kw = dict(method="genetic", space={"short_window": (2, 3), "long_window": (4, 60)}, population=10,
+              generations=5, seed=4, min_round_trips=30, **HOLD)
+    out = holdout_validation(MovingAverageCrossover, data, None, **kw)
+    assert out["training"]["round_trips"] >= 30 and out["candidates"][0]["excluded"] is False
+    assert out["min_round_trips"] == 30
+    flags = [r["excluded"] for r in out["candidates"]]
+    assert flags == sorted(flags)                                    # le escluse dopo le altre
+    assert out == holdout_validation(MovingAverageCrossover, data, None, **kw)
+
+
+def test_88_5_holdout_threshold_choice_ignores_test_bars():
+    data = _synthetic()
+    changed = data.copy()
+    changed.iloc[420:, :] = changed.iloc[420:, :].to_numpy()[::-1] * 0.6      # split = 420
+    for method in ("grid", "genetic"):
+        kw = (dict(candidates=SYN_CANDIDATES) if method == "grid" else
+              dict(candidates=None, method="genetic", space={"short_window": (2, 3), "long_window": (4, 60)},
+                   population=8, generations=3, seed=2))
+        a = holdout_validation(MovingAverageCrossover, data, min_round_trips=10, **kw, **HOLD)
+        b = holdout_validation(MovingAverageCrossover, changed, min_round_trips=10, **kw, **HOLD)
+        assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"] and a["training"] == b["training"]
+        assert a["test"] != b["test"]
+
+
+def test_88_5_holdout_with_no_combination_reaching_the_threshold_is_a_value_error():
+    for method_kw in (dict(), dict(method="genetic", space={"short_window": (2, 3), "long_window": (4, 60)},
+                                   population=6, generations=2)):
+        cands = SYN_CANDIDATES if not method_kw else None
+        with pytest.raises(ValueError, match="Nessuna combinazione ha almeno 300 trade chiusi nel training"):
+            holdout_validation(MovingAverageCrossover, _synthetic(), cands, min_round_trips=300, **method_kw, **HOLD)
+
+
+# ============================================ Voce 76: scegliere anche la strategia
+def _ma(**kw):
+    return {"strategy": "moving_average_crossover", **kw}
+
+
+def _rsi(**kw):
+    return {"strategy": "rsi_macd_fuzzy", **kw}
+
+
+NO_TRADES = {"threshold": 0.999999}                     # buy − sell non supera mai la soglia: nessun ingresso
+
+
+def test_76_1_helper_without_strategy_key_is_what_it_was():
+    from strategy.research import _candidate_strategy
+
+    base = StrategyParams(fee_bps=5)
+    s = _candidate_strategy(MovingAverageCrossover, base, {"short_window": 7, "long_window": 40})
+    assert type(s) is MovingAverageCrossover and s.params == StrategyParams(short_window=7, long_window=40, fee_bps=5)
+    none = _candidate_strategy(None, base, {"short_window": 7, "long_window": 40})
+    assert type(none) is MovingAverageCrossover and none.params == s.params       # classe dai parametri di base
+
+
+def test_76_1_helper_with_strategy_key_builds_the_named_strategy_with_the_common_fields():
+    from strategy.research import _candidate_strategy
+    from strategy.rsi_macd import RsiMacdFuzzy, RsiMacdParams
+
+    base = StrategyParams(fee_bps=12, initial_capital=5000, execution="close", stop_loss_pct=4.0)
+    ma = _candidate_strategy(None, base, _ma(short_window=7, long_window=40))
+    assert type(ma) is MovingAverageCrossover and ma.params == StrategyParams(
+        short_window=7, long_window=40, fee_bps=12, initial_capital=5000, execution="close", stop_loss_pct=4.0)
+    rsi = _candidate_strategy(None, base, _rsi(threshold=0.2))
+    assert type(rsi) is RsiMacdFuzzy and rsi.params == RsiMacdParams(
+        threshold=0.2, fee_bps=12, initial_capital=5000, execution="close", stop_loss_pct=4.0)
+    with pytest.raises(ValueError, match="strategy deve essere uno di"):
+        _candidate_strategy(None, base, {"strategy": "sconosciuta"})
+
+
+def test_76_1_candidate_never_takes_the_specific_params_of_the_base():
+    # Voce 76: con `strategy` nel candidato i parametri propri sono i predefiniti, mai quelli della base.
+    from strategy.research import _candidate_strategy
+    from strategy.rsi_macd import RsiMacdParams
+
+    base = RsiMacdParams(rsi_window=7, fee_bps=12, initial_capital=5000)
+    s = _candidate_strategy(None, base, _rsi())
+    assert s.params == RsiMacdParams(fee_bps=12, initial_capital=5000) and s.params.rsi_window == 14
+    s = _candidate_strategy(None, base, _rsi(threshold=0.2))
+    assert s.params.rsi_window == 14 and s.params.threshold == 0.2 and s.params.fee_bps == 12
+    ma = _candidate_strategy(None, StrategyParams(short_window=3, long_window=9, fee_bps=4), _ma())
+    assert ma.params.fee_bps == 4 and ma.params.short_window == StrategyParams().short_window
+
+
+def test_76_1_strategy_cls_none_gives_the_same_studies_as_the_moving_average_class(data):
+    kw = dict(train_bars=400, test_bars=150, holdout_bars=100, max_folds=2, base_params=StrategyParams(fee_bps=5))
+    assert walk_forward(None, data, CANDIDATES, **kw) == walk_forward(MovingAverageCrossover, data, CANDIDATES, **kw)
+    assert holdout_validation(None, data, CANDIDATES, base_params=StrategyParams(fee_bps=5)) == \
+        holdout_validation(MovingAverageCrossover, data, CANDIDATES, base_params=StrategyParams(fee_bps=5))
+
+
+def test_76_1_without_the_strategy_key_nothing_new_in_the_output(data):
+    wf = walk_forward(MovingAverageCrossover, data, CANDIDATES, train_bars=400, test_bars=150, max_folds=2)
+    ho = holdout_validation(MovingAverageCrossover, data, CANDIDATES)
+    for out in (wf, ho):
+        assert not {"chosen_strategy", "strategy_counts", "candidates_count", "selection_note"} & set(out)
+    assert all("chosen_strategy" not in f for f in wf["folds"])
+
+
+def test_76_2_holdout_never_picks_a_strategy_that_does_not_trade_when_another_scores_above_zero():
+    cands = [_rsi(**NO_TRADES), _ma(short_window=2, long_window=60), _ma(short_window=2, long_window=4)]
+    out = holdout_validation(None, _synthetic(), cands, objective="total_return", base_params=StrategyParams())
+    assert out["chosen"] == _ma(short_window=2, long_window=60) and out["chosen_strategy"] == "moving_average_crossover"
+    rsi = out["candidates"][0]
+    assert rsi["score"] == 0.0 and rsi["training"]["round_trips"] == 0
+    assert out["strategy_counts"] == {"rsi_macd_fuzzy": 0, "moving_average_crossover": 1}
+    assert out["selection_note"] == "Più candidati rendono più ottimista il punteggio di training: conta solo il test"
+    assert out["test"]["bars"] == 180 and out["chosen_reason"] == "best_score"
+
+
+def test_76_2_walk_forward_has_chosen_strategy_counts_and_the_note():
+    cands = [_rsi(**NO_TRADES), _ma(short_window=2, long_window=60)]
+    out = walk_forward(None, _synthetic(), cands, **SYN_WF)
+    assert [f["chosen_strategy"] for f in out["folds"]] == ["moving_average_crossover"] * 2
+    assert out["strategy_counts"] == {"rsi_macd_fuzzy": 0, "moving_average_crossover": 2}
+    assert out["candidates_count"] == 2 and out["selection_note"].startswith("Più candidati")
+
+
+def test_76_2_a_tie_between_strategies_goes_to_the_first_candidate():
+    flat = _synthetic().assign(open=100.0, high=100.0, low=100.0, close=100.0)     # nessun trade: tutti a 0
+    cands = [_ma(short_window=2, long_window=4), _rsi()]
+    out = holdout_validation(None, flat, cands, objective="total_return", base_params=StrategyParams())
+    assert out["candidates"][0]["score"] == out["candidates"][1]["score"] == 0.0
+    assert out["chosen_index"] == 0 and out["chosen_strategy"] == "moving_average_crossover"
+    assert out["chosen_reason"] == "first_by_order"
+    swapped = holdout_validation(None, flat, cands[::-1], objective="total_return", base_params=StrategyParams())
+    assert swapped["chosen_index"] == 0 and swapped["chosen_strategy"] == "rsi_macd_fuzzy"
+    wf = walk_forward(None, flat, cands, **SYN_WF)
+    assert [f["chosen_strategy"] for f in wf["folds"]] == ["moving_average_crossover"] * 2
+
+
+def test_76_2_the_longest_warmup_is_the_maximum_across_strategies():
+    from strategy.research import _longest_warmup
+    from strategy.rsi_macd import RsiMacdFuzzy
+
+    base = StrategyParams()
+    cands = [_ma(short_window=2, long_window=4), _rsi(), _ma(short_window=5, long_window=30)]
+    warmup, slowest = _longest_warmup(None, base, cands)
+    assert warmup == max(MovingAverageCrossover(StrategyParams(short_window=5, long_window=30)).warmup_bars(),
+                         RsiMacdFuzzy(RsiMacdFuzzy.params_class()).warmup_bars())
+    assert slowest in cands
+
+
+def test_76_2_choice_ignores_the_test_bars_with_two_strategies():
+    data = _synthetic()
+    changed = data.copy()
+    changed.iloc[420:, :] = changed.iloc[420:, :].to_numpy()[::-1] * 0.6
+    cands = [_rsi(), _ma(short_window=2, long_window=60), _ma(short_window=2, long_window=4)]
+    a = holdout_validation(None, data, cands, objective="total_return", base_params=StrategyParams())
+    b = holdout_validation(None, changed, cands, objective="total_return", base_params=StrategyParams())
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"] and a["test"] != b["test"]
+    wf_a = walk_forward(None, data, cands, **SYN_WF)
+    wf_b = walk_forward(None, changed.assign(), cands, **{**SYN_WF, "max_folds": 1})
+    assert wf_a["folds"][0]["training"] == wf_b["folds"][0]["training"]
+
+
+def test_76_2_unknown_strategy_name_is_an_error_before_any_calculation(data):
+    with pytest.raises(ValueError, match="strategy deve essere uno di"):
+        walk_forward(None, data, [{"strategy": "x"}], train_bars=400, test_bars=150)
+    with pytest.raises(ValueError, match="strategy deve essere uno di"):
+        holdout_validation(None, data, [{"strategy": "x"}])
+
+
+def test_76_2_min_round_trips_works_across_strategies():
+    cands = [_rsi(**NO_TRADES), _ma(short_window=2, long_window=60), _ma(short_window=2, long_window=4)]
+    out = holdout_validation(None, _synthetic(), cands, objective="total_return", base_params=StrategyParams(),
+                             min_round_trips=10)
+    assert out["chosen"] == _ma(short_window=2, long_window=4) and out["chosen_strategy"] == "moving_average_crossover"
+    assert [r["excluded"] for r in out["candidates"]] == [True, True, False]
+
+
+# ================================================ Voce 95: Empirical Bayes (scelta del migliore)
+EB_NOTE_TEXT = "I candidati vicini sono correlati: la correzione è un'indicazione, non è esatta"
+EB_BLOCK_KEYS = {"m_pct", "tau2", "pool", "chosen_raw_pct", "chosen_shrunk_pct", "chosen_reduction_pct",
+                 "test_avg_trade_pct", "note"}
+
+
+def _grid_candidates():
+    return [{"short_window": s, "long_window": lg} for s in (5, 10, 20, 30) for lg in (40, 60, 100, 150)]
+
+
+def test_95_eb_helpers_are_importable_from_research():
+    from strategy import research
+
+    assert research.eb_shrink and research.EB_NOTE == EB_NOTE_TEXT
+
+
+def test_95_4_walk_forward_select_score_is_what_it_was(data):
+    kw = dict(train_bars=400, test_bars=150, max_folds=2, base_params=StrategyParams(fee_bps=5))
+    default = walk_forward(MovingAverageCrossover, data, _grid_candidates(), **kw)
+    assert walk_forward(MovingAverageCrossover, data, _grid_candidates(), select="score", **kw) == default
+    assert "select" not in default and all("eb" not in f and "eb" not in r for f in default["folds"] for r in f["training"])
+
+
+def test_95_4_walk_forward_eb_chooses_the_highest_corrected_value_and_reports_the_block(data):
+    from strategy.metrics import round_trip_rows
+    from strategy.research import _window_trades, window_returns
+
+    kw = dict(train_bars=400, test_bars=150, max_folds=2, base_params=StrategyParams(fee_bps=5))
+    out = walk_forward(MovingAverageCrossover, data, _grid_candidates(), select="eb", **kw)
+    assert out["select"] == "eb"
+    for fold in out["folds"]:
+        pool = [r for r in fold["training"] if r["eb"] is not None]
+        assert len(pool) >= 2 and fold["eb"]["pool"] == len(pool)
+        best = max(pool, key=lambda r: r["eb"]["shrunk_pct"])
+        assert fold["chosen"] == best["parameters"]                      # il primo vince a parità
+        e = fold["eb"]
+        assert set(e) == EB_BLOCK_KEYS and e["note"] == EB_NOTE_TEXT
+        assert e["chosen_raw_pct"] == best["eb"]["raw_pct"] and e["chosen_shrunk_pct"] == best["eb"]["shrunk_pct"]
+        assert e["chosen_reduction_pct"] == pytest.approx(e["chosen_raw_pct"] - e["chosen_shrunk_pct"])
+        assert abs(e["chosen_shrunk_pct"] - e["m_pct"]) <= abs(e["chosen_raw_pct"] - e["m_pct"]) + 1e-12
+        # Il rendimento medio per trade del test, calcolato a parte dai trade chiusi della finestra di test.
+        i = int(pd.Index(data.index.strftime("%Y-%m-%d")).get_loc(fold["test_start"]))
+        j = int(pd.Index(data.index.strftime("%Y-%m-%d")).get_loc(fold["test_end"])) + 1
+        w = window_returns(MovingAverageCrossover(StrategyParams(fee_bps=5, **fold["chosen"])), data, i, j)
+        closed = [r["net_pct"] for r in round_trip_rows(_window_trades(w), None, 5) if r["status"] == "closed"]
+        assert e["test_avg_trade_pct"] == (pytest.approx(sum(closed) / len(closed)) if closed else None)
+        for r in fold["training"]:                                       # punteggio e metriche restano quelli di sempre
+            assert r["metrics"]["round_trips"] >= 0 and "score" in r
+
+
+def test_95_4_walk_forward_eb_choice_ignores_the_test_bars(data):
+    kw = dict(train_bars=400, test_bars=150, max_folds=1, base_params=StrategyParams(fee_bps=5), select="eb")
+    a = walk_forward(MovingAverageCrossover, data, _grid_candidates(), **kw)
+    changed = data.copy()
+    changed.iloc[400:, :] = changed.iloc[400:, :].to_numpy()[::-1] * 0.6
+    b = walk_forward(MovingAverageCrossover, changed, _grid_candidates(), **kw)
+    assert a["folds"][0]["chosen"] == b["folds"][0]["chosen"] and a["folds"][0]["training"] == b["folds"][0]["training"]
+    assert {k: v for k, v in a["folds"][0]["eb"].items() if k != "test_avg_trade_pct"} == \
+        {k: v for k, v in b["folds"][0]["eb"].items() if k != "test_avg_trade_pct"}
+    assert a["folds"][0]["test"] != b["folds"][0]["test"]
+
+
+def test_95_4_walk_forward_eb_with_min_round_trips_and_errors(data):
+    from strategy.optimization import NotEnoughTrades
+
+    kw = dict(train_bars=250, test_bars=100, max_folds=2, objective="total_return", base_params=StrategyParams())
+    out = walk_forward(MovingAverageCrossover, _synthetic(), [MANY, FEW, {"short_window": 3, "long_window": 4}], select="eb",
+                       min_round_trips=10, **kw)
+    for fold in out["folds"]:
+        by = {tuple(r["parameters"].values()): r for r in fold["training"]}
+        assert by[(2, 60)]["excluded"] is True and (by[(2, 60)]["eb"] or {"shrunk_pct": None})["shrunk_pct"] is None
+        assert fold["chosen"] in (MANY, {"short_window": 3, "long_window": 4})
+    flat = _synthetic().assign(open=100.0, high=100.0, low=100.0, close=100.0)
+    with pytest.raises(NotEnoughTrades, match="almeno 2 trade chiusi"):
+        walk_forward(MovingAverageCrossover, flat, SYN_CANDIDATES, select="eb", **kw)
+    with pytest.raises(ValueError, match="select deve essere uno di score, eb, ricevuto 'bayes'"):
+        walk_forward(MovingAverageCrossover, data, CANDIDATES, train_bars=400, test_bars=150, select="bayes")
+
+
+def test_95_4_holdout_eb_grid_block_reason_and_unchanged_score_default(data):
+    cands = _grid_candidates()
+    base = StrategyParams(fee_bps=5)
+    default = holdout_validation(MovingAverageCrossover, data, cands, base_params=base)
+    assert holdout_validation(MovingAverageCrossover, data, cands, base_params=base, select="score") == default
+    assert "select" not in default and "eb" not in default and all("eb" not in r for r in default["candidates"])
+    out = holdout_validation(MovingAverageCrossover, data, cands, base_params=base, select="eb")
+    assert out["select"] == "eb" and set(out["eb"]) == EB_BLOCK_KEYS and out["eb"]["note"] == EB_NOTE_TEXT
+    pool = [r for r in out["candidates"] if r["eb"] is not None]
+    best = max(range(len(out["candidates"])), key=lambda i: (out["candidates"][i]["eb"] or {"shrunk_pct": -1e99})["shrunk_pct"])
+    assert out["chosen_index"] == best and out["chosen"] == cands[best] and out["eb"]["pool"] == len(pool)
+    assert out["chosen_reason"] in ("eb_best", "eb_tie_first_by_order")
+    row = out["candidates"][best]
+    assert out["eb"]["chosen_raw_pct"] == row["eb"]["raw_pct"] and out["eb"]["chosen_shrunk_pct"] == row["eb"]["shrunk_pct"]
+    assert out["eb"]["test_avg_trade_pct"] is None or isinstance(out["eb"]["test_avg_trade_pct"], float)
+    # usable, degraded e il resto sono quelli del candidato scelto, come sempre.
+    assert out["usable"] == row["usable"] and out["training"] == row["training"]
+
+
+def test_95_4_holdout_eb_ties_are_won_by_the_first_candidate():
+    # Due candidati uguali: stessa stima, τ² = 0, stesso valore corretto: vince il primo dell'elenco.
+    other = {"short_window": 3, "long_window": 4}
+    out = holdout_validation(MovingAverageCrossover, _synthetic(), [other, MANY], objective="total_return",
+                             base_params=StrategyParams(), select="eb")
+    assert out["chosen_reason"] == "eb_best"                                 # un solo massimo
+    tie = holdout_validation(MovingAverageCrossover, _synthetic(), [MANY, MANY], objective="total_return",
+                             base_params=StrategyParams(), select="eb")
+    assert tie["eb"]["tau2"] == 0.0 and tie["chosen_reason"] == "eb_tie_first_by_order" and tie["chosen_index"] == 0
+
+
+def test_95_4_holdout_eb_choice_ignores_the_test_bars():
+    data = _synthetic()
+    changed = data.copy()
+    changed.iloc[420:, :] = changed.iloc[420:, :].to_numpy()[::-1] * 0.6
+    cands = [MANY, FEW, {"short_window": 3, "long_window": 4}, {"short_window": 3, "long_window": 5}]
+    a = holdout_validation(MovingAverageCrossover, data, cands, objective="total_return", base_params=StrategyParams(), select="eb")
+    b = holdout_validation(MovingAverageCrossover, changed, cands, objective="total_return", base_params=StrategyParams(), select="eb")
+    assert a["chosen"] == b["chosen"] and a["candidates"] == b["candidates"] and a["training"] == b["training"]
+    drop = lambda o: {k: v for k, v in o["eb"].items() if k != "test_avg_trade_pct"}
+    assert drop(a) == drop(b) and a["test"] != b["test"]
+
+
+def test_95_5_holdout_genetic_eb_and_errors(data):
+    from strategy.optimization import NotEnoughTrades
+
+    kw = dict(method="genetic", space={"short_window": (5, 30), "long_window": (40, 150)}, population=8, generations=4,
+              seed=3, base_params=StrategyParams(fee_bps=5))
+    default = holdout_validation(MovingAverageCrossover, data, None, **kw)
+    out = holdout_validation(MovingAverageCrossover, data, None, select="eb", **kw)
+    assert out["select"] == "eb" and out["genetic"]["evaluations"] == default["genetic"]["evaluations"]   # stessa ricerca
+    assert out["genetic"]["history"] == default["genetic"]["history"]
+    assert out["chosen_index"] == 0 and out["candidates"][0]["parameters"] == out["chosen"]
+    shr = [r["eb"]["shrunk_pct"] for r in out["candidates"] if r["eb"] and r["eb"]["shrunk_pct"] is not None]
+    assert shr == sorted(shr, reverse=True) and out["eb"]["chosen_shrunk_pct"] == shr[0]
+    assert out["eb"]["pool"] >= 2 and out == holdout_validation(MovingAverageCrossover, data, None, select="eb", **kw)
+    flat = _synthetic().assign(open=100.0, high=100.0, low=100.0, close=100.0)
+    with pytest.raises(NotEnoughTrades, match="almeno 2 trade chiusi"):
+        holdout_validation(MovingAverageCrossover, flat, None, select="eb", method="genetic", objective="total_return",
+                           space={"short_window": (2, 3), "long_window": (4, 60)}, population=6, generations=2,
+                           base_params=StrategyParams())
+
+
+def test_95_4_holdout_eb_with_two_strategies_and_threshold():
+    cands = [_rsi(), _ma(short_window=2, long_window=4), _ma(short_window=3, long_window=4), _ma(short_window=2, long_window=60)]
+    out = holdout_validation(None, _synthetic(), cands, objective="total_return", base_params=StrategyParams(),
+                             select="eb", min_round_trips=10)
+    assert out["chosen_strategy"] in ("moving_average_crossover", "rsi_macd_fuzzy") and out["min_round_trips"] == 10
+    assert out["candidates"][out["chosen_index"]]["excluded"] is False and out["candidates"][3]["excluded"] is True
