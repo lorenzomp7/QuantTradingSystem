@@ -3,7 +3,16 @@
 import pandas as pd
 import pytest
 
-from strategy.optimization import sma_grid_in_blocks, sma_grid_start, sma_grid_vectorized
+from strategy.metrics import MIN_TRADES_FOR_STATS
+from strategy.optimization import (
+    NOT_ENOUGH_TRADES,
+    NotEnoughTrades,
+    genetic_search,
+    grid_search,
+    sma_grid_in_blocks,
+    sma_grid_start,
+    sma_grid_vectorized,
+)
 from strategy.quant_model import MovingAverageCrossover, StrategyParams
 from utils.data_fetcher import generate_mock_ohlcv
 
@@ -67,3 +76,32 @@ def test_blocks_with_measured_bars_per_year_and_start(data):
 def test_blocks_reject_bad_budget(data):
     with pytest.raises(ValueError):
         sma_grid_in_blocks(data, [5], [20], StrategyParams(), max_matrix=0)
+
+
+# ---------------------------------------------------- Voce 88: trade chiusi minimi
+GRID = {"short_window": [5, 10, 20], "long_window": [30, 60, 100]}
+SPACE = {"short_window": (5, 30), "long_window": (40, 150)}
+
+
+@pytest.fixture
+def research_data() -> pd.DataFrame:
+    return generate_mock_ohlcv("RESEARCH", period="5y")
+
+
+def test_88_1_rows_have_round_trips_and_sample_warning(research_data):
+    rows = grid_search(MovingAverageCrossover, research_data, GRID, StrategyParams(fee_bps=5))
+    assert rows
+    for r in rows:
+        rt = r["metrics"]["round_trips"]
+        assert isinstance(rt, int) and rt >= 0
+        assert r["sample_warning"] is (rt < MIN_TRADES_FOR_STATS)
+        assert "excluded" not in r and "excluded_reason" not in r        # opzioni spente: solo le chiavi decise
+
+
+def test_88_1_vectorized_equals_grid_search_with_round_trips(research_data):
+    base = StrategyParams(fee_bps=5)
+    shorts, longs = [5, 10, 20], [30, 60, 100]
+    vec = sma_grid_vectorized(research_data, shorts, longs, base)
+    loop = grid_search(MovingAverageCrossover, research_data, GRID, base)
+    assert {_key(r): r for r in vec} == {_key(r): r for r in loop}
+    assert all("round_trips" in r["metrics"] and "sample_warning" in r for r in vec)

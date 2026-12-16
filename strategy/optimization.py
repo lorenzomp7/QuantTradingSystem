@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from strategy.metrics import time_formatter
+from strategy.metrics import MIN_TRADES_FOR_STATS, time_formatter
 from strategy.quant_model import (
     EXIT_LIMITS,
     BaseStrategy,
@@ -36,11 +36,17 @@ from strategy.quant_model import (
     start_position,
 )
 
-_KEPT = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades")
+_KEPT = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct", "num_trades", "round_trips")
+MIN_ROUND_TRIPS_MAX = 500
+NOT_ENOUGH_TRADES = "Nessuna combinazione ha almeno {n} trade chiusi nel training"
 
 
 class NoValidCombination(ValueError):
     """`genetic_search` non ha trovato nessuna combinazione valida (tutte −∞) in tutta la ricerca."""
+
+
+class NotEnoughTrades(ValueError):
+    """Nessuna combinazione raggiunge `min_round_trips` trade chiusi sul training (voce 88)."""
 
 
 def _score(metrics: dict, objective: str) -> float:
@@ -98,7 +104,29 @@ def _common_start(strategy_cls, base, data: pd.DataFrame, candidates, start) -> 
     return data.index[max(longest, first)]
 
 
-def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, start=None) -> dict | None:
+def sample_fields(round_trips: int, min_round_trips: int = 0) -> dict:
+    """
+    Chiavi di riga della voce 88: `sample_warning` sempre (meno di `MIN_TRADES_FOR_STATS` trade chiusi, soglia
+    fissa 30 a prescindere da `min_round_trips`); con `min_round_trips > 0` anche `excluded` e, se esclusa,
+    `excluded_reason`.
+    """
+    out: dict = {"sample_warning": round_trips < MIN_TRADES_FOR_STATS}
+    if min_round_trips > 0:
+        out["excluded"] = round_trips < min_round_trips
+        if out["excluded"]:
+            out["excluded_reason"] = f"esclusa: {round_trips} trade chiusi"
+    return out
+
+
+def check_min_round_trips(value) -> int:
+    """`min_round_trips`: intero tra 0 e `MIN_ROUND_TRIPS_MAX` (i booleani non valgono)."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= value <= MIN_ROUND_TRIPS_MAX:
+        raise ValueError(f"min_round_trips deve essere un intero tra 0 e {MIN_ROUND_TRIPS_MAX}, ricevuto {value!r}")
+    return int(value)
+
+
+def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, start=None,
+              min_round_trips=0) -> dict | None:
     try:
         params = replace(base, **overrides)
     except ValueError:
@@ -110,7 +138,8 @@ def _evaluate(strategy_cls, base, data, overrides, objective, bars_per_year, sta
     score = _score(m, objective)
     if not np.isfinite(score):
         return None
-    return {"parameters": dict(overrides), "score": round(score, 6), "metrics": {k: m[k] for k in _KEPT}}
+    return {"parameters": dict(overrides), "score": round(score, 6), "metrics": {k: m[k] for k in _KEPT},
+            **sample_fields(int(m["round_trips"]), min_round_trips)}
 
 
 def grid_search(
@@ -381,11 +410,12 @@ def sma_grid_vectorized(
             "sharpe_ratio": round(float(sharpe[i]), 3),
             "max_drawdown_pct": round(float(max_dd[i]) * 100, 2),
             "num_trades": int(trades[i]),
+            "round_trips": int(trades[i] // 2),            # alternano ingresso e uscita, partendo piatti
         }
         score = _score(m, objective)
         if np.isfinite(score):
             out.append({"parameters": {"short_window": int(s), "long_window": int(l)},
-                        "score": round(score, 6), "metrics": m})
+                        "score": round(score, 6), "metrics": m, **sample_fields(m["round_trips"])})
     return sorted(out, key=lambda r: r["score"], reverse=True)
 
 
