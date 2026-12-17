@@ -458,3 +458,59 @@ def test_static_site_matches_the_api_with_the_daily_budget(frozen_now, extra):
         assert client.get("/api/backtest", params=vec).status_code == 422
     with pytest.raises(ValueError):
         static_api.backtest(vec, None)
+
+
+# ---- QA: bordi dei limiti e del budget (mutazioni sopravvissute ai test precedenti)
+def _day_risk(**kw):
+    risk = ProtectionRisk(calendar="24/7", **kw)
+    risk.review(Target("X", 1.0), RiskContext(price=100.0, account=AccountView(10_000.0, 1.0, 100.0, 0.0),
+                                              bar="2024-01-02T00:00:00", equity=10_000.0))
+    return risk
+
+
+def _review_at(risk, equity, bar="2024-01-02T01:00:00"):
+    return risk.review(Target("X", 1.0), RiskContext(price=100.0, account=AccountView(equity, 1.0, 100.0, 0.0),
+                                                     bar=bar, equity=equity))
+
+
+def test_daily_profit_triggers_exactly_at_the_limit_and_not_before():
+    below = _review_at(_day_risk(daily_profit_pct=4.0), 10_399.0)           # +3,99%: niente
+    assert below.target.weight == 1.0 and below.target.reason != "risk_daily_profit"
+    at = _review_at(_day_risk(daily_profit_pct=4.0), 10_400.0)              # +4%: vende
+    assert at.target.weight == 0.0 and at.target.reason == "risk_daily_profit"
+    loss_below = _review_at(_day_risk(daily_loss_pct=2.0), 9_801.0)         # -1,99%: niente
+    assert loss_below.target.weight == 1.0
+    loss_at = _review_at(_day_risk(daily_loss_pct=2.0), 9_800.0)
+    assert loss_at.target.weight == 0.0 and loss_at.target.reason == "risk_daily_loss"
+
+
+def test_daily_hit_is_kept_until_the_day_changes_even_if_the_equity_recovers():
+    risk = _day_risk(daily_loss_pct=2.0, daily_profit_pct=4.0)
+    _review_at(risk, 9_700.0)
+    assert risk.daily_hit == "loss"
+    _review_at(risk, 10_500.0, bar="2024-01-02T02:00:00")                   # +5% sul riferimento: resta "loss"
+    assert risk.daily_hit == "loss"
+
+
+def test_daily_limits_ignore_a_zero_or_negative_day_start_equity():
+    for start in (0.0, -50.0):
+        risk = ProtectionRisk(calendar="24/7", daily_loss_pct=2.0, daily_profit_pct=4.0)
+        for equity, bar in ((start, "2024-01-02T00:00:00"), (1_000.0, "2024-01-02T01:00:00")):
+            d = risk.review(Target("X", 1.0), RiskContext(price=100.0, account=AccountView(equity, 1.0, 100.0, 0.0),
+                                                          bar=bar, equity=equity))
+            assert d.target.weight == 1.0
+        assert risk.daily_hit is None and risk.status()["day_return_pct"] is None
+
+
+def test_budget_divides_the_new_risk_by_the_day_start_equity_not_by_the_current_one():
+    # Giornata a -1%: spazio 1% = 100 su 10 000. Rischio 0,99 unità x 100 = 99 = 0,99% dell'inizio giornata
+    # (ci sta); diviso per l'equity attuale 9 900 sarebbe 1,0000%+ e verrebbe tagliato.
+    risk = _budget_risk(equity=9_900.0)
+    intent, note, reason = risk.daily_budget(_buy(1.0), 100.0, 100.0)
+    assert intent.quantity == pytest.approx(1.0) and note is None and reason is None
+
+
+def test_budget_skips_when_the_reduced_quantity_rounds_to_zero():
+    risk = _budget_risk(equity=9_800.0 + 5e-5)            # spazio 5e-5 valuta, distanza 1e6 -> 5e-11 unità
+    intent, note, reason = risk.daily_budget(_buy(1.0), 100.0, 1e6)
+    assert intent is None and reason == "risk_daily_budget"
