@@ -89,6 +89,7 @@ from core.pipeline import (
     VolatilitySizer,
     account_view,
     exit_intent,
+    find_protection,
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
@@ -96,6 +97,7 @@ from strategy.metrics import round_trip_table, time_formatter
 from strategy.quant_model import (
     EVENT_EXIT_REASONS,
     EXIT_REASONS,
+    RISK_DAILY_REASONS,
     RISK_STOP_REASON,
     BaseStrategy,
     _bar_exit,
@@ -389,6 +391,10 @@ def run_event_backtest(
         sizer = PercentOfCashSizer(pct)
     executor = Executor(broker)
     risk = risk or NoRisk()
+    protection = find_protection(risk)
+    if protection is not None:
+        # Voce 98: il budget del giorno si calcola solo con almeno uno stop (stessa regola del bot).
+        protection.stop_known = sl is not None or protection.stop_loss_pct > 0 or volatility is not None
 
     trades: list[tuple] = []
     trade_bars: list[int] = []
@@ -595,8 +601,10 @@ def run_event_backtest(
         "params": asdict(p),
     })
     closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
-    if levels or (closed == RISK_STOP_REASON).any():
-        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EVENT_EXIT_REASONS}
+    daily_on = protection is not None and protection.daily_limits
+    if levels or daily_on or (closed == RISK_STOP_REASON).any():
+        reasons = EVENT_EXIT_REASONS + (RISK_DAILY_REASONS if daily_on else ())
+        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in reasons}
     if lens is not None:
         metrics["lens"] = {"used": bool(levels), **lens_stats}
     if volatility is not None:

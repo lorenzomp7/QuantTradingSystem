@@ -443,6 +443,10 @@ class TradingEngine:
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
+        if self.protection is not None:
+            # Voce 98: il budget del giorno si calcola solo con almeno uno stop acceso.
+            self.protection.stop_known = (self.protection.stop_loss_pct > 0 or hasattr(self.sizer, "market_view")
+                                          or (self.exits is not None and self.exits.stop_loss_pct is not None))
         # Filtro del consenso tecnico (RATING_FILTER, voce 42; None se spento). Fuori dalla catena del rischio:
         # run_cycle lo chiama per ultimo, solo per un BUY che partirebbe (dopo il blocco per la qualità delle
         # candele e l'attesa dell'incrocio), così non scarica nulla quando il BUY non partirebbe comunque.

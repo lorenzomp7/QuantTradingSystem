@@ -112,6 +112,9 @@ EXIT_REASONS = ("signal", "stop_loss", "take_profit", "trailing_stop")
 # motivi su `EVENT_EXIT_REASONS`. Il vettorizzato resta su `EXIT_REASONS`.
 RISK_STOP_REASON = "risk_stop_loss"
 EVENT_EXIT_REASONS = EXIT_REASONS + (RISK_STOP_REASON,)
+# Limiti della giornata (voce 86): entrano in `exit_reasons` del backtest a eventi solo con i limiti accesi,
+# così le metriche senza limiti restano quelle di prima (`EVENT_EXIT_REASONS` non cambia).
+RISK_DAILY_REASONS = ("risk_daily_loss", "risk_daily_profit")
 
 
 def check_exit_level(name: str, value: float | None) -> float | None:
