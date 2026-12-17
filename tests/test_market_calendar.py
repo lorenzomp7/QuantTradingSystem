@@ -408,3 +408,47 @@ def test_futures_use_the_generic_rule(symbol):
 
 def test_share_classes_with_a_dash_are_nyse():
     assert mc.exchange_for("BRK-B") == "XNYS" and mc.exchange_for("BF-B") == "XNYS"
+
+
+# ------------------------------------------------------------------ giornata di mercato (voce 86)
+def test_session_day_crypto_uses_the_utc_date():
+    ex = mc.exchange_for("BTC-USD")
+    assert ex == "24/7"
+    assert mc.session_day("2024-01-02T23:00:00", ex) == "2024-01-02"
+    assert mc.session_day("2024-01-03T00:00:00", ex) == "2024-01-03"      # mezzanotte UTC: giorno nuovo
+
+
+def test_session_day_new_york_session_spans_the_utc_midnight():
+    ex = mc.exchange_for("SPY")
+    assert ex == "XNYS"
+    # Inverno (UTC-5): la candela delle 15:00 di New York è a 20:00 UTC, quella delle 20:00 a 01:00 UTC dopo.
+    assert mc.session_day("2024-01-02T20:00:00", ex) == mc.session_day("2024-01-03T01:00:00", ex) == "2024-01-02"
+    assert mc.session_day("2024-01-03T14:30:00", ex) == "2024-01-03"
+    # Estate (UTC-4): la mezzanotte di New York è alle 04:00 UTC.
+    assert mc.session_day("2024-07-02T03:30:00", ex) == "2024-07-01"
+    assert mc.session_day("2024-07-02T04:00:00", ex) == "2024-07-02"
+
+
+def test_session_day_tokyo_hong_kong_and_daily_candles():
+    assert mc.session_day("2024-01-02T23:30:00", "XTKS") == "2024-01-03"   # 08:30 a Tokyo
+    assert mc.session_day("2024-01-02T15:59:00", "XHKG") == "2024-01-02"
+    assert mc.session_day("2024-01-02T16:00:00", "XHKG") == "2024-01-03"
+    # Candele giornaliere alle 00:00: la data resta, per ogni borsa.
+    for ex in ("XNYS", "XTKS", "XHKG", "FX", "24/7", None):
+        assert mc.session_day("2024-01-02T00:00:00", ex) == "2024-01-02"
+
+
+def test_session_day_without_calendar_and_forex_use_the_utc_date():
+    # Decisione di Lorenzo (voce 86): senza calendario (.MI, =F) e per il forex vale la data UTC.
+    for symbol in ("ENI.MI", "GC=F", "EURUSD=X"):
+        ex = mc.exchange_for(symbol)
+        assert ex in (None, "FX")
+        assert mc.session_day("2024-01-02T22:00:00", ex) == "2024-01-02"
+        assert mc.session_day("2024-01-02T23:59:59", ex) == "2024-01-02"
+        assert mc.session_day("2024-01-03T00:30:00", ex) == "2024-01-03"
+
+
+def test_session_day_accepts_timestamps_and_rejects_garbage():
+    assert mc.session_day(pd.Timestamp("2024-01-02 20:00"), "XNYS") == "2024-01-02"
+    with pytest.raises(ValueError):
+        mc.session_day("non una data", "XNYS")
