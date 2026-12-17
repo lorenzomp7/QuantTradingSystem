@@ -195,7 +195,7 @@ HOURLY_Q = {"symbol": "BTC-USD", "interval": "1h", "period": "1mo", "short_windo
 
 
 def test_check_sizing_daily_limits_force_the_event_engine():
-    assert report.check_sizing("auto", 0.0)[1]["daily"] is None
+    assert "daily" not in report.check_sizing("auto", 0.0)[1]
     used, spec = report.check_sizing("auto", 0.0, daily_loss_pct=2.0)
     assert used == "events" and spec["daily"] == {"daily_loss_pct": 2.0, "daily_profit_pct": 0.0}
     assert report.check_sizing("events", 0.0, daily_profit_pct=4)[1]["daily"]["daily_profit_pct"] == 4.0

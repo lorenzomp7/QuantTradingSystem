@@ -692,7 +692,7 @@ def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLA
 
     Restituisce (motore usato, spec) con spec = {"sizer": percent|fixed|volatility (quello usato),
     "trade_quantity": float, "volatility": {"risk_pct", "atr_mult", "atr_window"} o None,
-    "daily": {"daily_loss_pct", "daily_profit_pct"} o None}.
+    "daily": {"daily_loss_pct", "daily_profit_pct"}} (la chiave `daily` solo con un limite acceso).
     """
     used, quantity = check_engine(engine, trade_quantity)
     if sizer not in SIZER_CHOICES:
@@ -719,7 +719,10 @@ def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLA
         used = "events"
         daily = {"daily_loss_pct": loss, "daily_profit_pct": profit}
     effective = "volatility" if volatility else ("fixed" if quantity > 0 else "percent")
-    return used, {"sizer": effective, "trade_quantity": quantity, "volatility": volatility, "daily": daily}
+    spec = {"sizer": effective, "trade_quantity": quantity, "volatility": volatility}
+    if daily is not None:
+        spec["daily"] = daily                       # solo con un limite acceso: senza, lo spec è quello di prima
+    return used, spec
 
 
 # Contratto I22 (giro 10, voce 37a): lente di GET /api/backtest, dei lavori kind=backtest e di static_api.backtest.
@@ -937,7 +940,7 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     engine, spec = check_sizing(engine, trade_quantity, **(sizing or {}))
     symbol = str(tail.get("symbol") or "ASSET")
     result = run_engine(strategy, data, bars_per_year, engine, spec["trade_quantity"], symbol, spec["volatility"],
-                        *_lens_args(lens, tail), spec["daily"])
+                        *_lens_args(lens, tail), spec.get("daily"))
     out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
     out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
