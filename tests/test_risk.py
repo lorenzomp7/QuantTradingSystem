@@ -25,7 +25,8 @@ from utils.data_fetcher import DataInfo, generate_mock_ohlcv, utc_now
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "tests" / "fixtures" / "bot_default_before.json"
-RISK_ENV = ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH")
+RISK_ENV = ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "RISK_DAILY_LOSS_PCT",
+            "RISK_DAILY_PROFIT_PCT", "STATE_DB_PATH")
 
 
 # ------------------------------------------------ Confronto con il bot di prima
@@ -808,3 +809,156 @@ def test_equity_migration_tolerates_rows_longer_than_the_header(tmp_path):
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines[0].split(",") == bot_once.EQUITY_FIELDS + ["order_reason"] and len(lines) == 3
     assert lines[-1].endswith(",risk_stop_loss")
+
+
+# ------------------------------------------------ Limiti giornalieri di perdita e di guadagno (voce 86)
+def _day(hour, day=2):
+    return f"2024-01-{day:02d}T{hour:02d}:00:00"
+
+
+def _daily(**kw):
+    return ProtectionRisk(calendar="24/7", **kw)
+
+
+def test_daily_limits_are_off_by_default_and_keep_the_old_state_and_status():
+    risk = ProtectionRisk(max_drawdown_pct=10, cooldown_bars=2, stop_loss_pct=3)
+    assert risk.daily_loss_pct == 0.0 and risk.daily_profit_pct == 0.0
+    assert not ProtectionRisk().enabled
+    assert _daily(daily_loss_pct=2).enabled and _daily(daily_profit_pct=4).enabled
+    # Spenti: stesse chiavi di prima in status() e in to_state() (contratto I3, stato version 1).
+    assert set(risk.status()) == {"max_drawdown_pct", "cooldown_bars", "stop_loss_pct", "peak_equity",
+                                  "drawdown_pct", "paused", "pause_reason", "pause_bars_left", "stopped_out",
+                                  "last_note"}
+    assert set(risk.to_state()) == {"version", "peak_equity", "pause_reason", "pause_bars_left", "last_bar",
+                                    "stopped_out", "was_long", "entry_equity", "last_equity", "last_note"}
+    # Con i limiti spenti la giornata non conta, qualunque sia la candela.
+    plain = ProtectionRisk(stop_loss_pct=3)
+    for hour, equity in ((10, 10_000.0), (11, 5_000.0)):
+        assert plain.review(BUY, _ctx(equity=equity, bar=_day(hour))).target == BUY
+    assert set(plain.status()) == set(risk.status())
+    # Uno stato vecchio (senza le chiavi della giornata) si legge anche con i limiti accesi.
+    old = risk.to_state()
+    fresh = _daily(daily_loss_pct=2)
+    fresh.load_state(old)
+    assert fresh.status()["daily_hit"] is None
+
+
+@pytest.mark.parametrize("bad", [dict(daily_loss_pct=-1), dict(daily_loss_pct=100), dict(daily_profit_pct=float("nan")),
+                                 dict(daily_profit_pct=float("inf")), dict(daily_loss_pct=True),
+                                 dict(daily_profit_pct="4")])
+def test_daily_limits_validate_their_values(bad):
+    with pytest.raises(ValueError):
+        ProtectionRisk(**bad)
+
+
+def test_daily_loss_sells_and_blocks_buys_until_the_next_day():
+    risk = _daily(daily_loss_pct=2)
+    # Prima candela del giorno: l'equity di riferimento è il suo close.
+    assert risk.review(BUY, _ctx(equity=10_000.0, bar=_day(10), position=1, entry=100.0)).target == BUY
+    assert risk.review(BUY, _ctx(equity=9_810.0, bar=_day(11), position=1, entry=100.0)).target == BUY   # -1,9%
+    d = risk.review(BUY, _ctx(equity=9_700.0, bar=_day(12), position=1, entry=100.0))                   # -3%
+    assert d.target == Target("X", 0.0, "risk_daily_loss") and d.blocked is None and "giornaliero" in d.note
+    st = risk.status()
+    assert st["daily_hit"] == "loss" and st["day"] == "2024-01-02" and st["day_start_equity"] == 10_000.0
+    assert st["day_return_pct"] == -3.0 and st["daily_loss_pct"] == 2.0
+    # Venduto: nessun BUY per il resto della giornata, nemmeno se l'equity risale.
+    for hour, equity in ((12, 9_700.0), (13, 9_900.0), (23, 10_100.0)):
+        d = risk.review(BUY, _ctx(equity=equity, bar=_day(hour), position=0))
+        assert d.target is None and d.blocked is None and "giornaliero" in d.note
+    # Il segnale a 0 passa (non c'è niente da comprare).
+    assert risk.review(FLAT, _ctx(equity=9_900.0, bar=_day(23), position=0)).target == FLAT
+    # Prima candela della giornata dopo: nuovo riferimento, BUY di nuovo possibili.
+    d = risk.review(BUY, _ctx(equity=9_900.0, bar=_day(0, day=3), position=0))
+    assert d.target == BUY and risk.status()["daily_hit"] is None
+    assert risk.status()["day_start_equity"] == 9_900.0
+
+
+def test_daily_profit_sells_with_its_own_reason():
+    risk = _daily(daily_profit_pct=4)
+    assert risk.review(BUY, _ctx(equity=10_000.0, bar=_day(10), position=1, entry=100.0)).target == BUY
+    assert risk.review(BUY, _ctx(equity=10_390.0, bar=_day(11), position=1, entry=100.0)).target == BUY
+    d = risk.review(BUY, _ctx(equity=10_500.0, bar=_day(12), position=1, entry=100.0))                  # +5%
+    assert d.target == Target("X", 0.0, "risk_daily_profit")
+    assert risk.status()["daily_hit"] == "profit"
+    assert risk.review(BUY, _ctx(equity=10_500.0, bar=_day(13), position=0)).target is None
+    assert risk.review(BUY, _ctx(equity=10_500.0, bar=_day(0, day=3), position=0)).target == BUY
+
+
+def test_daily_limit_overrides_a_flat_signal_label_but_never_the_stop():
+    risk = _daily(daily_loss_pct=2)
+    risk.review(BUY, _ctx(equity=10_000.0, bar=_day(10), position=1, entry=100.0))
+    d = risk.review(FLAT, _ctx(equity=9_700.0, bar=_day(11), position=1, entry=100.0))
+    assert d.target == Target("X", 0.0, "risk_daily_loss")
+    both = ProtectionRisk(stop_loss_pct=5, daily_loss_pct=2, calendar="24/7")
+    both.review(BUY, _ctx(equity=10_000.0, bar=_day(10), position=1, entry=100.0))
+    d = both.review(BUY, _ctx(price=90.0, equity=9_700.0, bar=_day(11), position=1, entry=100.0))
+    assert d.target == Target("X", 0.0, "risk_stop_loss")          # nello stesso ciclo vince lo stop esistente
+    assert both.status()["stopped_out"] is True and both.status()["daily_hit"] == "loss"
+
+
+def test_daily_limit_on_daily_candles_never_fires():
+    # Alla lettera (equity al close della prima candela chiusa del giorno): con candele giornaliere ogni candela
+    # è un giorno nuovo e il risultato del giorno è sempre 0.
+    risk = _daily(daily_loss_pct=2, daily_profit_pct=4)
+    for day, equity in ((2, 10_000.0), (3, 9_000.0), (4, 12_000.0)):
+        d = risk.review(BUY, _ctx(equity=equity, bar=f"2024-01-{day:02d}T00:00:00", position=1, entry=100.0))
+        assert d.target == BUY
+    assert risk.status()["daily_hit"] is None
+
+
+def test_daily_limit_follows_the_session_of_the_calendar():
+    spy = ProtectionRisk(daily_loss_pct=2, calendar="XNYS")
+    spy.review(BUY, _ctx(equity=10_000.0, bar="2024-01-02T20:00:00"))          # 15:00 a New York
+    d = spy.review(BUY, _ctx(equity=9_700.0, bar="2024-01-03T01:00:00"))       # 20:00 a New York: stessa seduta
+    assert d.target is None and spy.status()["day"] == "2024-01-02"
+    btc = _daily(daily_loss_pct=2)
+    btc.review(BUY, _ctx(equity=10_000.0, bar="2024-01-02T20:00:00"))
+    assert btc.review(BUY, _ctx(equity=9_700.0, bar="2024-01-03T01:00:00")).target == BUY   # giorno UTC nuovo
+
+
+def test_daily_state_round_trip_and_off_limit_clears_the_hit():
+    risk = _daily(daily_loss_pct=2)
+    risk.review(BUY, _ctx(equity=10_000.0, bar=_day(10), position=1, entry=100.0))
+    risk.review(BUY, _ctx(equity=9_700.0, bar=_day(11), position=1, entry=100.0))
+    state = risk.to_state()
+    assert state["version"] == 1 and state["daily_hit"] == "loss" and state["day"] == "2024-01-02"
+    json.dumps(state)
+    again = _daily(daily_loss_pct=2)
+    again.load_state(state)
+    assert again.status()["daily_hit"] == "loss" and again.status()["day_start_equity"] == 10_000.0
+    assert again.review(BUY, _ctx(equity=9_700.0, bar=_day(12), position=0)).target is None
+    # Limite spento nel frattempo: il blocco si azzera.
+    off = ProtectionRisk(stop_loss_pct=3)
+    off.load_state(state)
+    assert set(off.to_state()) == set(ProtectionRisk().to_state())
+    for bad in ({**state, "daily_hit": "boh"}, {**state, "day": 5}, {**state, "day_start_equity": "x"}):
+        with pytest.raises(ValueError):
+            _daily(daily_loss_pct=2).load_state(bad)
+
+
+def test_daily_review_without_a_bar_does_nothing():
+    risk = _daily(daily_loss_pct=2)
+    d = risk.review(BUY, _ctx(equity=10_000.0, bar=None))
+    assert d.target == BUY and risk.status()["day"] is None
+
+
+def test_daily_status_keys_only_with_a_limit_on():
+    st = _daily(daily_loss_pct=2).status()
+    assert {"daily_loss_pct", "daily_profit_pct", "day", "day_start_equity", "day_return_pct",
+            "daily_hit"} <= set(st)
+    assert st["day"] is None and st["day_return_pct"] is None and st["daily_hit"] is None
+    json.dumps(st)
+
+
+def test_settings_read_and_validate_the_daily_limits(monkeypatch):
+    cfg = _settings(monkeypatch)
+    assert (cfg.risk_daily_loss_pct, cfg.risk_daily_profit_pct) == (0.0, 0.0)
+    cfg = _settings(monkeypatch, RISK_DAILY_LOSS_PCT=" 2 ", RISK_DAILY_PROFIT_PCT="")
+    assert (cfg.risk_daily_loss_pct, cfg.risk_daily_profit_pct) == (2.0, 0.0)
+    risk = ProtectionRisk.from_settings(_settings(monkeypatch, RISK_DAILY_LOSS_PCT="2", RISK_DAILY_PROFIT_PCT="4"))
+    assert risk is not None and (risk.daily_loss_pct, risk.daily_profit_pct) == (2.0, 4.0)
+    assert ProtectionRisk.from_settings(_settings(monkeypatch)) is None
+    for env in (dict(RISK_DAILY_LOSS_PCT="due"), dict(RISK_DAILY_PROFIT_PCT="nan"), dict(RISK_DAILY_LOSS_PCT="100"),
+                dict(RISK_DAILY_PROFIT_PCT="-1"), dict(RISK_DAILY_LOSS_PCT="inf")):
+        with pytest.raises(ValueError, match="RISK_DAILY"):
+            _settings(monkeypatch, **env)
