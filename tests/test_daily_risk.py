@@ -264,3 +264,197 @@ def test_daily_limits_are_accepted_by_jobs_like_the_get(monkeypatch):
     assert main._backtest_extras(None, None, None)["daily_loss_pct"] is None
     with pytest.raises(Exception):
         main._backtest_extras(None, None, None, daily_loss_pct="x")
+
+
+# ------------------------------------------------------------------ Budget di perdita del giorno (voce 98)
+from core.pipeline import AccountView, OrderIntent, RiskContext, Target, stop_distance  # noqa: E402
+
+
+def _budget_risk(day_equity=10_000.0, equity=9_850.0, limit=2.0):
+    """`ProtectionRisk` con la giornata già iniziata a `day_equity` e l'equity attuale `equity`, uno stop acceso."""
+    risk = ProtectionRisk(daily_loss_pct=limit, calendar="24/7")
+    risk.stop_known = True
+    for e, bar in ((day_equity, "2024-01-02T00:00:00"), (equity, "2024-01-02T01:00:00")):
+        risk.review(Target("X", 1.0), RiskContext(price=100.0, account=AccountView(e, 0.0, 0.0, 0.0), bar=bar,
+                                                  equity=e))
+    return risk
+
+
+def _buy(quantity):
+    return OrderIntent("X", "BUY", quantity, 100.0, "signal")
+
+
+def test_stop_distance_is_the_nearest_of_the_three_stops():
+    assert stop_distance(100.0) is None
+    assert stop_distance(100.0, strategy_stop_pct=5.0) == pytest.approx(5.0)
+    assert stop_distance(100.0, strategy_stop_pct=5.0, risk_stop_pct=3.0) == pytest.approx(3.0)
+    assert stop_distance(100.0, strategy_stop_pct=5.0, risk_stop_pct=3.0, atr=1.0, atr_mult=2.0) == pytest.approx(2.0)
+    assert stop_distance(100.0, atr=0.0, atr_mult=2.0) is None                  # ATR nullo: nessuno stop
+    assert stop_distance(100.0, strategy_stop_pct=None, risk_stop_pct=0.0, atr=float("nan"), atr_mult=2.0) is None
+
+
+def test_budget_halves_the_quantity_when_the_day_is_at_minus_one_and_a_half_percent():
+    risk = _budget_risk(equity=9_850.0)
+    # Distanza dello stop 100 per unità: 1 unità rischia 100 = 1% di 10 000. Perdita 1,5% + 1% > 2%.
+    intent, note, reason = risk.daily_budget(_buy(1.0), 100.0, 100.0)
+    assert reason is None and intent.quantity == 0.5 and intent.side == "BUY"
+    assert "risk_daily_budget" in note and "0.5" in note
+    assert risk.status()["daily_budget"] == note
+    # Dentro il budget: nessun cambiamento e nessuna nota.
+    intent, note, reason = risk.daily_budget(_buy(0.4), 100.0, 100.0)
+    assert intent.quantity == 0.4 and note is None and reason is None
+
+
+def test_budget_counts_only_the_new_risk_when_the_day_is_in_profit():
+    risk = _budget_risk(equity=10_300.0)
+    intent, note, reason = risk.daily_budget(_buy(1.5), 100.0, 100.0)       # rischio nuovo 1,5% < 2%
+    assert intent.quantity == 1.5 and note is None
+    intent, note, reason = risk.daily_budget(_buy(3.0), 100.0, 100.0)       # 3% > 2%: si scende a 2%
+    assert intent.quantity == 2.0 and reason is None
+
+
+def test_budget_skips_the_buy_when_the_day_is_already_at_the_limit_or_the_room_is_below_the_minimum():
+    risk = _budget_risk(equity=9_800.0)                                      # -2%: nessuno spazio
+    intent, note, reason = risk.daily_budget(_buy(1.0), 100.0, 100.0)
+    assert intent is None and reason == "risk_daily_budget" and "risk_daily_budget" in note
+    tiny = _budget_risk(equity=9_800.0 + 1e-9)                               # spazio sotto 1e-6 unità
+    intent, note, reason = tiny.daily_budget(_buy(1.0), 100.0, 1e6)
+    assert intent is None and reason == "risk_daily_budget"
+
+
+def test_budget_without_a_stop_or_without_the_limit_does_nothing():
+    risk = _budget_risk()
+    intent, note, reason = risk.daily_budget(_buy(1.0), 100.0, None)
+    assert intent.quantity == 1.0 and reason is None
+    assert note == "budget del giorno non calcolabile senza stop" and risk.status()["daily_budget"] == note
+    off = ProtectionRisk(daily_profit_pct=4.0, calendar="24/7")              # solo il limite di guadagno
+    assert off.daily_budget(_buy(1.0), 100.0, 100.0) == (_buy(1.0), None, None)
+    assert "daily_budget" not in off.status()
+
+
+# ---- budget nel bot e nel backtest a eventi (voce 98, test a, b, c, d, e)
+def _reduced_day():
+    """Compra a 100 (il budget lo limita al 2%: 40 unità con lo stop al 5%), scende a 96,25 (-1,5% del giorno),
+    vende con il segnale e ricompra a 96,25."""
+    return _hourly([100.0, 96.25, 96.25, 96.25, 96.25], [1, 1, 0, 1, 1])
+
+
+def _stop5():
+    return _params(stop_loss_pct=5.0)
+
+
+def test_bot_budget_reduces_the_buys_of_a_day_to_the_room_left():
+    data = _reduced_day()
+    bot = Bot(data, _stop5(), risk_daily_loss_pct=2.0)
+    sigs = [bot.cycle(t) for t in range(len(data))]
+    assert [s["action"] for s in sigs] == ["BUY", "HOLD", "SELL", "BUY", "HOLD"]
+    first, second = bot.broker.orders[0], bot.broker.orders[2]
+    # Primo acquisto: tutta la cassa rischierebbe il 5% (stop al 5%), il limite è 2%: 40 unità.
+    assert first.quantity == 40.0 and "risk_daily_budget" in sigs[0]["risk_note"]
+    # Perdita del giorno 1,5% di 10 000: restano 50 di rischio; stop a 5% di 96,25 = 4,8125 per unità.
+    assert second.quantity == pytest.approx(50.0 / (96.25 * 0.05), abs=2e-6)
+    assert "risk_daily_budget" in sigs[3]["risk_note"] and "ridotta" in sigs[3]["risk_note"]
+    assert bot.engine.status()["risk"]["daily_budget"] == sigs[3]["risk_note"]
+
+
+def test_bot_budget_skips_the_buy_when_the_day_is_at_the_limit_with_a_stop():
+    # Lo stop della strategia vende a 95 (-2% del giorno con 40 unità); il segnale torna a 0 e poi a 1 nella stessa giornata.
+    data = _hourly([100.0, 95.0, 95.0, 95.0], [1, 1, 0, 1])
+    bot = Bot(data, _stop5(), risk_daily_loss_pct=2.0)
+    sigs = [bot.cycle(t) for t in range(len(data))]
+    assert sigs[1]["order"]["reason"] == "stop_loss" and bot.engine.status()["risk"]["daily_hit"] == "loss"
+    assert sigs[3]["action"] == "HOLD" and "risk_daily_budget" in sigs[3]["skipped"]
+    # Senza uno stop il BUY fermato porta la nota propria della voce 86.
+    flat = _hourly([100.0, 98.0, 98.0, 98.0], [1, 1, 1, 1])
+    other = Bot(flat, _params(), risk_daily_loss_pct=2.0)
+    out = [other.cycle(t) for t in range(len(flat))]
+    assert out[1]["order"]["reason"] == "risk_daily_loss"
+    assert "risk_daily_loss" in out[2]["skipped"] and "risk_daily_budget" not in out[2]["skipped"]
+
+
+def test_bot_budget_without_a_stop_does_not_change_the_quantity_and_says_so():
+    data = _reduced_day()
+    with_limit = Bot(data, _params(), risk_daily_loss_pct=10.0)
+    sigs = [with_limit.cycle(t) for t in range(len(data))]
+    plain = Bot(data, _params())
+    for t in range(len(data)):
+        plain.cycle(t)
+    assert [o.quantity for o in with_limit.broker.orders] == [o.quantity for o in plain.broker.orders]
+    assert "budget del giorno non calcolabile senza stop" in sigs[3]["risk_note"]
+
+
+def test_bot_budget_counts_only_the_new_risk_with_the_day_in_profit():
+    data = _hourly([100.0, 101.0, 101.0, 101.0], [1, 1, 0, 1])
+    bot = Bot(data, _stop5(), risk_daily_loss_pct=2.0)
+    for t in range(len(data)):
+        bot.cycle(t)
+    # Giornata in utile: la perdita è 0 e il rischio del nuovo acquisto può arrivare al 2% dell'equity di inizio giornata.
+    q = bot.broker.orders[2].quantity
+    assert q * 101.0 * 0.05 / 10_000.0 == pytest.approx(0.02, rel=1e-3)
+
+
+def test_event_backtest_budget_matches_the_bot_on_the_same_cases():
+    data = _reduced_day()
+    ev = _event(data, ProtectionRisk(daily_loss_pct=2.0, calendar="24/7"), params={"stop_loss_pct": 5.0})
+    bot = Bot(data, _stop5(), risk_daily_loss_pct=2.0)
+    for t in range(len(data)):
+        bot.cycle(t)
+    qty = ev.trades["quantity"].tolist()
+    assert qty[0] == 40.0 and len(qty) == 3
+    assert qty[2] == bot.broker.orders[2].quantity
+    assert ev.risk_notes["note"].str.contains("risk_daily_budget").any()
+    # Giornata a -2% con uno stop acceso: il BUY fermato salta con il motivo del budget (c).
+    drop = _hourly([100.0, 95.0, 95.0, 95.0], [1, 1, 0, 1])
+    ev = _event(drop, ProtectionRisk(daily_loss_pct=2.0, calendar="24/7"), params={"stop_loss_pct": 5.0})
+    assert ev.trades["side"].tolist() == ["BUY", "SELL"] and ev.trades["reason"].tolist()[1] == "stop_loss"
+    assert len(ev.skipped) == 1 and "risk_daily_budget" in ev.skipped["reason"].iloc[0]
+
+
+def test_budget_off_or_without_a_stop_leaves_backtest_and_bot_identical():
+    data = _walk()
+    base = _event(data, params={"stop_loss_pct": 5.0})
+    for risk in (ProtectionRisk(daily_profit_pct=50.0, calendar="24/7"),):      # limite di perdita spento
+        other = _event(data, risk, params={"stop_loss_pct": 5.0})
+        assert other.trades.drop(columns="order_id").equals(base.trades.drop(columns="order_id"))
+    nostop = _event(data)
+    with_limit = _event(data, ProtectionRisk(daily_loss_pct=50.0, calendar="24/7"))
+    assert with_limit.trades["quantity"].tolist() == nostop.trades["quantity"].tolist()
+
+
+@pytest.mark.parametrize("kind", ["stop_loss", "volatility"])
+def test_bot_and_event_backtest_place_identical_orders_with_the_daily_budget(kind):
+    data = _walk()
+    if kind == "stop_loss":
+        params, cfg, event_kw = _params(fee_bps=5.0, slippage_bps=5.0, stop_loss_pct=4.0), {}, {}
+    else:
+        params = _params(fee_bps=5.0, slippage_bps=5.0)
+        cfg = dict(sizer="volatility", sizer_risk_pct=1.0, sizer_atr_mult=2.0, sizer_atr_window=14)
+        event_kw = {"volatility": {"risk_pct": 1.0, "atr_mult": 2.0, "atr_window": 14}}
+    ev, _ = _parity(data, lambda: ProtectionRisk(daily_loss_pct=1.2, daily_profit_pct=3.0, calendar="24/7"),
+                    dict(risk_daily_loss_pct=1.2, risk_daily_profit_pct=3.0, **cfg), params, event_kw)
+    assert ev.risk_notes["note"].str.contains("risk_daily_budget").sum() > 0
+    assert (ev.trades["reason"] == "risk_daily_loss").any() or (ev.trades["reason"] == "risk_daily_profit").any() \
+        or ev.risk_notes["note"].str.contains("limite giornaliero").any()
+
+
+@pytest.mark.parametrize("extra", [{"stop_loss_pct": "3"},
+                                   {"sizer": "volatility", "risk_pct": "1", "atr_mult": "2", "atr_window": "14"}])
+def test_static_site_matches_the_api_with_the_daily_budget(frozen_now, extra):
+    q = {**HOURLY_Q, "daily_loss_pct": "1.5", "execution": "close", **extra}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q)
+    assert api.status_code == 200, api.text
+    body = api.json()
+    assert body["assumptions"]["engine"] == "events"
+    # Il budget agisce: con lo stesso motore e senza limite le quantità comprate sono più grandi.
+    with TestClient(main.app) as client:
+        free = client.get("/api/backtest", params={**q, "daily_loss_pct": "0", "engine": "events"}).json()
+    sizes = [t["quantity"] for t in body["trades"] if t["side"] == "BUY"]
+    free_sizes = [t["quantity"] for t in free["trades"] if t["side"] == "BUY"]
+    assert sizes and free_sizes and sizes != free_sizes, "il budget non è mai intervenuto"
+    assert static_api.backtest(q, None) == body
+    vec = {**q, "engine": "vectorized"}
+    with TestClient(main.app) as client:
+        assert client.get("/api/backtest", params=vec).status_code == 422
+    with pytest.raises(ValueError):
+        static_api.backtest(vec, None)

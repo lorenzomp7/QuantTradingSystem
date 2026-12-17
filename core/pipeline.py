@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 if TYPE_CHECKING:  # solo per i tipi: importarli davvero porterebbe con sé `config`
@@ -209,6 +209,23 @@ def _cash_cap(cash: float, pct: float, target: Target, price: float,
     fill = price * (1 + account.slippage_bps / 10_000)
     budget = cash * share * target.weight
     return fill, fee_bps, budget, budget / (fill * (1 + fee_bps / 10_000))
+
+
+def stop_distance(fill: float, *, strategy_stop_pct: float | None = None, risk_stop_pct: float | None = None,
+                  atr: float | None = None, atr_mult: float | None = None) -> float | None:
+    """
+    Distanza dal prezzo d'ingresso `fill` al livello di stop più vicino (voce 98): il minimo fra lo stop della
+    strategia (STOP_LOSS_PCT), lo stop delle protezioni (RISK_STOP_LOSS_PCT) e lo stop ATR del dimensionamento
+    «volatility» (`atr_mult` × `atr`), contando solo quelli accesi (> 0 e finiti). None se non ce n'è nessuno.
+    """
+    found = []
+    for pct in (strategy_stop_pct, risk_stop_pct):
+        if _real_number(pct) and math.isfinite(pct) and pct > 0:
+            found.append(fill * pct / 100)
+    if _real_number(atr) and _real_number(atr_mult) and math.isfinite(atr) and math.isfinite(atr_mult):
+        if atr > 0 and atr_mult > 0:
+            found.append(atr * atr_mult)
+    return min(found) if found else None
 
 
 def _no_liquidity(target: Target, price: float, budget: float) -> str:
@@ -519,6 +536,9 @@ RISK_DAILY_PROFIT_REASON = "risk_daily_profit"
 RISK_DAILY_BUDGET_REASON = "risk_daily_budget"
 RISK_DAILY_REASONS = (RISK_DAILY_LOSS_REASON, RISK_DAILY_PROFIT_REASON)
 _DAILY_HITS = {"loss": RISK_DAILY_LOSS_REASON, "profit": RISK_DAILY_PROFIT_REASON}
+_PCT_EPS = 1e-9             # tolleranza dei float sul confronto con i limiti della giornata (punti percentuali)
+DAILY_BUDGET_NO_STOP_NOTE = "budget del giorno non calcolabile senza stop"
+_BUDGET_EPS = 1e-9          # tolleranza dei float nel confronto con il limite (frazione dell'equity del giorno)
 
 
 class ProtectionRisk:
@@ -632,11 +652,11 @@ class ProtectionRisk:
         if self.daily_hit is not None or not self.day_start_equity or self.day_start_equity <= 0:
             return
         result = (equity / self.day_start_equity - 1) * 100
-        if self.daily_loss_pct > 0 and result <= -self.daily_loss_pct:
+        if self.daily_loss_pct > 0 and result <= -self.daily_loss_pct + _PCT_EPS:
             self.daily_hit = "loss"
             notes.append(f"limite giornaliero di perdita raggiunto ({RISK_DAILY_LOSS_REASON}): {result:.2f}% "
                          f"nella giornata {day} (limite {self.daily_loss_pct:g}%)")
-        elif self.daily_profit_pct > 0 and result >= self.daily_profit_pct:
+        elif self.daily_profit_pct > 0 and result >= self.daily_profit_pct - _PCT_EPS:
             self.daily_hit = "profit"
             notes.append(f"limite giornaliero di guadagno raggiunto ({RISK_DAILY_PROFIT_REASON}): +{result:.2f}% "
                          f"nella giornata {day} (limite {self.daily_profit_pct:g}%)")
@@ -746,6 +766,48 @@ class ProtectionRisk:
             self.last_note = note
         return RiskDecision(target, None, note)
 
+    # ------------------------------------------------- Budget di perdita del giorno (voce 98)
+    def daily_budget(self, intent: "OrderIntent", fill: float,
+                     distance: float | None) -> "tuple[OrderIntent | None, str | None, str | None]":
+        """
+        Prima di un BUY, con `daily_loss_pct` acceso: perdita_giorno = max(0, 1 − equity / equity di inizio
+        giornata), rischio_nuovo = quantità × `distance` / equity di inizio giornata (`distance` = distanza
+        dello stop più vicino, `stop_distance`). Se la somma supera il limite la quantità scende finché ci sta
+        (per difetto a 6 decimali, poi `fit_quantity` sul rischio); se resta 0 o sotto `VOLATILITY_MIN_QTY` il BUY
+        salta con il motivo "risk_daily_budget". Senza stop (`distance` None) non si controlla e la nota lo dice.
+        Restituisce (ordine o None, nota o None, motivo del salto o None); con il limite spento (o senza una
+        giornata iniziata) l'ordine passa com'è. `fill` è il prezzo eseguito (con slippage) dell'ingresso.
+        """
+        if self.daily_loss_pct <= 0 or intent.side != "BUY":
+            return intent, None, None
+        if distance is None or not (math.isfinite(distance) and distance > 0):
+            self.daily_budget_note = DAILY_BUDGET_NO_STOP_NOTE
+            return intent, DAILY_BUDGET_NO_STOP_NOTE, None
+        start, equity = self.day_start_equity, self.last_equity
+        if start is None or equity is None or start <= 0:
+            return intent, None, None
+        limit = self.daily_loss_pct / 100
+        lost = max(0.0, 1 - equity / start)
+        new_risk = intent.quantity * distance / start
+        if lost + new_risk <= limit + _BUDGET_EPS:
+            self.daily_budget_note = None
+            return intent, None, None
+        room = (limit - lost) * start                                 # perdita ancora ammessa, in valuta
+        qty = 0.0
+        if room > 0:
+            # Per difetto a 6 decimali, con la tolleranza dei float (0,4999999999999986 è 0,5); poi nel budget.
+            qty = int(min(intent.quantity, room / distance) * 1e6 + 1e-6) / 1e6
+            qty = fit_quantity(qty, distance, 0.0, room * (1 + 1e-9))
+        text = (f"perdita del giorno {lost * 100:.2f}% + rischio del nuovo acquisto {new_risk * 100:.2f}% "
+                f"oltre il limite {self.daily_loss_pct:g}%")
+        if qty <= 0 or qty < VOLATILITY_MIN_QTY:
+            note = f"BUY saltato ({RISK_DAILY_BUDGET_REASON}): {text}"
+            self.daily_budget_note = note
+            return None, note, RISK_DAILY_BUDGET_REASON
+        note = (f"quantità ridotta da {intent.quantity:g} a {qty:g} ({RISK_DAILY_BUDGET_REASON}): {text}")
+        self.daily_budget_note = note
+        return replace(intent, quantity=qty), note, None
+
     # ------------------------------------------------------------- Stato
     def status(self) -> dict:
         """Per `/api/status["risk"]` (formato I3): configurazione, picco, drawdown e pausa."""
@@ -769,6 +831,8 @@ class ProtectionRisk:
                         "day": self.day, "day_start_equity": None if self.day_start_equity is None
                         else round(self.day_start_equity, 2),
                         "day_return_pct": None if ret is None else round(ret, 2), "daily_hit": self.daily_hit})
+            if self.daily_loss_pct > 0:
+                out["daily_budget"] = self.daily_budget_note
         return out
 
     def to_state(self) -> dict:
