@@ -1240,10 +1240,17 @@ function riskText(r) {
   else if (isNum(r.max_drawdown_pct)) parts.push(`pausa oltre -${plain(r.max_drawdown_pct)}% di drawdown`);
   if (isNum(r.cooldown_bars) && r.cooldown_bars > 0) parts.push(`pausa ${bars(r.cooldown_bars)} dopo una perdita`);
   if (isNum(r.stop_loss_pct)) parts.push(`stop ${plain(r.stop_loss_pct)}% dal prezzo d'ingresso`);
+  // Limiti della giornata e budget (voci 86 e 98): le chiavi ci sono solo con un limite acceso.
+  if (isNum(r.daily_loss_pct) && r.daily_loss_pct > 0) parts.push(`limite di perdita del giorno -${plain(r.daily_loss_pct)}%`);
+  if (isNum(r.daily_profit_pct) && r.daily_profit_pct > 0) parts.push(`limite di guadagno del giorno +${plain(r.daily_profit_pct)}%`);
+  if (isNum(r.day_return_pct)) parts.push(`giornata ${r.day_return_pct > 0 ? "+" : ""}${num(r.day_return_pct, 2)}%`);
+  if (typeof r.daily_budget === "string" && r.daily_budget) parts.push(`budget: ${r.daily_budget}`);
   const why = r.pause_reason === "drawdown" ? "per drawdown" : r.pause_reason === "loss" ? "dopo una chiusura in perdita" : "";
   const head = r.paused === true ? `in pausa${why ? " " + why : ""}` + (isNum(r.pause_bars_left) && r.pause_bars_left > 0 ? ` (ancora ${bars(r.pause_bars_left)})` : "") : "attive";
   return head + (parts.length ? ": " + parts.join(", ") : "") +
-    (r.stopped_out === true ? "; posizione chiusa dallo stop, nessun rientro finché il segnale non torna a 0" : "");
+    (r.stopped_out === true ? "; posizione chiusa dallo stop, nessun rientro finché il segnale non torna a 0" : "") +
+    (r.daily_hit === "loss" ? "; limite di perdita del giorno raggiunto, nessun BUY fino alla giornata dopo" :
+      r.daily_hit === "profit" ? "; limite di guadagno del giorno raggiunto, nessun BUY fino alla giornata dopo" : "");
 }
 // Archivio dello stato (/api/status["state_db"]): spento con il motivo, oppure file, caricamento, scritture e problemi.
 function archiveText(db) {

@@ -4099,6 +4099,21 @@ def test_risk_text_says_off_on_or_paused_and_why():
                       "nessun rientro finché il segnale non torna a 0")
 
 
+@needs_node
+def test_risk_text_shows_the_daily_limits_only_when_the_keys_are_there():
+    daily = {"daily_loss_pct": 2.0, "daily_profit_pct": 0.0, "day": "2024-01-02", "day_start_equity": 10000.0,
+             "day_return_pct": -1.5, "daily_hit": None, "daily_budget": "BUY saltato (risk_daily_budget): x"}
+    out = run_js("""[riskText(%s), riskText({ ...%s, ...%s, daily_hit: "loss", day_return_pct: -2.1 }),
+      riskText({ ...%s, daily_loss_pct: 0, daily_profit_pct: 4, day_return_pct: 4.5, daily_hit: "profit",
+                 daily_budget: null })]""" % ((json.dumps(RISK), json.dumps(RISK), json.dumps(daily), json.dumps(RISK))))
+    assert out[0] == "attive: drawdown attuale -3,25% (pausa oltre -10%), pausa 12 candele dopo una perdita, stop 5% dal prezzo d'ingresso"
+    assert "limite di perdita del giorno -2%" in out[1] and "giornata -2,10%" in out[1]
+    assert "budget: BUY saltato (risk_daily_budget): x" in out[1]
+    assert out[1].endswith("limite di perdita del giorno raggiunto, nessun BUY fino alla giornata dopo")
+    assert "limite di guadagno del giorno +4%" in out[2] and "giornata +4,50%" in out[2]
+    assert "limite di perdita" not in out[2].split(";")[0] and out[2].endswith("nessun BUY fino alla giornata dopo")
+
+
 def test_status_shows_protections_and_the_last_risk_note(page):
     u = page(f"""
       const out = {{}};
