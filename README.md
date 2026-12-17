@@ -1125,6 +1125,47 @@ di mercato del ciclo (può uscire sotto il livello se il prezzo è già sceso ol
 memoria (si azzera a ogni riavvio, come il conto), salvo con `STATE_DB_PATH` (archivio, vedi
 «Variabili d'ambiente»); senza VM passa da una run all'altra in `status.json` (vedi la sezione 2a).
 
+**Limiti della giornata e budget di perdita (voci 86 e 98), spenti per predefinito.** Due variabili,
+`RISK_DAILY_LOSS_PCT` e `RISK_DAILY_PROFIT_PCT` (percentuali tra 0 e 100 escluso, vuote o `0` = spente;
+testo, `nan` o fuori limiti bloccano l'avvio):
+
+- **Risultato della giornata** = equity attuale (anche non realizzata) / equity al **close della prima
+  candela chiusa della giornata** − 1. La giornata è la **data UTC** per le crypto (mezzanotte UTC), per il
+  forex e per i simboli senza calendario (per esempio `.MI` e i futures `=F`: niente regola delle 17:00 di
+  New York), e la **data della seduta** della borsa per NYSE/Nasdaq, Tokyo e Hong Kong (`utils/market_calendar.py`,
+  `session_day`). Con candele **giornaliere** ogni candela è una giornata nuova e il risultato è sempre 0:
+  i limiti non scattano mai, valgono davvero solo con candele intraday (il bot orario di GitHub Actions,
+  se salta delle run, vede la prima candela del giorno più tardi: la giornata parte da lì).
+- **Limite raggiunto** (perdita ≥ `RISK_DAILY_LOSS_PCT` o guadagno ≥ `RISK_DAILY_PROFIT_PCT`): con una
+  posizione aperta il bot vende tutto **al prezzo del ciclo**, come per `RISK_STOP_LOSS_PCT`, con motivo
+  `risk_daily_loss` o `risk_daily_profit` sull'ordine; **niente nuovi BUY fino alla prima candela della
+  giornata dopo**, quando il riferimento riparte. Se nello stesso ciclo scatta anche lo stop del bot
+  (`RISK_STOP_LOSS_PCT`) vince lo stop (`risk_stop_loss`). Il segnale non cambia: il rientro del giorno dopo
+  non aspetta un nuovo incrocio.
+- **Budget di perdita (voce 98, solo con `RISK_DAILY_LOSS_PCT` acceso)**: prima di ogni BUY,
+  `perdita_giorno = max(0, 1 − equity / equity di inizio giornata)` e
+  `rischio_nuovo = quantità × (prezzo d'ingresso − livello di stop) / equity di inizio giornata`. Il livello
+  di stop è il **più vicino** fra `STOP_LOSS_PCT`, `RISK_STOP_LOSS_PCT` e lo stop ATR del dimensionamento
+  `volatility` (`SIZER_ATR_MULT` × ATR). Se `perdita_giorno + rischio_nuovo` supera il limite la quantità
+  scende finché ci sta (per difetto a 6 decimali, poi `fit_quantity`); se resta 0 o sotto 1e-6 unità il BUY
+  salta con il motivo `risk_daily_budget`. Il prezzo d'ingresso è quello eseguito con lo slippage, senza
+  commissioni. Con la perdita del giorno già uguale o oltre il limite e almeno uno stop acceso, anche il BUY
+  fermato dal limite porta il motivo `risk_daily_budget`; **senza nessuno stop** il controllo non si fa, la
+  quantità non cambia e `risk_note` dice «budget del giorno non calcolabile senza stop».
+- Con `execution="next_open"` il backtest a eventi decide a fine candela e compra alla successiva: il BUY
+  usa lo stato di giornata della candela del segnale.
+
+Stato in `/api/status` → `risk` e nella riga «Protezioni» della dashboard; **solo con un limite acceso**
+compaiono `daily_loss_pct`, `daily_profit_pct`, `day`, `day_start_equity`, `day_return_pct`, `daily_hit`
+(`null`, `"loss"` o `"profit"`) e, con il limite di perdita, `daily_budget` (ultimo esito del budget);
+spenti, le chiavi sono quelle di prima. Lo stato salvato (`status.json`, archivio) resta `version` 1 con
+chiavi facoltative. Il backtest vale solo col motore a eventi: `/api/backtest` (e `POST /api/jobs` con
+`kind=backtest`, e il sito senza server) accetta `daily_loss_pct` e `daily_profit_pct` con gli stessi
+limiti; con `engine=vectorized` risponde **422**, con `engine=auto` passa al backtest a eventi come per il
+dimensionamento `volatility`. Nel backtest gli stop disponibili per il budget sono `stop_loss_pct` della
+strategia e lo stop ATR di `sizer=volatility`; le metriche hanno `exit_reasons` anche con i motivi
+`risk_daily_loss` e `risk_daily_profit`. Senza i parametri tutto resta come prima.
+
 ### Seconda strategia e ottimizzazione genetica
 
 Sugli stessi dati mock (2 anni: 504 sedute per SPY, 730 giorni 24/7 per BTC; 10.000; 5 bps):
@@ -1754,6 +1795,7 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `RISK_MAX_DRAWDOWN_PCT` | no | `0` (spento) | Pausa per i nuovi BUY quando l'equity scende di questa % sotto il picco; richiede `RISK_COOLDOWN_BARS` ≥ 1. Tra 0 e 100 (escluso); `nan`, `inf`, testo o fuori limiti bloccano l'avvio |
 | `RISK_COOLDOWN_BARS` | no | `0` (spento) | Candele di pausa dopo il drawdown o dopo una chiusura in perdita (intero da 0 a 10000) |
 | `RISK_STOP_LOSS_PCT` | no | `0` (spento) | Stop delle protezioni: vende al prezzo del ciclo se scende di questa % sotto il prezzo d'ingresso; poi nessun rientro finché il segnale non torna a 0. Tra 0 e 100 (escluso) |
+| `RISK_DAILY_LOSS_PCT` / `RISK_DAILY_PROFIT_PCT` | no | vuote o `0` (spenti) | Limiti della giornata (voce 86): perdita o guadagno del giorno (equity attuale / equity al close della prima candela chiusa del giorno − 1) che fanno vendere al prezzo del ciclo e fermano i BUY fino alla giornata dopo (UTC o seduta della borsa); con candele giornaliere non scattano mai. Con la perdita accesa vale anche il budget del giorno (voce 98): un BUY non può far superare il limite, serve almeno uno stop. Tra 0 e 100 (escluso); testo, `nan` o fuori limiti bloccano l'avvio |
 | `STOP_LOSS_PCT` / `TRAILING_PCT` | no | vuota o `0` (spenti) | Stop della strategia nel bot (giro 10, contratto I23): la stessa regola del backtest a eventi `close`, dalla candela chiusa dopo quella dell'acquisto, vendita al livello (o all'open se apre oltre). Numero finito tra 0 (spento) e 100 (escluso); testo, `nan` o fuori limiti bloccano l'avvio. Diversi da `RISK_STOP_LOSS_PCT`: vedi «Strategia per nome, lente e stop nel bot» |
 | `TAKE_PROFIT_PCT` | no | vuota o `0` (spento) | Take profit della strategia nel bot, stessa regola; tra 0 (spento) e 1000 (compreso) |
 | `STATE_DB_PATH` | no | vuota (spento) | File SQLite dell'archivio del bot (voce 14): conto, ordini, equity e segnali, una transazione per ciclo; al riavvio il conto riparte da lì. Solo con `BROKER=paper` e solo per il bot dell'API (vedi sotto) |

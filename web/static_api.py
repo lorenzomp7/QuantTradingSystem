@@ -223,7 +223,7 @@ def _float(raw, name: str) -> float:
 def parse_engine(params: dict) -> tuple[str, float, dict, str | None]:
     """
     `engine`, `trade_quantity` e dimensionamento (contratto I19: `sizer`, `risk_pct`, `atr_mult`,
-    `atr_window`) di GET /api/backtest (solo lì: costi e studi restano vettorizzati). Motore
+    `atr_window`, più `daily_loss_pct` e `daily_profit_pct` delle voci 86 e 98, solo se chiesti) di GET /api/backtest (solo lì: costi e studi restano vettorizzati). Motore
     predefinito `auto` (events con una quantità > 0 o con sizer=volatility), nessuna pulizia del testo
     di engine e sizer, come i Query dell'API; i predefiniti sono quelli di `Settings` senza variabili
     d'ambiente (`DEFAULT_*`). Un testo che non è un numero è un errore qui (l'API dà il 422 di pydantic);
@@ -243,6 +243,9 @@ def parse_engine(params: dict) -> tuple[str, float, dict, str | None]:
             sizing[name] = _float(params[name], name)
     if params.get("atr_window") is not None:
         sizing["atr_window"] = _window(params["atr_window"])
+    for name in ("daily_loss_pct", "daily_profit_pct"):            # voci 86 e 98: solo se chiesti
+        if params.get(name) is not None:
+            sizing[name] = _float(params[name], name)
     lens = params.get("lens")
     return engine, quantity, sizing, (None if lens is None else str(lens))
 

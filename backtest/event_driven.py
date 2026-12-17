@@ -85,10 +85,13 @@ from core.pipeline import (
     PercentOfCashSizer,
     RiskContext,
     RiskManager,
+    Sizing,
     Target,
     VolatilitySizer,
     account_view,
     exit_intent,
+    find_protection,
+    stop_distance,
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, STATUS_REJECTED, PaperBroker
@@ -96,6 +99,7 @@ from strategy.metrics import round_trip_table, time_formatter
 from strategy.quant_model import (
     EVENT_EXIT_REASONS,
     EXIT_REASONS,
+    RISK_DAILY_REASONS,
     RISK_STOP_REASON,
     BaseStrategy,
     _bar_exit,
@@ -389,6 +393,10 @@ def run_event_backtest(
         sizer = PercentOfCashSizer(pct)
     executor = Executor(broker)
     risk = risk or NoRisk()
+    protection = find_protection(risk)
+    if protection is not None:
+        # Voce 98: il budget del giorno si calcola solo con almeno uno stop (stessa regola del bot).
+        protection.stop_known = sl is not None or protection.stop_loss_pct > 0 or volatility is not None
 
     trades: list[tuple] = []
     trade_bars: list[int] = []
@@ -500,6 +508,18 @@ def run_event_backtest(
                                     MarketView(value if math.isfinite(value) else None, index[sig].isoformat()))
             else:
                 sizing = sizer.size(target, price, account)
+            if sizing.intent is not None and protection is not None and protection.daily_loss_pct > 0:
+                # Budget di perdita del giorno (voce 98): stesso calcolo del bot (`TradingEngine._daily_budget`).
+                fill = price * (1 + slippage_bps / 10_000)
+                distance = stop_distance(
+                    fill, strategy_stop_pct=levels.get("stop_loss_pct"), risk_stop_pct=protection.stop_loss_pct,
+                    atr=float(atr_all[sig]) if atr_all is not None else None,
+                    atr_mult=sizer.atr_mult if atr_all is not None else None)
+                intent, note, _ = protection.daily_budget(sizing.intent, fill, distance)
+                if note:
+                    notes.append((note,))
+                    note_bars.append(t)
+                sizing = Sizing(None, note) if intent is None else Sizing(intent, sizing.skipped)
             if sizing.intent is None:
                 skip(t, "BUY", price, 0.0, sizing.skipped or f"BUY saltato: quantità nulla per {symbol}")
                 return
@@ -595,8 +615,10 @@ def run_event_backtest(
         "params": asdict(p),
     })
     closed = round_trips.loc[round_trips["status"] == "closed", "exit_reason"]
-    if levels or (closed == RISK_STOP_REASON).any():
-        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in EVENT_EXIT_REASONS}
+    daily_on = protection is not None and protection.daily_limits
+    if levels or daily_on or (closed == RISK_STOP_REASON).any():
+        reasons = EVENT_EXIT_REASONS + (RISK_DAILY_REASONS if daily_on else ())
+        metrics["exit_reasons"] = {r: int((closed == r).sum()) for r in reasons}
     if lens is not None:
         metrics["lens"] = {"used": bool(levels), **lens_stats}
     if volatility is not None:

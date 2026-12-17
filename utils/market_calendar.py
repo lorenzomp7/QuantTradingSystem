@@ -376,6 +376,28 @@ def _local_dates(index_ns: np.ndarray, exchange: str) -> np.ndarray:
     return (index_ns + _FIXED_OFFSET_H[exchange] * _NS_HOUR) // _NS_DAY
 
 
+def session_day(bar, exchange: str | None) -> str:
+    """
+    Giornata di una candela (`bar`: testo ISO o Timestamp, in UTC), come data «AAAA-MM-GG» (voce 86, limiti
+    giornalieri). Per NYSE/Nasdaq, Tokyo e Hong Kong è la data locale della seduta (New York con l'ora legale,
+    come `_local_dates`); per le crypto, il forex e i simboli senza calendario (`exchange` None: «.MI», «=F») la
+    data UTC, quindi la giornata cambia a mezzanotte UTC. Una candela alle 00:00 esatte (le giornaliere) tiene
+    la sua data. Scalare e senza fusi di sistema: serve a ogni candela del ciclo e gira anche nel browser.
+    """
+    ts = pd.Timestamp(bar)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    ns = int(ts.value)
+    if exchange in ("XNYS", "XTKS", "XHKG") and ns % _NS_DAY:
+        if exchange == "XNYS":
+            utc_day = _ns_date(ns)
+            off = (ny_offset_hours(utc_day) if utc_day.year >= _NY_DST_FROM_YEAR else -5) * _NS_HOUR
+        else:
+            off = _FIXED_OFFSET_H[exchange] * _NS_HOUR
+        ns += off
+    return _ns_date(ns).isoformat()
+
+
 def _years(days: np.ndarray) -> np.ndarray:
     return days.astype("datetime64[D]").astype("datetime64[Y]").astype("int64") + 1970
 

@@ -570,24 +570,30 @@ def _backtest_quantity(req: BacktestRequest, engine: str, trade_quantity: float 
 
 
 def _backtest_sizing(req: BacktestRequest, engine: str, sizer: str | None, risk_pct: float | None,
-                     atr_mult: float | None, atr_window: int | None, trade_quantity: float | None = None) -> dict:
+                     atr_mult: float | None, atr_window: int | None, trade_quantity: float | None = None,
+                     daily_loss_pct: float | None = None, daily_profit_pct: float | None = None) -> dict:
     """
     Dimensionamento chiesto (contratto I19), da controllare con `web.report.check_sizing`. Senza `sizer`:
     `volatility` solo con engine=events su simbolo e candele del bot che usa SIZER=volatility (la regola di
     `_backtest_quantity`) e senza una `trade_quantity` > 0 nella richiesta, altrimenti `auto`. È la regola
     simmetrica di `_backtest_quantity`: ciò che la richiesta dice (quantità o sizer) vince su ciò che il bot
     usa, così engine=events&trade_quantity=2 resta una quantità fissa anche con un bot a volatilità. I numeri
-    mancanti sono i SIZER_* del bot.
+    mancanti sono i SIZER_* del bot. `daily_loss_pct` e `daily_profit_pct` (voci 86 e 98) entrano solo se
+    chiesti: senza, il dizionario è quello di prima.
     """
     if sizer is None:
         asked_quantity = trade_quantity is not None and trade_quantity > 0
         own = (engine == "events" and _bot_market(req) and settings.sizer == "volatility"
                and not asked_quantity)
         sizer = "volatility" if own else "auto"
-    return {"sizer": sizer,
-            "risk_pct": settings.sizer_risk_pct if risk_pct is None else risk_pct,
-            "atr_mult": settings.sizer_atr_mult if atr_mult is None else atr_mult,
-            "atr_window": settings.sizer_atr_window if atr_window is None else atr_window}
+    out = {"sizer": sizer,
+           "risk_pct": settings.sizer_risk_pct if risk_pct is None else risk_pct,
+           "atr_mult": settings.sizer_atr_mult if atr_mult is None else atr_mult,
+           "atr_window": settings.sizer_atr_window if atr_window is None else atr_window}
+    for name, value in (("daily_loss_pct", daily_loss_pct), ("daily_profit_pct", daily_profit_pct)):
+        if value is not None:
+            out[name] = value
+    return out
 
 
 def _check_lens(req: BacktestRequest, lens: str | None) -> None:
@@ -670,6 +676,13 @@ async def run_backtest(
                              description="Candele più fini per le barre ambigue (stop e target nella stessa candela): "
                                          "off, 1m, 5m, 15m, 30m o 1h. Servono take profit e stop o trailing; senza, "
                                          "regola prudente (stop)"),
+    daily_loss_pct: float | None = Query(None, description="Limite di perdita della giornata in % (0 o assente = "
+                                                           "spento, < 100; voci 86 e 98): vende e ferma i BUY fino "
+                                                           "al giorno dopo, e riduce un BUY che farebbe superare il "
+                                                           "limite (serve uno stop). Solo col motore a eventi e "
+                                                           "con candele intraday: auto passa a events, vectorized è un 422"),
+    daily_profit_pct: float | None = Query(None, description="Limite di guadagno della giornata in % (0 o assente = "
+                                                             "spento, < 100; voce 86), come daily_loss_pct"),
 ) -> dict:
     """
     Backtest della strategia; senza parametri usa la configurazione del bot, anche intraday.
@@ -692,7 +705,8 @@ async def run_backtest(
     o senza take profit e stop (o trailing) la lente non si usa: 200, regola prudente e motivo in
     `assumptions.lens.reason`. Le varianti di `costs_breakdown` usano la stessa lente.
     """
-    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity)
+    sizing = _backtest_sizing(req, engine, sizer, risk_pct, atr_mult, atr_window, trade_quantity,
+                              daily_loss_pct, daily_profit_pct)
     trade_quantity = _backtest_quantity(req, engine, trade_quantity, sizer)
     _check_lens(req, lens)
 
@@ -901,7 +915,7 @@ def _prepare_backtest(req: BacktestRequest, request: Request, bt: dict) -> JobSp
     from web.report import check_sizing
 
     sizing = _backtest_sizing(req, bt["engine"], bt["sizer"], bt["risk_pct"], bt["atr_mult"], bt["atr_window"],
-                              bt["trade_quantity"])
+                              bt["trade_quantity"], bt["daily_loss_pct"], bt["daily_profit_pct"])
     quantity = _backtest_quantity(req, bt["engine"], bt["trade_quantity"], bt["sizer"])
     _check_lens(req, bt["lens"])                           # come la GET: prima del dimensionamento e dei dati
     try:
@@ -1013,15 +1027,19 @@ _BACKTEST_EXTRAS = {
     "atr_mult": (TypeAdapter(float | None), None),
     "atr_window": (TypeAdapter(int | None), None),
     "lens": (TypeAdapter(Annotated[str, Field(max_length=10)]), None),
+    "daily_loss_pct": (TypeAdapter(float | None), None),
+    "daily_profit_pct": (TypeAdapter(float | None), None),
 }
 
 
 def _backtest_extras(engine: str | None, trade_quantity: str | None, costs_breakdown: str | None,
                      sizer: str | None = None, risk_pct: str | None = None, atr_mult: str | None = None,
-                     atr_window: str | None = None, lens: str | None = None) -> dict:
+                     atr_window: str | None = None, lens: str | None = None, daily_loss_pct: str | None = None,
+                     daily_profit_pct: str | None = None) -> dict:
     """Parametri del solo backtest, letti come testo e convertiti come FastAPI fa per la GET (422 identico)."""
     raw = {"engine": engine, "trade_quantity": trade_quantity, "costs_breakdown": costs_breakdown,
-           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window, "lens": lens}
+           "sizer": sizer, "risk_pct": risk_pct, "atr_mult": atr_mult, "atr_window": atr_window, "lens": lens,
+           "daily_loss_pct": daily_loss_pct, "daily_profit_pct": daily_profit_pct}
     out, errors = {}, []
     for name, (adapter, default) in _BACKTEST_EXTRAS.items():
         if raw[name] is None:
@@ -1054,6 +1072,8 @@ async def submit_job(
     atr_mult: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     atr_window: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest"),
     lens: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (contratto I22)"),
+    daily_loss_pct: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (voci 86 e 98)"),
+    daily_profit_pct: str | None = Query(None, description="Solo kind=backtest, come GET /api/backtest (voce 86)"),
 ) -> JSONResponse:
     """
     Calcolo in background (contratto I16): 202 con l'id, poi GET /api/jobs/{id} fino a done, failed o
@@ -1065,7 +1085,8 @@ async def submit_job(
     prepare = JOB_KINDS.get(kind) if isinstance(kind, str) else None
     if prepare is None:
         raise HTTPException(status_code=422, detail=jobs_api.KIND_DETAIL.format(received=_kind_text(kind)))
-    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window, lens)
+    bt = (_backtest_extras(engine, trade_quantity, costs_breakdown, sizer, risk_pct, atr_mult, atr_window, lens,
+                          daily_loss_pct, daily_profit_pct)
           if kind == "backtest" else {})
     spec = prepare(req, request, bt)
     try:

@@ -48,6 +48,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     RiskContext,
     RiskManager,
     Sizer,
+    Sizing,
     StrategyExits,
     Target,
     account_view,
@@ -55,6 +56,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     find_protection,
     fit_quantity,
     sizer_from_settings,
+    stop_distance,
     target_from_signal,
 )
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
@@ -443,6 +445,10 @@ class TradingEngine:
         self.risk: RiskManager = risk
         # Le protezioni dentro `risk` (None se spente): stato in /api/status e in status.json.
         self.protection: ProtectionRisk | None = find_protection(risk)
+        if self.protection is not None:
+            # Voce 98: il budget del giorno si calcola solo con almeno uno stop acceso.
+            self.protection.stop_known = (self.protection.stop_loss_pct > 0 or hasattr(self.sizer, "market_view")
+                                          or (self.exits is not None and self.exits.stop_loss_pct is not None))
         # Filtro del consenso tecnico (RATING_FILTER, voce 42; None se spento). Fuori dalla catena del rischio:
         # run_cycle lo chiama per ultimo, solo per un BUY che partirebbe (dopo il blocco per la qualità delle
         # candele e l'attesa dell'incrocio), così non scarica nulla quando il BUY non partirebbe comunque.
@@ -784,6 +790,7 @@ class TradingEngine:
             order = exit_order  # uscita della strategia di questo ciclo (al massimo un ordine per ciclo)
             skipped = exit_skip  # BUY dovuto ma non inviato (o uscita in attesa): il motivo va nel segnale
             rating_note = None  # BUY negato dal filtro del consenso (RATING_FILTER)
+            budget_note = None  # budget di perdita del giorno (voce 98): quantità ridotta, BUY saltato o senza stop
             if hard_block:
                 # Il blocco dei soli nuovi BUY per la qualità delle candele ha il suo log (_track_quality_block).
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
@@ -808,6 +815,7 @@ class TradingEngine:
                 # dimensionatore che la usa (SIZER=volatility): gli altri non la calcolano.
                 market = self.sizer.market_view(closed) if hasattr(self.sizer, "market_view") else None
                 sizing = self._size_buy(price, target, position, market)
+                sizing, budget_note = self._daily_budget(sizing, price, market)
                 if sizing.intent is not None:
                     # Stesso BUY già rifiutato con la stessa cassa e un prezzo non più basso: non
                     # ripeterlo a ogni ciclo.
@@ -844,7 +852,7 @@ class TradingEngine:
             if self.protection is not None or self.rating_filter is not None or decision.note is not None:
                 # Solo con le protezioni o il filtro del consenso accesi (o un controllo che scrive note):
                 # senza, il segnale resta quello di sempre.
-                signal["risk_note"] = "; ".join(n for n in (decision.note, rating_note) if n) or None
+                signal["risk_note"] = "; ".join(n for n in (decision.note, rating_note, budget_note) if n) or None
             if self.rating_filter is not None and self.rating_filter.last_check is not None:
                 # Il filtro ha valutato un BUY dovuto in questo ciclo: etichetta, saldo, candela e se è passato.
                 signal["rating_filter"] = dict(self.rating_filter.last_check)
@@ -1493,6 +1501,26 @@ class TradingEngine:
             sizing = self.sizer.size(target, price, account)
         self._buy_skip_reason = None if sizing.intent is not None else sizing.skipped
         return sizing
+
+    def _daily_budget(self, sizing, price: float, market):
+        """
+        Budget di perdita del giorno (voce 98) sul BUY dimensionato: (sizing, nota). Solo con RISK_DAILY_LOSS_PCT
+        acceso; la quantità si riduce, o il BUY salta con il motivo «risk_daily_budget» (`ProtectionRisk.daily_budget`).
+        Lo stop è il più vicino fra STOP_LOSS_PCT, RISK_STOP_LOSS_PCT e lo stop ATR del dimensionamento «volatility».
+        """
+        protection = self.protection
+        if protection is None or protection.daily_loss_pct <= 0 or sizing.intent is None:
+            return sizing, None
+        fill = price * (1 + self.cfg.slippage_bps / 10_000)
+        atr_mult = getattr(self.sizer, "atr_mult", None) if hasattr(self.sizer, "market_view") else None
+        distance = stop_distance(
+            fill, strategy_stop_pct=self.exits.stop_loss_pct if self.exits is not None else None,
+            risk_stop_pct=protection.stop_loss_pct, atr=market.atr if market is not None else None,
+            atr_mult=atr_mult)
+        intent, note, _ = protection.daily_budget(sizing.intent, fill, distance)
+        if intent is None:
+            return Sizing(None, note), note
+        return (sizing if intent is sizing.intent else Sizing(intent, sizing.skipped)), note
 
     def _buy_quantity(self, price: float) -> float:
         """

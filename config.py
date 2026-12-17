@@ -230,6 +230,14 @@ class Settings:
     risk_max_drawdown_pct: float = field(default_factory=lambda: _env_risk_float("RISK_MAX_DRAWDOWN_PCT"))
     risk_cooldown_bars: int = field(default_factory=lambda: _env_risk_int("RISK_COOLDOWN_BARS"))
     risk_stop_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_STOP_LOSS_PCT"))
+    # Limiti della giornata (voce 86): con una perdita (RISK_DAILY_LOSS_PCT) o un guadagno (RISK_DAILY_PROFIT_PCT)
+    # del giorno, anche non realizzati, di almeno quella % sull'equity al close della prima candela chiusa del
+    # giorno, si vende al prezzo del ciclo e non si compra fino alla prima candela del giorno dopo. Giornata =
+    # data UTC (crypto, forex, simboli senza calendario) o seduta della borsa. 0 o vuoto = spento. Con candele
+    # giornaliere non scattano mai: servono candele intraday. Con RISK_DAILY_LOSS_PCT acceso (voce 98) un BUY
+    # non può far superare il limite: la quantità si riduce (serve almeno uno stop acceso).
+    risk_daily_loss_pct: float = field(default_factory=lambda: _env_risk_float("RISK_DAILY_LOSS_PCT"))
+    risk_daily_profit_pct: float = field(default_factory=lambda: _env_risk_float("RISK_DAILY_PROFIT_PCT"))
 
     # Ingresso solo dopo un incrocio nuovo (voce 14, parte codice): con true, dopo un avvio del bot (o la presa
     # della staffetta) niente BUY finché il segnale non passa da 0 a 1: non si compra a metà di un trend già
@@ -371,7 +379,9 @@ class Settings:
             raise ValueError(f"TRADE_QUANTITY > 0 vale solo con SIZER=auto o fixed, ricevuto SIZER={self.sizer}")
         # Protezioni: soglie in [0, 100), candele intere ≥ 0; il drawdown senza pausa non farebbe nulla.
         for name, value in (("RISK_MAX_DRAWDOWN_PCT", self.risk_max_drawdown_pct),
-                            ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct)):
+                            ("RISK_STOP_LOSS_PCT", self.risk_stop_loss_pct),
+                            ("RISK_DAILY_LOSS_PCT", self.risk_daily_loss_pct),
+                            ("RISK_DAILY_PROFIT_PCT", self.risk_daily_profit_pct)):
             ok = isinstance(value, (int, float)) and not isinstance(value, bool)
             if not (ok and math.isfinite(value) and 0 <= value < 100):
                 raise ValueError(f"{name} deve essere un numero finito tra 0 (spento) e 100 (escluso), "

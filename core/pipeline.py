@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 if TYPE_CHECKING:  # solo per i tipi: importarli davvero porterebbe con sé `config`
@@ -209,6 +209,23 @@ def _cash_cap(cash: float, pct: float, target: Target, price: float,
     fill = price * (1 + account.slippage_bps / 10_000)
     budget = cash * share * target.weight
     return fill, fee_bps, budget, budget / (fill * (1 + fee_bps / 10_000))
+
+
+def stop_distance(fill: float, *, strategy_stop_pct: float | None = None, risk_stop_pct: float | None = None,
+                  atr: float | None = None, atr_mult: float | None = None) -> float | None:
+    """
+    Distanza dal prezzo d'ingresso `fill` al livello di stop più vicino (voce 98): il minimo fra lo stop della
+    strategia (STOP_LOSS_PCT), lo stop delle protezioni (RISK_STOP_LOSS_PCT) e lo stop ATR del dimensionamento
+    «volatility» (`atr_mult` × `atr`), contando solo quelli accesi (> 0 e finiti). None se non ce n'è nessuno.
+    """
+    found = []
+    for pct in (strategy_stop_pct, risk_stop_pct):
+        if _real_number(pct) and math.isfinite(pct) and pct > 0:
+            found.append(fill * pct / 100)
+    if _real_number(atr) and _real_number(atr_mult) and math.isfinite(atr) and math.isfinite(atr_mult):
+        if atr > 0 and atr_mult > 0:
+            found.append(atr * atr_mult)
+    return min(found) if found else None
 
 
 def _no_liquidity(target: Target, price: float, budget: float) -> str:
@@ -513,6 +530,15 @@ MAX_COOLDOWN_BARS = 10_000
 # Motivo dello stop delle protezioni del bot (I7): diverso da "stop_loss" degli stop della strategia
 # (dentro la candela, al livello), finisce sull'ordine e nello storico.
 RISK_STOP_REASON = "risk_stop_loss"
+# Motivi dei limiti della giornata (voce 86) e del budget di perdita del giorno (voce 98).
+RISK_DAILY_LOSS_REASON = "risk_daily_loss"
+RISK_DAILY_PROFIT_REASON = "risk_daily_profit"
+RISK_DAILY_BUDGET_REASON = "risk_daily_budget"
+RISK_DAILY_REASONS = (RISK_DAILY_LOSS_REASON, RISK_DAILY_PROFIT_REASON)
+_DAILY_HITS = {"loss": RISK_DAILY_LOSS_REASON, "profit": RISK_DAILY_PROFIT_REASON}
+_PCT_EPS = 1e-9             # tolleranza dei float sul confronto con i limiti della giornata (punti percentuali)
+DAILY_BUDGET_NO_STOP_NOTE = "budget del giorno non calcolabile senza stop"
+_BUDGET_EPS = 1e-9          # tolleranza dei float nel confronto con il limite (frazione dell'equity del giorno)
 
 
 class ProtectionRisk:
@@ -537,14 +563,28 @@ class ProtectionRisk:
       commissione, e il motivo resta sull'ordine.
       Poi nessun rientro finché il segnale non torna a 0. (Lo stop dentro la candela, al livello,
       è lo stop della strategia, STOP_LOSS_PCT: `StrategyExits`, la regola del backtest.)
+    * **Limiti della giornata** (`daily_loss_pct`, `daily_profit_pct` > 0; voce 86): risultato del giorno =
+      equity attuale / equity al close della prima candela chiusa del giorno − 1 (giornata di
+      `utils.market_calendar.session_day`: data UTC, o seduta della borsa del `calendar`). Raggiunto un limite
+      (≥) con una posizione aperta → target a peso 0 con reason "risk_daily_loss" o "risk_daily_profit" (SELL al
+      prezzo del ciclo); finché la giornata non cambia niente nuovi BUY. Con candele giornaliere non scatta mai.
+      Se nello stesso ciclo scatta anche lo stop del bot, vince lo stop (`risk_stop_loss`). Con `stop_known`
+      (c'è almeno uno stop, voce 98) un BUY fermato dalla perdita del giorno porta il motivo "risk_daily_budget".
 
     Senza prezzo, equity o posizione (per esempio `/api/status`, che chiama `review(None, …)`)
     non cambia nulla. Lo stato va e viene da `to_state` / `load_state` (bot senza VM).
     """
 
-    def __init__(self, max_drawdown_pct: float = 0.0, cooldown_bars: int = 0, stop_loss_pct: float = 0.0) -> None:
+    def __init__(self, max_drawdown_pct: float = 0.0, cooldown_bars: int = 0, stop_loss_pct: float = 0.0,
+                 daily_loss_pct: float = 0.0, daily_profit_pct: float = 0.0, calendar: str | None = None) -> None:
         self.max_drawdown_pct = _percent("max_drawdown_pct", max_drawdown_pct)
         self.stop_loss_pct = _percent("stop_loss_pct", stop_loss_pct)
+        self.daily_loss_pct = _percent("daily_loss_pct", daily_loss_pct)
+        self.daily_profit_pct = _percent("daily_profit_pct", daily_profit_pct)
+        self.calendar = calendar                  # calendario di `utils.market_calendar.exchange_for` (None = data UTC)
+        # Impostato da chi costruisce bot e backtest: c'è almeno uno stop acceso (STOP_LOSS_PCT, RISK_STOP_LOSS_PCT
+        # o stop ATR del dimensionamento «volatility»), quindi il budget della voce 98 si può calcolare.
+        self.stop_known = False
         if isinstance(cooldown_bars, bool) or not isinstance(cooldown_bars, int) or \
                 not 0 <= cooldown_bars <= MAX_COOLDOWN_BARS:
             raise ValueError(f"cooldown_bars deve essere un intero tra 0 e {MAX_COOLDOWN_BARS}, ricevuto {cooldown_bars!r}")
@@ -563,19 +603,63 @@ class ProtectionRisk:
         self.entry_equity: float | None = None
         self.last_equity: float | None = None
         self.last_note: str | None = None
+        self.day: str | None = None
+        self.day_start_equity: float | None = None
+        self.daily_hit: str | None = None          # None, "loss" o "profit": limite raggiunto in questa giornata
+        self.daily_budget_note: str | None = None  # ultimo esito del budget del giorno (voce 98)
 
     @classmethod
     def from_settings(cls, cfg: Any) -> "ProtectionRisk | None":
         """Protezioni della configurazione, o None se sono tutte spente (il bot di sempre)."""
         risk = cls(float(getattr(cfg, "risk_max_drawdown_pct", 0.0) or 0.0),
                    int(getattr(cfg, "risk_cooldown_bars", 0) or 0),
-                   float(getattr(cfg, "risk_stop_loss_pct", 0.0) or 0.0))
+                   float(getattr(cfg, "risk_stop_loss_pct", 0.0) or 0.0),
+                   float(getattr(cfg, "risk_daily_loss_pct", 0.0) or 0.0),
+                   float(getattr(cfg, "risk_daily_profit_pct", 0.0) or 0.0))
+        if risk.daily_loss_pct > 0 or risk.daily_profit_pct > 0:
+            from utils.market_calendar import exchange_for      # solo con un limite acceso (nel sito può mancare)
+            risk.calendar = exchange_for(getattr(cfg, "symbol", None))
         return risk if risk.enabled else None
 
     @property
     def enabled(self) -> bool:
-        return self.max_drawdown_pct > 0 or self.cooldown_bars > 0 or self.stop_loss_pct > 0
+        return (self.max_drawdown_pct > 0 or self.cooldown_bars > 0 or self.stop_loss_pct > 0
+                or self.daily_limits)
 
+    @property
+    def daily_limits(self) -> bool:
+        return self.daily_loss_pct > 0 or self.daily_profit_pct > 0
+
+    def _session_day(self, bar: str) -> str:
+        try:
+            from utils.market_calendar import session_day
+        except ImportError:                                     # sito senza il modulo: data UTC
+            return str(bar)[:10]
+        return session_day(bar, self.calendar)
+
+    def _day_return_pct(self) -> float | None:
+        if self.day_start_equity is None or self.last_equity is None or self.day_start_equity <= 0:
+            return None
+        return (self.last_equity / self.day_start_equity - 1) * 100
+
+    def _daily_check(self, bar: str | None, equity: float, notes: list) -> None:
+        """Giornata, equity di riferimento e limiti: il primo limite raggiunto resta fino al cambio di giornata."""
+        if not self.daily_limits or bar is None:
+            return
+        day = self._session_day(bar)
+        if day != self.day:
+            self.day, self.day_start_equity, self.daily_hit = day, equity, None
+        if self.daily_hit is not None or not self.day_start_equity or self.day_start_equity <= 0:
+            return
+        result = (equity / self.day_start_equity - 1) * 100
+        if self.daily_loss_pct > 0 and result <= -self.daily_loss_pct + _PCT_EPS:
+            self.daily_hit = "loss"
+            notes.append(f"limite giornaliero di perdita raggiunto ({RISK_DAILY_LOSS_REASON}): {result:.2f}% "
+                         f"nella giornata {day} (limite {self.daily_loss_pct:g}%)")
+        elif self.daily_profit_pct > 0 and result >= self.daily_profit_pct - _PCT_EPS:
+            self.daily_hit = "profit"
+            notes.append(f"limite giornaliero di guadagno raggiunto ({RISK_DAILY_PROFIT_REASON}): +{result:.2f}% "
+                         f"nella giornata {day} (limite {self.daily_profit_pct:g}%)")
     @property
     def paused(self) -> bool:
         return self.pause_reason is not None
@@ -642,6 +726,7 @@ class ProtectionRisk:
                 self._start_pause("drawdown")
                 notes.append(f"pausa per drawdown: {dd:.2f}% dal picco {self.peak_equity:.2f} (massimo "
                              f"{self.max_drawdown_pct:g}%): niente nuovi BUY per {self.cooldown_bars} candele")
+        self._daily_check(bar, equity, notes)
         self.last_equity = equity
 
         # 4. Stop del bot e rientro dopo lo stop.
@@ -665,17 +750,69 @@ class ProtectionRisk:
                     notes.append(f"BUY non inviato: pausa per {why}, ancora {self.pause_bars_left} candele "
                                  "dopo questa")
                     target = None
+            if target is not None and self.daily_hit is not None:
+                reason = _DAILY_HITS[self.daily_hit]
+                if long_now and target.reason != RISK_STOP_REASON:
+                    target = Target(target.symbol, 0.0, reason)       # vendita al prezzo del ciclo
+                elif target.weight > 0 and not long_now:
+                    if self.daily_hit == "loss" and self.stop_known:
+                        reason = RISK_DAILY_BUDGET_REASON
+                    notes.append(f"BUY non inviato ({reason}): limite giornaliero raggiunto, si riprende dalla "
+                                 "prima candela della giornata dopo")
+                    target = None
 
         note = "; ".join(notes) or None
         if note:
             self.last_note = note
         return RiskDecision(target, None, note)
 
+    # ------------------------------------------------- Budget di perdita del giorno (voce 98)
+    def daily_budget(self, intent: "OrderIntent", fill: float,
+                     distance: float | None) -> "tuple[OrderIntent | None, str | None, str | None]":
+        """
+        Prima di un BUY, con `daily_loss_pct` acceso: perdita_giorno = max(0, 1 − equity / equity di inizio
+        giornata), rischio_nuovo = quantità × `distance` / equity di inizio giornata (`distance` = distanza
+        dello stop più vicino, `stop_distance`). Se la somma supera il limite la quantità scende finché ci sta
+        (per difetto a 6 decimali, poi `fit_quantity` sul rischio); se resta 0 o sotto `VOLATILITY_MIN_QTY` il BUY
+        salta con il motivo "risk_daily_budget". Senza stop (`distance` None) non si controlla e la nota lo dice.
+        Restituisce (ordine o None, nota o None, motivo del salto o None); con il limite spento (o senza una
+        giornata iniziata) l'ordine passa com'è. `fill` è il prezzo eseguito (con slippage) dell'ingresso.
+        """
+        if self.daily_loss_pct <= 0 or intent.side != "BUY":
+            return intent, None, None
+        if distance is None or not (math.isfinite(distance) and distance > 0):
+            self.daily_budget_note = DAILY_BUDGET_NO_STOP_NOTE
+            return intent, DAILY_BUDGET_NO_STOP_NOTE, None
+        start, equity = self.day_start_equity, self.last_equity
+        if start is None or equity is None or start <= 0:
+            return intent, None, None
+        limit = self.daily_loss_pct / 100
+        lost = max(0.0, 1 - equity / start)
+        new_risk = intent.quantity * distance / start
+        if lost + new_risk <= limit + _BUDGET_EPS:
+            self.daily_budget_note = None
+            return intent, None, None
+        room = (limit - lost) * start                                 # perdita ancora ammessa, in valuta
+        qty = 0.0
+        if room > 0:
+            # Per difetto a 6 decimali, con la tolleranza dei float (0,4999999999999986 è 0,5); poi nel budget.
+            qty = int(min(intent.quantity, room / distance) * 1e6 + 1e-6) / 1e6
+            qty = fit_quantity(qty, distance, 0.0, room * (1 + 1e-9))
+        text = (f"perdita del giorno {lost * 100:.2f}% + rischio del nuovo acquisto {new_risk * 100:.2f}% "
+                f"oltre il limite {self.daily_loss_pct:g}%")
+        if qty <= 0 or qty < VOLATILITY_MIN_QTY:
+            note = f"BUY saltato ({RISK_DAILY_BUDGET_REASON}): {text}"
+            self.daily_budget_note = note
+            return None, note, RISK_DAILY_BUDGET_REASON
+        note = (f"quantità ridotta da {intent.quantity:g} a {qty:g} ({RISK_DAILY_BUDGET_REASON}): {text}")
+        self.daily_budget_note = note
+        return replace(intent, quantity=qty), note, None
+
     # ------------------------------------------------------------- Stato
     def status(self) -> dict:
         """Per `/api/status["risk"]` (formato I3): configurazione, picco, drawdown e pausa."""
         dd = self._drawdown()
-        return {
+        out = {
             "max_drawdown_pct": self.max_drawdown_pct,
             "cooldown_bars": self.cooldown_bars,
             "stop_loss_pct": self.stop_loss_pct,
@@ -687,13 +824,26 @@ class ProtectionRisk:
             "stopped_out": self.stopped_out,
             "last_note": self.last_note,
         }
+        if self.daily_limits:
+            # Solo con un limite acceso: spenti, le chiavi sono quelle di sempre (contratto I3).
+            ret = self._day_return_pct()
+            out.update({"daily_loss_pct": self.daily_loss_pct, "daily_profit_pct": self.daily_profit_pct,
+                        "day": self.day, "day_start_equity": None if self.day_start_equity is None
+                        else round(self.day_start_equity, 2),
+                        "day_return_pct": None if ret is None else round(ret, 2), "daily_hit": self.daily_hit})
+            if self.daily_loss_pct > 0:
+                out["daily_budget"] = self.daily_budget_note
+        return out
 
     def to_state(self) -> dict:
         """Stato serializzabile in JSON (status.json del bot senza VM, archivio facoltativo)."""
-        return {"version": 1, "peak_equity": self.peak_equity, "pause_reason": self.pause_reason,
-                "pause_bars_left": self.pause_bars_left, "last_bar": self.last_bar,
-                "stopped_out": self.stopped_out, "was_long": self.was_long,
-                "entry_equity": self.entry_equity, "last_equity": self.last_equity, "last_note": self.last_note}
+        out = {"version": 1, "peak_equity": self.peak_equity, "pause_reason": self.pause_reason,
+               "pause_bars_left": self.pause_bars_left, "last_bar": self.last_bar,
+               "stopped_out": self.stopped_out, "was_long": self.was_long,
+               "entry_equity": self.entry_equity, "last_equity": self.last_equity, "last_note": self.last_note}
+        if self.daily_limits:                       # chiavi facoltative: senza limiti lo stato è quello di prima
+            out.update({"day": self.day, "day_start_equity": self.day_start_equity, "daily_hit": self.daily_hit})
+        return out
 
     def load_state(self, state: Any) -> None:
         """
@@ -726,6 +876,10 @@ class ProtectionRisk:
                 raise ValueError(f"stato delle protezioni non valido: {name}={v!r}")
             return v
 
+        day, hit = text("day"), state.get("daily_hit")
+        if hit is not None and hit not in _DAILY_HITS:
+            raise ValueError(f"stato delle protezioni non valido: daily_hit={hit!r}")
+        day_start = number("day_start_equity")
         reason = state.get("pause_reason")
         if reason is not None and reason not in _PAUSE_REASONS:
             raise ValueError(f"stato delle protezioni non valido: pause_reason={reason!r}")
@@ -744,6 +898,13 @@ class ProtectionRisk:
         self.pause_bars_left = min(self.pause_bars_left, self.cooldown_bars)
         if self.stop_loss_pct == 0:
             self.stopped_out = False
+        # Giornata: solo con un limite acceso (e il blocco solo se è ancora acceso quel limite).
+        if self.daily_limits:
+            self.day, self.day_start_equity = day, day_start
+            self.daily_hit = hit if (hit == "loss" and self.daily_loss_pct > 0) or \
+                (hit == "profit" and self.daily_profit_pct > 0) else None
+        else:
+            self.day = self.day_start_equity = self.daily_hit = None
 
 
 # ----------------------------------------- Filtro del consenso tecnico (voce 42, contratto I20)
@@ -930,7 +1091,7 @@ class Executor:
 # ------------------------------------------------------- Uscite della strategia nel bot (voce 37b, I23)
 BOT_EXIT_REASONS = ("stop_loss", "take_profit", "trailing_stop")
 # Motivi che restano sull'ordine eseguito (`Executor.execute`): protezioni e uscite della strategia.
-_ORDER_REASONS = (RISK_STOP_REASON,) + BOT_EXIT_REASONS
+_ORDER_REASONS = (RISK_STOP_REASON,) + RISK_DAILY_REASONS + BOT_EXIT_REASONS
 EXIT_BOT_RULE = ("Uscite della strategia nel bot: dalla candela chiusa dopo quella dell'acquisto, stessa regola del "
                  "backtest (gap all'apertura → all'open; stop e target nella stessa candela → stop; trailing dal "
                  "massimo delle candele precedenti); vendita al livello, come un ordine di stop già al broker.")
