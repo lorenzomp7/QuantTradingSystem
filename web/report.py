@@ -91,6 +91,10 @@ SIZER_FIXED_TEXT = "sizer=fixed richiede trade_quantity > 0"
 SIZER_QUANTITY_TEXT = "trade_quantity > 0 vale solo con sizer=auto o fixed, ricevuto sizer={sizer}"
 SIZER_VECTORIZED_TEXT = ("sizer=volatility richiede engine=events: il backtest vettorizzato non modella la quantità "
                          "in base alla volatilità")
+# Voci 86 e 98: limiti della giornata e budget di perdita (solo con il motore a eventi).
+DAILY_NUMBER_TEXT = "{name} deve essere un numero finito tra 0 (spento) e 100 (escluso), ricevuto {received!r}"
+DAILY_VECTORIZED_TEXT = ("daily_loss_pct e daily_profit_pct richiedono engine=events: il backtest vettorizzato non "
+                         "modella i limiti della giornata né il budget di perdita del giorno")
 VOLATILITY_RULE = ("quantità = cassa × risk_pct / 100 / (atr_mult × ATR di Wilder della candela del segnale), al "
                    "massimo position_size_pct% della cassa, per difetto a 6 decimali")
 EXECUTION_RULES = {
@@ -658,8 +662,19 @@ def check_engine(engine: str, trade_quantity) -> tuple[str, float]:
     return engine, float(trade_quantity)
 
 
+def check_daily_number(name: str, value) -> float:
+    """Limite della giornata in % (voci 86 e 98): None o 0 = spento, altrimenti un numero finito in (0, 100)."""
+    if value is None:
+        return 0.0
+    ok = isinstance(value, numbers.Real) and not isinstance(value, bool)
+    if not (ok and math.isfinite(value) and 0 <= value < 100):
+        raise ValueError(DAILY_NUMBER_TEXT.format(name=name, received=value))
+    return float(value)
+
+
 def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLATILITY_DEFAULTS["risk_pct"],
-                 atr_mult=VOLATILITY_DEFAULTS["atr_mult"], atr_window=VOLATILITY_DEFAULTS["atr_window"]) -> tuple[str, dict]:
+                 atr_mult=VOLATILITY_DEFAULTS["atr_mult"], atr_window=VOLATILITY_DEFAULTS["atr_window"],
+                 daily_loss_pct=None, daily_profit_pct=None) -> tuple[str, dict]:
     """
     Motore e dimensionamento di una richiesta di backtest (contratto I19), come li accettano l'API e il sito
     senza server; `ValueError` (422) con lo stesso testo nei due. Controlli in quest'ordine:
@@ -670,10 +685,14 @@ def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLA
     4. `atr_window`: intero tra 1 e 500;
     5. `sizer=fixed` richiede `trade_quantity` > 0;
     6. `trade_quantity` > 0 solo con `sizer` auto o fixed;
-    7. `sizer=volatility` richiede il motore a eventi: `engine=auto` diventa `events`, `vectorized` è un errore.
+    7. `sizer=volatility` richiede il motore a eventi: `engine=auto` diventa `events`, `vectorized` è un errore;
+    8. `daily_loss_pct` e `daily_profit_pct` (voci 86 e 98; None o 0 = spenti, altrimenti 0 < x < 100; validati
+       sempre): con uno acceso valgono come `sizer=volatility` al punto 7 (`auto` diventa `events`, `vectorized`
+       è un errore con DAILY_VECTORIZED_TEXT).
 
     Restituisce (motore usato, spec) con spec = {"sizer": percent|fixed|volatility (quello usato),
-    "trade_quantity": float, "volatility": {"risk_pct", "atr_mult", "atr_window"} o None}.
+    "trade_quantity": float, "volatility": {"risk_pct", "atr_mult", "atr_window"} o None,
+    "daily": {"daily_loss_pct", "daily_profit_pct"} o None}.
     """
     used, quantity = check_engine(engine, trade_quantity)
     if sizer not in SIZER_CHOICES:
@@ -691,8 +710,16 @@ def check_sizing(engine: str, trade_quantity, sizer: str = "auto", risk_pct=VOLA
             raise ValueError(SIZER_VECTORIZED_TEXT)
         used = "events"
         volatility = {"risk_pct": risk, "atr_mult": mult, "atr_window": window}
+    loss = check_daily_number("daily_loss_pct", daily_loss_pct)
+    profit = check_daily_number("daily_profit_pct", daily_profit_pct)
+    daily = None
+    if loss > 0 or profit > 0:
+        if engine == "vectorized":
+            raise ValueError(DAILY_VECTORIZED_TEXT)
+        used = "events"
+        daily = {"daily_loss_pct": loss, "daily_profit_pct": profit}
     effective = "volatility" if volatility else ("fixed" if quantity > 0 else "percent")
-    return used, {"sizer": effective, "trade_quantity": quantity, "volatility": volatility}
+    return used, {"sizer": effective, "trade_quantity": quantity, "volatility": volatility, "daily": daily}
 
 
 # Contratto I22 (giro 10, voce 37a): lente di GET /api/backtest, dei lavori kind=backtest e di static_api.backtest.
@@ -820,7 +847,8 @@ COSTS_METHOD = ("Scomposizione in sequenza: lordo = stesso backtest senza commis
 
 def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, result,
                     engine: str = ENGINE, trade_quantity: float = 0.0, symbol: str = "ASSET",
-                    volatility: dict | None = None, lens: pd.DataFrame | None = None, lens_interval=None) -> dict:
+                    volatility: dict | None = None, lens: pd.DataFrame | None = None, lens_interval=None,
+                    daily: dict | None = None) -> dict:
     """
     Quanto del risultato se ne va in commissioni e quanto in slippage (voce 50), in valuta e in %
     del capitale iniziale. `result` è il backtest con i costi veri (il netto); lo stesso backtest,
@@ -843,7 +871,7 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
     def variant(fee_bps: float, slippage_bps: float) -> float:
         other = type(strategy)(replace(p, fee_bps=fee_bps, slippage_bps=slippage_bps))
         return final(run_engine(other, data, bars_per_year, engine, trade_quantity, symbol, volatility, lens,
-                                lens_interval))
+                                lens_interval, daily))
 
     net = final(result)
     fees_only = net if slip == 0 else variant(fee, 0.0)
@@ -857,14 +885,15 @@ def costs_breakdown(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: i
 
 def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | None, engine: str,
                trade_quantity: float = 0.0, symbol: str = "ASSET", volatility: dict | None = None,
-               lens: pd.DataFrame | None = None, lens_interval=None):
+               lens: pd.DataFrame | None = None, lens_interval=None, daily: dict | None = None):
     """
     Un backtest con il motore già controllato da `check_engine` / `check_sizing`: `vectorized`
     (`BaseStrategy.backtest`) o `events` (`run_event_backtest` con `strict=False`, la quantità fissa
     `trade_quantity` o il rischio fisso `volatility`, il simbolo `symbol` nei motivi degli ordini e senza log
     degli ordini, `quiet_orders`). `lens` e `lens_interval` (contratto I22): candele più fini per le barre
     ambigue e durata delle barre del backtest, passate così come sono ai due motori (None = senza lente: stesso
-    risultato di prima).
+    risultato di prima). `daily` (voci 86 e 98): `daily_loss_pct` e `daily_profit_pct` di `check_sizing`; con uno
+    acceso il backtest a eventi usa una `ProtectionRisk` nuova a ogni esecuzione, con il calendario del `symbol`.
     """
     lens_kw = {"lens": lens, "lens_interval": lens_interval} if lens is not None else {}
     if engine != "events":
@@ -872,8 +901,18 @@ def run_engine(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year: int | 
     from backtest.event_driven import run_event_backtest   # solo quando serve: carica broker e pipeline
     from execution.broker import quiet_orders
 
+    risk = None
+    if daily:
+        from core.pipeline import ProtectionRisk
+        try:
+            from utils.market_calendar import exchange_for
+            calendar = exchange_for(symbol)
+        except ImportError:                         # senza il modulo dei calendari: data UTC
+            calendar = None
+        risk = ProtectionRisk(daily_loss_pct=daily["daily_loss_pct"], daily_profit_pct=daily["daily_profit_pct"],
+                              calendar=calendar)
     with quiet_orders():
-        return run_event_backtest(strategy, data, symbol=symbol, trade_quantity=trade_quantity,
+        return run_event_backtest(strategy, data, symbol=symbol, trade_quantity=trade_quantity, risk=risk,
                                   bars_per_year=bars_per_year, strict=False, volatility=volatility, **lens_kw)
 
 
@@ -898,7 +937,7 @@ def backtest_response(strategy: BaseStrategy, data: pd.DataFrame, bars_per_year:
     engine, spec = check_sizing(engine, trade_quantity, **(sizing or {}))
     symbol = str(tail.get("symbol") or "ASSET")
     result = run_engine(strategy, data, bars_per_year, engine, spec["trade_quantity"], symbol, spec["volatility"],
-                        *_lens_args(lens, tail))
+                        *_lens_args(lens, tail), spec["daily"])
     out = event_to_dict(result, data.index) if engine == "events" else result.to_dict()
     out.update(tail)
     out.update(report(result, tail, bars_per_year, data, engine=engine, strategy=strategy,
@@ -929,7 +968,7 @@ def report(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame, en
     out["monthly_summary"] = monthly_summary(out["monthly_returns"])
     out["costs_breakdown"] = (costs_breakdown(strategy, data, bars_per_year, result, engine, trade_quantity,
                                               str(tail.get("symbol") or "ASSET"), (sizing or {}).get("volatility"),
-                                              *_lens_args(lens, tail))
+                                              *_lens_args(lens, tail), (sizing or {}).get("daily"))
                               if costs and strategy is not None else None)
     return out
 
