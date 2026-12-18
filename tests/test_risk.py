@@ -480,6 +480,11 @@ def test_engine_stop_loss_sells_with_fee_and_waits_for_a_flat_signal(monkeypatch
 def test_engine_drawdown_pause_counts_candles_not_cycles(monkeypatch):
     eng, fetcher, sig = _risk_engine(monkeypatch, fee_bps=0.0, risk_max_drawdown_pct=10.0,
                                      risk_cooldown_bars=2)
+    # Il −15% in una candela oraria è anche una candela anomala (voce 100, nessun nuovo BUY in quel ciclo): qui conta
+    # solo la pausa per drawdown, la candela anomala ha i suoi test in test_suspicious_bars.py.
+    import core.engine as ce
+
+    monkeypatch.setattr(ce, "suspicious_bars", lambda data, *a, **k: [False] * len(data))
     fetcher.close = 100.0
     assert eng.run_cycle()["action"] == "BUY"
     # −15% sull'equity, misurata sul close dell'ultima candela chiusa (come close[t] del backtest).
