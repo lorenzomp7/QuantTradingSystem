@@ -20,7 +20,7 @@ os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")
 for _name in ("RISK_MAX_DRAWDOWN_PCT", "RISK_COOLDOWN_BARS", "RISK_STOP_LOSS_PCT", "STATE_DB_PATH", "STANDBY_PRIMARY_URL",
               "DATA_QUALITY_BLOCK", "RENDER", "ENTRY_AFTER_NEW_CROSS", "DATASET_DIR", "SIZER", "SIZER_RISK_PCT",
               "SIZER_ATR_MULT", "SIZER_ATR_WINDOW", "RATING_FILTER", "STRATEGY", "STRATEGY_PARAMS", "STOP_LOSS_PCT",
-              "TAKE_PROFIT_PCT", "TRAILING_PCT"):
+              "TAKE_PROFIT_PCT", "TRAILING_PCT", "DATA_FALLBACK", "ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"):
     os.environ[_name] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

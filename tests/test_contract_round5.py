@@ -161,7 +161,7 @@ def test_i13_endpoint(monkeypatch):
 def test_i14_shape_clean_series():
     data = generate_mock_ohlcv("BTC-USD", "5d", "5m")
     q = validate_ohlcv(data, "5m", "crypto")
-    assert set(q) == I14_KEYS | {"calendar"}                   # giro 7: I18 aggiunge il calendario
+    assert set(q) == I14_KEYS | {"calendar", "suspicious_bars", "last_suspicious_bar"}                   # giro 7: I18 aggiunge il calendario
     assert q["ok"] is True and q["bars"] == len(data) and q["errors"] == []
     json.dumps(q)
 
@@ -201,15 +201,15 @@ def test_i14_in_status_with_block_and_window(monkeypatch):
     eng.run_cycle()
     q = eng.status()["data"]["quality"]
     # giro 7 (I18): calendar, block_reasons, blocked_since e window.recent_gaps in più
-    assert set(q) == I14_KEYS | {"calendar", "block", "window", "block_reasons", "blocked_since"}
-    assert set(q["window"]) == {"bars", "ok", "errors", "recent_gaps"}
+    assert set(q) == I14_KEYS | {"calendar", "suspicious_bars", "last_suspicious_bar", "block", "window", "block_reasons", "blocked_since"}
+    assert set(q["window"]) == {"bars", "ok", "errors", "recent_gaps", "suspicious_bar"}     # voce 100
     import core.engine as ce
 
     monkeypatch.setattr(ce, "validate_ohlcv", lambda *a: 1 / 0)
     fetcher.k += 1
     eng.run_cycle()
     q = eng.status()["data"]["quality"]
-    assert set(q) == I14_KEYS | {"calendar", "block", "window", "error", "block_reasons", "blocked_since"}
+    assert set(q) == I14_KEYS | {"calendar", "suspicious_bars", "last_suspicious_bar", "block", "window", "error", "block_reasons", "blocked_since"}
     assert q["ok"] is None and q["block_reasons"] == [] and q["window"]["recent_gaps"] is None
 
 

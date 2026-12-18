@@ -127,7 +127,7 @@ SIGNAL_KEY_VERSION = 2
 #   "block_reasons": [ "candle_errors" | "recent_gaps" | "suspicious_bar" ]   # le prime due solo con
 #                                    # DATA_QUALITY_BLOCK=true; "suspicious_bar" (voce 100) c'è anche con il blocco spento
 #   "blocked_since": ISO | None      # prima volta, di fila, con block_reasons non vuoto (ora del motore)
-#   "window": {..., "recent_gaps": {window_minutes, since, gaps, last} | None}
+#   "window": {..., "recent_gaps": {window_minutes, since, gaps, last} | None, "suspicious_bar": ISO | None}
 # Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
 # Orari: `blocked_since` (e `quality_alerted_at` in status.json del bot senza VM) sono ISO in UTC con «+00:00»,
 # come `evaluated_at`; gli istanti delle candele (`recent_gaps.since`, `last.from`/`to`, `last_bad_bar`) restano
@@ -421,7 +421,8 @@ class TradingEngine:
         self.data_period = clamp_period(cfg.data_period, cfg.data_interval)
         self.strategy = strategy or strategy_from_settings(cfg)
         self.fetcher = fetcher or MarketDataFetcher(
-            source=cfg.data_source, cache_ttl_seconds=min(cfg.loop_interval_seconds, 300)
+            source=cfg.data_source, cache_ttl_seconds=min(cfg.loop_interval_seconds, 300),
+            fallback=getattr(cfg, "data_fallback", None) or None
         )
         self.broker = broker or create_broker(cfg)
         # Passi del ciclo (core/pipeline.py): di norma quelli della configurazione.
@@ -596,7 +597,7 @@ class TradingEngine:
                 broker_state=state, signal=signal, signal_history=list(self.signal_history),
                 risk_state=self.protection.to_state() if self.protection is not None else None,
                 last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
-                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "mock_fallback", False)))
         except Exception as exc:
             store.failed(exc)
             logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
@@ -722,7 +723,7 @@ class TradingEngine:
             # formazione si scarta qualunque sia l'intervallo, e una candela già valutata con la
             # stessa strategia non si ricalcola. Prezzo, rischio e ordini invece sì, a ogni ciclo.
             closed, short = self.data_readiness(data, info)
-            quality = self.candle_quality(data, closed)
+            quality = self.candle_quality(data, closed, info.source)
             quality_block = self.quality_block(quality)
             if not short:
                 signal_key = self._signal_key(closed, info)
@@ -746,7 +747,7 @@ class TradingEngine:
 
             # Il conto si valorizza solo a prezzi veri: con la serie mock di ripiego
             # l'equity salterebbe (BTC a ~100 invece che a decine di migliaia).
-            if isinstance(self.broker, PaperBroker) and not info.fallback:
+            if isinstance(self.broker, PaperBroker) and not info.mock_fallback:
                 self.broker.mark_price(self.symbol, price)
 
             position = self.broker.get_position(self.symbol)
@@ -768,7 +769,7 @@ class TradingEngine:
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             self.last_hard_block = hard_block
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
-            if signal["signal"] == 0 and not info.fallback and not hard_block \
+            if signal["signal"] == 0 and not info.mock_fallback and not hard_block \
                     and not (quality.get("window") or {}).get("suspicious_bar"):
                 # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi (il blocco della
                 # qualità delle candele sospende solo i nuovi BUY: non conta qui).
@@ -886,7 +887,7 @@ class TradingEngine:
             self._cycle_lock.release()
 
     # ------------------------------------------------ Qualità delle candele (voce 25)
-    def candle_quality(self, data, closed=None) -> dict:
+    def candle_quality(self, data, closed=None, source=None) -> dict:
         """
         Qualità delle candele (contratti I14 e I18): `validate_ohlcv` sull'intera serie scaricata (solo
         informazione) più `block` (DATA_QUALITY_BLOCK), `window`, il controllo delle candele che decidono gli
@@ -897,7 +898,8 @@ class TradingEngine:
         Solo con DATA_QUALITY_BLOCK i nuovi BUY si sospendono, per errori dentro `window` ("candle_errors") o
         per buchi recenti ("recent_gaps"); una candela rotta o un buco vecchi restano avvisi. Non tocca lo
         stato del blocco (lo chiama anche /api/data-health): `blocked_since` è quello in corso o adesso, e lo
-        aggiorna solo il ciclo (`_track_quality_block`). Cambia solo la memoria dei log: `_quality_note` (WARNING
+        aggiorna solo il ciclo (`_track_quality_block`). Con `source` = `alpaca-iex` (voce 105) i buchi intraday sono
+        avvisi propri («minuti senza scambi su IEX») e non entrano in `block_reasons` (nessun `recent_gaps`). Cambia solo la memoria dei log: `_quality_note` (WARNING
         o INFO degli errori) e `_calendar_stale_warned` (il WARNING delle tabelle scadute, una volta sola). Un
         controllo che fallisce non ferma il ciclo né sospende gli ordini: scheletro I14 con `ok` None ed `error`.
         """
@@ -905,17 +907,17 @@ class TradingEngine:
         market = infer_market(self.symbol)
         interval = self.cfg.data_interval
         try:
-            out = validate_ohlcv(data, interval, market, symbol=self.symbol)
+            out = validate_ohlcv(data, interval, market, symbol=self.symbol, source=source)
             tail = closed.iloc[-self.bars_needed:] if closed is not None and len(closed) else data.iloc[:0]
             last = data.iloc[-1:]
             span = pd.concat([tail, last]) if not len(last) or last.index[0] not in tail.index else tail
-            win = validate_ohlcv(span, interval, market, symbol=self.symbol)
+            win = validate_ohlcv(span, interval, market, symbol=self.symbol, source=source)
             recent = recent_gaps(data, interval, market, symbol=self.symbol)
         except Exception as exc:
             logger.error("Controllo della qualità delle candele non riuscito: %s: %s", type(exc).__name__, exc)
             return {**report_skeleton(interval, market), "block": block,
                     "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                    "window": {"bars": None, "ok": None, "errors": [], "recent_gaps": None},
+                    "window": {"bars": None, "ok": None, "errors": [], "recent_gaps": None, "suspicious_bar": None},
                     "block_reasons": [], "blocked_since": None}
         self._warn_stale_calendar(out.get("calendar"), data)
         out["block"] = block
@@ -923,7 +925,8 @@ class TradingEngine:
         reasons = []
         if block and win["ok"] is False:
             reasons.append("candle_errors")
-        if block and recent.get("gaps"):
+        iex_gaps = source == _data_fetcher.ALPACA_SOURCE and candle_duration(interval) < pd.Timedelta(days=1)
+        if block and recent.get("gaps") and not iex_gaps:
             reasons.append("recent_gaps")
         out["window"]["suspicious_bar"] = self._suspicious_last_bar(out, closed)
         if out["window"]["suspicious_bar"]:
@@ -1106,7 +1109,7 @@ class TradingEngine:
         exits = self.exits
         if not self._exits_loaded:
             self._load_exits()
-        if getattr(info, "fallback", False) or self._store_block or self._block_reason(info):
+        if getattr(info, "mock_fallback", False) or self._store_block or self._block_reason(info):
             return position, None, None, None
         if not position or position <= 0:
             exits.flat()
@@ -1170,7 +1173,7 @@ class TradingEngine:
         con il broker paper: con un broker vero ogni lettura del conto sarebbe una richiesta di rete in più.
         """
         broker = self.broker
-        if getattr(info, "fallback", False) or not isinstance(broker, PaperBroker):
+        if getattr(info, "mock_fallback", False) or not isinstance(broker, PaperBroker):
             return
         # Stessi conti di PaperBroker.get_account (cassa + posizioni × ultimo prezzo, arrotondati a 2
         # decimali) senza ricalcolare il registro degli ordini a ogni ciclo.
@@ -1473,7 +1476,8 @@ class TradingEngine:
         """
         with self._rating_fetcher_lock:
             if self._rating_fetcher is None:
-                self._rating_fetcher = MarketDataFetcher(source=self.cfg.data_source, cache_ttl_seconds=300)
+                self._rating_fetcher = MarketDataFetcher(source=self.cfg.data_source, cache_ttl_seconds=300,
+                                                      fallback=getattr(self.cfg, "data_fallback", None) or None)
             return self._rating_fetcher
 
     def _rating_review(self, target: Target, context: RiskContext) -> str | None:
@@ -1506,7 +1510,7 @@ class TradingEngine:
         data, info = self.rating_fetcher.get_ohlcv_with_info(self.symbol, TIMEFRAME_PERIODS["1d"], "1d")
         data = _check_index(data)
         info = _naive_info(info)
-        if info.fallback:
+        if info.mock_fallback:
             raise ValueError(f"dati di ripiego: {info.source} al posto di {info.requested_source}")
         fetched = _fetched_time(info)
         closed = last_closed(data, "1d", min(now, fetched)) if fetched is not None else data.iloc[:-1]

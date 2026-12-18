@@ -4528,6 +4528,15 @@ def test_page_bot_status_shows_the_candle_quality_and_the_gate(page):
     assert "Qualità candeleerrori: 1 candele con high < low (dati sbagliati)" in html.unescape(u)
 
 
+def test_page_bot_status_shows_the_alpaca_source(page):
+    # Voce 105: la fonte «alpaca-iex» arriva dallo stato e la pagina la scrive com'è (nessuna chiave nuova).
+    u = page("""
+      const p = await loaded({}, STATUS({ data_source: "alpaca", last_data_source_used: "alpaca-iex" }));
+      return p.look().status;
+    """)
+    assert "Sorgente datialpaca (ultima: alpaca-iex)" in html.unescape(u)
+
+
 GRID = {"metric": "sharpe", "metric_key": "sharpe_ratio", "short_windows": [5, 10, 60], "long_windows": [50, 100],
         "cells_count": 5, "evaluated_count": 5,
         "cells": [{"short_window": 5, "long_window": 50, "total_return_pct": 3.1, "cagr_pct": 1.5, "sharpe_ratio": 0.2,

@@ -88,6 +88,7 @@ GAP_FACTOR = 1.5
 SUSPICIOUS_WINDOW = 20
 SUSPICIOUS_K = 8
 SUSPICIOUS_MAD_FLOOR = 0.001      # MAD minima: 0,1% della mediana (serie piatte)
+IEX_SOURCE = "alpaca-iex"         # = utils.data_fetcher.ALPACA_SOURCE (un test li confronta): fonte con i buchi di IEX
 
 _UNITS = {"m": "min", "h": "h", "d": "D", "wk": "W"}
 
@@ -265,11 +266,13 @@ def report_skeleton(interval: str, market: str) -> dict:
             "suspicious_bars": None, "last_suspicious_bar": None}
 
 
-def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None) -> dict:
+def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None, source=None) -> dict:
     """
     Qualità delle candele di `data` (vedi il docstring del modulo). Non modifica `data`. Con `symbol` i buchi
     intraday e giornalieri seguono il calendario della borsa (`utils.market_calendar`), dove le tabelle coprono
-    le date; altrove, e senza simbolo, la regola generica.
+    le date; altrove, e senza simbolo, la regola generica. Con `source="alpaca-iex"` (voce 105) e candele intraday i
+    buchi si contano uguale (`gaps`) ma l'avviso è «N minuti senza scambi su IEX»: IEX è una sola borsa e non ha
+    una candela per ogni minuto dei titoli poco scambiati.
     """
     if market not in MARKETS:
         raise ValueError(f"Mercato sconosciuto: {market!r} (attesi: {', '.join(MARKETS)})")
@@ -314,8 +317,14 @@ def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None) 
         out["gaps"] = int(gaps.sum())
         if out["gaps"]:
             last = int(np.flatnonzero(gaps)[-1])
-            out["warnings"].append(f"{_n(out['gaps'], 'buco', 'buchi')} nella serie (ultimo: da "
-                                   f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
+            if source == IEX_SOURCE and step < pd.Timedelta(days=1):
+                missing = int(round(sum((idx[g] - idx[g - 1] - step).total_seconds()
+                                        for g in np.flatnonzero(gaps)) / 60))
+                out["warnings"].append(f"{_n(missing, 'minuto', 'minuti')} senza scambi su IEX (ultimo da "
+                                       f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
+            else:
+                out["warnings"].append(f"{_n(out['gaps'], 'buco', 'buchi')} nella serie (ultimo: da "
+                                       f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
 
     if step is not None and step < pd.Timedelta(days=1) and "close" in data.columns:
         sus = suspicious_bars(data)

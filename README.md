@@ -1737,7 +1737,9 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
 | `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
 | `RENDER` | no | — | La imposta Render (`true`): con `AUTO_START_BOT=false` e senza `STANDBY_PRIMARY_URL` l'avvio scrive un avviso |
-| `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
+| `DATA_SOURCE` | no | `yahoo` | `yahoo`, `mock` o `alpaca` (voce 105, vedi «Alpaca come fonte dei dati» sotto la tabella); un valore diverso blocca l'avvio |
+| `DATA_FALLBACK` | no | vuota | Solo con `DATA_SOURCE=alpaca`: `yahoo` = se Alpaca non risponde si usa Yahoo (ripiego dichiarato in `data`, gli ordini continuano); vuota = serie mock e ordini sospesi, come per Yahoo. Altri valori bloccano l'avvio |
+| `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` | solo con `DATA_SOURCE=alpaca` | — | 🔐 **Segreti** per i **dati** di Alpaca (voce 105): solo variabili d'ambiente, mai nel repo né in `Settings`. **Sono un'altra coppia** rispetto a `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` del broker (segnaposto) |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
@@ -1774,6 +1776,35 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
+
+**Alpaca come fonte dei dati (`DATA_SOURCE=alpaca`, voce 105).** Seconda fonte per le candele di **azioni ed ETF USA**,
+dalle Market Data API v2 di Alpaca (piano Basic gratuito, feed **IEX**) in `utils/data_fetcher.py`; per i simboli di
+`SYMBOL` che Alpaca non dà (crypto, forex, indici `^…`, borse non USA, intervalli diversi da 1m, 5m, 15m, 30m, 1h e 1d)
+si usa Yahoo, scritto in `data.warnings` («… dati da Yahoo (DATA_SOURCE=alpaca)»). La fonte usata compare come
+`alpaca-iex` in `data.source`, `last_data_source_used`, `signal.data_source` e nella riga «Sorgente dati»: nessuna chiave
+nuova nelle risposte. **Nessun ordine verso Alpaca**: il broker resta `paper`.
+
+- *Chiavi.* Si creano nella dashboard di Alpaca (account gratuito, anche solo paper), sezione API Keys: un id e un segreto.
+  Si passano **solo** come variabili d'ambiente `ALPACA_API_KEY_ID` e `ALPACA_API_SECRET_KEY` (in locale nel `.env`, che
+  non va nel repo); senza, l'avvio con `DATA_SOURCE=alpaca` si ferma con un errore che nomina le due variabili. Non sono
+  `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` del broker. Le chiavi non compaiono nei log, in `/api/status`, in
+  `/api/data-health` né nel sito senza server (che resta su Yahoo e sui dati salvati).
+- *Limiti del piano Basic.* 200 richieste al minuto (un limitatore comune per processo; ogni pagina di barre è una
+  richiesta) e solo il feed IEX. Con un 429 il bot aspetta 1, 2 e 4 secondi (il `Retry-After` non si usa) e poi dichiara
+  l'errore, senza raffiche di tentativi. Dati giornalieri rettificati (`adjustment=all`), indice in UTC senza fuso.
+- *`DATA_FALLBACK=yahoo`.* Se Alpaca non risponde si scarica da Yahoo: `requested_source` resta `alpaca-iex`, `source`
+  è `yahoo`, `fallback` è vero, e gli ordini **non** si sospendono; se anche Yahoo fallisce, o `DATA_FALLBACK` è vuota,
+  c'è la serie mock e gli ordini si sospendono come con Yahoo (`mock_fallback`).
+- *Differenze di IEX.* IEX è una sola borsa: i **volumi sono parziali** e i titoli poco scambiati hanno **minuti
+  senza candela**. Con `alpaca-iex` e candele intraday i buchi sono un avviso («N minuti senza scambi su IEX») e non
+  sospendono i BUY nemmeno con `DATA_QUALITY_BLOCK=true`; prezzi ≤ 0, high < low e candele anomale valgono come con
+  Yahoo. Su un titolo poco scambiato l'**ultima candela può essere «vecchia»**: oltre il limite di età (`max_bar_age`)
+  il bot sospende gli ordini per «dati vecchi».
+- *Confronto.* `python -m utils.data_health --compare SPY [--period 1mo --interval 1d]` scarica le stesse giornate da
+  Yahoo e da Alpaca e stampa per giorno candele, ultimo close e differenza in %, più i totali; esce con 0 solo se tutte
+  e due le fonti rispondono. Usa la rete e le chiavi, non fa ordini.
+- *Deploy.* `deploy/compose.yml` **non** passa le chiavi al container: finché non c'è una voce a parte, la fonte
+  `alpaca` funziona solo in locale (e non nei workflow).
 
 **Qualità delle candele (`DATA_QUALITY_BLOCK`, voce 25).** A ogni ciclo `utils/candle_checks.py` controlla le
 candele scaricate: errori (prezzi ≤ 0 o non numerici, high < low) e avvisi (buchi nella serie, volume a zero;
