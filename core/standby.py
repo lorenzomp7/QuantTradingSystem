@@ -20,6 +20,10 @@ Stop a mano durante il guasto: `hold()` (lo chiama /api/bot/stop) e la riconcili
 finché non arriva /api/bot/start (`resume()`) o la VM torna (RELEASE). Si vede in `status()["manual_stop"]`. Vive
 solo nella memoria del processo: un riavvio del server di riserva (deploy di Render a ogni push su main) lo perde.
 
+Kill_switch (voce 102): la VM lo espone in /health (`kill_switch`, fuori da `standby`); la sonda lo legge e, alla
+presa, lo si copia nel motore di questo server (solo da spento ad acceso, mai il contrario). Se questo server si
+riavvia mentre la VM è già giù, non lo sa.
+
 `status()` (contratto I12, /api/status["standby"]): active, checks, takes, releases, primary_ok, last_error,
 check_seconds, down_seconds, up_seconds e, dal giro 5:
 
@@ -39,6 +43,7 @@ check_seconds, down_seconds, up_seconds e, dal giro 5:
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 import urllib.error
@@ -155,6 +160,28 @@ def http_check(url: str, timeout: float) -> tuple[bool, str | None]:
     return (True, None) if 200 <= code < 300 else (False, f"HTTP {code}")
 
 
+def http_check_flags(url: str, timeout: float) -> tuple[bool, str | None, dict]:
+    """
+    Come `http_check`, in più legge dal corpo di /health della VM il campo `kill_switch` (voce 102):
+    (ok, motivo, {"kill_switch": True | False | None}). None se il corpo non c'è, non è JSON o il campo
+    non è un booleano: nessun errore in più, la sonda resta quella di prima.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": "QuantTradingSystem-standby"})
+    flags: dict = {"kill_switch": None}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 0))
+            if 200 <= code < 300:
+                try:
+                    value = json.loads(resp.read(65536)).get("kill_switch")
+                    flags["kill_switch"] = value if isinstance(value, bool) else None
+                except Exception:                 # noqa: BLE001 - corpo assente o non JSON: nessun dato
+                    pass
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, _error_name(exc), flags
+    return (True, None, flags) if 200 <= code < 300 else (False, f"HTTP {code}", flags)
+
+
 def http_probe(url: str, timeout: float) -> bool:
     """True se la VM risponde 2xx. Ogni errore (rete, timeout, 5xx) vale come VM giù."""
     return http_check(url, timeout)[0]
@@ -172,7 +199,7 @@ class StandbyRelay:
         url: str,
         engine,
         opts: StandbyOptions = StandbyOptions(),
-        probe: Probe = http_check,
+        probe: Probe = http_check_flags,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._url = url            # contiene l'IP della VM: mai nei log né nello stato
@@ -186,6 +213,7 @@ class StandbyRelay:
         self.last_error: str | None = None
         self.probe_error: str | None = None     # solo il nome del tipo d'errore, mai l'indirizzo
         self.manual_stop = False                # bot fermato a mano durante il guasto: non si riavvia
+        self.vm_kill_switch = False             # ultimo kill_switch visto nel /health della VM (voce 102)
         self.gate_skips = 0
         self.last_gate_at: str | None = None
         # Gli orari di Standby come date (ISO UTC), per /api/status: Standby conta su un orologio monotono.
@@ -203,6 +231,8 @@ class StandbyRelay:
             return False, _error_name(exc)
         if isinstance(res, tuple):
             ok = bool(res[0])
+            if ok and len(res) > 2 and isinstance(res[2], dict) and isinstance(res[2].get("kill_switch"), bool):
+                self.vm_kill_switch = res[2]["kill_switch"]      # sempre l'ultimo valore letto, anche False
             return ok, (None if ok else (str(res[1]) if len(res) > 1 and res[1] else "VM giù"))
         return bool(res), (None if res else "VM giù")
 
@@ -230,6 +260,8 @@ class StandbyRelay:
                 self.manual_stop = False
             # riconciliazione a ogni controllo, non solo ai cambi: un bot avviato a mano qui con la VM su si
             # ferma, e un bot morto durante il guasto riparte (non uno fermato a mano: manual_stop)
+            if action == TAKE:
+                self._copy_kill_switch()        # solo alla presa: «Riprendi» su questo server non si annulla
             if self.standby.active and not self.engine.is_running and not self.manual_stop:
                 if action != TAKE:
                     logger.warning("Staffetta: VM ancora giù e bot fermo su questo server: lo riavvio")
@@ -243,6 +275,13 @@ class StandbyRelay:
             self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
             logger.exception("Staffetta: azione %s non riuscita", action)
         return action
+
+    def _copy_kill_switch(self) -> None:
+        """Voce 102: con il bot di questo server al posto della VM, il kill_switch della VM vale anche qui."""
+        if self.vm_kill_switch and not getattr(self.engine, "kill_switch", True):
+            self.engine.kill_switch = True
+            logger.warning("Staffetta: la VM aveva il kill_switch attivo (Chiudi tutto e ferma): nessun nuovo BUY "
+                           "su questo server di riserva finché non si preme Riprendi")
 
     def _stamp(self, mono: float, wall: str) -> None:
         """Date (ISO UTC) degli orari di Standby che il controllo appena fatto ha impostato o tolto."""

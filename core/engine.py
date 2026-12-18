@@ -57,6 +57,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     sizer_from_settings,
     target_from_signal,
 )
+from core.pipeline import MANUAL_FLATTEN_REASON, make_client_id, parse_uncertain_symbols   # voci 99 e 102 (riga a parte: meno conflitti con altri branch)
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
@@ -120,6 +121,10 @@ def _naive_utc(value) -> pd.Timestamp:
 # Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
 # invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
 SIGNAL_KEY_VERSION = 2
+
+# Voce 102: con kill_switch attivo nessun nuovo BUY (vendite, stop e uscite della strategia passano).
+KILL_SWITCH_TEXT = ("BUY non inviato: kill_switch attivo (Chiudi tutto e ferma); si toglie con "
+                    "POST /api/bot/resume o «Riprendi»")
 
 # Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
 # `/api/data-health` → `quality`) ha in più:
@@ -497,6 +502,9 @@ class TradingEngine:
         # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
         # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
         self.order_gate: Callable[[], str | None] | None = None
+        # Interruttore d'emergenza (voce 102, il «kill_switch» della voce 43): campo dello stato, non una
+        # variabile d'ambiente. Con True nessun nuovo BUY; presa e rilascio della staffetta non lo toccano.
+        self.kill_switch = False
         # ENTRY_AFTER_NEW_CROSS: True finché, dopo l'avvio, non si è visto un segnale a 0 (niente BUY fino ad allora).
         self._await_cross = bool(getattr(cfg, "entry_after_new_cross", False))
         self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
@@ -539,6 +547,7 @@ class TradingEngine:
             broker = PaperBroker.from_state(snap["broker_state"])
             broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
             rejection = snap["last_rejection"]
+            uncertain = parse_uncertain_symbols(snap["uncertain_symbols"])
         except (StateStoreError, ValueError, TypeError, KeyError) as exc:
             # Illeggibile, vuoto senza essere nuovo, in uso da un altro processo, cartella mancante.
             store.suspended = (f"archivio {store.name} non utilizzabile, ordini sospesi (il file resta com'è e "
@@ -548,6 +557,8 @@ class TradingEngine:
             return
         self.broker = self.executor.broker = broker
         self.executor.last_rejection = tuple(rejection) if rejection else None
+        self.executor.uncertain_symbols = uncertain          # voce 99: i simboli bloccati restano bloccati
+        self.kill_switch = bool(snap["kill_switch"])         # voce 102: e il kill_switch resta attivo
         self.signal_history.extend(snap["signal_history"])
         self.last_signal = snap["last_signal"]
         self.cycles = snap["cycles"]
@@ -560,6 +571,99 @@ class TradingEngine:
                 logger.warning("Archivio %s: %s.", store.name, note)
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    def flatten(self, timeout: float = 60.0, command_id: str | None = None) -> dict:
+        """
+        «Chiudi tutto e ferma» (voce 102, POST /api/bot/flatten): kill_switch = True (salvato prima della
+        vendita), poi con il lock del ciclo (attesa al massimo `timeout` secondi) vende l'intera posizione al
+        prezzo dell'ultimo ciclo con motivo `manual_flatten` e salva di nuovo. Il nome fisso dell'ordine è legato al
+        comando (`command_id`: l'Idempotency-Key, o l'ora del comando se manca), non alla candela: due «Chiudi
+        tutto» in momenti diversi sulla stessa candela non si scambiano per lo stesso ordine. Non ferma il loop: lo fa chi
+        chiama. Restituisce {order, skipped, busy, saved, kill_switch}: `busy` se un ciclo teneva il lock (nessuna
+        vendita, ma il kill_switch resta attivo); `skipped` è il motivo se non si è venduto.
+        """
+        self.kill_switch = True
+        logger.warning("Chiudi tutto e ferma su %s: kill_switch attivo, nessun nuovo BUY finché non si preme Riprendi.",
+                       self.symbol)
+        self._save_controls()
+        if not self._cycle_lock.acquire(timeout=timeout):
+            logger.error("Chiudi tutto e ferma su %s: un ciclo è ancora in corso dopo %.0f s, posizione non venduta "
+                         "(kill_switch attivo).", self.symbol, timeout)
+            return {"order": None, "skipped": "un ciclo è ancora in corso: posizione non venduta, riprova",
+                    "busy": True, "saved": False, "kill_switch": True}
+        try:
+            order, skipped = None, None
+            position = self.broker.get_position(self.symbol)
+            if not position or position <= 0:
+                skipped = f"nessuna posizione da vendere su {self.symbol}"
+            else:
+                skipped = self._gate_reason()
+            if skipped is None:
+                last = getattr(self.broker, "last_prices", {}).get(self.symbol)
+                if last is None and isinstance(self.last_signal, dict):
+                    last = self.last_signal.get("close")
+                if not (isinstance(last, (int, float)) and last > 0):
+                    skipped = f"prezzo dell'ultimo ciclo non disponibile per {self.symbol}: posizione non venduta"
+                else:
+                    stamp = (self.last_signal or {}).get("timestamp") if isinstance(self.last_signal, dict) else None
+                    stamp = stamp or _now()[:16]
+                    command = command_id or datetime.now(timezone.utc).strftime("%H%M%S%f")
+                    order, skipped = self.executor.send(
+                        OrderIntent(self.symbol, "SELL", position, float(last), MANUAL_FLATTEN_REASON),
+                        client_id=make_client_id(stamp, self.symbol, "SELL", f"{MANUAL_FLATTEN_REASON}-{command}"),
+                        since=_now())
+                    if order is not None and order.status == STATUS_FILLED and self.exits is not None:
+                        self.exits.flat()
+            if order is not None:
+                logger.warning("Chiudi tutto e ferma su %s: %s %s eseguito a %.4f (%s)", self.symbol, order.side,
+                               order.quantity, order.price, order.status)
+            elif skipped:
+                logger.warning("Chiudi tutto e ferma su %s: nessuna vendita (%s)", self.symbol, skipped)
+        finally:
+            self._cycle_lock.release()
+        saved = self._save_controls()
+        return {"order": order.to_dict() if order is not None else None, "skipped": skipped, "busy": False,
+                "saved": saved, "kill_switch": True}
+
+    def resume_buys(self) -> dict:
+        """«Riprendi» (voce 102, POST /api/bot/resume): toglie il kill_switch. Non riavvia il bot."""
+        was = self.kill_switch
+        self.kill_switch = False
+        logger.warning("Riprendi su %s: kill_switch tolto (era %s), i nuovi BUY tornano possibili dal prossimo "
+                       "ciclo; il bot non è stato riavviato.", self.symbol, "attivo" if was else "già spento")
+        return {"kill_switch": False, "was_active": was, "saved": self._save_controls()}
+
+    def unblock(self, symbol: str) -> dict:
+        """
+        Toglie `symbol` da `uncertain_symbols` (voce 99, POST /api/bot/unblock) e salva subito nell'archivio.
+        `KeyError` se non è bloccato. Il blocco si toglie solo a mano: nessuna risoluzione automatica.
+        """
+        blocked = self.executor.uncertain_symbols.pop(symbol)
+        logger.warning("Simbolo %s sbloccato a mano (ordine %s con esito incerto): nuovi ordini di nuovo possibili.",
+                       symbol, blocked.get("client_id"))
+        saved = self._save_controls()
+        return {"symbol": symbol, "uncertain_symbols": self.controls_status()["uncertain_symbols"],
+                "saved": saved, "detail": f"{symbol} sbloccato: i nuovi ordini sono di nuovo possibili"}
+
+    def _save_controls(self) -> bool:
+        """
+        Salva subito nell'archivio, fuori ciclo, i campi dei comandi d'emergenza (e il conto con gli ordini
+        nuovi). True se salvato; False con archivio spento o sospeso, o se la scrittura non riesce (errore in
+        `state_db.last_error` e nei log, come per i cicli).
+        """
+        store = self.state_store
+        if store is None or store.suspended:
+            return False
+        try:
+            state = self.broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(state)))
+            store.record_controls(broker_state=state, kill_switch=self.kill_switch,
+                                  uncertain_symbols=self.controls_status()["uncertain_symbols"])
+        except Exception as exc:
+            store.failed(exc)
+            logger.error("Archivio %s: scrittura dei comandi non riuscita: %s", store.name, store.last_error)
+            return False
+        return True
 
     @property
     def store_block(self) -> str | None:
@@ -589,7 +693,8 @@ class TradingEngine:
                 broker_state=state, signal=signal, signal_history=list(self.signal_history),
                 risk_state=self.protection.to_state() if self.protection is not None else None,
                 last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
-                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)),
+                kill_switch=self.kill_switch, uncertain_symbols=self.controls_status()["uncertain_symbols"])
         except Exception as exc:
             store.failed(exc)
             logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
@@ -606,6 +711,12 @@ class TradingEngine:
     @_last_rejection.setter
     def _last_rejection(self, value: tuple | None) -> None:
         self.executor.last_rejection = value
+
+    def controls_status(self) -> dict:
+        """Campi dei comandi d'emergenza (voci 99 e 102) per /api/status e status.json; `status()` non cambia."""
+        return {"kill_switch": bool(self.kill_switch),
+                "uncertain_symbols": [{"symbol": sym, **info}
+                                      for sym, info in sorted(self.executor.uncertain_symbols.items())]}
 
     @property
     def is_running(self) -> bool:
@@ -789,6 +900,9 @@ class TradingEngine:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
             if hard_block:
                 pass
+            elif target is not None and target.weight > 0 and position <= 0 and self.kill_switch:
+                skipped = KILL_SWITCH_TEXT             # solo BUY: SELL, stop delle protezioni e uscite passano
+                logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0 and quality_block:
                 pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
             elif target is not None and target.weight > 0 and position <= 0 and self.exits is not None \
@@ -815,18 +929,27 @@ class TradingEngine:
                     skipped = self.executor.repeated(sizing.intent, key) or self._gate_reason()
                     if skipped is None:
                         # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
-                        order = self.executor.execute(sizing.intent, key=key)
-                        if self.exits is not None and order.status == STATUS_FILLED:
+                        # Nome fisso dell'ordine (voce 99): candela chiusa del segnale, non l'ora del ciclo.
+                        sent, skipped = self.executor.send(
+                            sizing.intent, key=key, since=_now(),
+                            client_id=make_client_id(closed.index[-1], self.symbol, "BUY", self.strategy.name))
+                        if sent is not None:
+                            order = sent
+                        if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                             self.exits.open_trade(entry_bar=pd.Timestamp(data.index[-1]).isoformat(),
-                                                  entry_price=order.price, order_id=order.id)
+                                                  entry_price=sent.price, order_id=sent.id)
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
                 skipped = self._gate_reason()
                 if skipped is None:
-                    order = self.executor.execute(exit_intent(target, position, price))
-                    if self.exits is not None and order.status == STATUS_FILLED:
+                    sent, skipped = self.executor.send(
+                        exit_intent(target, position, price), since=_now(),
+                        client_id=make_client_id(closed.index[-1], self.symbol, "SELL", self.strategy.name))
+                    if sent is not None:
+                        order = sent
+                    if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                         self.exits.flat()
 
             if skipped is None and not blocked and risk_skip:
@@ -1094,7 +1217,14 @@ class TradingEngine:
             logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s, livello %.4f): %s",
                         self.symbol, hit.reason, hit.bar, hit.price, gate)
             return position, None, None, gate
-        order = self.executor.execute(OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason))
+        order, skipped = self.executor.send(
+            OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason), since=_now(),
+            client_id=make_client_id(hit.bar, self.symbol, "SELL", self.strategy.name))
+        if order is None:
+            # Già inviata o simbolo bloccato per esito incerto (voce 99): lo stato non avanza, come con il cancello.
+            logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s): %s",
+                        self.symbol, hit.reason, hit.bar, skipped)
+            return position, None, None, skipped
         if order.status != STATUS_FILLED:
             logger.error("Uscita della strategia su %s rifiutata dal broker (%s sulla candela %s): %s",
                          self.symbol, hit.reason, hit.bar, order.reason)

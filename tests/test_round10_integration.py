@@ -113,11 +113,15 @@ def _bot_cycles(cfg, data, strategy=None, risk=None):
     return eng, broker, signals
 
 
+CONTROL_STATUS_KEYS = {"uncertain_symbols", "kill_switch"}      # voci 99/102: campi di /api/status oltre a quelli del giro 10
+
+
 def _stable_signal(s: dict) -> dict:
     """Il segnale senza ora del calcolo, id e ora dell'ordine, impronta del codice della strategia e hash delle chiusure nella chiave."""
     out = {k: v for k, v in s.items() if k != "evaluated_at"}
     if isinstance(out.get("order"), dict):
-        out["order"] = {k: v for k, v in out["order"].items() if k not in ("id", "timestamp")}
+        # client_id (voci 99/102): identificativo come id e timestamp, i suoi valori li provano i test nuovi.
+        out["order"] = {k: v for k, v in out["order"].items() if k not in ("id", "timestamp", "client_id")}
     if isinstance(out.get("signal_key"), dict):
         # `closes` è l'hash dei byte esatti delle chiusure: come `dataset_sha256`, cambia con la CPU (vedi _canon).
         out["signal_key"] = {k: v for k, v in out["signal_key"].items() if k not in ("code", "closes")}
@@ -473,7 +477,9 @@ def test_defaults_bot_status_backtest_and_site_are_the_same_as_before_round_10()
     # Unica differenza ammessa: la chiave strategy_exits (null con gli stop spenti) in /api/status e in status().
     for where in (("status", "keys"), ("bot", "status_keys")):
         ref_keys, new_keys = REFERENCE[where[0]][where[1]], got[where[0]][where[1]]
-        assert set(new_keys) - set(ref_keys) == {"strategy_exits"} and not set(ref_keys) - set(new_keys), where
+        # Voci 99/102: /api/status ha in più anche i campi dei comandi d'emergenza (engine.status() no).
+        extra = {"strategy_exits"} | (CONTROL_STATUS_KEYS if where == ("status", "keys") else set())
+        assert set(new_keys) - set(ref_keys) == extra and not set(ref_keys) - set(new_keys), where
         got[where[0]][where[1]] = ref_keys
     _close(REFERENCE, got)
     # API e sito senza server: stessa risposta (a 10 cifre significative) per ogni variante, costi compresi.

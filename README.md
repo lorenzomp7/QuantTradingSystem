@@ -1002,6 +1002,60 @@ variabile è impostata. Nella dashboard la chiave si inserisce in alto a destra.
 curl -X POST -H "X-API-Key: $CONTROL_API_KEY" https://quant.<IP-con-i-trattini>.sslip.io/api/bot/start
 ```
 
+#### Ordini con nome fisso e comandi d'emergenza (voci 99 e 102)
+
+**`client_id` (voce 99).** Ogni ordine del bot ha un `client_id` fisso, `AAAAMMGG-HHMM-SIMBOLO-lato-regola`, con
+data e ora UTC della **candela chiusa che ha dato il segnale** (non l'ora del ciclo), il lato in minuscolo
+(`buy`/`sell`) e la regola (il nome della strategia; `manual_flatten-<Idempotency-Key>` per «Chiudi tutto e ferma», legato al comando e non alla candela; senza chiave, l'ora del comando), per esempio
+`20240305-1400-BTC-USD-buy-moving_average_crossover`. `Order.id` resta casuale. Prima di inviare, l'`Executor`
+cerca il `client_id` fra gli ordini del broker: se c'è già non invia e scrive nel log «ordine già inviato» con il
+`client_id` (`signal["skipped"]` lo dice); il `PaperBroker` fa lo stesso controllo anche dentro `place_order`, sotto
+il lock, quindi due motori sullo stesso broker non mandano due ordini. Gli ordini senza `client_id` (backtest a
+eventi, sito senza server) restano com'erano: la chiave `client_id` non c'è nel loro JSON. Il `client_id` protegge due motori che vedono lo stesso broker e la stessa candela rifatta dopo un crash; due
+processi sullo stesso archivio SQLite li ferma invece il blocco dell'archivio (il secondo ha gli ordini sospesi), e
+due copie separate di `status.json` e `broker.json` sono due conti distinti. Il `client_id` sta nel
+conto salvato (`broker.json`, archivio SQLite, colonna `raw` della tabella `orders`).
+
+**Esito incerto.** Un broker vero, dopo un timeout o un errore di rete successivo all'invio, solleva
+`OrderOutcomeUnknown` (non è uno stato d'ordine: `ORDER_STATUSES` non cambia). Il motore rilegge conto e ordini:
+se c'è un ordine con quel `client_id` usa quello (posizione aggiornata, nessun secondo invio); se non c'è, nessun
+nuovo invio, il simbolo entra in `uncertain_symbols`, avviso nel log (ERROR) e in `/api/status`, e i nuovi ordini
+su quel simbolo (anche le vendite) sono saltati con il motivo in `signal["skipped"]` (non è `orders_blocked`). Il
+blocco si toglie solo a mano: `POST /api/bot/unblock?symbol=SPY` (protetto; il simbolo è nella query, non nel corpo,
+perché CORS ammette solo `X-API-Key` e `Idempotency-Key`; 404 se non è bloccato, 422 se il simbolo non è valido) o il
+pulsante «Sblocca SIMBOLO» (con conferma). Il `PaperBroker` non produce mai un esito incerto: l'opzione
+`simulate_unknown_next` serve solo ai test e non è raggiungibile da configurazione o API. Alpaca e ccxt restano
+segnaposto, il broker predefinito resta `paper`.
+
+**«Chiudi tutto e ferma» e `kill_switch` (voce 102).** `POST /api/bot/flatten` (protetto, `Idempotency-Key`
+facoltativo come per `run-once`: un doppio tocco con la stessa chiave vende una volta) salva `kill_switch = true`,
+ferma il bot e vende l'intera posizione al prezzo dell'ultimo ciclo (`last_prices`, slippage del broker come per
+ogni vendita) con motivo `manual_flatten`. Con `kill_switch` attivo nessun nuovo BUY (anche dopo un riavvio o la
+presa della staffetta); vendite, stop delle protezioni e uscite della strategia passano. `POST /api/bot/resume`
+(protetto) lo toglie, ma non riavvia il bot: serve «Avvia». Senza posizione: solo fermo e `kill_switch`. Sul server
+di riserva con la VM su `flatten` risponde 409 come `run-once`; se un ciclo non finisce entro 60 s risponde 409 senza
+vendere (il `kill_switch` resta attivo). Il `kill_switch` è il campo dello stato che la voce 43 chiamava così
+(non è una variabile d'ambiente). Dopo «Riprendi» un BUY con lo stesso `client_id` di uno già eseguito nella stessa
+candela resta «già inviato»: il BUY torna possibile dalla candela successiva.
+
+**Dove restano `kill_switch` e `uncertain_symbols`.** `/api/status` e `status.json` li riportano (`kill_switch`
+booleano, `uncertain_symbols` elenco di `{symbol, client_id, side, since}`; `engine.status()` non cambia). Si
+ricaricano da: archivio SQLite (`STATE_DB_PATH`, colonne `snapshots.kill_switch` e `snapshots.uncertain_symbols`,
+aggiunte da sole agli archivi vecchi) e `status.json` del branch `bot-state` (un valore di forma sbagliata ferma
+la run con l'errore in pagina: mai una ripartenza con il blocco tolto). Limiti:
+
+- **VM:** il blocco resta dopo un riavvio solo se `STATE_DB_PATH` è acceso, e oggi sulla VM non lo è (serve la
+  variabile e un volume in `deploy/compose.yml`): senza archivio un riavvio riparte da un conto nuovo con
+  `kill_switch` spento, come già succede al conto. Accenderlo è una voce a parte.
+- **Staffetta su Render:** la VM espone `kill_switch` in `/health` (fuori da `standby`, che legge la sentinella);
+  la sonda lo legge e, alla presa del bot, Render lo copia nel suo motore (solo da spento ad acceso, mai il
+  contrario). Se Render si riavvia mentre la VM è già giù, non lo sa. Premuto su Render, vale su Render finché non
+  si riavvia (come lo stop a mano).
+- **Salvataggio:** `uncertain_symbols` si salva a fine ciclo; un crash proprio lì lo perde, ma il `client_id`
+  protegge comunque la stessa candela. Il `kill_switch` si salva prima e dopo la vendita d'emergenza.
+- I pulsanti «Chiudi tutto e ferma», «Riprendi» e «Sblocca» non ci sono nel sito senza server; le righe
+  «Interruttore d'emergenza» e «Ordini bloccati (esito incerto)» sì, da `status.json`.
+
 ### Esecuzione locale
 
 ```bash

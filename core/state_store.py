@@ -79,7 +79,9 @@ _SCHEMA = (
         last_signal TEXT,
         risk_state TEXT,
         last_rejection TEXT,
-        cycles INTEGER NOT NULL)""",
+        cycles INTEGER NOT NULL,
+        kill_switch INTEGER NOT NULL DEFAULT 0,
+        uncertain_symbols TEXT)""",
     """CREATE TABLE IF NOT EXISTS orders (
         id TEXT PRIMARY KEY,
         timestamp TEXT, symbol TEXT, side TEXT, quantity REAL, price REAL, status TEXT,
@@ -309,7 +311,15 @@ class StateStore:
                 con.execute("INSERT INTO meta (key, value) VALUES ('version', ?)", (str(SCHEMA_VERSION),))
                 con.execute("COMMIT")
                 self._created = not existed
-            elif "equity_snapshots" in tables:
+            else:
+                # Archivi di prima delle voci 99 e 102: colonne kill_switch e uncertain_symbols aggiunte
+                # (kill_switch 0 e nessun simbolo bloccato nelle righe di prima).
+                snap_cols = {r[1] for r in con.execute("PRAGMA table_info(snapshots)")}
+                if "snapshots" in tables and "kill_switch" not in snap_cols:
+                    con.execute("ALTER TABLE snapshots ADD COLUMN kill_switch INTEGER NOT NULL DEFAULT 0")
+                if "snapshots" in tables and "uncertain_symbols" not in snap_cols:
+                    con.execute("ALTER TABLE snapshots ADD COLUMN uncertain_symbols TEXT")
+            if tables and "equity_snapshots" in tables:
                 # Archivio del giro 4: colonna order_reason aggiunta (vuota nelle righe di prima).
                 columns = {r[1] for r in con.execute("PRAGMA table_info(equity_snapshots)")}
                 if "order_reason" not in columns:
@@ -354,8 +364,8 @@ class StateStore:
             raise StateStoreError("archivio non aperto")
         try:
             row = self._con.execute(
-                "SELECT broker_state, signal_history, last_signal, risk_state, last_rejection, cycles, saved_at "
-                "FROM snapshots WHERE id = 1").fetchone()
+                "SELECT broker_state, signal_history, last_signal, risk_state, last_rejection, cycles, saved_at, "
+                "kill_switch, uncertain_symbols FROM snapshots WHERE id = 1").fetchone()
             history = {t: self._con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in _HISTORY_TABLES}
             known = {r[0] for r in self._con.execute("SELECT id FROM orders")}
         except sqlite3.Error as exc:
@@ -366,9 +376,11 @@ class StateStore:
                                       f"({', '.join(f'{t}: {n}' for t, n in history.items())}): non è un archivio "
                                       "nuovo")
             return None
-        broker_state, hist, last_signal, risk_state, rejection, cycles, saved_at = row
+        broker_state, hist, last_signal, risk_state, rejection, cycles, saved_at, kill_switch, uncertain = row
         if isinstance(cycles, bool) or not isinstance(cycles, int) or cycles < 0:
             raise StateStoreError(f"archivio illeggibile: cycles={cycles!r}")
+        if kill_switch not in (0, 1) or isinstance(kill_switch, bool):
+            raise StateStoreError(f"archivio illeggibile: kill_switch={kill_switch!r}")
         try:
             snap = {
                 "broker_state": _loads("broker_state", broker_state, dict),
@@ -378,6 +390,8 @@ class StateStore:
                 "last_rejection": _loads("last_rejection", rejection, list),
                 "cycles": cycles,
                 "saved_at": saved_at,
+                "kill_switch": bool(kill_switch),
+                "uncertain_symbols": _loads("uncertain_symbols", uncertain, list) or [],
             }
         except StateStoreError as exc:
             raise StateStoreError(f"archivio illeggibile: {exc}") from exc
@@ -410,7 +424,7 @@ class StateStore:
 
     def record_cycle(self, *, broker_state: dict, signal: dict, signal_history: list, risk_state: dict | None,
                      last_rejection: tuple | None, cycles: int, symbol: str, account: dict | None,
-                     equity_row: bool) -> None:
+                     equity_row: bool, kill_switch: bool = False, uncertain_symbols: list | None = None) -> None:
         """
         Scrive un ciclo in una transazione: istantanea (il conto solo se è cambiato), ordini non
         ancora archiviati, equity (se `equity_row`: solo su dati veri) e segnale (se è cambiato).
@@ -429,7 +443,8 @@ class StateStore:
             con.execute("BEGIN IMMEDIATE")
             try:
                 self._write_snapshot(con, None if broker_json == self._last_broker_json else broker_json,
-                                     signal_history, signal, risk_state, last_rejection, cycles)
+                                     signal_history, signal, risk_state, last_rejection, cycles,
+                                     kill_switch, uncertain_symbols)
                 for order in orders:
                     self._insert_order(con, order)
                 if equity_row and account is not None:
@@ -453,6 +468,53 @@ class StateStore:
         self.writes += 1
         self.last_write_at = _now()
         self.last_error = None
+
+    def record_controls(self, *, broker_state: dict, kill_switch: bool, uncertain_symbols: list) -> None:
+        """
+        Scrittura fuori ciclo (voci 99 e 102: sblocco, vendita d'emergenza, riprendi): aggiorna in una
+        transazione `kill_switch` e `uncertain_symbols` dell'istantanea e, se è cambiato, il conto con gli
+        ordini nuovi. Il resto dell'istantanea (segnali, cicli) resta com'è; senza istantanea ne crea una vuota.
+        """
+        if self._con is None:
+            raise StateStoreError("archivio non aperto")
+        broker_json = _dumps(broker_state)
+        orders = [o for o in list(broker_state.get("orders", [])) + list(broker_state.get("rejected_orders", []))
+                  if isinstance(o, dict) and o.get("id") and o["id"] not in self._known_orders]
+        flags = (int(bool(kill_switch)), _dumps(list(uncertain_symbols)))
+        with self._lock:
+            self._check_identity()
+            con = self._con
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                if broker_json != self._last_broker_json or not self._has_snapshot(con):
+                    if self._has_snapshot(con):
+                        con.execute("UPDATE snapshots SET saved_at = ?, broker_state = ?, kill_switch = ?, "
+                                    "uncertain_symbols = ? WHERE id = 1", (_now(), broker_json) + flags)
+                    else:
+                        con.execute("INSERT INTO snapshots (id, saved_at, broker_state, signal_history, cycles, "
+                                    "kill_switch, uncertain_symbols) VALUES (1, ?, ?, '[]', 0, ?, ?)",
+                                    (_now(), broker_json) + flags)
+                else:
+                    con.execute("UPDATE snapshots SET saved_at = ?, kill_switch = ?, uncertain_symbols = ? "
+                                "WHERE id = 1", (_now(),) + flags)
+                for order in orders:
+                    self._insert_order(con, order)
+                con.execute("COMMIT")
+            except BaseException:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+        if broker_json != self._last_broker_json:
+            self.broker_writes += 1
+        self._last_broker_json = broker_json
+        self._known_orders.update(o["id"] for o in orders)
+        self.writes += 1
+        self.last_write_at = _now()
+        self.last_error = None
+
+    @staticmethod
+    def _has_snapshot(con) -> bool:
+        return con.execute("SELECT 1 FROM snapshots WHERE id = 1").fetchone() is not None
 
     def failed(self, exc: BaseException) -> None:
         """Registra una scrittura non riuscita (si vede in `status`)."""
@@ -480,22 +542,26 @@ class StateStore:
         return con.execute("DELETE FROM equity_snapshots WHERE timestamp < ?", (cutoff,)).rowcount
 
     @staticmethod
-    def _write_snapshot(con, broker_json, history, last_signal, risk_state, rejection, cycles) -> None:
+    def _write_snapshot(con, broker_json, history, last_signal, risk_state, rejection, cycles,
+                        kill_switch=False, uncertain_symbols=None) -> None:
         values = (_now(), _dumps(list(history)), _dumps(last_signal),
                   None if risk_state is None else _dumps(risk_state),
-                  None if rejection is None else _dumps(list(rejection)), int(cycles))
+                  None if rejection is None else _dumps(list(rejection)), int(cycles),
+                  int(bool(kill_switch)), _dumps(list(uncertain_symbols or [])))
         if broker_json is None:            # conto invariato: non si riscrive il JSON più grande
             cur = con.execute("UPDATE snapshots SET saved_at = ?, signal_history = ?, last_signal = ?, "
-                              "risk_state = ?, last_rejection = ?, cycles = ? WHERE id = 1", values)
+                              "risk_state = ?, last_rejection = ?, cycles = ?, kill_switch = ?, "
+                              "uncertain_symbols = ? WHERE id = 1", values)
             if cur.rowcount == 1:
                 return
             raise sqlite3.DatabaseError("istantanea mancante nell'archivio")
         con.execute(
             "INSERT INTO snapshots (id, saved_at, broker_state, signal_history, last_signal, risk_state, "
-            "last_rejection, cycles) VALUES (1, ?, ?, ?, ?, ?, ?, ?) "
+            "last_rejection, cycles, kill_switch, uncertain_symbols) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET saved_at = excluded.saved_at, broker_state = excluded.broker_state, "
             "signal_history = excluded.signal_history, last_signal = excluded.last_signal, "
-            "risk_state = excluded.risk_state, last_rejection = excluded.last_rejection, cycles = excluded.cycles",
+            "risk_state = excluded.risk_state, last_rejection = excluded.last_rejection, cycles = excluded.cycles, "
+            "kill_switch = excluded.kill_switch, uncertain_symbols = excluded.uncertain_symbols",
             (values[0], broker_json) + values[1:])
 
     @staticmethod
