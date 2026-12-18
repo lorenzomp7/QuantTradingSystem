@@ -51,6 +51,8 @@ ROUTES_86F6501 = {
     ("POST", "/api/bot/run-once"), ("POST", "/api/bot/start"), ("POST", "/api/bot/stop"), ("POST", "/api/jobs"),
     ("POST", "/api/jobs/{job_id}/cancel"),
 }
+# Voci 99/102: comandi d'emergenza (protetti), le sole rotte in più oltre a NEW_ROUTE.
+CONTROL_ROUTES = {("POST", "/api/bot/unblock")}
 I13_KEYS = {"symbol", "initial_capital", "source", "rows"}
 
 
@@ -85,7 +87,7 @@ def test_defaults_are_those_of_86f6501_except_the_round_11_keys_and_endpoint(ref
         assert set(eq) == I13_KEYS and all(set(r) == set(EQUITY_ROW_FIELDS) for r in eq["rows"])
         assert client.get("/api/bot/equity/monthly").status_code == 200
     routes = {(m, rt.path) for rt in main.app.routes for m in (getattr(rt, "methods", None) or ()) if m != "HEAD"}
-    assert routes == ROUTES_86F6501 | {NEW_ROUTE}, routes ^ (ROUTES_86F6501 | {NEW_ROUTE})
+    assert routes == ROUTES_86F6501 | {NEW_ROUTE} | CONTROL_ROUTES, routes ^ (ROUTES_86F6501 | {NEW_ROUTE} | CONTROL_ROUTES)
 
 
 @pytest.fixture

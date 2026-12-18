@@ -291,3 +291,35 @@ def test_old_archive_gets_the_new_columns(tmp_path, monkeypatch):
     con = sqlite3.connect(path)
     assert con.execute("SELECT kill_switch FROM snapshots").fetchone()[0] == 0
     con.close()
+
+
+# ------------------------------------------------------------------ 20-22: POST /api/bot/unblock
+def test_unblock_then_new_orders_are_possible(blocked_bot, caplog):
+    bot = blocked_bot
+    with TestClient(main.app) as client, caplog.at_level(logging.WARNING):
+        r = client.post("/api/bot/unblock", params={"symbol": "X"}, headers=AUTH)
+        assert r.status_code == 200, r.text
+        assert r.json()["symbol"] == "X" and r.json()["uncertain_symbols"] == []
+        assert client.get("/api/status").json()["uncertain_symbols"] == []
+    assert any(r.levelno == logging.WARNING and "sbloccato" in r.getMessage() for r in caplog.records)
+    signal = bot.cycle(1)          # candela nuova: il BUY parte
+    assert signal["action"] == "BUY" and bot.broker.get_position("X") > 0
+
+
+def test_unblock_validates_the_symbol(blocked_bot):
+    with TestClient(main.app) as client:
+        assert client.post("/api/bot/unblock", params={"symbol": "ALTRO"}, headers=AUTH).status_code == 404
+        for bad in ("", "x" * 33, "a b", "a/b", "<script>"):
+            assert client.post("/api/bot/unblock", params={"symbol": bad}, headers=AUTH).status_code == 422, bad
+        assert client.post("/api/bot/unblock", headers=AUTH).status_code == 422
+        assert [e["symbol"] for e in client.get("/api/status").json()["uncertain_symbols"]] == ["X"]
+
+
+def test_unblock_without_key_is_rejected_like_the_other_commands(blocked_bot):
+    with TestClient(main.app) as client:
+        stop = client.post("/api/bot/stop")
+        assert stop.status_code == 401
+        for headers in ({}, {"X-API-Key": "sbagliata"}):
+            r = client.post("/api/bot/unblock", params={"symbol": "X"}, headers=headers)
+            assert r.status_code == 401 and r.json() == stop.json()
+        assert [e["symbol"] for e in client.get("/api/status").json()["uncertain_symbols"]] == ["X"]

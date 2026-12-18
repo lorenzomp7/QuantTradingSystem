@@ -11,6 +11,7 @@ Avvia un server FastAPI che espone:
     POST /api/bot/start       -> avvia il loop di trading        (protetto)
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
+    POST /api/bot/unblock     -> toglie un simbolo da uncertain_symbols (?symbol=, protetto; voce 99)
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
     GET  /api/bot/equity/monthly -> mesi del conto paper del bot, Buy & Hold e medie dei mesi interi (reserve)
@@ -283,6 +284,24 @@ async def stop_bot() -> dict:
         detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia, "
                    "la VM torna o Render si riavvia (per esempio a ogni push su main)")
     return {"stopped": stopped, "running": engine.is_running, "detail": detail}
+
+
+_SYMBOL_PATTERN = r"^[A-Za-z0-9.^=_-]+$"
+
+
+@app.post("/api/bot/unblock", tags=["bot"], dependencies=[Depends(require_api_key)])
+async def unblock_symbol(symbol: str = Query(..., min_length=1, max_length=32, pattern=_SYMBOL_PATTERN)) -> dict:
+    """
+    Toglie `symbol` da `uncertain_symbols` (voce 99): un ordine dall'esito incerto lo aveva bloccato e chi
+    sblocca ha controllato a mano il broker. Il simbolo va nella query (non nel corpo: CORS non ammette
+    `Content-Type`). 404 se il simbolo non è bloccato.
+    """
+    try:
+        out = engine.unblock(symbol)
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"{symbol} non è bloccato per esito incerto") from None
+    return out
 
 
 # «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header

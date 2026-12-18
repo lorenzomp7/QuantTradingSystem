@@ -564,6 +564,18 @@ class TradingEngine:
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
 
+    def unblock(self, symbol: str) -> dict:
+        """
+        Toglie `symbol` da `uncertain_symbols` (voce 99, POST /api/bot/unblock) e salva subito nell'archivio.
+        `KeyError` se non è bloccato. Il blocco si toglie solo a mano: nessuna risoluzione automatica.
+        """
+        blocked = self.executor.uncertain_symbols.pop(symbol)
+        logger.warning("Simbolo %s sbloccato a mano (ordine %s con esito incerto): nuovi ordini di nuovo possibili.",
+                       symbol, blocked.get("client_id"))
+        saved = self._save_controls()
+        return {"symbol": symbol, "uncertain_symbols": self.controls_status()["uncertain_symbols"],
+                "saved": saved, "detail": f"{symbol} sbloccato: i nuovi ordini sono di nuovo possibili"}
+
     def _save_controls(self) -> bool:
         """
         Salva subito nell'archivio, fuori ciclo, i campi dei comandi d'emergenza (e il conto con gli ordini
