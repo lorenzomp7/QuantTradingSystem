@@ -323,3 +323,20 @@ def test_unblock_without_key_is_rejected_like_the_other_commands(blocked_bot):
             r = client.post("/api/bot/unblock", params={"symbol": "X"}, headers=headers)
             assert r.status_code == 401 and r.json() == stop.json()
         assert [e["symbol"] for e in client.get("/api/status").json()["uncertain_symbols"]] == ["X"]
+
+
+def test_two_engines_loading_the_same_archive_send_one_order(tmp_path, monkeypatch):
+    """
+    Due TradingEngine sullo stesso stato salvato (archivio SQLite) e lo stesso segnale: un solo ordine.
+    Attenzione: qui NON protegge il client_id ma il blocco dell'archivio (lock `flock`): il secondo motore ha
+    l'archivio sospeso e i suoi ordini sono sospesi. Il client_id protegge invece due motori che vedono lo
+    stesso broker (test sopra) o la stessa candela rifatta dopo un crash. Due copie separate di status.json e
+    broker.json non sono «lo stesso stato»: ognuna avrebbe il suo conto.
+    """
+    path = tmp_path / "state.db"
+    a, fa = _engine(path, monkeypatch, signals=[1])
+    b, fb = _engine(path, monkeypatch, signals=[1])          # stesso file, mentre A lo tiene aperto
+    assert b.store_block is not None and a.store_block is None
+    out_a, out_b = _cycles(a, fa, 1)[0], _cycles(b, fb, 1)[0]
+    assert out_a["order"] is not None and out_b["order"] is None and out_b["orders_blocked"]
+    assert len(a.broker.orders) == 1 and b.broker.orders == []

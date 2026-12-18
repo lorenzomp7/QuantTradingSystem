@@ -1011,7 +1011,9 @@ data e ora UTC della **candela chiusa che ha dato il segnale** (non l'ora del ci
 cerca il `client_id` fra gli ordini del broker: se c'è già non invia e scrive nel log «ordine già inviato» con il
 `client_id` (`signal["skipped"]` lo dice); il `PaperBroker` fa lo stesso controllo anche dentro `place_order`, sotto
 il lock, quindi due motori sullo stesso broker non mandano due ordini. Gli ordini senza `client_id` (backtest a
-eventi, sito senza server) restano com'erano: la chiave `client_id` non c'è nel loro JSON. Il `client_id` sta nel
+eventi, sito senza server) restano com'erano: la chiave `client_id` non c'è nel loro JSON. Il `client_id` protegge due motori che vedono lo stesso broker e la stessa candela rifatta dopo un crash; due
+processi sullo stesso archivio SQLite li ferma invece il blocco dell'archivio (il secondo ha gli ordini sospesi), e
+due copie separate di `status.json` e `broker.json` sono due conti distinti. Il `client_id` sta nel
 conto salvato (`broker.json`, archivio SQLite, colonna `raw` della tabella `orders`).
 
 **Esito incerto.** Un broker vero, dopo un timeout o un errore di rete successivo all'invio, solleva
