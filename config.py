@@ -174,7 +174,11 @@ class Settings:
     # --- Dati di mercato ----------------------------------------------------
     # "yahoo" = dati reali via yfinance (fallback automatico su mock se fallisce)
     # "mock"  = serie sintetica (Geometric Brownian Motion), nessuna rete richiesta
+    # "alpaca" = azioni ed ETF USA da Alpaca (piano Basic, feed IEX; voce 105), chiavi solo da ALPACA_API_KEY_ID e
+    # ALPACA_API_SECRET_KEY nell'ambiente (mai qui: non si salvano in Settings); il resto resta su Yahoo.
     data_source: str = field(default_factory=lambda: os.getenv("DATA_SOURCE", "yahoo").lower())
+    # DATA_FALLBACK=yahoo (facoltativo): con DATA_SOURCE=alpaca, se Alpaca non risponde si usa Yahoo (ripiego dichiarato).
+    data_fallback: str | None = field(default_factory=lambda: os.getenv("DATA_FALLBACK", "").strip().lower() or None)
     # Default: crypto (mercato aperto 24/7) su candele da 5 minuti -> segnali
     # più volte al giorno. Per azioni su base giornaliera: SYMBOL=SPY,
     # DATA_INTERVAL=1d, DATA_PERIOD=2y.
@@ -402,6 +406,15 @@ class Settings:
         if mode not in ("off", "not_sell", "buy"):
             raise ValueError(f"RATING_FILTER deve essere off, not_sell o buy (vuota = off), ricevuto {raw!r}")
         object.__setattr__(self, "rating_filter", mode)
+        # Fonte dei dati (voce 105): un valore sconosciuto o le chiavi mancanti fermano l'avvio.
+        if self.data_source not in ("yahoo", "mock", "alpaca"):
+            raise ValueError(f"DATA_SOURCE deve essere yahoo, mock o alpaca, ricevuto {self.data_source!r}")
+        if self.data_fallback not in (None, "yahoo"):
+            raise ValueError(f"DATA_FALLBACK deve essere vuota o yahoo, ricevuto {self.data_fallback!r}")
+        if self.data_source == "alpaca" and not all(os.getenv(n, "").strip() for n in ("ALPACA_API_KEY_ID",
+                                                                                      "ALPACA_API_SECRET_KEY")):
+            raise ValueError("DATA_SOURCE=alpaca richiede ALPACA_API_KEY_ID e ALPACA_API_SECRET_KEY "
+                             "(solo variabili d'ambiente)")
 
 _DEFAULT_STRATEGY = "moving_average_crossover"     # = strategy.quant_model.DEFAULT_STRATEGY (un test lo controlla)
 _STRATEGY_PARAMS_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto {raw}"

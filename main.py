@@ -628,7 +628,7 @@ def _load_lens(req: BacktestRequest, lens_interval: str) -> LensSpec:
         error = f"{type(exc).__name__}: {exc}"[:LENS_ERROR_CHARS]
         logger.warning("Lente %s per %r non scaricata (%r): regola prudente", lens_interval, req.symbol, error)
         return make_lens_spec(lens_interval, period, reason=LENS_FETCH_REASON.format(lens=lens_interval, error=error))
-    if info.source == "mock" or info.fallback:
+    if info.source == "mock" or info.mock_fallback:
         return make_lens_spec(lens_interval, period, reason=LENS_MOCK_REASON.format(lens=lens_interval))
     if frame is None or not len(frame):
         return make_lens_spec(lens_interval, period, reason=LENS_EMPTY_REASON.format(lens=lens_interval))
@@ -1204,7 +1204,7 @@ async def data_health() -> JSONResponse:
             except ValueError as exc:     # indice non valido: il bot non valuterebbe questi dati
                 short = str(exc)
         # Qualità delle candele (voce 25): sospende gli ordini solo con DATA_QUALITY_BLOCK, come nel ciclo.
-        quality = engine.candle_quality(data, closed)
+        quality = engine.candle_quality(data, closed, info.source)
         # Anche l'archivio illeggibile (STATE_DB_PATH) sospende gli ordini: stesso motivo del ciclo.
         blocked = "; ".join(r for r in (order_block_reason(info), short, engine.store_block,
                                         engine.quality_block(quality)) if r) or None

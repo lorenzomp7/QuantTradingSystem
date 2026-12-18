@@ -573,7 +573,11 @@ def test_defaults_backtest_api_is_the_same_as_before_round_9(ref_now, name, q):
     # Unica differenza ammessa (contratto I19): assumptions.sizing ha in più «sizer».
     sizing = dict(body["assumptions"]["sizing"])
     assert sizing.pop("sizer") == ("fixed" if name == "fixed" else "percent")
-    got = {"metrics": {k: body["metrics"].get(k) for k in keys}, "assumptions": {**body["assumptions"], "sizing": sizing},
+    # Seconda differenza ammessa (voce 100): candle_quality ha in più suspicious_bars e last_suspicious_bar.
+    quality = {k: v for k, v in body["assumptions"]["candle_quality"].items()
+               if k not in ("suspicious_bars", "last_suspicious_bar")}
+    got = {"metrics": {k: body["metrics"].get(k) for k in keys},
+           "assumptions": {**body["assumptions"], "sizing": sizing, "candle_quality": quality},
            "trades_count": len(body["trades"]), "trades_ends": [body["trades"][0], body["trades"][-1]]}
     _close(REFERENCE["api"][name], got, name)
 

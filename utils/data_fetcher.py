@@ -3,8 +3,11 @@ utils/data_fetcher.py
 =====================
 Recupero dei dati di mercato (OHLCV).
 
-Due sorgenti:
+Tre sorgenti:
     * "yahoo" -> dati storici reali via `yfinance` (nessuna API key richiesta).
+    * "alpaca" -> (voce 105) azioni ed ETF USA dalle Market Data API v2 di Alpaca, piano Basic, feed IEX; chiavi solo
+                 da ALPACA_API_KEY_ID e ALPACA_API_SECRET_KEY (variabili d'ambiente). Crypto, forex, indici e simboli
+                 non USA restano su Yahoo; con `fallback="yahoo"` Yahoo subentra anche se Alpaca non risponde.
     * "mock"  -> serie sintetica generata con un Geometric Brownian Motion
                  (GBM), deterministica grazie a un seed: utile per test,
                  sviluppo offline e come fallback se Yahoo non risponde
@@ -20,6 +23,7 @@ import functools
 import threading
 import time
 import zlib
+from collections import deque
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -63,6 +67,23 @@ _INTERVAL_TO_FREQ = {
 }
 
 
+# Alpaca (voce 105). Nessun import di rete a livello di modulo (regola di Pyodide): `os`, `json` e `urllib` stanno
+# dentro le funzioni che li usano; niente `config` (le chiavi si leggono dall'ambiente).
+ALPACA_SOURCE = "alpaca-iex"
+ALPACA_BARS_URL = "https://data.alpaca.markets/v2/stocks/{symbol}/bars"
+ALPACA_TIMEFRAMES = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "30m": "30Min", "60m": "1Hour", "1h": "1Hour",
+                     "1d": "1Day"}
+ALPACA_MAX_REQUESTS_PER_MINUTE = 200      # piano Basic, in comune per processo
+ALPACA_429_DELAYS = (1.0, 2.0, 4.0)       # attese in secondi dopo un 429; poi errore, mai raffiche di tentativi
+ALPACA_MAX_PAGES = 50
+ALPACA_KEY_ENV = ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY")
+ALPACA_MAX_START = "2016-01-01"           # period="max": lo storico IEX parte da lì
+ALPACA_ERROR_CHARS = 200                  # un messaggio d'errore di Alpaca non supera questi caratteri
+# Giorni di calendario di ogni periodo (la tabella di Yahoo conta giorni di borsa).
+_ALPACA_PERIOD_DAYS = {"1d": 1, "5d": 5, "7d": 7, "1mo": 30, "60d": 60, "3mo": 91, "6mo": 182, "1y": 365, "2y": 730,
+                       "5y": 1826, "10y": 3652}
+
+
 class DataFetchError(RuntimeError):
     """Sollevata quando non è possibile ottenere dati validi."""
 
@@ -94,6 +115,11 @@ class DataInfo:
     def fallback(self) -> bool:
         return self.source != self.requested_source
 
+    @property
+    def mock_fallback(self) -> bool:
+        """Ripiego sulla serie mock (prezzi finti, ordini sospesi); il ripiego su Yahoo (voce 105) non lo è."""
+        return self.fallback and self.source == "mock"
+
     def to_dict(self) -> dict:
         out = asdict(self)
         out["fallback"] = self.fallback
@@ -114,10 +140,13 @@ class MarketDataFetcher:
     """
 
     def __init__(self, source: str = "yahoo", cache_ttl_seconds: int = 300,
-                 max_cache_entries: int = MAX_CACHE_ENTRIES) -> None:
-        if source not in {"yahoo", "mock"}:
+                 max_cache_entries: int = MAX_CACHE_ENTRIES, fallback: str | None = None) -> None:
+        if source not in {"yahoo", "mock", "alpaca"}:
             raise ValueError(f"Sorgente dati non supportata: {source!r}")
+        if fallback not in (None, "yahoo"):
+            raise ValueError(f"Ripiego dati non supportato: {fallback!r} (vuoto o yahoo)")
         self.source = source
+        self.fallback = fallback
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_cache_entries = max(int(max_cache_entries), 1)
         self._cache: dict[tuple, _CacheEntry] = {}
@@ -168,24 +197,12 @@ class MarketDataFetcher:
                 self.last_info = entry.info
                 return entry.data.copy(), entry.info
 
-        warnings: list[str] = []
-        if self.source == "yahoo":
-            try:
-                df = fetch_yahoo(symbol, period, interval)
-                used = "yahoo"
-            except Exception as exc:  # rete assente, rate limit, ticker errato...
-                logger.warning("Yahoo Finance non disponibile (%s): uso dati mock.", exc)
-                warnings.append(f"Yahoo non disponibile ({type(exc).__name__}: {str(exc)[:200]}): serie mock")
-                df = generate_mock_ohlcv(symbol, period, interval)
-                used = "mock"
-        else:
-            df = generate_mock_ohlcv(symbol, period, interval)
-            used = "mock"
+        df, requested, used, warnings = self._download(symbol, period, interval)
 
         info = DataInfo(
             symbol=symbol.upper(),
             interval=interval,
-            requested_source=self.source,
+            requested_source=requested,
             source=used,
             rows=len(df),
             last_bar=df.index[-1].isoformat() if len(df) else None,
@@ -215,8 +232,217 @@ class MarketDataFetcher:
         with self._lock:
             self._cache.clear()
 
+    def _download(self, symbol: str, period: str, interval: str) -> tuple:
+        """
+        (dati, fonte chiesta, fonte usata, avvisi) per un download. Yahoo e mock come sempre; con `alpaca` (voce 105):
+        titolo USA con intervallo supportato -> Alpaca (`alpaca-iex`); altro -> Yahoo con una nota; Alpaca che non
+        risponde -> Yahoo se `fallback="yahoo"` (ripiego dichiarato), altrimenti la serie mock.
+        """
+        warnings: list[str] = []
+        if self.source == "alpaca":
+            note = alpaca_route(symbol, interval)
+            if note is None:
+                try:
+                    return fetch_alpaca(symbol, period, interval), ALPACA_SOURCE, ALPACA_SOURCE, warnings
+                except Exception as exc:  # rete assente, 429, chiavi, simbolo...
+                    reason = f"Alpaca non disponibile ({type(exc).__name__}: {str(exc)[:ALPACA_ERROR_CHARS]})"
+                    if self.fallback == "yahoo":
+                        logger.warning("%s: ripiego su Yahoo.", reason)
+                        try:
+                            return fetch_yahoo(symbol, period, interval), ALPACA_SOURCE, "yahoo", [
+                                f"{reason}: ripiego su Yahoo"]
+                        except Exception as exc2:  # noqa: BLE001
+                            warnings.append(reason)
+                            df, used = self._yahoo_or_mock(symbol, period, interval, warnings, exc2)
+                            return df, ALPACA_SOURCE, used, warnings
+                    logger.warning("%s: uso dati mock.", reason)
+                    warnings.append(f"{reason}: serie mock")
+                    return generate_mock_ohlcv(symbol, period, interval), ALPACA_SOURCE, "mock", warnings
+            warnings.append(note)
+            df, used = self._yahoo_or_mock(symbol, period, interval, warnings)
+            return df, "yahoo", used, warnings
+        if self.source == "yahoo":
+            df, used = self._yahoo_or_mock(symbol, period, interval, warnings)
+            return df, "yahoo", used, warnings
+        return generate_mock_ohlcv(symbol, period, interval), self.source, "mock", warnings
+
+    @staticmethod
+    def _yahoo_or_mock(symbol, period, interval, warnings, error=None) -> tuple:
+        """(dati, fonte usata): Yahoo, o la serie mock se non risponde (`error`: l'errore già avuto da Yahoo)."""
+        try:
+            if error is not None:
+                raise error
+            return fetch_yahoo(symbol, period, interval), "yahoo"
+        except Exception as exc:  # rete assente, rate limit, ticker errato...
+            logger.warning("Yahoo Finance non disponibile (%s): uso dati mock.", exc)
+            warnings.append(f"Yahoo non disponibile ({type(exc).__name__}: {str(exc)[:200]}): serie mock")
+            return generate_mock_ohlcv(symbol, period, interval), "mock"
+
 
 # ---------------------------------------------------------------- Sorgenti
+class _RateLimiter:
+    """Al massimo `max_calls` richieste ogni `per_seconds` (finestra mobile); `acquire()` aspetta se serve."""
+
+    def __init__(self, max_calls: int, per_seconds: float) -> None:
+        self.max_calls = int(max_calls)
+        self.per_seconds = float(per_seconds)
+        self._calls: deque = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = _clock()
+                while self._calls and now - self._calls[0] >= self.per_seconds:
+                    self._calls.popleft()
+                if len(self._calls) < self.max_calls:
+                    self._calls.append(now)
+                    return
+                wait = self._calls[0] + self.per_seconds - now
+            _sleep(wait)                      # fuori dal lucchetto: gli altri thread non restano bloccati
+
+
+_clock = time.monotonic                       # sostituibili nei test
+_sleep = time.sleep
+_ALPACA_LIMITER = _RateLimiter(ALPACA_MAX_REQUESTS_PER_MINUTE, 60.0)      # uno per processo
+
+
+def alpaca_keys() -> tuple[str, str]:
+    """(id, segreto) di Alpaca dall'ambiente; se mancano un errore che nomina solo le variabili, mai i valori."""
+    import os
+
+    values = tuple(os.environ.get(name, "").strip() for name in ALPACA_KEY_ENV)
+    if not all(values):
+        raise DataFetchError(f"Alpaca: servono {' e '.join(ALPACA_KEY_ENV)} (solo variabili d'ambiente)")
+    return values
+
+
+def alpaca_route(symbol: str, interval: str) -> str | None:
+    """
+    None se `symbol` con `interval` si scarica da Alpaca; altrimenti la nota per `DataInfo.warnings` (resta su
+    Yahoo): solo azioni ed ETF USA (calendario NYSE/Nasdaq, niente indici «^») e intervalli di `ALPACA_TIMEFRAMES`.
+    """
+    sym = str(symbol or "").strip().upper()
+    tail = "dati da Yahoo (DATA_SOURCE=alpaca)"
+    if interval not in ALPACA_TIMEFRAMES:
+        return f"{sym}: intervallo {interval} non disponibile su Alpaca: {tail}"
+    if sym.startswith("^"):
+        return f"{sym}: indice, non disponibile su Alpaca: {tail}"
+    try:
+        from utils import market_calendar        # qui: nel sito senza server il modulo può mancare
+    except ImportError:
+        return f"{sym}: calendario delle borse non disponibile: {tail}"
+    if market_calendar.exchange_for(sym) != "XNYS":
+        return f"{sym}: non è un titolo USA (Alpaca dà solo azioni ed ETF USA): {tail}"
+    return None
+
+
+def _alpaca_request(url: str, params: dict, headers: dict, timeout: float = 30) -> tuple:
+    """(codice HTTP, intestazioni, corpo in byte) di una GET; un errore HTTP è un codice, non un'eccezione."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    req = urllib.request.Request(f"{url}?{urllib.parse.urlencode(params)}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - URL fisso https
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+def _alpaca_get(url: str, params: dict, headers: dict) -> dict:
+    """Una pagina di barre: limitatore comune, con 429 attese `ALPACA_429_DELAYS` poi errore; mai gli header nei messaggi."""
+    import json
+
+    for attempt in range(len(ALPACA_429_DELAYS) + 1):
+        _ALPACA_LIMITER.acquire()
+        try:
+            status, _headers, body = _alpaca_request(url, params, headers)
+        except OSError as exc:                    # rete assente, timeout (il messaggio non contiene header)
+            raise DataFetchError(f"Alpaca: richiesta non riuscita ({type(exc).__name__})") from None
+        except DataFetchError:
+            raise
+        except Exception:                         # es. ValueError per caratteri di controllo nella chiave: il testo
+            raise DataFetchError("Alpaca: richiesta non riuscita (errore nella richiesta)") from None  # può citarla
+        if status != 429:
+            break
+        if attempt < len(ALPACA_429_DELAYS):
+            _sleep(ALPACA_429_DELAYS[attempt])
+    else:
+        raise DataFetchError(f"Alpaca: troppe richieste (429) dopo {len(ALPACA_429_DELAYS)} attese")
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
+    if status != 200:
+        raise DataFetchError(f"Alpaca: HTTP {status}: {text[:ALPACA_ERROR_CHARS]}"[:ALPACA_ERROR_CHARS])
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        raise DataFetchError("Alpaca: risposta non valida (JSON illeggibile)") from None
+    if not isinstance(payload, dict):
+        raise DataFetchError("Alpaca: risposta non valida")
+    return payload
+
+
+def _alpaca_start(period: str, now: pd.Timestamp) -> pd.Timestamp:
+    """Inizio dello storico per `period` (giorni di calendario; ytd dal 1° gennaio; max dal 2016)."""
+    now = pd.Timestamp(now)
+    if period == "max":
+        return pd.Timestamp(ALPACA_MAX_START)
+    if period == "ytd":
+        return pd.Timestamp(year=now.year, month=1, day=1)
+    if period not in _ALPACA_PERIOD_DAYS:
+        raise DataFetchError(f"Alpaca: periodo non supportato: {period!r}")
+    return now - pd.Timedelta(days=_ALPACA_PERIOD_DAYS[period])
+
+
+def fetch_alpaca(symbol: str, period: str = "2y", interval: str = "1d", *, now: pd.Timestamp | None = None
+                 ) -> pd.DataFrame:
+    """
+    Barre storiche di un titolo USA dalle Market Data API v2 di Alpaca (feed IEX, piano Basic): paginazione con
+    `next_page_token`, dati giornalieri rettificati (`adjustment=all`), indice in UTC senza fuso e colonne come
+    Yahoo. Chiavi da `alpaca_keys()`. `DataFetchError` se mancano le chiavi, per un errore HTTP, per troppe
+    richieste (429), per troppe pagine o senza barre.
+    """
+    import urllib.parse
+
+    key_id, secret = alpaca_keys()
+    timeframe = ALPACA_TIMEFRAMES.get(interval)
+    if timeframe is None:
+        raise DataFetchError(f"Alpaca: intervallo non supportato: {interval!r}")
+    period = clamp_period(period, interval)
+    start = _alpaca_start(period, pd.Timestamp(now) if now is not None else utc_now())
+    params = {"timeframe": timeframe, "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 10000, "feed": "iex",
+              "sort": "asc"}
+    if timeframe == "1Day":
+        params["adjustment"] = "all"
+        params["start"] = start.normalize().strftime("%Y-%m-%dT%H:%M:%SZ")    # le barre giornaliere partono a mezzanotte
+    headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret, "Accept": "application/json"}
+    url = ALPACA_BARS_URL.format(symbol=urllib.parse.quote(str(symbol).strip().upper().replace("-", "."), safe="."))
+    bars: list = []
+    token = None
+    for _ in range(ALPACA_MAX_PAGES):
+        payload = _alpaca_get(url, {**params, **({"page_token": token} if token else {})}, headers)
+        bars.extend(payload.get("bars") or [])
+        token = payload.get("next_page_token")
+        if not token:
+            break
+    else:
+        raise DataFetchError(f"Alpaca: oltre {ALPACA_MAX_PAGES} pagine di barre per {symbol!r}: dati incompleti")
+    if not bars:
+        raise DataFetchError(f"Alpaca: nessuna barra restituita per {symbol!r}")
+    try:
+        frame = pd.DataFrame({
+            "open": [b["o"] for b in bars], "high": [b["h"] for b in bars], "low": [b["l"] for b in bars],
+            "close": [b["c"] for b in bars], "volume": [b["v"] for b in bars]},
+            index=pd.to_datetime([b["t"] for b in bars], utc=True))
+    except (KeyError, TypeError, ValueError):
+        raise DataFetchError("Alpaca: barre in un formato non valido") from None
+    try:
+        return normalize_ohlcv(frame)
+    except (TypeError, ValueError):               # prezzi non numerici: mai il testo della risposta nel messaggio
+        raise DataFetchError("Alpaca: barre con prezzi non validi") from None
+
+
 def fetch_yahoo(symbol: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
     """Scarica dati storici da Yahoo Finance tramite yfinance."""
     import yfinance as yf  # import lazy: non serve se si usa solo il mock
@@ -344,7 +570,7 @@ def order_block_reason(info: DataInfo, now: pd.Timestamp | None = None) -> str |
     Regola del punto 1 del Piano: si opera solo sulla fonte richiesta e con
     dati recenti. Il ripiego sulla serie mock non è mai silenzioso.
     """
-    if info.fallback:
+    if info.mock_fallback:
         return f"dati {info.source} al posto di {info.requested_source}: nessun ordine"
     if info.rows == 0 or info.last_bar is None:
         return "nessun dato: nessun ordine"

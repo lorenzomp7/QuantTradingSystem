@@ -50,11 +50,18 @@ METRIC_KEYS = ("total_return_pct", "cagr_pct", "sharpe_ratio", "max_drawdown_pct
 STATUS_VALUES = ("strategy", "strategy_params", "params")
 # Giro 11 (contratti I24, I25, I26): chiavi nuove fuori dall'impronta, i campi di prima restano quelli di 1cd0334.
 ROUND11_KEYS = ("relative_metrics", "risk_profile", "monthly_summary")
+# Voce 100: candle_quality ha due chiavi nuove (candele anomale); i valori di riferimento non cambiano.
+SUSPICIOUS_KEYS = ("suspicious_bars", "last_suspicious_bar")
 
 
 def _before_round11(body: dict) -> dict:
-    """La risposta di /api/backtest senza le chiavi nuove del giro 11 (ROUND11_KEYS)."""
-    return {k: v for k, v in body.items() if k not in ROUND11_KEYS}
+    """La risposta di /api/backtest senza le chiavi nuove del giro 11 (ROUND11_KEYS) e della voce 100 (SUSPICIOUS_KEYS)."""
+    out = {k: v for k, v in body.items() if k not in ROUND11_KEYS}
+    quality = (out.get("assumptions") or {}).get("candle_quality")
+    if isinstance(quality, dict):
+        out["assumptions"] = {**out["assumptions"],
+                              "candle_quality": {k: v for k, v in quality.items() if k not in SUSPICIOUS_KEYS}}
+    return out
 
 
 def _canon(x):

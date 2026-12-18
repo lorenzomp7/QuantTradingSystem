@@ -18,6 +18,8 @@ Qualità delle candele OHLCV (voce 25 del Piano, contratto I14): una funzione pu
       "errors": [str],               # prezzi ≤ 0 o non numerici, high < low
       "warnings": [str],             # buchi, volume a zero
       "calendar": {"name", "label", "holidays_through"},   # giro 7, contratto I18 (utils/market_calendar.py)
+      "suspicious_bars": int | None,       # voce 100: candele anomale (None: 1d o più lunghe, non controllate)
+      "last_suspicious_bar": str | None,   # ultima candela anomala (ISO)
     }
 
 Giro 7 (contratto I18): `validate_ohlcv(data, interval, market, symbol=None)`; con `symbol` e un calendario
@@ -55,6 +57,12 @@ mercato (`market` come `strategy.metrics.infer_market`):
 * `stocks`: intraday solo dentro lo stesso giorno (la notte e il fine settimana sono normali);
   giornaliere oltre 4 giorni di calendario (fine settimana più un festivo); settimanali oltre 10.
 * `1mo` e `3mo`: buchi non controllati (`gaps` = None).
+
+Candele anomale (voce 100, `suspicious_bars`): solo intraday (candele sotto il giorno). Una candela è sospetta se il suo
+close dista dalla mediana dei close delle 20 candele precedenti più di 8 volte la MAD di quelle stesse candele (MAD
+minima 0,1% della mediana) e dista altrettanto anche dal close precedente: un salto vero che resta segnala solo la
+prima candela. Usa solo candele precedenti (niente look-ahead); le prime 20 candele non sono mai sospette. Solo
+informazione e avviso: non cambia `ok` né `errors`.
 """
 
 from __future__ import annotations
@@ -71,11 +79,16 @@ except ImportError:      # pragma: no cover - solo in un sito senza server costr
 
 MARKETS = ("crypto", "forex", "stocks")
 REPORT_KEYS = ("ok", "bars", "interval", "market", "gaps", "nonpositive_prices", "high_below_low", "zero_volume",
-               "last_bad_bar", "errors", "warnings", "calendar")
+               "last_bad_bar", "errors", "warnings", "calendar", "suspicious_bars", "last_suspicious_bar")
 GENERIC_CALENDAR = {"name": None, "label": "regola generica", "holidays_through": None}
 RECENT_WINDOW_MINUTES = 60
 PRICE_COLUMNS = ("open", "high", "low", "close")
 GAP_FACTOR = 1.5
+# Candela anomala (voce 100): close lontano più di K volte la MAD dalla mediana delle WINDOW candele precedenti.
+SUSPICIOUS_WINDOW = 20
+SUSPICIOUS_K = 8
+SUSPICIOUS_MAD_FLOOR = 0.001      # MAD minima: 0,1% della mediana (serie piatte)
+IEX_SOURCE = "alpaca-iex"         # = utils.data_fetcher.ALPACA_SOURCE (un test li confronta): fonte con i buchi di IEX
 
 _UNITS = {"m": "min", "h": "h", "d": "D", "wk": "W"}
 
@@ -209,6 +222,30 @@ def recent_gaps(data: pd.DataFrame, interval: str, market: str, symbol=None,
     return out
 
 
+def suspicious_bars(data: pd.DataFrame, window: int = SUSPICIOUS_WINDOW, k: float = SUSPICIOUS_K) -> np.ndarray:
+    """
+    Maschera delle candele anomale (voce 100), usa solo `close`. Per ogni candela i ≥ `window`: `med` è la mediana dei
+    close i-window..i-1, `mad` la mediana di |close - med| sugli stessi, soglia = k × max(mad, 0,1% di |med|). Sospetta
+    se |close_i - med| e |close_i - close_(i-1)| superano la soglia (la seconda condizione fa segnalare solo la prima
+    candela di un salto che resta). Le prime `window` candele e i close non finiti sono False. Solo candele
+    precedenti: la maschera di una candela non cambia aggiungendo dati dopo.
+    """
+    close = pd.to_numeric(data["close"], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
+    n = len(close)
+    out = np.zeros(n, dtype=bool)
+    if window < 1 or n <= window:
+        return out
+    prev = np.lib.stride_tricks.sliding_window_view(close, window)[: n - window]   # riga j: close j..j+window-1
+    med = np.median(prev, axis=1)
+    mad = np.median(np.abs(prev - med[:, None]), axis=1)
+    limit = k * np.maximum(mad, SUSPICIOUS_MAD_FLOOR * np.abs(med))
+    cur = close[window:]
+    with np.errstate(invalid="ignore"):
+        hit = (np.abs(cur - med) > limit) & (np.abs(cur - close[window - 1: n - 1]) > limit)
+    out[window:] = hit & np.isfinite(cur) & np.isfinite(limit)
+    return out
+
+
 def _n(count: int, one: str, many: str) -> str:
     """«1 candela», «2 candele»."""
     return f"{count} {one if count == 1 else many}"
@@ -225,14 +262,17 @@ def report_skeleton(interval: str, market: str) -> dict:
     """Dizionario I14 senza controllo (`ok` None, conteggi None): per chi non è riuscito a controllare."""
     return {"ok": None, "bars": None, "interval": str(interval), "market": str(market), "gaps": None,
             "nonpositive_prices": None, "high_below_low": None, "zero_volume": None, "last_bad_bar": None,
-            "errors": [], "warnings": [], "calendar": dict(GENERIC_CALENDAR)}
+            "errors": [], "warnings": [], "calendar": dict(GENERIC_CALENDAR),
+            "suspicious_bars": None, "last_suspicious_bar": None}
 
 
-def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None) -> dict:
+def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None, source=None) -> dict:
     """
     Qualità delle candele di `data` (vedi il docstring del modulo). Non modifica `data`. Con `symbol` i buchi
     intraday e giornalieri seguono il calendario della borsa (`utils.market_calendar`), dove le tabelle coprono
-    le date; altrove, e senza simbolo, la regola generica.
+    le date; altrove, e senza simbolo, la regola generica. Con `source="alpaca-iex"` (voce 105) e candele intraday i
+    buchi si contano uguale (`gaps`) ma l'avviso è «N minuti senza scambi su IEX»: IEX è una sola borsa e non ha
+    una candela per ogni minuto dei titoli poco scambiati.
     """
     if market not in MARKETS:
         raise ValueError(f"Mercato sconosciuto: {market!r} (attesi: {', '.join(MARKETS)})")
@@ -277,8 +317,23 @@ def validate_ohlcv(data: pd.DataFrame, interval: str, market: str, symbol=None) 
         out["gaps"] = int(gaps.sum())
         if out["gaps"]:
             last = int(np.flatnonzero(gaps)[-1])
-            out["warnings"].append(f"{_n(out['gaps'], 'buco', 'buchi')} nella serie (ultimo: da "
-                                   f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
+            if source == IEX_SOURCE and step < pd.Timedelta(days=1):
+                missing = int(round(sum((idx[g] - idx[g - 1] - step).total_seconds()
+                                        for g in np.flatnonzero(gaps)) / 60))
+                out["warnings"].append(f"{_n(missing, 'minuto', 'minuti')} senza scambi su IEX (ultimo da "
+                                       f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
+            else:
+                out["warnings"].append(f"{_n(out['gaps'], 'buco', 'buchi')} nella serie (ultimo: da "
+                                       f"{_iso(idx[last - 1])} a {_iso(idx[last])})")
+
+    if step is not None and step < pd.Timedelta(days=1) and "close" in data.columns:
+        sus = suspicious_bars(data)
+        out["suspicious_bars"] = int(sus.sum())
+        if out["suspicious_bars"]:
+            out["last_suspicious_bar"] = _iso(index[int(np.flatnonzero(sus)[-1])])
+            out["warnings"].append(f"{_n(out['suspicious_bars'], 'candela anomala', 'candele anomale')} (close lontano "
+                                   f"dalla mediana delle {SUSPICIOUS_WINDOW} precedenti; ultima: "
+                                   f"{out['last_suspicious_bar']})")
 
     if "volume" in data.columns and market != "forex":
         vol = pd.to_numeric(data["volume"], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)

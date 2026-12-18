@@ -1737,7 +1737,9 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
 | `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
 | `RENDER` | no | — | La imposta Render (`true`): con `AUTO_START_BOT=false` e senza `STANDBY_PRIMARY_URL` l'avvio scrive un avviso |
-| `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
+| `DATA_SOURCE` | no | `yahoo` | `yahoo`, `mock` o `alpaca` (voce 105, vedi «Alpaca come fonte dei dati» sotto la tabella); un valore diverso blocca l'avvio |
+| `DATA_FALLBACK` | no | vuota | Solo con `DATA_SOURCE=alpaca`: `yahoo` = se Alpaca non risponde si usa Yahoo (ripiego dichiarato in `data`, gli ordini continuano); vuota = serie mock e ordini sospesi, come per Yahoo. Altri valori bloccano l'avvio |
+| `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` | solo con `DATA_SOURCE=alpaca` | — | 🔐 **Segreti** per i **dati** di Alpaca (voce 105): solo variabili d'ambiente, mai nel repo né in `Settings`. **Sono un'altra coppia** rispetto a `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` del broker (segnaposto) |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |
 | `SHORT_WINDOW` / `LONG_WINDOW` | no | `20` / `50` | Finestre delle SMA |
@@ -1774,6 +1776,35 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `ALPACA_BASE_URL` | no | paper endpoint | `https://paper-api.alpaca.markets` |
 | `CCXT_EXCHANGE` / `CCXT_API_KEY` / `CCXT_SECRET` | se `BROKER=ccxt` | — | 🔐 **Segreti** dell'exchange |
 | `CCXT_SANDBOX` | no | `true` | Usa la testnet dell'exchange |
+
+**Alpaca come fonte dei dati (`DATA_SOURCE=alpaca`, voce 105).** Seconda fonte per le candele di **azioni ed ETF USA**,
+dalle Market Data API v2 di Alpaca (piano Basic gratuito, feed **IEX**) in `utils/data_fetcher.py`; per i simboli di
+`SYMBOL` che Alpaca non dà (crypto, forex, indici `^…`, borse non USA, intervalli diversi da 1m, 5m, 15m, 30m, 1h e 1d)
+si usa Yahoo, scritto in `data.warnings` («… dati da Yahoo (DATA_SOURCE=alpaca)»). La fonte usata compare come
+`alpaca-iex` in `data.source`, `last_data_source_used`, `signal.data_source` e nella riga «Sorgente dati»: nessuna chiave
+nuova nelle risposte. **Nessun ordine verso Alpaca**: il broker resta `paper`.
+
+- *Chiavi.* Si creano nella dashboard di Alpaca (account gratuito, anche solo paper), sezione API Keys: un id e un segreto.
+  Si passano **solo** come variabili d'ambiente `ALPACA_API_KEY_ID` e `ALPACA_API_SECRET_KEY` (in locale nel `.env`, che
+  non va nel repo); senza, l'avvio con `DATA_SOURCE=alpaca` si ferma con un errore che nomina le due variabili. Non sono
+  `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` del broker. Le chiavi non compaiono nei log, in `/api/status`, in
+  `/api/data-health` né nel sito senza server (che resta su Yahoo e sui dati salvati).
+- *Limiti del piano Basic.* 200 richieste al minuto (un limitatore comune per processo; ogni pagina di barre è una
+  richiesta) e solo il feed IEX. Con un 429 il bot aspetta 1, 2 e 4 secondi (il `Retry-After` non si usa) e poi dichiara
+  l'errore, senza raffiche di tentativi. Dati giornalieri rettificati (`adjustment=all`), indice in UTC senza fuso.
+- *`DATA_FALLBACK=yahoo`.* Se Alpaca non risponde si scarica da Yahoo: `requested_source` resta `alpaca-iex`, `source`
+  è `yahoo`, `fallback` è vero, e gli ordini **non** si sospendono; se anche Yahoo fallisce, o `DATA_FALLBACK` è vuota,
+  c'è la serie mock e gli ordini si sospendono come con Yahoo (`mock_fallback`).
+- *Differenze di IEX.* IEX è una sola borsa: i **volumi sono parziali** e i titoli poco scambiati hanno **minuti
+  senza candela**. Con `alpaca-iex` e candele intraday i buchi sono un avviso («N minuti senza scambi su IEX») e non
+  sospendono i BUY nemmeno con `DATA_QUALITY_BLOCK=true`; prezzi ≤ 0, high < low e candele anomale valgono come con
+  Yahoo. Su un titolo poco scambiato l'**ultima candela può essere «vecchia»**: oltre il limite di età (`max_bar_age`)
+  il bot sospende gli ordini per «dati vecchi».
+- *Confronto.* `python -m utils.data_health --compare SPY [--period 1mo --interval 1d]` scarica le stesse giornate da
+  Yahoo e da Alpaca e stampa per giorno candele, ultimo close e differenza in %, più i totali; esce con 0 solo se tutte
+  e due le fonti rispondono. Usa la rete e le chiavi, non fa ordini.
+- *Deploy.* `deploy/compose.yml` **non** passa le chiavi al container: finché non c'è una voce a parte, la fonte
+  `alpaca` funziona solo in locale (e non nei workflow).
 
 **Qualità delle candele (`DATA_QUALITY_BLOCK`, voce 25).** A ogni ciclo `utils/candle_checks.py` controlla le
 candele scaricate: errori (prezzi ≤ 0 o non numerici, high < low) e avvisi (buchi nella serie, volume a zero;
@@ -1826,6 +1857,32 @@ Nel bot senza VM `blocked_since` passa da una run all'altra in `status.json` (`q
 un avviso giallo, non una run rossa.
 Con il blocco acceso anche `/api/data-health` risponde 503 con il motivo: un buco recente (per esempio Yahoo che
 salta una candela crypto) fa fallire il `curl -f` del controllo dopo un deploy.
+
+*Candela anomala (voce 100).* Solo con candele **intraday** (sotto il giorno; 1d e più lunghe non si controllano:
+lì i salti grandi sono veri, i campi sono `null`) `suspicious_bars(data, window=20, k=8)` segnala una candela se il
+suo `close` dista dalla **mediana dei close delle 20 candele precedenti** più di **8 volte la MAD** di quelle stesse
+candele (MAD minima **0,1% della mediana**, per le serie piatte) **e** dista altrettanto anche dal close della
+candela precedente: così un salto vero, che resta allo stesso livello, segnala solo la prima candela. Usa solo
+candele precedenti (niente look-ahead) e le prime 20 non sono mai sospette. Il conteggio e l'ultima candela sono in
+`quality.suspicious_bars` e `quality.last_suspicious_bar` (con un avviso in `warnings`, senza toccare `ok` né
+`errors`), nelle ipotesi del backtest (`assumptions.candle_quality`, solo conteggio: i risultati non cambiano, nel
+browser come sul server). Nel bot, se l'**ultima candela chiusa** è sospetta, **nessun nuovo BUY in quel ciclo**
+(sempre, anche con `DATA_QUALITY_BLOCK` spento): `block_reasons` contiene `"suspicious_bar"`, `window.suspicious_bar`
+la candela, il motivo è in `orders_blocked` (e `/api/data-health` risponde 503 per quel ciclo) e nei log un WARNING
+una volta sola per candela. Con `DATA_QUALITY_BLOCK=true` anche le **uscite della strategia** non usano la candela sospetta: il SELL da
+segnale a 0 aspetta la candela successiva (solo quello: qualsiasi uscita con un motivo di rischio, come
+`RISK_STOP_LOSS_PCT` e gli altri motivi delle protezioni, passa subito); per `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`,
+`TRAILING_PCT` la candela sospetta **non conta mai come candela d'uscita**, nemmeno ai cicli dopo: la sorveglianza la
+salta (nessuna uscita su di essa e il suo massimo non entra nel picco del trailing), livelli e stato avanzano sulle
+candele normali, e uno stop già scattato su una candela normale precedente parte subito. Quindi un tick sbagliato
+che poi torna al prezzo normale non fa vendere; se il prezzo resta basso, lo stop scatta sulla candela dopo, con il
+suo prezzo. Con il blocco spento la sorveglianza è quella di prima (stessa del backtest).
+*Limite noto:* le medie mobili e gli indicatori contengono il valore anomalo per alcune candele; un incrocio nato da
+un tick sbagliato non è annullato: il blocco ferma solo il BUY sulla candela sospetta. Una candela anomala non azzera nemmeno
+l'attesa del primo incrocio (`ENTRY_AFTER_NEW_CROSS`), e un segnale che torna a 0 proprio su una candela anomala fa
+slittare di una candela il rientro dopo un'uscita della strategia. Dopo un riavvio il picco del trailing si ricostruisce
+dai massimi disponibili, compreso un eventuale massimo anomalo. Cambiare `window` e `k` vuol dire cambiare le costanti
+`SUSPICIOUS_WINDOW` e `SUSPICIOUS_K` di `utils/candle_checks.py`.
 
 **Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
 a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta

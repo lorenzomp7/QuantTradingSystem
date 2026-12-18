@@ -476,7 +476,7 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
     _write_json(state_dir / "logs.json", logs[-MAX_LOGS:])
 
     # Una riga per ciclo riuscito su dati veri: con la serie mock di ripiego il prezzo è finto.
-    fallback = bool(engine.last_data_info and engine.last_data_info.fallback)
+    fallback = bool(engine.last_data_info and engine.last_data_info.mock_fallback)
     if enabled and not error and not fallback:
         acct, sig = status["account"], status["last_signal"] or {}
         order = sig.get("order") or {}

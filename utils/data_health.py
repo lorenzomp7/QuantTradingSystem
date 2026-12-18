@@ -5,6 +5,7 @@ Controllo della fonte dati con simboli "canarino".
 
     python -m utils.data_health            # esce con 1 se una fonte non è sana
     python -m utils.data_health --output report.json
+    python -m utils.data_health --compare SPY [--period 1mo --interval 1d]   # Yahoo contro Alpaca (voce 105)
 
 Per ogni canarino scarica i dati da Yahoo **senza** ripiego sulla serie mock
 e ne controlla schema, valori e freschezza. Ogni controllo gira in un
@@ -80,6 +81,52 @@ def check_frame(frame: pd.DataFrame, interval: str, now: pd.Timestamp | None = N
     return {"status": "healthy", **out}
 
 
+def _by_day(frame: pd.DataFrame) -> dict:
+    """{giorno ISO: (candele, ultimo close)} di un DataFrame OHLCV (giorni UTC dell'indice)."""
+    out = {}
+    for day, rows in frame.groupby(frame.index.date):
+        out[day.isoformat()] = (int(len(rows)), float(rows["close"].iloc[-1]))
+    return out
+
+
+def compare(symbol: str, period: str = "1mo", interval: str = "1d", *, yahoo=None, alpaca=None) -> dict:
+    """
+    Stesse giornate da Yahoo e da Alpaca (voce 105): per giorno `yahoo_bars`, `alpaca_bars`, `yahoo_close`,
+    `alpaca_close` (ultimo close del giorno) e `diff_pct` (Alpaca contro Yahoo, in %), più i `totals`. Nessun ordine,
+    nessuna importazione del motore o del broker. `ok` è vero solo se tutte e due le fonti rispondono; altrimenti
+    `errors` dice quale e perché (mai le chiavi).
+    """
+    from utils import data_fetcher
+
+    yahoo = yahoo or data_fetcher.fetch_yahoo
+    alpaca = alpaca or data_fetcher.fetch_alpaca
+    frames, errors = {}, {"yahoo": None, "alpaca": None}
+    for name, fetch in (("yahoo", yahoo), ("alpaca", alpaca)):
+        try:
+            frames[name] = _by_day(fetch(symbol, period, interval))
+        except Exception as exc:  # rete, rate limit, chiavi, simbolo
+            frames[name] = {}
+            errors[name] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    days, diffs = [], []
+    for day in sorted(set(frames["yahoo"]) | set(frames["alpaca"])):
+        y_bars, y_close = frames["yahoo"].get(day, (0, None))
+        a_bars, a_close = frames["alpaca"].get(day, (0, None))
+        diff = (a_close - y_close) / y_close * 100 if y_close and a_close is not None else None
+        if diff is not None:
+            diffs.append(abs(diff))
+        days.append({"date": day, "yahoo_bars": y_bars, "alpaca_bars": a_bars, "yahoo_close": y_close,
+                     "alpaca_close": a_close, "diff_pct": diff})
+    return {
+        "ok": errors["yahoo"] is None and errors["alpaca"] is None,
+        "symbol": symbol, "period": period, "interval": interval, "errors": errors, "days": days,
+        "totals": {"days": len(days), "common_days": len(diffs),
+                   "yahoo_bars": sum(v[0] for v in frames["yahoo"].values()),
+                   "alpaca_bars": sum(v[0] for v in frames["alpaca"].values()),
+                   "max_abs_diff_pct": max(diffs) if diffs else None,
+                   "mean_abs_diff_pct": sum(diffs) / len(diffs) if diffs else None},
+    }
+
+
 def probe(symbol: str, period: str, interval: str) -> dict:
     """Scarica da Yahoo senza ripiego e controlla il risultato."""
     from utils import data_fetcher
@@ -126,11 +173,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inline", action="store_true", help="niente processi separati (per i test)")
     parser.add_argument("--timeout", type=int, default=PROBE_TIMEOUT_SECONDS)
     parser.add_argument("--probe", nargs=3, metavar=("SYMBOL", "PERIOD", "INTERVAL"), help=argparse.SUPPRESS)
+    parser.add_argument("--compare", metavar="SIMBOLO", help="confronta Yahoo e Alpaca sulle stesse giornate "
+                        "(servono ALPACA_API_KEY_ID e ALPACA_API_SECRET_KEY nell'ambiente)")
+    parser.add_argument("--period", default="1mo", help="periodo di --compare (predefinito 1mo)")
+    parser.add_argument("--interval", default="1d", help="intervallo di --compare (predefinito 1d)")
     args = parser.parse_args(argv)
 
     if args.probe:  # processo figlio: una riga JSON su stdout
         print(json.dumps(probe(*args.probe)))
         return 0
+
+    if args.compare:    # voce 105: Yahoo contro Alpaca, esce con 0 solo se tutte e due rispondono
+        report = compare(args.compare, args.period, args.interval)
+        text = json.dumps(report, indent=2)
+        print(text)
+        if args.output:
+            args.output.write_text(text + "\n", encoding="utf-8")
+        return 0 if report["ok"] else 1
 
     report = run(inline=args.inline, timeout=args.timeout)
     text = json.dumps(report, indent=2)
