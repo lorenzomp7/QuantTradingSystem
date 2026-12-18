@@ -1280,7 +1280,7 @@ function standbyText(sb) {
 // Giro 7 (I18): poi il calendario con cui si contano i buchi («calendario NYSE/Nasdaq, festività fino al 2027» o
 // «regola generica») e, nello stato del bot, i motivi per cui i nuovi BUY sono sospesi (`block_reasons`, con i buchi
 // dell'ultima ora da `window.recent_gaps`). Una risposta senza queste chiavi (server di prima) dà il testo di prima.
-const BLOCK_REASONS = { candle_errors: "candele con errori", recent_gaps: "buchi nelle candele dell'ultima ora" };
+const BLOCK_REASONS = { candle_errors: "candele con errori", recent_gaps: "buchi nelle candele dell'ultima ora", suspicious_bar: "candela anomala (prezzo lontanissimo dalle precedenti)" };
 function qualityText(q) {
   if (!q || typeof q !== "object") return null;
   const list = (v) => Array.isArray(v) ? v.filter(x => typeof x === "string" && x) : [];

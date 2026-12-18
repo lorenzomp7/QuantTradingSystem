@@ -102,8 +102,6 @@ def test_known_limit_a_true_overnight_gap_on_a_quiet_stock_is_flagged_once():
 
 
 # ------------------------------------------------------------------ Voce 100: dashboard
-@pytest.mark.xfail(strict=True, reason="BUG QA: la pagina non conosce il motivo «suspicious_bar» in BLOCK_REASONS, "
-                                       "quindi «nuovi BUY sospesi» non lo elenca (resta solo «Ordini sospesi»)")
 def test_dashboard_knows_the_suspicious_bar_block_reason():
     html = (ROOT / "templates" / "dashboard.html").read_text(encoding="utf-8")
     line = next(r for r in html.splitlines() if r.startswith("const BLOCK_REASONS"))
