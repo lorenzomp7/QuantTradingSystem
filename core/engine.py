@@ -120,6 +120,9 @@ def _naive_utc(value) -> pd.Timestamp:
 
 # Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
 # invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
+# Voce 102: con kill_switch attivo nessun nuovo BUY (vendite, stop e uscite della strategia passano).
+KILL_SWITCH_TEXT = ("BUY non inviato: kill_switch attivo (Chiudi tutto e ferma); si toglie con "
+                    "POST /api/bot/resume o «Riprendi»")
 SIGNAL_KEY_VERSION = 2
 
 # Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
@@ -498,6 +501,9 @@ class TradingEngine:
         # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
         # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
         self.order_gate: Callable[[], str | None] | None = None
+        # Interruttore d'emergenza (voce 102, il «kill_switch» della voce 43): campo dello stato, non una
+        # variabile d'ambiente. Con True nessun nuovo BUY; presa e rilascio della staffetta non lo toccano.
+        self.kill_switch = False
         # ENTRY_AFTER_NEW_CROSS: True finché, dopo l'avvio, non si è visto un segnale a 0 (niente BUY fino ad allora).
         self._await_cross = bool(getattr(cfg, "entry_after_new_cross", False))
         self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
@@ -551,6 +557,7 @@ class TradingEngine:
         self.broker = self.executor.broker = broker
         self.executor.last_rejection = tuple(rejection) if rejection else None
         self.executor.uncertain_symbols = uncertain          # voce 99: i simboli bloccati restano bloccati
+        self.kill_switch = bool(snap["kill_switch"])         # voce 102: e il kill_switch resta attivo
         self.signal_history.extend(snap["signal_history"])
         self.last_signal = snap["last_signal"]
         self.cycles = snap["cycles"]
@@ -588,7 +595,7 @@ class TradingEngine:
         try:
             state = self.broker.to_state()
             PaperBroker.from_state(json.loads(json.dumps(state)))
-            store.record_controls(broker_state=state, kill_switch=False,
+            store.record_controls(broker_state=state, kill_switch=self.kill_switch,
                                   uncertain_symbols=self.controls_status()["uncertain_symbols"])
         except Exception as exc:
             store.failed(exc)
@@ -625,7 +632,7 @@ class TradingEngine:
                 risk_state=self.protection.to_state() if self.protection is not None else None,
                 last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
                 account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)),
-                uncertain_symbols=self.controls_status()["uncertain_symbols"])
+                kill_switch=self.kill_switch, uncertain_symbols=self.controls_status()["uncertain_symbols"])
         except Exception as exc:
             store.failed(exc)
             logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
@@ -645,7 +652,8 @@ class TradingEngine:
 
     def controls_status(self) -> dict:
         """Campi dei comandi d'emergenza (voci 99 e 102) per /api/status e status.json; `status()` non cambia."""
-        return {"uncertain_symbols": [{"symbol": sym, **info}
+        return {"kill_switch": bool(self.kill_switch),
+                "uncertain_symbols": [{"symbol": sym, **info}
                                       for sym, info in sorted(self.executor.uncertain_symbols.items())]}
 
     @property
@@ -830,6 +838,9 @@ class TradingEngine:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
             if hard_block:
                 pass
+            elif target is not None and target.weight > 0 and position <= 0 and self.kill_switch:
+                skipped = KILL_SWITCH_TEXT             # solo BUY: SELL, stop delle protezioni e uscite passano
+                logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0 and quality_block:
                 pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
             elif target is not None and target.weight > 0 and position <= 0 and self.exits is not None \

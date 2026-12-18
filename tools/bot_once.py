@@ -266,6 +266,9 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             prev_blocked = 0
         # Simboli bloccati da un esito incerto (voce 99): forma sbagliata = stato non valido, ciclo non eseguito.
         prev_uncertain = parse_uncertain_symbols(prev.get("uncertain_symbols"))
+        prev_kill = prev.get("kill_switch", False)      # voce 102: assente = spento, non booleano = errore
+        if not isinstance(prev_kill, bool):
+            raise ValueError(f"status.json: kill_switch deve essere true o false, trovato {prev_kill!r}")
         prev_rejection = prev.get("last_rejection") or None
         if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
             raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
@@ -307,6 +310,7 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             logger.warning("%s", note)
             warnings.append(note)
     engine.executor.uncertain_symbols = prev_uncertain
+    engine.kill_switch = prev_kill
     engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")

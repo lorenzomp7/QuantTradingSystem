@@ -113,7 +113,7 @@ def _bot_cycles(cfg, data, strategy=None, risk=None):
     return eng, broker, signals
 
 
-CONTROL_STATUS_KEYS = {"uncertain_symbols"}      # voci 99/102: campi di /api/status oltre a quelli del giro 10
+CONTROL_STATUS_KEYS = {"uncertain_symbols", "kill_switch"}      # voci 99/102: campi di /api/status oltre a quelli del giro 10
 
 
 def _stable_signal(s: dict) -> dict:
