@@ -86,8 +86,8 @@ def test_b_excess_mean_is_the_event_mean_minus_the_baseline_mean_of_all_valid_da
 
 
 def test_b_down_and_up_gaps_are_separate():
-    opens = [100.0, 106.0, 100.0, 94.0, 100.0]
-    closes = [100.0, 107.0, 100.0, 93.0, 100.0]
+    opens = [100.0, 106.0, 100.0, 94.0, 93.0]
+    closes = [100.0, 107.0, 100.0, 93.0, 93.0]
     # giorno 1: gap +6% (apre 106 su close 100); giorno 2: gap -6,5% (100 su 107); giorno 3: -6% (94 su 100)
     out = gap_study(_df(opens, closes), (2, 6), fee_bps=0, slippage_bps=0)
     assert _row(out, 6, "up")["events"] == 1

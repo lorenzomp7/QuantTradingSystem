@@ -15,6 +15,8 @@ Studi per validare una strategia senza ingannarsi:
   contro la stessa misura su tutte le barre (punto 34).
 * `monte_carlo`: rimescola o ricampiona i trade chiusi, percentili di
   rendimento finale e drawdown (punto 17).
+* `gap_study` e `gap_pool`: dopo un'apertura in forte calo o rialzo rispetto alla chiusura precedente, l'esito
+  apertura → chiusura dello stesso giorno (costi compresi) contro quello di tutti i giorni (voce 103).
 
 Fonti, solo logica o riscritte da zero (nessun codice copiato):
 
@@ -689,6 +691,18 @@ def _pct(value) -> float | None:
     return round(float(value) * 100, 4) + 0.0 if value is not None else None
 
 
+def _outcome_summary(values: np.ndarray) -> dict:
+    """% positivi, media, mediana e peggiore di un vettore di esiti (frazioni), in punti percentuali; None se vuoto."""
+    if not len(values):
+        return {"positive_pct": None, "mean_pct": None, "median_pct": None, "worst_pct": None}
+    return {
+        "positive_pct": round(float((values > 0).mean()) * 100, 2),
+        "mean_pct": _pct(float(values.mean())),
+        "median_pct": _pct(np.median(values)),
+        "worst_pct": _pct(values.min()),
+    }
+
+
 def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[int] = (1, 5, 20),
                  entry: str = "close") -> dict:
     """
@@ -767,20 +781,21 @@ def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[
             per_event[int(t)][str(h)] = _pct(r)
         base_mean = float(outcome.mean()) if len(outcome) else None
         mean = float(ev.mean()) if len(ev) else None
+        summary, base_summary = _outcome_summary(ev), _outcome_summary(outcome)
         rows.append({
             "horizon": h,
             "events": len(ev),
             "excluded_events": int(len(events) - len(ev)),
-            "positive_pct": round(float((ev > 0).mean()) * 100, 2) if len(ev) else None,
-            "mean_pct": _pct(mean),
-            "median_pct": _pct(np.median(ev)) if len(ev) else None,
-            "worst_pct": _pct(ev.min()) if len(ev) else None,
+            "positive_pct": summary["positive_pct"],
+            "mean_pct": summary["mean_pct"],
+            "median_pct": summary["median_pct"],
+            "worst_pct": summary["worst_pct"],
             "fragility_ratio": round(f, 4) if len(ev) and (f := _fragility(ev)) is not None else None,
             "baseline": {
                 "bars": len(outcome),
-                "positive_pct": round(float((outcome > 0).mean()) * 100, 2) if len(outcome) else None,
-                "mean_pct": _pct(base_mean),
-                "median_pct": _pct(np.median(outcome)) if len(outcome) else None,
+                "positive_pct": base_summary["positive_pct"],
+                "mean_pct": base_summary["mean_pct"],
+                "median_pct": base_summary["median_pct"],
             },
             "excess_mean_pct": _pct(mean - base_mean) if mean is not None and base_mean is not None else None,
         })
@@ -792,6 +807,142 @@ def signal_study(strategy: BaseStrategy, data: pd.DataFrame, horizons: Sequence[
         "events": [{"date": fmt(sig.index[t]), "returns_pct": per_event[int(t)]} for t in events],
         "note": "qualità del segnale, non un rendimento ottenibile: niente costi, uscite né sovrapposizioni",
     }
+
+
+# ======================================================= Gap d'apertura (voce 103)
+GAP_THRESHOLDS_DEFAULT = (2, 4, 6)
+GAP_MIN_EVENTS = 30            # sotto questo numero di eventi: avviso «campione piccolo»
+_GAP_EPS = 1e-12               # tolleranza sulle soglie: un gap del -4% esatto è un evento a soglia 4
+GAP_NOTE = "numeri da verificare, non da usare; soglie fisse"
+
+
+def _gap_thresholds(thresholds) -> list:
+    values = list(thresholds)
+    if not values:
+        raise ValueError("thresholds deve contenere almeno una soglia.")
+    for v in values:
+        ok = isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+        if not (ok and np.isfinite(v) and 0 < v < 100):
+            raise ValueError("thresholds deve contenere numeri maggiori di 0 e minori di 100 (in %).")
+    if len(set(values)) != len(values):
+        raise ValueError("thresholds non deve avere ripetizioni.")
+    return values
+
+
+def _gap_costs(fee_bps, slippage_bps) -> tuple[float, float]:
+    for v in (fee_bps, slippage_bps):
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) \
+                or not (np.isfinite(v) and 0 <= v < 10_000):
+            raise ValueError("fee_bps e slippage_bps devono essere numeri finiti tra 0 (compreso) e 10000 (escluso).")
+    return float(fee_bps) / 1e4, float(slippage_bps) / 1e4
+
+
+def _gap_outcomes(data: pd.DataFrame, fee_bps: float, slippage_bps: float):
+    """
+    Per ogni giorno t >= 1 con open valido (finito e > 0): (indice, gap, esito). gap = open(t) / close(t − 1) − 1;
+    esito = close(t)(1 − s) / (open(t)(1 + s)) · (1 − c)² − 1 (ingresso all'apertura, uscita alla chiusura dello
+    stesso giorno, la forma del backtest con costi c e slippage s). Un close non valido è un errore.
+    """
+    fee, slip = _gap_costs(fee_bps, slippage_bps)
+    if "open" not in data.columns or "close" not in data.columns:
+        raise ValueError("Servono le colonne 'open' e 'close'.")
+    open_ = data["open"].to_numpy(dtype=float)
+    close = data["close"].to_numpy(dtype=float)
+    check_close(close, data.index)
+    if len(close) < 2:
+        return data.index[:0], np.empty(0), np.empty(0)
+    o, c, prev = open_[1:], close[1:], close[:-1]
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(o) & (o > 0)
+    o, c, prev = o[valid], c[valid], prev[valid]
+    gap = o / prev - 1
+    outcome = c * (1 - slip) / (o * (1 + slip)) * (1 - fee) ** 2 - 1
+    return data.index[1:][valid], gap, outcome
+
+
+def _gap_summary(gap: np.ndarray, outcome: np.ndarray, thresholds: list) -> tuple[dict, list]:
+    """Baseline (tutti i giorni validi) e righe per soglia e direzione (prima «down», poi «up»)."""
+    base = _outcome_summary(outcome)
+    base_mean = float(outcome.mean()) if len(outcome) else None
+    rows = []
+    for t in thresholds:
+        for direction in ("down", "up"):
+            with np.errstate(invalid="ignore"):
+                mask = gap <= -t / 100 + _GAP_EPS if direction == "down" else gap >= t / 100 - _GAP_EPS
+            ev = outcome[mask]
+            n = len(ev)
+            mean = float(ev.mean()) if n else None
+            ci = None
+            if n >= 2:
+                half = 1.96 * float(ev.std(ddof=1)) / float(np.sqrt(n))
+                ci = [_pct(mean - half), _pct(mean + half)]
+            rows.append({
+                "threshold": t, "direction": direction, "events": n, **_outcome_summary(ev),
+                "mean_ci95_pct": ci,
+                "excess_mean_pct": _pct(mean - base_mean) if mean is not None and base_mean is not None else None,
+                "sample_warning": n < GAP_MIN_EVENTS,
+            })
+    baseline = {"days": len(outcome), "positive_pct": base["positive_pct"], "mean_pct": base["mean_pct"],
+                "median_pct": base["median_pct"]}
+    return baseline, rows
+
+
+def gap_study(data: pd.DataFrame, thresholds: Sequence[float] = GAP_THRESHOLDS_DEFAULT, *, fee_bps: float,
+              slippage_bps: float) -> dict:
+    """
+    Studio dei gap d'apertura su candele **giornaliere** (voce 103): dopo un'apertura in forte calo o rialzo
+    rispetto alla chiusura precedente, il prezzo recupera o perde fino alla chiusura dello stesso giorno?
+
+    gap(t) = open(t) / close(t − 1) − 1, per t >= 1 con open valido (finito e > 0; gli altri giorni sono saltati;
+    un close non valido è un errore). Evento in calo a soglia s (in %): gap <= −s %; in rialzo: gap >= +s %
+    (tolleranza 1e-12). Esito: ingresso all'apertura (già nota quando si entra) e uscita alla chiusura dello stesso
+    giorno, con commissioni e slippage di un ingresso e di un'uscita: close(1 − s) / (open(1 + s)) · (1 − c)² − 1.
+    Niente look-ahead: l'esito del giorno t usa solo open(t), close(t) e close(t − 1) (un test lo prova per
+    troncamento). I costi sono obbligatori e per nome.
+
+    Per soglia e direzione (prima «down», poi «up»): eventi, % positivi, media, mediana, peggiore, intervallo di
+    confidenza al 95% della media (normale: media ± 1,96·sd/√n, None con meno di 2 eventi), `excess_mean_pct` =
+    media degli eventi − media della baseline (stesso esito su tutti i giorni validi, eventi compresi) e
+    `sample_warning` (meno di 30 eventi). Le soglie sono fisse (numeri > 0 e < 100, senza ripetizioni): niente
+    scelta sui risultati; se un giorno si sceglie, solo con `walk_forward`.
+
+    Esce con `events`: i giorni con un gap oltre la soglia più bassa, in ordine di data (data, gap e esito).
+    """
+    thr = _gap_thresholds(thresholds)
+    index, gap, outcome = _gap_outcomes(data, fee_bps, slippage_bps)
+    baseline, rows = _gap_summary(gap, outcome, thr)
+    low = min(thr)
+    with np.errstate(invalid="ignore"):
+        picked = np.flatnonzero((gap <= -low / 100 + _GAP_EPS) | (gap >= low / 100 - _GAP_EPS))
+    fmt = time_formatter(data.index)
+    return {
+        "thresholds": thr,
+        "fee_bps": fee_bps,
+        "slippage_bps": slippage_bps,
+        "days": len(outcome),
+        "start": fmt(index[0]) if len(index) else None,
+        "end": fmt(index[-1]) if len(index) else None,
+        "baseline": baseline,
+        "rows": rows,
+        "events": [{"date": fmt(index[i]), "gap_pct": _pct(gap[i]), "outcome_pct": _pct(outcome[i])}
+                   for i in picked],
+        "note": GAP_NOTE,
+    }
+
+
+def gap_pool(frames: Iterable[pd.DataFrame], thresholds: Sequence[float] = GAP_THRESHOLDS_DEFAULT, *,
+             fee_bps: float, slippage_bps: float) -> dict:
+    """
+    Gli stessi numeri di `gap_study` con gli eventi e la baseline di tutti i simboli messi insieme (ogni gap e
+    ogni giorno valgono uno, qualunque il simbolo). Senza `events`, `start` ed `end`.
+    """
+    thr = _gap_thresholds(thresholds)
+    parts = [_gap_outcomes(frame, fee_bps, slippage_bps) for frame in frames]
+    gap = np.concatenate([p[1] for p in parts]) if parts else np.empty(0)
+    outcome = np.concatenate([p[2] for p in parts]) if parts else np.empty(0)
+    baseline, rows = _gap_summary(gap, outcome, thr)
+    return {"thresholds": thr, "fee_bps": fee_bps, "slippage_bps": slippage_bps, "days": len(outcome),
+            "baseline": baseline, "rows": rows, "note": GAP_NOTE}
 
 
 # ======================================================= Monte Carlo
