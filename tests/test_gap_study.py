@@ -181,3 +181,159 @@ def test_e_days_with_invalid_open_are_skipped_and_invalid_close_is_an_error():
 def test_e_costs_are_required_by_name():
     with pytest.raises(TypeError):
         gap_study(_flat_with(), (2, 4, 6), 5, 5)
+
+
+# e) API e sito senza server: stesso risultato, senza rete
+import json  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from strategy.quant_model import StrategyParams  # noqa: E402
+from web import studies  # noqa: E402
+
+GAP_URL = "/api/backtest/gap-study"
+Q = {"symbol": "SPY", "period": "1y", "interval": "1d", "short_window": "10", "long_window": "30"}
+
+
+def _dump(obj) -> str:
+    return json.dumps(obj, sort_keys=True, allow_nan=False)
+
+
+def _api(params):
+    import main
+
+    with TestClient(main.app) as client:
+        return client.get(GAP_URL, params=params)
+
+
+@pytest.mark.parametrize("extra", [{"symbols": "SPY,QQQ"}, {"symbols": "SPY"}, {}, {"symbols": "SPY,QQQ", "fee_bps": "9",
+                                                                                      "slippage_bps": "5"}])
+def test_e_api_and_static_site_give_the_same_json(extra):
+    q = {**Q, **extra}
+    r = _api(q)
+    assert r.status_code == 200, r.text
+    texts = {s.upper(): None for s in studies.gap_symbols(q)}
+    mine = studies.gap_study(q, texts)
+    assert _dump(r.json()) == _dump(mine)
+    body = r.json()
+    assert body["thresholds"] == [2, 4, 6] and body["interval"] == "1d" and body["period"] == "1y"
+    assert [row["symbol"] for row in body["rows"]] == studies.gap_symbols(q)
+    assert body["failed_count"] == 0 and body["mock_count"] == len(body["rows"])
+    assert body["pooled"] is not None and body["pooled"]["days"] == sum(row["days"] for row in body["rows"])
+    assert body["fee_bps"] == float(extra.get("fee_bps", 5)) and body["slippage_bps"] == float(extra.get("slippage_bps", 0))
+
+
+def test_e_without_symbols_the_backtest_symbol_is_used():
+    assert studies.gap_symbols(Q) == ["SPY"]
+    assert studies.gap_symbols({**Q, "symbols": "spy, qqq"}) == ["SPY", "QQQ"]
+    assert studies.gap_symbols({**Q, "symbols": ""}) == ["SPY"]
+
+
+def test_e_a_single_row_equals_gap_study_on_the_same_data():
+    from utils.data_fetcher import generate_mock_ohlcv
+
+    body = _api({**Q, "symbols": "SPY"}).json()
+    data = generate_mock_ohlcv("SPY", "1y", "1d")
+    direct = gap_study(data, (2, 4, 6), fee_bps=5.0, slippage_bps=0.0)
+    row = body["rows"][0]
+    assert {k: row[k] for k in ("days", "start", "end", "baseline", "rows", "events")} == \
+        {k: direct[k] for k in ("days", "start", "end", "baseline", "rows", "events")}
+
+
+@pytest.mark.parametrize("interval", ["5m", "1h"])
+def test_e_intraday_candles_are_a_422_with_the_same_text_on_api_and_site(interval):
+    q = {**Q, "interval": interval, "period": "5d", "symbols": "SPY"}
+    r = _api(q)
+    assert r.status_code == 422
+    with pytest.raises(ValueError) as site:
+        studies.gap_study(q, None)
+    with pytest.raises(ValueError) as site_symbols:
+        studies.gap_symbols(q)
+    assert r.json()["detail"] == str(site.value) == str(site_symbols.value)
+    assert "Lo studio dei gap vale solo con candele giornaliere (interval=1d)" in str(site.value)
+    assert interval in str(site.value)
+
+
+def test_e_default_interval_of_the_bot_is_five_minutes_so_the_study_answers_422_until_1d_is_chosen():
+    r = _api({"symbol": "SPY", "symbols": "SPY"})
+    assert r.status_code == 422 and "interval=1d" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("extra, text", [
+    ({"symbols": "SPY,SPY"}, "ripetizioni"),
+    ({"symbols": "SPY,,QQQ"}, "voci vuote"),
+    ({"symbols": "A,B,C,D,E,F,G"}, "al massimo 6"),
+    ({"dataset": "a" * 64}, "dataset non vale con più simboli"),
+    ({"symbols": "SPY", "dataset": "a" * 64}, "dataset non vale con più simboli"),
+])
+def test_e_bad_options_are_422_with_the_same_text(extra, text):
+    q = {**Q, **extra}
+    r = _api(q)
+    assert r.status_code == 422 and text in r.json()["detail"]
+    with pytest.raises(ValueError) as site:
+        studies.gap_study(q, None)
+    assert r.json()["detail"] == str(site.value)
+
+
+def test_e_thresholds_are_fixed_and_not_an_option():
+    r = _api({**Q, "symbols": "SPY", "thresholds": "1,2"})
+    assert r.status_code == 200 and r.json()["thresholds"] == [2, 4, 6]
+
+
+def _frames_loader(frames):
+    def load(symbol):
+        if symbol not in frames:
+            raise ValueError("dati non disponibili")
+        data, source = frames[symbol]
+        return data, 365, source
+    return load
+
+
+def test_e_pooled_leaves_out_mock_series_when_there_is_real_data_and_failures_do_not_stop_the_others():
+    real = _flat_with()
+    mock = _event_days(5)
+    load = _frames_loader({"AAA": (real, "yahoo"), "BBB": (mock, "mock")})
+    out = studies.run_gap_study(StrategyParams(fee_bps=0, slippage_bps=0), {"symbols": ("AAA", "BBB", "CCC")}, load)
+    assert [r["symbol"] for r in out["rows"]] == ["AAA", "BBB", "CCC"]
+    assert out["failed_count"] == 1 and out["mock_count"] == 1
+    assert out["rows"][2]["error"] == "dati non disponibili" and out["rows"][2]["rows"] is None
+    assert out["rows"][1]["data_warning"] is True and out["rows"][0]["data_warning"] is False
+    assert out["pooled"]["days"] == out["rows"][0]["days"]                 # solo AAA (dati veri)
+    assert out["pooled"]["mock_excluded"] == 1
+    direct = gap_study(real, (2, 4, 6), fee_bps=0, slippage_bps=0)
+    assert out["pooled"]["rows"] == direct["rows"] and out["pooled"]["baseline"] == direct["baseline"]
+
+
+def test_e_pooled_uses_all_rows_when_all_are_mock_and_is_null_when_all_fail():
+    a, b = _flat_with(), _event_days(4)
+    out = studies.run_gap_study(StrategyParams(fee_bps=0, slippage_bps=0), {"symbols": ("AAA", "BBB")},
+                                _frames_loader({"AAA": (a, "mock"), "BBB": (b, "mock")}))
+    assert out["pooled"]["days"] == 9 + 8 and out["pooled"]["mock_excluded"] == 0
+    from strategy.research import gap_pool
+    assert out["pooled"]["rows"] == gap_pool([a, b], (2, 4, 6), fee_bps=0, slippage_bps=0)["rows"]
+    none = studies.run_gap_study(StrategyParams(), {"symbols": ("ZZZ",)}, _frames_loader({}))
+    assert none["pooled"] is None and none["failed_count"] == 1
+
+
+def test_e_gap_study_is_in_the_built_static_site(tmp_path):
+    import subprocess
+    import sys
+
+    from tools import build_static_site
+
+    out = tmp_path / "_site"
+    assert build_static_site.main(["--out", str(out)]) == 0
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['config'] = None\n"
+        "from web import studies\n"
+        "q = {'symbol': 'SPY', 'period': '1y', 'interval': '1d'}\n"
+        "g = studies.gap_study({**q, 'symbols': 'SPY,QQQ'}, {'SPY': None, 'QQQ': None})\n"
+        "assert [r['symbol'] for r in g['rows']] == ['SPY', 'QQQ'] and g['pooled'] is not None, g\n"
+        "assert studies.gap_symbols(q) == ['SPY']\n"
+        "print('ok')\n"
+    )
+    work = tmp_path / "vuota"
+    work.mkdir()
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(out / "py")], cwd=work, capture_output=True,
+                       text=True, timeout=180)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr[-2000:]
