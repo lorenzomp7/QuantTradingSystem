@@ -22,6 +22,8 @@ Avvia un server FastAPI che espone:
     GET  /api/backtest/signal-study  -> rendimento a 1/5/20 barre dopo ogni ingresso       (503 se occupato)
     GET  /api/backtest/grid          -> griglia SMA in campione (≤ 400 celle) e Buy & Hold  (503 se occupato)
     GET  /api/backtest/multi         -> stesso backtest su 1–6 simboli, con Buy & Hold e media (503 se occupato)
+    GET  /api/backtest/gap-study     -> gap d'apertura (soglie 2, 4, 6 %): apertura → chiusura, solo interval=1d
+                                 (503 se occupato; voce 103)
                                  dataset=<impronta> (backtest, costi e studi tranne multi): stessi dati di una
                                  prova precedente, senza scaricarli; 404 se non più disponibili (contratto I17)
     POST /api/jobs?kind=…     -> calcolo in background (stessi parametri della GET), 202 con l'id (contratto I16)
@@ -860,6 +862,30 @@ async def backtest_multi(request: Request, req: BacktestRequest = Depends()) -> 
         return out
 
     return await run_job(lambda: _gated(_work), "Backtest su più simboli")
+
+
+@app.get("/api/backtest/gap-study", tags=["strategy"])
+async def backtest_gap_study(request: Request, req: BacktestRequest = Depends()) -> dict:
+    """
+    Studio dei gap d'apertura (voce 103, contratto I24): dopo un'apertura oltre ±2, 4 e 6 % rispetto alla chiusura
+    precedente, esito apertura → chiusura dello stesso giorno con i costi del backtest, contro tutti i giorni.
+    Solo `interval=1d` (altrimenti 422). `symbols` (1–6, facoltativo: senza vale `symbol`); soglie fisse.
+    Numeri da verificare, non da usare. Il bot non cambia.
+    """
+    try:
+        studies.check_gap_interval(req.interval)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    options = _study_options(request, studies.parse_gap_options)
+    options = {"symbols": options["symbols"] or (req.symbol,)}
+
+    def _work() -> dict:
+        out = studies.run_gap_study(req.params, options, lambda symbol: _multi_load(req, symbol),
+                                    on_error=_log_symbol_error)
+        out.update({"interval": req.interval, "period": req.period})
+        return out
+
+    return await run_job(lambda: _gated(_work), "Studio dei gap")
 
 
 # ------------------------------------------------ Calcoli in background (voce 22, contratto I16)

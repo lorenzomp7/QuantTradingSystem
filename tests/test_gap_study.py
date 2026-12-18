@@ -276,7 +276,7 @@ def test_e_bad_options_are_422_with_the_same_text(extra, text):
 
 
 def test_e_thresholds_are_fixed_and_not_an_option():
-    r = _api({**Q, "symbols": "SPY", "thresholds": "1,2"})
+    r = _api({**Q, "symbols": "SPY", "soglie": "1,2"})
     assert r.status_code == 200 and r.json()["thresholds"] == [2, 4, 6]
 
 
