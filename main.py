@@ -410,7 +410,7 @@ async def run_once(idempotency_key: str | None = Header(default=None, alias="Ide
 FLATTEN_LOCK_TIMEOUT = 60.0     # secondi di attesa di un ciclo in corso prima di rinunciare alla vendita
 
 
-async def _flatten() -> tuple[int, dict]:
+async def _flatten(command_id: str | None = None) -> tuple[int, dict]:
     """
     «Chiudi tutto e ferma» (voce 102) come (status HTTP, corpo): kill_switch subito, bot fermato, poi in un
     thread la vendita (`engine.flatten`). Sul server di riserva durante il guasto vale come «Ferma».
@@ -420,7 +420,7 @@ async def _flatten() -> tuple[int, dict]:
     engine.kill_switch = True          # subito: il ciclo in corso o il prossimo non comprano
     was_running = await engine.stop()
     try:
-        out = await asyncio.to_thread(engine.flatten, FLATTEN_LOCK_TIMEOUT)
+        out = await asyncio.to_thread(engine.flatten, FLATTEN_LOCK_TIMEOUT, command_id)
     except Exception as exc:
         logger.exception("Chiudi tutto e ferma non riuscito")
         return status.HTTP_502_BAD_GATEWAY, {"detail": f"Chiudi tutto e ferma fallito: {exc}"}
@@ -450,7 +450,7 @@ async def flatten_bot(idempotency_key: str | None = Header(default=None, alias="
         raise HTTPException(status_code=422,
                             detail="Idempotency-Key: da 1 a 64 caratteri tra lettere, cifre e trattini.")
     else:
-        code, body = await _cycle_once("flatten:" + idempotency_key, work=_flatten)
+        code, body = await _cycle_once("flatten:" + idempotency_key, work=lambda: _flatten(idempotency_key))
     if code != 200:
         raise HTTPException(status_code=code, detail=body["detail"])
     return body

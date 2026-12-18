@@ -1006,7 +1006,7 @@ curl -X POST -H "X-API-Key: $CONTROL_API_KEY" https://quant.<IP-con-i-trattini>.
 
 **`client_id` (voce 99).** Ogni ordine del bot ha un `client_id` fisso, `AAAAMMGG-HHMM-SIMBOLO-lato-regola`, con
 data e ora UTC della **candela chiusa che ha dato il segnale** (non l'ora del ciclo), il lato in minuscolo
-(`buy`/`sell`) e la regola (il nome della strategia; `manual_flatten` per «Chiudi tutto e ferma»), per esempio
+(`buy`/`sell`) e la regola (il nome della strategia; `manual_flatten-<Idempotency-Key>` per «Chiudi tutto e ferma», legato al comando e non alla candela; senza chiave, l'ora del comando), per esempio
 `20240305-1400-BTC-USD-buy-moving_average_crossover`. `Order.id` resta casuale. Prima di inviare, l'`Executor`
 cerca il `client_id` fra gli ordini del broker: se c'è già non invia e scrive nel log «ordine già inviato» con il
 `client_id` (`signal["skipped"]` lo dice); il `PaperBroker` fa lo stesso controllo anche dentro `place_order`, sotto

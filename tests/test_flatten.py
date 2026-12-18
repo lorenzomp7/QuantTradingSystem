@@ -148,7 +148,7 @@ def test_flatten_sells_stops_and_saves_kill_switch(held, caplog):
         assert body["stopped"] is True and body["running"] is False and body["kill_switch"] is True
         assert body["order"]["reason"] == "manual_flatten" and body["order"]["side"] == "SELL"
         assert body["order"]["quantity"] == qty and body["order"]["price"] == pytest.approx(eng.broker.last_prices["X"])
-        assert body["order"]["client_id"].endswith("-sell-manual_flatten")
+        assert "-sell-manual_flatten-" in body["order"]["client_id"]
         status = client.get("/api/status").json()
         assert status["kill_switch"] is True and status["running"] is False
         assert status["account"]["positions"].get("X", 0) == 0
@@ -396,3 +396,20 @@ def test_resume_on_the_reserve_is_not_undone_by_the_next_checks():
 
     asyncio.run(go())
     assert bot.engine.kill_switch is False
+
+
+# ------------------------------------------------------------------ giro 2, punto 2: client_id legato al comando
+def test_second_flatten_after_resume_and_a_new_position_sells_again(held):
+    eng, _, _ = held
+    with TestClient(main.app) as client:
+        first = _post(client, "/api/bot/flatten", "cmd-a")
+        assert first.json()["order"] is not None
+        assert client.post("/api/bot/resume", headers=AUTH).status_code == 200
+        eng.broker.place_order("X", "BUY", 1.0, eng.broker.last_prices["X"])     # nuova posizione, stessa candela
+        second = _post(client, "/api/bot/flatten", "cmd-b")
+        third = _post(client, "/api/bot/flatten", None)                          # senza chiave: id del comando
+    assert second.json()["order"] is not None and second.json()["skipped"] is None
+    assert third.json()["order"] is None and "nessuna posizione" in third.json()["skipped"]
+    assert len(_sells(eng)) == 2
+    assert first.json()["order"]["client_id"] != second.json()["order"]["client_id"]
+    assert "-sell-manual_flatten-cmd-a" in first.json()["order"]["client_id"]

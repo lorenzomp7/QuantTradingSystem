@@ -571,11 +571,13 @@ class TradingEngine:
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
 
-    def flatten(self, timeout: float = 60.0) -> dict:
+    def flatten(self, timeout: float = 60.0, command_id: str | None = None) -> dict:
         """
         «Chiudi tutto e ferma» (voce 102, POST /api/bot/flatten): kill_switch = True (salvato prima della
         vendita), poi con il lock del ciclo (attesa al massimo `timeout` secondi) vende l'intera posizione al
-        prezzo dell'ultimo ciclo con motivo `manual_flatten` e salva di nuovo. Non ferma il loop: lo fa chi
+        prezzo dell'ultimo ciclo con motivo `manual_flatten` e salva di nuovo. Il nome fisso dell'ordine è legato al
+        comando (`command_id`: l'Idempotency-Key, o l'ora del comando se manca), non alla candela: due «Chiudi
+        tutto» in momenti diversi sulla stessa candela non si scambiano per lo stesso ordine. Non ferma il loop: lo fa chi
         chiama. Restituisce {order, skipped, busy, saved, kill_switch}: `busy` se un ciclo teneva il lock (nessuna
         vendita, ma il kill_switch resta attivo); `skipped` è il motivo se non si è venduto.
         """
@@ -604,9 +606,11 @@ class TradingEngine:
                 else:
                     stamp = (self.last_signal or {}).get("timestamp") if isinstance(self.last_signal, dict) else None
                     stamp = stamp or _now()[:16]
+                    command = command_id or datetime.now(timezone.utc).strftime("%H%M%S%f")
                     order, skipped = self.executor.send(
                         OrderIntent(self.symbol, "SELL", position, float(last), MANUAL_FLATTEN_REASON),
-                        client_id=make_client_id(stamp, self.symbol, "SELL", MANUAL_FLATTEN_REASON), since=_now())
+                        client_id=make_client_id(stamp, self.symbol, "SELL", f"{MANUAL_FLATTEN_REASON}-{command}"),
+                        since=_now())
                     if order is not None and order.status == STATUS_FILLED and self.exits is not None:
                         self.exits.flat()
             if order is not None:
