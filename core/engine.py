@@ -678,6 +678,9 @@ class TradingEngine:
             # Uscite della strategia nel bot (voce 37b, contratto I23): None con gli stop spenti.
             "strategy_exits": self.exits.status() if self.exits is not None else None,
             "state_db": (self.state_store.status() if self.state_store is not None else self._state_db_off),
+            # Regole del bot (voce 101): file, impronta SHA-256 e, per ogni chiave, valore in uso e fonte
+            # (predefinito, file, ambiente). None se la configurazione non le conosce.
+            "rules": self.cfg.rules_status() if hasattr(self.cfg, "rules_status") else None,
         }
 
     # ------------------------------------------------------- Un ciclo

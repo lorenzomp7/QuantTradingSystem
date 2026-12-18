@@ -7,6 +7,9 @@ from pathlib import Path
 # Forzata, non setdefault: un DATA_SOURCE=yahoo esportato nella shell porterebbe i test in rete. I test che
 # vogliono un'altra fonte la impostano con monkeypatch.
 os.environ["DATA_SOURCE"] = "mock"
+# Come DATA_SOURCE: il file delle regole del bot (config/bot.json, voce 101) non entra nei test, qualunque sia
+# l'ambiente di chi li lancia; i test delle regole lo impostano con monkeypatch.
+os.environ["BOT_RULES_FILE"] = "off"
 os.environ.setdefault("CONTROL_API_KEY", "test-key")
 os.environ.setdefault("AUTO_START_BOT", "false")
 os.environ.setdefault("LOOP_INTERVAL_SECONDS", "1")

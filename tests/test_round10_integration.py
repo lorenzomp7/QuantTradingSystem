@@ -470,10 +470,11 @@ def test_defaults_bot_status_backtest_and_site_are_the_same_as_before_round_10()
     import main
 
     got = fingerprint()
-    # Unica differenza ammessa: la chiave strategy_exits (null con gli stop spenti) in /api/status e in status().
+    # Uniche differenze ammesse: strategy_exits (null con gli stop spenti) e, dalla voce 101, rules (file delle
+    # regole, impronta e fonti) in /api/status e in status().
     for where in (("status", "keys"), ("bot", "status_keys")):
         ref_keys, new_keys = REFERENCE[where[0]][where[1]], got[where[0]][where[1]]
-        assert set(new_keys) - set(ref_keys) == {"strategy_exits"} and not set(ref_keys) - set(new_keys), where
+        assert set(new_keys) - set(ref_keys) == {"strategy_exits", "rules"} and not set(ref_keys) - set(new_keys), where
         got[where[0]][where[1]] = ref_keys
     _close(REFERENCE, got)
     # API e sito senza server: stessa risposta (a 10 cifre significative) per ogni variante, costi compresi.

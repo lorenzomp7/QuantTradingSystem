@@ -64,7 +64,7 @@ def test_defaults_are_those_of_86f6501_except_the_round_11_keys_and_endpoint(ref
     # Bot, stato, campi di prima del backtest (API e sito, costi compresi): identici all'impronta del giro 10.
     for where in (("status", "keys"), ("bot", "status_keys")):
         ref_keys, new_keys = r10.REFERENCE[where[0]][where[1]], got[where[0]][where[1]]
-        assert set(new_keys) - set(ref_keys) == {"strategy_exits"} and not set(ref_keys) - set(new_keys), where
+        assert set(new_keys) - set(ref_keys) == {"strategy_exits", "rules"} and not set(ref_keys) - set(new_keys), where
         got[where[0]][where[1]] = ref_keys
     r10._close(r10.REFERENCE, got)
     assert got["site"] == {k: v["digest"] for k, v in got["api"].items()}
@@ -84,7 +84,9 @@ def test_defaults_are_those_of_86f6501_except_the_round_11_keys_and_endpoint(ref
         assert set(eq) == I13_KEYS and all(set(r) == set(EQUITY_ROW_FIELDS) for r in eq["rows"])
         assert client.get("/api/bot/equity/monthly").status_code == 200
     routes = {(m, rt.path) for rt in main.app.routes for m in (getattr(rt, "methods", None) or ()) if m != "HEAD"}
-    assert routes == ROUTES_86F6501 | {NEW_ROUTE}, routes ^ (ROUTES_86F6501 | {NEW_ROUTE})
+    # Dalla voce 103 c'è anche lo studio dei gap d'apertura.
+    expected = ROUTES_86F6501 | {NEW_ROUTE, ("GET", "/api/backtest/gap-study")}
+    assert routes == expected, routes ^ expected
 
 
 @pytest.fixture

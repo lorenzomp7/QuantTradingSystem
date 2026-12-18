@@ -4639,6 +4639,102 @@ def test_page_static_multi_loads_one_snapshot_per_symbol(page):
                                  {"symbol": "QQQ", "data_source": "mock"}]
 
 
+GAP_ROWS = [{"threshold": 2, "direction": "down", "events": 12, "positive_pct": 58.33, "mean_pct": 0.41, "median_pct": 0.3,
+             "worst_pct": -2.5, "mean_ci95_pct": [-0.1, 0.92], "excess_mean_pct": 0.5, "sample_warning": True},
+            {"threshold": 2, "direction": "up", "events": 40, "positive_pct": 45.0, "mean_pct": -0.25, "median_pct": -0.1,
+             "worst_pct": -3.0, "mean_ci95_pct": None, "excess_mean_pct": -0.2, "sample_warning": False}]
+GAP_BASE = {"days": 250, "positive_pct": 51.2, "mean_pct": 0.05, "median_pct": 0.04}
+GAP = {"symbols": ["SPY", "XXX"], "thresholds": [2, 4, 6], "fee_bps": 5.0, "slippage_bps": 0.0, "failed_count": 1, "mock_count": 1,
+       "interval": "1d", "period": "2y", "note": "numeri da verificare, non da usare; soglie fisse",
+       "rows": [{"symbol": "SPY", "data_source": "mock", "data_warning": True, "error": None, "days": 250, "start": "2025-01-02",
+                 "end": "2025-12-31", "baseline": GAP_BASE, "rows": GAP_ROWS, "events": []},
+                {"symbol": "XXX", "data_source": None, "data_warning": None, "error": "Dati insufficienti <b>", "days": None,
+                 "start": None, "end": None, "baseline": None, "rows": None, "events": None}],
+        "pooled": {"count": 1, "mock_excluded": 0, "thresholds": [2, 4, 6], "fee_bps": 5.0, "slippage_bps": 0.0, "days": 250,
+                   "baseline": GAP_BASE, "rows": GAP_ROWS, "note": "x"}}
+
+
+def test_gap_study_box_is_in_the_page_once_and_has_no_job_kind():
+    for element_id in ("study-gap", "study-gap-summary", "study-gap-body", "study-gap-lock", "gap-symbols"):
+        assert HTML.count(f'id="{element_id}"') == 1, element_id
+    assert re.search(r'const JOB_KINDS = \{[^}]*\}', HTML).group(0).count("gap") == 0
+    assert HTML.index('id="study-multi"') < HTML.index('id="study-gap"')
+
+
+@needs_node
+def test_page_gap_study_shows_the_tables_the_small_sample_warning_and_the_note(page):
+    u = page(f"""
+      const p = await loaded();
+      await p.backtested(BT());
+      p.el("gap-symbols").value = "spy, XXX";
+      p.el("study-gap").open = true; p.el("study-gap").listeners.toggle.forEach(f => f({{}})); await p.settle();
+      const q = p.query("/api/backtest/gap-study");
+      await p.respond("/api/backtest/gap-study", 200, {json.dumps(GAP)});
+      return {{ q, html: p.el("study-gap-body").innerHTML, summary: p.el("study-gap-summary").attrs["aria-disabled"] || null }};
+    """)
+    assert u["q"] == {**FIRST_QUERY, "symbols": "spy,XXX"} and u["summary"] is None
+    h, t = u["html"], text_of(u["html"])
+    assert "Tutti insieme (1 simbolo)" in t and "SPY" in t and "Errore: Dati insufficienti &lt;b&gt;" in h and "<b>" not in h
+    assert '<span class="badge warn">campione piccolo</span>' in h and "Con meno di 30 eventi" in t
+    assert "Numeri da verificare, non da usare; soglie fisse." in t
+    assert "in calo" in t and "in rialzo" in t and "±2%" in t and "58,33" in t and "-0,10 … +0,92" in t
+    assert "1 non riuscito." in t and "1 su dati simulati, non di mercato." in t
+    assert '<span class="badge danger">dati simulati</span>' in h
+
+
+@needs_node
+def test_page_gap_study_without_symbols_asks_for_the_backtest_symbol_and_never_uses_a_job(page):
+    u = page(f"""
+      {JOBS_JS}
+      const p = await loaded({{ jobs: "manual" }});
+      await p.backtested(BT());
+      await openBox(p, "study-gap");
+      const q = p.query("/api/backtest/gap-study");
+      const jobs = p.sentTo("/api/jobs/stats") + p.sentTo("/api/jobs?");     // nemmeno la richiesta dello stato dei lavori
+      const bad = (p.el("gap-symbols").value = "A,A", p.change("gap-symbols", "A,A"), await p.settle(), p.el("study-gap-body").textContent);
+      return {{ q, jobs, bad, invalid: p.el("gap-symbols").getAttribute("aria-invalid") }};
+    """)
+    assert u["q"] == FIRST_QUERY and u["jobs"] == 0
+    assert "Simboli: senza ripetizioni." in u["bad"] and u["invalid"] == "true"
+
+
+@needs_node
+def test_page_gap_study_is_not_locked_for_a_strategy_without_moving_averages(page):
+    u = page("""
+      const p = await loaded();
+      await p.backtested(BT());
+      const open = (id) => { p.el(id).open = true; (p.el(id).listeners.toggle || []).forEach(f => f({})); };
+      """ + RSI_PICK + """
+      p.el("bt-run").click(); await p.settle();
+      await p.backtested(BT({ strategy: "rsi_macd_fuzzy", params: %s }));
+      open("study-gap"); await p.settle();
+      return { disabled: p.el("study-gap-summary").attrs["aria-disabled"] || null, lock: p.el("study-gap-lock").hidden,
+               sent: p.sentTo("/api/backtest/gap-study"), q: p.query("/api/backtest/gap-study") };
+    """ % json.dumps(RSI_PARAMS))
+    assert u["disabled"] is None and u["lock"] is True and u["sent"] == 1 and u["q"]["strategy"] == "rsi_macd_fuzzy"
+
+
+@needs_node
+def test_page_static_gap_study_loads_the_snapshots_and_defaults_to_the_backtest_symbol(page):
+    u = page("""
+      const s = makePage({ staticSite: true }); await s.settle();
+      s.run(`loadPython = async () => ({ py: { toPy: (x) => x }, json: { dumps: (x) => JSON.stringify(x) },
+        api: { snapshot_name: (sym) => sym + ".csv" },
+        studies: { gap_symbols: (params) => (params.symbols || params.symbol).split(",").map(x => x.trim().toUpperCase()),
+                   gap_study: (params, texts) => ({ seen: texts, rows: Object.keys(texts).map(k => ({ symbol: k, data_source: texts[k] ? "snapshot" : "mock" })) }) },
+        index: { symbols: { SPY: { file: "SPY.csv", last: "2026-12-03" } } } })`);
+      const got = s.run('staticGet("/api/backtest/gap-study", new URLSearchParams({ symbol: "SPY", interval: "1d" }))');
+      await s.settle();
+      const call = s.calls.find(c => c.url.includes("data/SPY.csv"));
+      if (call) { call.done = true; call.resolve({ ok: true, status: 200, text: async () => "csv di SPY" }); }
+      await s.settle();
+      return await got;
+    """)
+    assert u["status"] == 200, u
+    assert u["body"]["seen"] == {"SPY": "csv di SPY"}
+    assert u["body"]["rows"] == [{"symbol": "SPY", "data_source": "snapshot", "data_as_of": "2026-12-03"}]
+
+
 def test_page_bot_equity_loads_only_when_opened_and_refreshes_while_open(page):
     u = page("""
       const p = await loaded();

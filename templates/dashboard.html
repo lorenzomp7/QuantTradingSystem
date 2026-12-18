@@ -403,6 +403,12 @@
       <div id="study-multi-body" class="scroll" tabindex="0" role="region" aria-label="Più simboli"><small>—</small></div>
     </details>
     <div class="bt-note study-lock" id="study-multi-lock" hidden></div>
+    <details id="study-gap" class="fold study">
+      <summary id="study-gap-summary"><h2>Gap d'apertura</h2></summary>
+      <div class="row study-controls"><label>Simboli (facoltativo, da 1 a 6; vuoto = il simbolo del backtest)<input id="gap-symbols" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value=""></label></div>
+      <div id="study-gap-body" class="scroll" tabindex="0" role="region" aria-label="Gap d'apertura"><small>—</small></div>
+    </details>
+    <div class="bt-note study-lock" id="study-gap-lock" hidden></div>
   </section>
 
   <section class="card wide">
@@ -2256,7 +2262,7 @@ async function staticGet(path, q, ms = 0) {
   }
   const fn = { "/api/backtest": "backtest", "/api/backtest/costs": "costs", "/api/rating": "rating" }[path];
   const study = { "/api/backtest/holdout": "holdout", "/api/backtest/monte-carlo": "monte_carlo", "/api/backtest/signal-study": "signal_study",
-                  "/api/backtest/grid": "grid", "/api/backtest/multi": "multi" }[path];
+                  "/api/backtest/grid": "grid", "/api/backtest/multi": "multi", "/api/backtest/gap-study": "gap_study" }[path];
   if (!fn && !study) return { ok: false, status: 404, body: { detail: `${path} non disponibile senza server` } };
   const ctx = await loadPython();
   if (study && !ctx.studies) return { ok: false, status: 404, body: { detail: `studio non disponibile senza server: ${ctx.studiesWhy || "modulo mancante"}` } };
@@ -2264,14 +2270,15 @@ async function staticGet(path, q, ms = 0) {
   if (study && !ctx.studies[study]) return { ok: false, status: 404, body: { detail: "studio non disponibile senza server: questa versione del sito non lo ha" } };
   const params = Object.fromEntries(q.entries());
   try {
-    if (study === "multi") {
+    if (study === "multi" || study === "gap_study") {
       // Uno snapshot per simbolo (quelli che non ce l'hanno usano la serie mock, e la riga lo dice in data_source).
       // snapshotFor passa ogni simbolo da static_api.snapshot_name prima di costruire data/<SIM>.csv: un simbolo con
       // caratteri non ammessi («../x») non diventa mai un percorso, e quel simbolo usa la serie mock.
-      const symbols = JSON.parse(ctx.json.dumps(ctx.studies.multi_symbols(ctx.py.toPy(params))));
+      // Il gap d'apertura (voce 103) fa lo stesso: gap_symbols = symbols, o il simbolo del backtest se manca.
+      const symbols = JSON.parse(ctx.json.dumps(ctx.studies[study === "multi" ? "multi_symbols" : "gap_symbols"](ctx.py.toPy(params))));
       const texts = {}, info = {};
       for (const sym of symbols) { const snap = await snapshotFor(ctx, sym); texts[sym] = snap.csv ?? null; info[sym] = snap.info; }
-      const out = JSON.parse(ctx.json.dumps(ctx.studies.multi(ctx.py.toPy(params), ctx.py.toPy(texts))));
+      const out = JSON.parse(ctx.json.dumps(ctx.studies[study](ctx.py.toPy(params), ctx.py.toPy(texts))));
       for (const row of Array.isArray(out.rows) ? out.rows : []) {
         const i = row && info[row.symbol];
         if (i && texts[row.symbol] && row.data_source === "snapshot") row.data_as_of = i.last;
@@ -3966,6 +3973,12 @@ const STUDIES = {
   multi: { title: "Più simboli", box: "study-multi", body: "study-multi-body", path: "/api/backtest/multi", fields: ["multi-symbols"],
            check: () => checkSymbols($("multi-symbols").value), extra: () => ({ symbols: checkSymbols($("multi-symbols").value).value }), html: multiHtml,
            errField: (d) => /symbols/.test(d) ? "multi-symbols" : null },
+  // Voce 103 (I24): gap d'apertura, soglie fisse 2, 4 e 6 %, solo candele giornaliere. `symbols` è facoltativo: vuoto = il
+  // simbolo del backtest. Nessun lavoro in background (JOB_KINDS non ha «gap»): sempre la GET.
+  gap: { title: "Gap d'apertura", box: "study-gap", body: "study-gap-body", path: "/api/backtest/gap-study", fields: ["gap-symbols"],
+         check: () => $("gap-symbols").value.trim() ? checkSymbols($("gap-symbols").value) : {},
+         extra: () => $("gap-symbols").value.trim() ? { symbols: checkSymbols($("gap-symbols").value).value } : {}, html: gapHtml,
+         errField: (d) => /symbols/.test(d) ? "gap-symbols" : null },
 };
 // Griglia lenta (B, lotto del giro 5): con quota diversa da 100 o uno stop nei parametri del backtest ogni cella è
 // un backtest a sé, e l'API accetta al massimo 40 celle.
@@ -3994,7 +4007,8 @@ function resetStudies() {
 // test e griglia cercano coppie di medie, solo per le medie mobili): titolo con aria-disabled, che non si apre, e una
 // riga sotto che dice perché. Nessuna richiesta parte.
 const studyStrategy = () => (studyQuery ? studyQuery.get("strategy") || DEFAULT_STRATEGY : $("bt-strategy").value || DEFAULT_STRATEGY);
-const studyLocked = (name) => !strategyStudies(studyStrategy(), strategyCatalog).includes(JOB_KINDS[name]);
+// Il gap d'apertura (voce 103) non guarda la strategia (misura solo le candele): mai bloccato.
+const studyLocked = (name) => name !== "gap" && !strategyStudies(studyStrategy(), strategyCatalog).includes(JOB_KINDS[name]);
 function syncStudyLocks() {
   for (const [name, st] of Object.entries(STUDIES)) {
     const locked = studyLocked(name), summary = $(st.box + "-summary"), lock = $(st.box + "-lock");
@@ -4064,11 +4078,11 @@ async function runStudy(name, seq, bt, retried, extra = {}) {
   body.textContent = "Calcolo in corso…";
   const q = new URLSearchParams(studyQuery);
   for (const [k, v] of Object.entries(extra)) q.set(k, v);
-  if (name === "multi") q.delete("dataset");   // I17: con più simboli ogni simbolo ha i suoi dati (l'API darebbe 422)
+  if (name === "multi" || name === "gap") q.delete("dataset");   // I17: con più simboli ogni simbolo ha i suoi dati (l'API darebbe 422)
   let r, why = null;
   try {
     // Con il server, se ha i calcoli in background (I16), lo studio è un lavoro con stato e «Annulla»; altrimenti la GET.
-    const jobs = !STATIC && await jobsOn(API_LIST[apiIdx]);
+    const jobs = !STATIC && !!JOB_KINDS[name] && await jobsOn(API_LIST[apiIdx]);   // «gap» non ha un lavoro: sempre la GET
     if (!current()) return;
     r = (jobs ? await runJob(name, q, current) : null) || await backtestGet(st.path, q);
   } catch (e) { why = failureText(e); }
@@ -4262,6 +4276,7 @@ $("ho-seed").addEventListener("focusout", (e) => {
 $("sig-horizons").addEventListener("change", () => { if ($("study-signal").open) queueStudy("signal"); });
 for (const id of ["grid-metric", "grid-short", "grid-long"]) $(id).addEventListener("change", () => { if ($("study-grid").open) queueStudy("grid"); });
 $("multi-symbols").addEventListener("change", () => { if ($("study-multi").open) queueStudy("multi"); });
+$("gap-symbols").addEventListener("change", () => { if ($("study-gap").open) queueStudy("gap"); });
 
 const SCROLL_HINT = '<p class="scroll-hint" aria-hidden="true">Scorri la tabella di lato →</p>';
 // Griglia delle SMA (I10): mappa di calore, una riga per SMA breve e una colonna per SMA lunga; ogni cella ha il valore
@@ -4315,6 +4330,40 @@ function multiHtml(o) {
     `Scarto = rendimento − Buy &amp; Hold dello stesso simbolo. ${esc(sentence(o.note))}</p>` + SCROLL_HINT +
     studyTable(["Simbolo", "Dati", "Rendimento %", "Buy & Hold %", "Scarto", "Sharpe", "Max DD %", "Ordini", "Win rate %"],
       [...rows.map(r => line(r || {})), ...(o.average && typeof o.average === "object" ? [line(o.average, true)] : [])]);
+}
+// Gap d'apertura (I24, voce 103): per ogni simbolo (e, con più simboli, per tutti insieme) una tabella per soglia e
+// direzione, con la baseline (tutti i giorni) sotto. Sotto 30 eventi il campione è troppo piccolo: la parola, oltre al colore.
+function gapTable(rows) {
+  return studyTable(["Soglia", "Direzione", "Eventi", "Positivi %", "Media %", "Mediana %", "Peggiore %", "IC 95% della media", "Media − baseline", "Campione"],
+    rows.map(r => { r = r || {};
+      const ci = Array.isArray(r.mean_ci95_pct) && r.mean_ci95_pct.length === 2 ? `${signed(r.mean_ci95_pct[0], 2)} … ${signed(r.mean_ci95_pct[1], 2)}` : "—";
+      return `<tr><td>±${esc(num(r.threshold))}%</td><td>${r.direction === "down" ? "in calo" : r.direction === "up" ? "in rialzo" : esc(txt(r.direction))}</td>` +
+        `<td>${esc(num(r.events))}</td><td>${esc(num(r.positive_pct, 2))}</td><td${tone(r.mean_pct)}>${esc(signed(r.mean_pct, 2))}</td>` +
+        `<td${tone(r.median_pct)}>${esc(signed(r.median_pct, 2))}</td><td${tone(r.worst_pct)}>${esc(signed(r.worst_pct, 2))}</td>` +
+        `<td>${esc(ci)}</td><td${tone(r.excess_mean_pct)}>${esc(signed(r.excess_mean_pct, 2))}</td>` +
+        `<td>${r.sample_warning === true ? '<span class="badge warn">campione piccolo</span>' : "ok"}</td></tr>`; }));
+}
+function gapHtml(o) {
+  const rows = Array.isArray(o.rows) ? o.rows : [];
+  const base = (b) => b && typeof b === "object" ? `Baseline (tutti i ${esc(num(b.days))} giorni): media ${esc(signed(b.mean_pct, 2))}%, positivi ${esc(num(b.positive_pct, 2))}%, mediana ${esc(signed(b.median_pct, 2))}%.` : "";
+  const warned = rows.some(r => r && Array.isArray(r.rows) && r.rows.some(x => x && x.sample_warning === true)) ||
+    (o.pooled && Array.isArray(o.pooled.rows) && o.pooled.rows.some(x => x && x.sample_warning === true));
+  const failed = (typeof o.failed_count === "number" && o.failed_count > 0 ? ` ${num(o.failed_count)} non ${o.failed_count === 1 ? "riuscito" : "riusciti"}.` : "") +
+    (typeof o.mock_count === "number" && o.mock_count > 0 ? ` ${num(o.mock_count)} su dati simulati, non di mercato.` : "");
+  let html = `<p class="bt-note">Esito = apertura → chiusura dello stesso giorno, con commissioni ${esc(num(o.fee_bps))} bp e slippage ${esc(num(o.slippage_bps))} bp ` +
+    `(ingresso e uscita), candele ${esc(txt(o.interval))}, periodo ${esc(txt(o.period))}. Soglie fisse ±2, ±4 e ±6%.${esc(failed)}</p>`;
+  if (rows.length > 1 && o.pooled && typeof o.pooled === "object")
+    html += `<h3 class="sub">Tutti insieme (${esc(num(o.pooled.count))} ${o.pooled.count === 1 ? "simbolo" : "simboli"}${o.pooled.mock_excluded > 0 ? `; ${esc(num(o.pooled.mock_excluded))} simulati esclusi` : ""})</h3>` +
+      `<p class="bt-note">${base(o.pooled.baseline)}</p>` + SCROLL_HINT + gapTable(Array.isArray(o.pooled.rows) ? o.pooled.rows : []);
+  for (const r of rows) {
+    if (!r) continue;
+    const mock = r.data_warning === true ? ' <span class="badge danger">dati simulati</span>' : "";
+    html += `<h3 class="sub">${esc(txt(r.symbol))}${mock}</h3>`;
+    if (r.error) { html += `<p class="bt-note">Errore: ${esc(r.error)}</p>`; continue; }
+    html += `<p class="bt-note">Dal ${esc(when(r.start))} al ${esc(when(r.end))}. ${base(r.baseline)}</p>` + SCROLL_HINT + gapTable(Array.isArray(r.rows) ? r.rows : []);
+  }
+  if (warned) html += `<div class="bt-alert"><span class="badge warn">campione piccolo</span><span>Con meno di 30 eventi il numero non dice nulla: non usarlo per decidere.</span></div>`;
+  return html + `<p class="bt-note">${esc(sentence(o.note))}</p>`;
 }
 // Banda p5–p95 del Monte Carlo sul grafico dell'equity (Chart.js), sostituita a ogni nuovo calcolo. Solo se il
 // backtest sopra è vettorizzato: gli studi lo sono, e la curva del motore a eventi è un'altra.
