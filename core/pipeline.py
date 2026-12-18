@@ -1077,10 +1077,12 @@ class StrategyExits:
         self.note = (f"stato delle uscite ricostruito per l'ordine {order_id}: controllo dalla candela chiusa dopo "
                      f"{checked}, picco del trailing dai massimi disponibili dopo l'acquisto")
 
-    def scan(self, bars) -> ExitScan:
+    def scan(self, bars, skip=None) -> ExitScan:
         """
         Controlla le candele chiuse `bars` (indice crescente, colonne close e, se ci sono, open/high/low) dopo la
         candela d'acquisto e dopo `checked_through`, fermandosi alla prima uscita. Non cambia lo stato.
+        `skip` (voce 100): maschera booleana come `bars` delle candele sospette da non considerare: niente uscita su
+        di esse e il loro massimo non entra nel picco del trailing; l'ultima candela controllata avanza lo stesso.
         """
         import numpy as np
 
@@ -1111,6 +1113,9 @@ class StrategyExits:
                                      column("high"), column("low"))
         stop_fixed, target = self._levels(float(trade["entry_price"]))
         for i in range(first, n):
+            if skip is not None and skip[i]:
+                checked = index[i].isoformat()
+                continue
             trail = peak * (1 - self._tr) if self._tr is not None else None
             hit, lens_state = _bar_exit(opens[i], high[i], low[i], stop_fixed, trail, target, gap=True, cap=False,
                                         lens_bar=None, peak=peak if self._tr is not None else None)

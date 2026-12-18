@@ -232,18 +232,40 @@ def test_signal_exit_on_a_suspicious_bar_waits_one_cycle_only_with_the_block_on(
     assert len(off.sells) == 1
 
 
-def test_strategy_stop_waits_one_cycle_and_the_protection_stop_does_not():
+def _glitch(bot, i=40):
+    """Il tick sbagliato resta nel close della candela i, ma la candela dopo si apre al prezzo normale."""
+    d, row = bot.data, i + 1
+    open_ = d["close"].iloc[i - 1]
+    d.iloc[row, d.columns.get_loc("open")] = open_
+    d.iloc[row, d.columns.get_loc("high")] = max(open_, d["close"].iloc[row]) + 0.01
+    d.iloc[row, d.columns.get_loc("low")] = min(open_, d["close"].iloc[row]) - 0.01
+
+
+def test_strategy_stop_skips_the_suspicious_bar_and_the_protection_stop_does_not():
     close = _wave()
-    close[40] *= 0.85                                   # candela anomala verso il basso
+    close[40] *= 0.85                                   # tick sbagliato verso il basso, poi il prezzo torna
     sig = [0] * 35 + [1] * 25
     on = _held(close, sig, data_quality_block=True, stop_loss_pct=5.0)
+    _glitch(on)
     for t in range(36, 40):
         on.cycle(t)
     on.cycle(40)
     assert not on.sells
     on.cycle(41)
-    (sell,) = on.sells
+    on.cycle(42)
+    assert not on.sells                                 # la candela anomala non fa scattare lo stop, nemmeno dopo
+    assert on.engine.exits.trade["checked_through"] == on.data.index[42].isoformat()
+    # Se il prezzo resta basso, lo stop scatta alla candela 41, sulla candela 41.
+    low = _wave()
+    low[40:] *= 0.85
+    stay = _held(low, sig, data_quality_block=True, stop_loss_pct=5.0)
+    for t in range(36, 41):
+        stay.cycle(t)
+    assert not stay.sells
+    stay.cycle(41)
+    (sell,) = stay.sells
     assert sell.reason == "stop_loss"
+    assert stay.engine.exits.last_exit["bar"] == stay.data.index[41].isoformat()
     # Stop delle protezioni: passa sempre, anche sulla candela sospetta.
     prot = _held(close, sig, data_quality_block=True, risk_stop_loss_pct=3.0)
     for t in range(36, 40):
@@ -257,6 +279,30 @@ def test_strategy_stop_waits_one_cycle_and_the_protection_stop_does_not():
     for t in range(36, 41):
         off.cycle(t)
     assert [o.reason for o in off.sells] == ["stop_loss"]
+
+
+class _FakeRisk:
+    """Protezione che emette sempre un'uscita con il motivo dato (come i limiti giornalieri della PR #16)."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def review(self, target, context):
+        from core.pipeline import RiskDecision, Target
+        return RiskDecision(Target(target.symbol, 0.0, self.reason) if target is not None else None, None)
+
+
+@pytest.mark.parametrize("reason", ["risk_daily_loss", "risk_daily_profit", "motivo_finto", "risk_stop_loss"])
+def test_an_exit_with_any_risk_reason_is_never_postponed(reason):
+    close = _wave()
+    close[40] *= SPIKE
+    bot = _held(close, [0] * 35 + [1] * 25, data_quality_block=True)
+    for t in range(36, 40):
+        bot.cycle(t)
+    assert not bot.sells
+    bot.engine.risk = _FakeRisk(reason)
+    bot.cycle(40)
+    assert len(bot.sells) == 1                          # venduta subito, sulla candela anomala
 
 
 # ------------------------------------------------------------------ g) backtest e sito senza server

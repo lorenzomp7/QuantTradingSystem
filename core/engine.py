@@ -1133,7 +1133,11 @@ class TradingEngine:
             exits.rebuild(entry_price=entry_price, order_id=str(entry.id), bars=closed,
                           entry_time=getattr(entry, "timestamp", None))
             logger.warning("Uscite della strategia su %s: %s.", self.symbol, exits.note)
-        scan = exits.scan(closed)
+        # Voce 100: con DATA_QUALITY_BLOCK le candele sospette già viste non contano come candela d'uscita
+        # (la maschera di una candela usa solo le precedenti: nessun look-ahead); senza blocco, come prima.
+        intraday = candle_duration(self.cfg.data_interval) < pd.Timedelta(days=1)   # 1d e più lunghe: non controllate
+        skip = suspicious_bars(closed) if self.cfg.data_quality_block and intraday else None
+        scan = exits.scan(closed, skip=skip)
         if scan.hit is None:
             exits.commit(scan)
             return position, None, None, None

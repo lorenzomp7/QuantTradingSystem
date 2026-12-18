@@ -1869,9 +1869,15 @@ candele precedenti (niente look-ahead) e le prime 20 non sono mai sospette. Il c
 browser come sul server). Nel bot, se l'**ultima candela chiusa** è sospetta, **nessun nuovo BUY in quel ciclo**
 (sempre, anche con `DATA_QUALITY_BLOCK` spento): `block_reasons` contiene `"suspicious_bar"`, `window.suspicious_bar`
 la candela, il motivo è in `orders_blocked` (e `/api/data-health` risponde 503 per quel ciclo) e nei log un WARNING
-una volta sola per candela. Con `DATA_QUALITY_BLOCK=true` anche le **uscite della strategia** (SELL da segnale a 0
-e `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`) aspettano la candela successiva (la sorveglianza delle uscite
-non avanza e riparte dalla candela dopo); `RISK_STOP_LOSS_PCT` passa sempre. Una candela anomala non azzera nemmeno
+una volta sola per candela. Con `DATA_QUALITY_BLOCK=true` anche le **uscite della strategia** aspettano la candela successiva: il SELL da
+segnale a 0 (solo quello: qualsiasi uscita con un motivo di rischio, come `RISK_STOP_LOSS_PCT` o i limiti giornalieri,
+passa subito) e `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`. Per queste ultime la candela sospetta **non conta
+mai come candela d'uscita**, nemmeno ai cicli dopo: la sorveglianza la salta (nessuna uscita su di essa e il suo
+massimo non entra nel picco del trailing) e livelli e stato avanzano sulle candele normali. Quindi un tick sbagliato
+che poi torna al prezzo normale non fa vendere; se il prezzo resta basso, lo stop scatta sulla candela dopo, con il
+suo prezzo. Con il blocco spento la sorveglianza è quella di prima (stessa del backtest).
+*Limite noto:* le medie mobili e gli indicatori contengono il valore anomalo per alcune candele; un incrocio nato da
+un tick sbagliato non è annullato: il blocco ferma solo il BUY sulla candela sospetta. Una candela anomala non azzera nemmeno
 l'attesa del primo incrocio (`ENTRY_AFTER_NEW_CROSS`). Cambiare `window` e `k` vuol dire cambiare le costanti
 `SUSPICIOUS_WINDOW` e `SUSPICIOUS_K` di `utils/candle_checks.py`.
 
