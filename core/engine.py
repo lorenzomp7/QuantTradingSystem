@@ -49,7 +49,6 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     RiskManager,
     Sizer,
     StrategyExits,
-    RISK_STOP_REASON,
     Target,
     account_view,
     exit_intent,
@@ -134,6 +133,9 @@ SIGNAL_KEY_VERSION = 2
 # ISO senza fuso, in UTC, come l'indice dei dati.
 # `quality_alerted_at`: ultimo avviso «da più di …», oppure l'ultimo ciclo in cui l'avviso era fermo perché un'altra
 # sospensione (dati vecchi, mercato chiuso, dati insufficienti, archivio) aveva la precedenza: da lì riparte l'attesa.
+# Voce 100: solo l'uscita dal segnale della strategia (target a peso 0 senza motivo di rischio) può aspettare la
+# candela dopo una candela anomala; qualsiasi uscita con un motivo di rischio passa subito.
+_SIGNAL_EXIT_REASONS = (None, "", "signal")
 QUALITY_BLOCK_REASONS = ("candle_errors", "recent_gaps", "suspicious_bar")
 # Testo del blocco per i buchi recenti (in `orders_blocked`, unito agli altri con «; »).
 RECENT_GAPS_BLOCK_TEXT = ("buchi nelle candele dell'ultima ora ({n}, ultimo da {start} a {end}): nessun nuovo "
@@ -833,7 +835,7 @@ class TradingEngine:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0 and wait \
-                    and target.reason != RISK_STOP_REASON:
+                    and target.reason in _SIGNAL_EXIT_REASONS:
                 skipped = quality_block               # uscita da segnale rimandata alla candela successiva
                 logger.info("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
