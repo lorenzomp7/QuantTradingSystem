@@ -21,10 +21,13 @@ anche a un backtest a eventi con orologio simulato. `TradingEngine.run_cycle`
 
 from __future__ import annotations
 
+import logging
 import math
 import numbers
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Protocol
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # solo per i tipi: importarli davvero porterebbe con sé `config`
     from execution.broker import BaseBroker, Order
@@ -891,6 +894,9 @@ class Executor:
     def __init__(self, broker: "BaseBroker") -> None:
         self.broker = broker
         self.last_rejection: tuple | None = None
+        # Simboli con un ordine dall'esito incerto (voce 99): {simbolo: {client_id, side, since}}.
+        # Finché ci sono, `send` non invia nulla su quel simbolo; si tolgono a mano (`unblock`).
+        self.uncertain_symbols: dict[str, dict] = {}
 
     def cash(self) -> float | None:
         """Cassa del conto come in `get_account()` (arrotondata): è quella della chiave del rifiuto."""
@@ -923,14 +929,73 @@ class Executor:
                         "con la stessa liquidità")
         return None
 
-    def execute(self, intent: OrderIntent, *, key: tuple | None = None, timestamp: str | None = None) -> "Order":
-        """Invia `intent`. Per un BUY `key` è la chiave del rifiuto già letta (altrimenti la si legge)."""
+    def execute(self, intent: OrderIntent, *, key: tuple | None = None, timestamp: str | None = None,
+                client_id: str | None = None) -> "Order":
+        """
+        Invia `intent`. Per un BUY `key` è la chiave del rifiuto già letta (altrimenti la si legge).
+        `client_id` (voce 99) va al broker solo se c'è: senza, la chiamata è quella di sempre.
+        """
         if intent.side == "BUY" and key is None:
             key = self.rejection_key(intent)
         elif intent.side != "BUY":
             key = None
+        extra = {} if client_id is None else {"client_id": client_id}
         order = self.broker.place_order(intent.symbol, intent.side, intent.quantity, intent.reference_price,
-                                        timestamp=timestamp)
+                                        timestamp=timestamp, **extra)
+        self._finish(order, intent, key)
+        return order
+
+    def send(self, intent: OrderIntent, *, client_id: str, key: tuple | None = None,
+             timestamp: str | None = None, since: str | None = None) -> "tuple[Order | None, str | None]":
+        """
+        Invio con nome fisso (voce 99). Restituisce `(ordine, None)` oppure `(None, motivo)` senza aver
+        inviato nulla: simbolo bloccato per esito incerto, ordine già al broker (log «ordine già inviato»),
+        oppure esito incerto non risolto (simbolo bloccato, nessun secondo invio). Con un esito incerto si
+        rileggono conto e ordini: se l'ordine c'è si usa quello. `since` è l'ora scritta nel blocco.
+        """
+        from execution.broker import OrderAlreadySent, OrderOutcomeUnknown   # in funzione: il modulo resta puro
+        symbol = intent.symbol
+        blocked = self.uncertain_symbols.get(symbol)
+        if blocked is not None:
+            return None, (f"ordini su {symbol} bloccati: esito incerto dell'ordine {blocked.get('client_id')}; "
+                          "sblocca dalla dashboard o con POST /api/bot/unblock")
+        find = getattr(self.broker, "find_order", None)
+        if find is not None and find(client_id) is not None:
+            return None, self._already_sent(client_id)
+        if intent.side == "BUY" and key is None:
+            key = self.rejection_key(intent)
+        try:
+            return self.execute(intent, key=key, timestamp=timestamp, client_id=client_id), None
+        except OrderAlreadySent:
+            return None, self._already_sent(client_id)
+        except OrderOutcomeUnknown:
+            pass
+        # Esito incerto: si rilegge il conto e poi gli ordini; mai un secondo invio.
+        try:
+            self.broker.get_account()
+        except Exception:                      # noqa: BLE001 - la rilettura è un tentativo, non deve fermare il ciclo
+            logger.warning("esito incerto: rilettura del conto non riuscita (%s)", client_id, exc_info=True)
+        try:
+            order = find(client_id) if find is not None else None
+        except Exception:                      # noqa: BLE001
+            logger.warning("esito incerto: rilettura degli ordini non riuscita (%s)", client_id, exc_info=True)
+            order = None
+        if order is not None:
+            logger.warning("esito incerto risolto: l'ordine %s è al broker (%s)", client_id, order.status)
+            self._finish(order, intent, key)
+            return order, None
+        self.uncertain_symbols[symbol] = {"client_id": client_id, "side": intent.side, "since": since}
+        logger.error("esito incerto dell'ordine %s e ordine non trovato: nessun nuovo invio, %s bloccato "
+                     "finché non lo sblocchi (POST /api/bot/unblock)", client_id, symbol)
+        return None, (f"esito incerto dell'ordine {client_id}: ordine non trovato al broker, {symbol} bloccato "
+                      "finché non lo sblocchi (dashboard o POST /api/bot/unblock)")
+
+    @staticmethod
+    def _already_sent(client_id: str) -> str:
+        logger.info("ordine già inviato: %s", client_id)
+        return f"ordine già inviato: {client_id}"
+
+    def _finish(self, order: "Order", intent: OrderIntent, key: tuple | None) -> None:
         if order.status != _REJECTED and intent.reason in _ORDER_REASONS \
                 and getattr(order, "reason", None) is None:
             # Stop delle protezioni del bot (I7) e uscite della strategia (stop_loss, take_profit,
@@ -940,7 +1005,6 @@ class Executor:
             order.reason = intent.reason
         if key is not None:
             self.last_rejection = key if order.status == _REJECTED else None
-        return order
 
 
 # ------------------------------------------------------- Uscite della strategia nel bot (voce 37b, I23)

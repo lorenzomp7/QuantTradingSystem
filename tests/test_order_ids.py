@@ -127,3 +127,125 @@ def test_simulated_unknown_without_execution():
     import dataclasses
     from config import Settings
     assert not [f.name for f in dataclasses.fields(Settings) if "unknown" in f.name.lower()]
+
+
+# ------------------------------------------------------------------ 10-14: Executor.send
+import logging
+
+from core.pipeline import Executor, OrderIntent
+
+
+def _intent(side="BUY", symbol="SPY", reason=None):
+    return OrderIntent(symbol=symbol, side=side, quantity=1.0, reference_price=100.0, reason=reason)
+
+
+class OpenOrderBroker(BaseBroker):
+    """Broker che accetta l'ordine ma non lo esegue (la posizione non cambia): serve find_order."""
+    name = "open"
+
+    def __init__(self):
+        self.sent: list[Order] = []
+        self.calls: list[str] = []
+
+    def submit_order(self, symbol, side, quantity, price):
+        raise AssertionError("usare place_order")
+
+    def place_order(self, symbol, side, quantity, price, *, timestamp=None, client_id=None):
+        self.calls.append("place_order")
+        order = Order(symbol, side, quantity, price, status="new", client_id=client_id)
+        self.sent.append(order)
+        return order
+
+    def find_order(self, client_id):
+        self.calls.append("find_order")
+        return next((o for o in self.sent if o.client_id == client_id), None)
+
+    def get_position(self, symbol):
+        return 0.0
+
+    def get_account(self):
+        self.calls.append("get_account")
+        return {"cash": 1000.0}
+
+
+def test_send_does_not_resend_an_order_already_at_the_broker(caplog):
+    broker = OpenOrderBroker()
+    ex = Executor(broker)
+    order, skipped = ex.send(_intent(), client_id=CID)
+    assert order is not None and skipped is None and len(broker.sent) == 1
+    broker.calls.clear()
+    with caplog.at_level(logging.INFO):
+        order, skipped = ex.send(_intent(), client_id=CID)
+    assert order is None and skipped == f"ordine già inviato: {CID}"
+    assert "place_order" not in broker.calls and len(broker.sent) == 1
+    assert any("ordine già inviato" in r.getMessage() and CID in r.getMessage() for r in caplog.records)
+
+
+def test_send_unknown_with_the_order_present_uses_it():
+    broker = PaperBroker(initial_cash=1000, fee_bps=0)
+    broker.simulate_unknown_next(executed=True)
+    ex = Executor(broker)
+    order, skipped = ex.send(_intent(), client_id=CID)
+    assert skipped is None and order is broker.orders[0] and order.status == "filled"
+    assert len(broker.orders) == 1 and broker.get_position("SPY") == 1.0
+    assert ex.uncertain_symbols == {}
+
+
+def test_send_unknown_without_the_order_blocks_the_symbol(caplog):
+    broker = PaperBroker(initial_cash=1000, fee_bps=0)
+    broker.simulate_unknown_next(executed=False)
+    ex = Executor(broker)
+    with caplog.at_level(logging.ERROR):
+        order, skipped = ex.send(_intent(), client_id=CID, since="2024-03-05T14:03:00+00:00")
+    assert order is None and "esito incerto" in skipped
+    assert ex.uncertain_symbols["SPY"] == {"client_id": CID, "side": "BUY", "since": "2024-03-05T14:03:00+00:00"}
+    assert any(r.levelno == logging.ERROR and CID in r.getMessage() for r in caplog.records)
+    for side in ("BUY", "SELL"):
+        order, skipped = ex.send(_intent(side), client_id="altro-" + side)
+        assert order is None and "SPY" in skipped
+    assert broker.orders == []
+    order, skipped = ex.send(_intent(symbol="QQQ"), client_id="q")      # un altro simbolo passa
+    assert order is not None and skipped is None
+
+
+def test_send_unknown_rereads_account_and_orders():
+    class Spy(PaperBroker):
+        def __init__(self):
+            super().__init__(initial_cash=1000, fee_bps=0)
+            self.calls = []
+
+        def get_account(self):
+            self.calls.append("get_account")
+            return super().get_account()
+
+        def find_order(self, client_id):
+            self.calls.append("find_order")
+            return super().find_order(client_id)
+
+    broker = Spy()
+    broker.simulate_unknown_next(executed=False)
+    Executor(broker).send(_intent(), client_id=CID)
+    assert broker.calls[-2:] == ["get_account", "find_order"]
+
+
+def test_execute_without_client_id_is_unchanged():
+    class Spy(PaperBroker):
+        def __init__(self):
+            super().__init__(initial_cash=1000, fee_bps=0)
+            self.kwargs = []
+            self.finds = 0
+
+        def place_order(self, *args, **kwargs):
+            self.kwargs.append(kwargs)
+            return super().place_order(*args, **kwargs)
+
+        def find_order(self, client_id):
+            self.finds += 1
+            return super().find_order(client_id)
+
+    broker = Spy()
+    order = Executor(broker).execute(_intent())
+    assert broker.kwargs == [{"timestamp": None}] and broker.finds == 0
+    assert order.client_id is None and "client_id" not in order.to_dict()
+    ex = Executor(PaperBroker(initial_cash=1, fee_bps=0))
+    assert ex.execute(_intent()).status == "rejected" and ex.last_rejection is not None
