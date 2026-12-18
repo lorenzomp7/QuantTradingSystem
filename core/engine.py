@@ -754,8 +754,8 @@ class TradingEngine:
 
             position = self.broker.get_position(self.symbol)
             exit_order, exit_fired, exit_skip = None, None, None
-            wait = self.exits_wait(quality)       # candela anomala + DATA_QUALITY_BLOCK: le uscite aspettano (voce 100)
-            if self.exits is not None and not wait:
+            wait = self.exits_wait(quality)       # candela anomala + DATA_QUALITY_BLOCK: l'uscita da segnale aspetta (voce 100); lo scan salta la candela sospetta
+            if self.exits is not None:
                 # Uscite della strategia sulle candele chiuse, prima del controllo del rischio (che poi vede la
                 # posizione già chiusa): solo con dati veri e ordini non sospesi; qualità e «dati insufficienti» no.
                 position, exit_order, exit_fired, exit_skip = self._strategy_exits(closed, info, position)

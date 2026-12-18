@@ -100,16 +100,6 @@ def test_control_block_off_the_same_scenario_sells_on_the_valid_bar():
     assert [o.reason for o in off.sells] == ["stop_loss"]
 
 
-def test_the_delayed_stop_is_caught_at_the_next_cycle():
-    on = _stop_scenario(data_quality_block=True)
-    on.cycle(40)
-    assert not on.sells
-    on.cycle(41)
-    on.cycle(42)
-    assert [o.reason for o in on.sells] == ["stop_loss"]
-
-
-@pytest.mark.xfail(strict=True, reason="BUG QA giro 2: exits_wait salta tutto _strategy_exits, anche lo stop su candele valide precedenti")
 def test_real_strategy_stop_on_an_earlier_valid_bar_is_not_delayed_by_a_suspicious_last_bar():
     """Con un ciclo ogni 5 candele lo stop vero su una candela valida passa subito anche se l'ultima e' sospetta."""
     on = _stop_scenario(data_quality_block=True)
