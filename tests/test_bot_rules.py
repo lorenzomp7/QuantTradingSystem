@@ -256,10 +256,13 @@ def test_api_status_shows_the_rules_without_file():
         rules = client.get("/api/status").json()["rules"]
     assert rules["file"] is None and rules["sha256"] is None
     assert set(rules["values"]) == set(BOT_RULE_KEYS)
-    # conftest imposta LOOP_INTERVAL_SECONDS=1: viene dall'ambiente; le altre variabili sono vuote o assenti.
+    # conftest imposta LOOP_INTERVAL_SECONDS=1 e lascia vuote ENTRY_AFTER_NEW_CROSS e DATA_QUALITY_BLOCK: per
+    # queste due una variabile presente ma vuota vince (come oggi), quindi la fonte è «ambiente»; tutte le
+    # altre vengono dai predefiniti (variabile assente o vuota).
     assert rules["values"]["LOOP_INTERVAL_SECONDS"] == {"value": 1, "source": "ambiente"}
+    from_environment = {"LOOP_INTERVAL_SECONDS", "ENTRY_AFTER_NEW_CROSS", "DATA_QUALITY_BLOCK"}
     for key, item in rules["values"].items():
-        if key != "LOOP_INTERVAL_SECONDS":
+        if key not in from_environment:
             assert item["source"] == "predefinito", key
 
 
