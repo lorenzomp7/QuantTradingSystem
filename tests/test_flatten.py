@@ -363,3 +363,36 @@ def test_probe_reads_the_kill_switch_from_the_health_body(monkeypatch, body, exp
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Resp())
     assert standby_mod.http_check_flags("https://vm.example/health", 1) == (True, None, {"kill_switch": expected})
+
+
+# ------------------------------------------------------------------ giro 2, punto 1: copia solo alla presa
+def _relay_with(bot, answers, **kw):
+    seq = iter(answers)
+    return StandbyRelay("https://vm.example/health", bot.engine, kw.get("opts", _OPTS), probe=lambda u, t: next(seq))
+
+
+def test_relay_copies_the_last_vm_value_only_at_take():
+    # VM True, poi False (ripresa), poi giù: alla presa il kill_switch di Render resta False.
+    bot = _bot()
+    relay = _relay_with(bot, [(True, None, {"kill_switch": True}), (True, None, {"kill_switch": False}),
+                              (False, "VM giù")])
+    _run_checks(relay, 1, 2, 3)
+    assert relay.standby.active and bot.engine.kill_switch is False
+
+
+def test_resume_on_the_reserve_is_not_undone_by_the_next_checks():
+    bot = _bot()
+    answers = [(True, None, {"kill_switch": True}), (False, "VM giù"), (False, "VM giù"), (False, "VM giù")]
+    relay = _relay_with(bot, answers)
+
+    async def go():
+        await relay.check_once()          # VM su con kill_switch
+        await relay.check_once()          # VM giù: presa, copia
+        assert bot.engine.kill_switch is True
+        bot.engine.resume_buys()          # «Riprendi» su Render
+        await relay.check_once()
+        await relay.check_once()
+        await bot.engine.stop()
+
+    asyncio.run(go())
+    assert bot.engine.kill_switch is False

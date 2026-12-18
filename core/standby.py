@@ -231,8 +231,8 @@ class StandbyRelay:
             return False, _error_name(exc)
         if isinstance(res, tuple):
             ok = bool(res[0])
-            if ok and len(res) > 2 and isinstance(res[2], dict) and res[2].get("kill_switch") is True:
-                self.vm_kill_switch = True      # solo da spento ad acceso: un valore falso non toglie nulla
+            if ok and len(res) > 2 and isinstance(res[2], dict) and isinstance(res[2].get("kill_switch"), bool):
+                self.vm_kill_switch = res[2]["kill_switch"]      # sempre l'ultimo valore letto, anche False
             return ok, (None if ok else (str(res[1]) if len(res) > 1 and res[1] else "VM giù"))
         return bool(res), (None if res else "VM giù")
 
@@ -260,8 +260,8 @@ class StandbyRelay:
                 self.manual_stop = False
             # riconciliazione a ogni controllo, non solo ai cambi: un bot avviato a mano qui con la VM su si
             # ferma, e un bot morto durante il guasto riparte (non uno fermato a mano: manual_stop)
-            if self.standby.active:
-                self._copy_kill_switch()
+            if action == TAKE:
+                self._copy_kill_switch()        # solo alla presa: «Riprendi» su questo server non si annulla
             if self.standby.active and not self.engine.is_running and not self.manual_stop:
                 if action != TAKE:
                     logger.warning("Staffetta: VM ancora giù e bot fermo su questo server: lo riavvio")
