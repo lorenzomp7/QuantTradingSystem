@@ -300,6 +300,7 @@ async def unblock_symbol(symbol: str = Query(..., min_length=1, max_length=32, p
     sblocca ha controllato a mano il broker. Il simbolo va nella query (non nel corpo: CORS non ammette
     `Content-Type`). 404 se il simbolo non è bloccato.
     """
+    _reserve_conflict()
     try:
         out = engine.unblock(symbol)
     except KeyError:
@@ -423,7 +424,8 @@ async def _flatten(command_id: str | None = None) -> tuple[int, dict]:
         out = await asyncio.to_thread(engine.flatten, FLATTEN_LOCK_TIMEOUT, command_id)
     except Exception as exc:
         logger.exception("Chiudi tutto e ferma non riuscito")
-        return status.HTTP_502_BAD_GATEWAY, {"detail": f"Chiudi tutto e ferma fallito: {exc}"}
+        return status.HTTP_502_BAD_GATEWAY, {"detail": "Chiudi tutto e ferma non riuscito: il kill_switch è attivo, "
+                                                       "controlla la posizione e i log del server"}
     if out["busy"]:
         return status.HTTP_409_CONFLICT, {"detail": f"{out['skipped']} (kill_switch già attivo, bot fermo)"}
     if out["order"] is not None:
@@ -459,6 +461,7 @@ async def flatten_bot(idempotency_key: str | None = Header(default=None, alias="
 @app.post("/api/bot/resume", tags=["bot"], dependencies=[Depends(require_api_key)])
 async def resume_bot() -> dict:
     """Toglie il kill_switch (voce 102): i nuovi BUY tornano possibili. Non riavvia il bot: serve Avvia."""
+    _reserve_conflict()
     out = engine.resume_buys()
     return {**out, "running": engine.is_running,
             "detail": "kill_switch tolto: i nuovi BUY sono di nuovo possibili" +

@@ -413,3 +413,35 @@ def test_second_flatten_after_resume_and_a_new_position_sells_again(held):
     assert len(_sells(eng)) == 2
     assert first.json()["order"]["client_id"] != second.json()["order"]["client_id"]
     assert "-sell-manual_flatten-cmd-a" in first.json()["order"]["client_id"]
+
+
+# ------------------------------------------------------------------ giro 2, punti 4 e 5
+def test_resume_and_unblock_on_the_reserve_with_the_vm_up_are_409(held, monkeypatch):
+    from core.standby import StandbyOptions, StandbyRelay
+
+    eng, _, _ = held
+    eng.kill_switch = True
+    eng.executor.uncertain_symbols["X"] = {"client_id": "c", "side": "BUY", "since": "t"}
+    fake = StandbyRelay("http://vm.invalid", eng,
+                        StandbyOptions(check_seconds=3600, down_seconds=0, up_seconds=0, timeout_seconds=1),
+                        probe=lambda u, t: True)
+    monkeypatch.setattr(main, "relay", fake)
+    with TestClient(main.app) as client:
+        for path in ("/api/bot/resume", "/api/bot/unblock?symbol=X"):
+            r = client.post(path, headers=AUTH)
+            assert r.status_code == 409 and "VM" in r.json()["detail"], path
+    assert eng.kill_switch is True and "X" in eng.executor.uncertain_symbols
+
+
+def test_flatten_error_response_is_generic_and_the_details_go_to_the_log(held, monkeypatch, caplog):
+    eng, _, _ = held
+
+    def boom(*a, **k):
+        raise RuntimeError("percorso segreto /srv/qts/state.db")
+
+    monkeypatch.setattr(eng, "flatten", boom)
+    with TestClient(main.app) as client, caplog.at_level(logging.ERROR):
+        r = _post(client, "/api/bot/flatten")
+    assert r.status_code == 502 and "segreto" not in r.text and "/srv" not in r.text
+    assert "kill_switch" in r.json()["detail"]
+    assert "percorso segreto" in caplog.text
