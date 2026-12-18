@@ -52,7 +52,7 @@ ROUTES_86F6501 = {
     ("POST", "/api/jobs/{job_id}/cancel"),
 }
 # Voci 99/102: comandi d'emergenza (protetti), le sole rotte in più oltre a NEW_ROUTE.
-CONTROL_ROUTES = {("POST", "/api/bot/unblock")}
+CONTROL_ROUTES = {("POST", "/api/bot/unblock"), ("POST", "/api/bot/flatten"), ("POST", "/api/bot/resume")}
 I13_KEYS = {"symbol", "initial_capital", "source", "rows"}
 
 

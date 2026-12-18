@@ -57,7 +57,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     sizer_from_settings,
     target_from_signal,
 )
-from core.pipeline import make_client_id, parse_uncertain_symbols   # voce 99 (riga a parte: meno conflitti con altri branch)
+from core.pipeline import MANUAL_FLATTEN_REASON, make_client_id, parse_uncertain_symbols   # voci 99 e 102 (riga a parte: meno conflitti con altri branch)
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
@@ -570,6 +570,63 @@ class TradingEngine:
                 logger.warning("Archivio %s: %s.", store.name, note)
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    def flatten(self, timeout: float = 60.0) -> dict:
+        """
+        «Chiudi tutto e ferma» (voce 102, POST /api/bot/flatten): kill_switch = True (salvato prima della
+        vendita), poi con il lock del ciclo (attesa al massimo `timeout` secondi) vende l'intera posizione al
+        prezzo dell'ultimo ciclo con motivo `manual_flatten` e salva di nuovo. Non ferma il loop: lo fa chi
+        chiama. Restituisce {order, skipped, busy, saved, kill_switch}: `busy` se un ciclo teneva il lock (nessuna
+        vendita, ma il kill_switch resta attivo); `skipped` è il motivo se non si è venduto.
+        """
+        self.kill_switch = True
+        logger.warning("Chiudi tutto e ferma su %s: kill_switch attivo, nessun nuovo BUY finché non si preme Riprendi.",
+                       self.symbol)
+        self._save_controls()
+        if not self._cycle_lock.acquire(timeout=timeout):
+            logger.error("Chiudi tutto e ferma su %s: un ciclo è ancora in corso dopo %.0f s, posizione non venduta "
+                         "(kill_switch attivo).", self.symbol, timeout)
+            return {"order": None, "skipped": "un ciclo è ancora in corso: posizione non venduta, riprova",
+                    "busy": True, "saved": False, "kill_switch": True}
+        try:
+            order, skipped = None, None
+            position = self.broker.get_position(self.symbol)
+            if not position or position <= 0:
+                skipped = f"nessuna posizione da vendere su {self.symbol}"
+            else:
+                skipped = self._gate_reason()
+            if skipped is None:
+                last = getattr(self.broker, "last_prices", {}).get(self.symbol)
+                if last is None and isinstance(self.last_signal, dict):
+                    last = self.last_signal.get("close")
+                if not (isinstance(last, (int, float)) and last > 0):
+                    skipped = f"prezzo dell'ultimo ciclo non disponibile per {self.symbol}: posizione non venduta"
+                else:
+                    stamp = (self.last_signal or {}).get("timestamp") if isinstance(self.last_signal, dict) else None
+                    stamp = stamp or _now()[:16]
+                    order, skipped = self.executor.send(
+                        OrderIntent(self.symbol, "SELL", position, float(last), MANUAL_FLATTEN_REASON),
+                        client_id=make_client_id(stamp, self.symbol, "SELL", MANUAL_FLATTEN_REASON), since=_now())
+                    if order is not None and order.status == STATUS_FILLED and self.exits is not None:
+                        self.exits.flat()
+            if order is not None:
+                logger.warning("Chiudi tutto e ferma su %s: %s %s eseguito a %.4f (%s)", self.symbol, order.side,
+                               order.quantity, order.price, order.status)
+            elif skipped:
+                logger.warning("Chiudi tutto e ferma su %s: nessuna vendita (%s)", self.symbol, skipped)
+        finally:
+            self._cycle_lock.release()
+        saved = self._save_controls()
+        return {"order": order.to_dict() if order is not None else None, "skipped": skipped, "busy": False,
+                "saved": saved, "kill_switch": True}
+
+    def resume_buys(self) -> dict:
+        """«Riprendi» (voce 102, POST /api/bot/resume): toglie il kill_switch. Non riavvia il bot."""
+        was = self.kill_switch
+        self.kill_switch = False
+        logger.warning("Riprendi su %s: kill_switch tolto (era %s), i nuovi BUY tornano possibili dal prossimo "
+                       "ciclo; il bot non è stato riavviato.", self.symbol, "attivo" if was else "già spento")
+        return {"kill_switch": False, "was_active": was, "saved": self._save_controls()}
 
     def unblock(self, symbol: str) -> dict:
         """

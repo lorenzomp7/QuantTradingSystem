@@ -1038,6 +1038,9 @@ class Executor:
 BOT_EXIT_REASONS = ("stop_loss", "take_profit", "trailing_stop")
 # Motivi che restano sull'ordine eseguito (`Executor.execute`): protezioni e uscite della strategia.
 _ORDER_REASONS = (RISK_STOP_REASON,) + BOT_EXIT_REASONS
+# Voce 102: vendita di «Chiudi tutto e ferma»; il motivo resta sull'ordine eseguito.
+MANUAL_FLATTEN_REASON = "manual_flatten"
+_ORDER_REASONS += (MANUAL_FLATTEN_REASON,)
 EXIT_BOT_RULE = ("Uscite della strategia nel bot: dalla candela chiusa dopo quella dell'acquisto, stessa regola del "
                  "backtest (gap all'apertura → all'open; stop e target nella stessa candela → stop; trailing dal "
                  "massimo delle candele precedenti); vendita al livello, come un ordine di stop già al broker.")

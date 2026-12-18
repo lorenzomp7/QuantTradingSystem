@@ -101,3 +101,186 @@ def test_kill_switch_off_leaves_the_bot_as_before(monkeypatch):
     assert _bot().engine.kill_switch is False
     assert _bot().engine.controls_status()["kill_switch"] is False
     test_default_settings_keep_the_bot_identical(monkeypatch)
+
+
+# ------------------------------------------------------------------ API: flatten e resume
+import asyncio
+import logging
+
+from fastapi.testclient import TestClient
+
+import main
+
+AUTH = {"X-API-Key": "test-key"}
+
+
+def _post(client, path, key="k-1", **headers):
+    h = {**AUTH, **headers}
+    if key is not None:
+        h["Idempotency-Key"] = key
+    return client.post(path, headers=h)
+
+
+@pytest.fixture
+def held(tmp_path, monkeypatch):
+    """Motore con archivio e una posizione aperta (un BUY), collegato a main.engine."""
+    eng, fetcher = _engine(tmp_path / "state.db", monkeypatch, signals=[1])
+    out = _cycles(eng, fetcher, 1)[0]
+    assert out["action"] == "BUY"
+    monkeypatch.setattr(main, "engine", eng)
+    main._idempotency.clear()
+    yield eng, fetcher, tmp_path / "state.db"
+    main._idempotency.clear()
+
+
+def _sells(eng):
+    return [o for o in eng.broker.orders if o.side == "SELL"]
+
+
+def test_flatten_sells_stops_and_saves_kill_switch(held, caplog):
+    eng, fetcher, path = held
+    qty = eng.broker.get_position("X")
+    with TestClient(main.app) as client, caplog.at_level(logging.WARNING):
+        assert client.post("/api/bot/start", headers=AUTH).json()["started"] is True
+        r = _post(client, "/api/bot/flatten")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["stopped"] is True and body["running"] is False and body["kill_switch"] is True
+        assert body["order"]["reason"] == "manual_flatten" and body["order"]["side"] == "SELL"
+        assert body["order"]["quantity"] == qty and body["order"]["price"] == pytest.approx(eng.broker.last_prices["X"])
+        assert body["order"]["client_id"].endswith("-sell-manual_flatten")
+        status = client.get("/api/status").json()
+        assert status["kill_switch"] is True and status["running"] is False
+        assert status["account"]["positions"].get("X", 0) == 0
+    assert eng.broker.get_position("X") == 0 and len(_sells(eng)) == 1
+    assert any("Chiudi tutto" in r.getMessage() for r in caplog.records)
+    eng.state_store.close()
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT kill_switch FROM snapshots").fetchone()[0] == 1
+    assert json.loads(con.execute("SELECT raw FROM orders WHERE side = 'SELL'").fetchone()[0])["reason"] \
+        == "manual_flatten"
+    con.close()
+
+
+def test_resume_allows_buys_again(held):
+    eng, fetcher, path = held
+    with TestClient(main.app) as client:
+        assert _post(client, "/api/bot/flatten").status_code == 200
+        r = client.post("/api/bot/resume", headers=AUTH)
+        assert r.status_code == 200 and r.json()["kill_switch"] is False and r.json()["running"] is False
+        assert client.get("/api/status").json()["kill_switch"] is False
+    fetcher.k += 1
+    out = eng.run_cycle()                     # candela nuova: il BUY torna possibile
+    assert out["action"] == "BUY" and eng.is_running is False
+    eng.state_store.close()
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT kill_switch FROM snapshots").fetchone()[0] == 0
+    con.close()
+
+
+def test_double_tap_with_the_same_key_sells_once(held):
+    eng, _, _ = held
+    with TestClient(main.app) as client:
+        first, again = _post(client, "/api/bot/flatten", "tap-1"), _post(client, "/api/bot/flatten", "tap-1")
+    assert first.status_code == again.status_code == 200 and first.json() == again.json()
+    assert len(_sells(eng)) == 1
+
+
+def test_double_tap_in_parallel_sells_once(held):
+    import httpx
+
+    eng, _, _ = held
+
+    async def go():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            h = {**AUTH, "Idempotency-Key": "par-1"}
+            return await asyncio.gather(*(c.post("/api/bot/flatten", headers=h) for _ in range(3)))
+
+    results = asyncio.run(go())
+    assert {r.status_code for r in results} == {200} and len({r.text for r in results}) == 1
+    assert len(_sells(eng)) == 1
+
+
+def test_second_flatten_without_the_same_key_does_not_sell_again(held):
+    eng, _, _ = held
+    with TestClient(main.app) as client:
+        first = _post(client, "/api/bot/flatten", "a-1")
+        second = _post(client, "/api/bot/flatten", "b-2")
+        third = _post(client, "/api/bot/flatten", None)
+    assert first.json()["order"] is not None
+    for r in (second, third):
+        assert r.status_code == 200 and r.json()["order"] is None and "nessuna posizione" in r.json()["skipped"]
+    assert len(_sells(eng)) == 1
+
+
+def test_flatten_without_position_only_stops_and_sets_kill_switch(tmp_path, monkeypatch):
+    eng, fetcher = _engine(tmp_path / "state.db", monkeypatch, signals=[0])
+    _cycles(eng, fetcher, 1)
+    monkeypatch.setattr(main, "engine", eng)
+    main._idempotency.clear()
+    rejected = eng.broker.rejected_count
+    with TestClient(main.app) as client:
+        client.post("/api/bot/start", headers=AUTH)
+        r = _post(client, "/api/bot/flatten")
+        assert r.status_code == 200 and r.json()["order"] is None and r.json()["stopped"] is True
+        assert client.get("/api/status").json()["kill_switch"] is True
+    assert eng.broker.orders == [] and eng.broker.rejected_count == rejected and eng.is_running is False
+    eng.state_store.close()
+    con = sqlite3.connect(tmp_path / "state.db")
+    assert con.execute("SELECT kill_switch FROM snapshots").fetchone()[0] == 1
+    con.close()
+
+
+@pytest.mark.parametrize("path", ["/api/bot/flatten", "/api/bot/resume", "/api/bot/unblock?symbol=X"])
+def test_flatten_and_resume_without_key_are_rejected(held, path):
+    eng, _, _ = held
+    with TestClient(main.app) as client:
+        for headers in ({}, {"X-API-Key": "sbagliata"}):
+            assert client.post(path, headers=headers).status_code == 401
+    assert eng.kill_switch is False and eng.broker.get_position("X") > 0 and len(_sells(eng)) == 0
+
+
+def test_flatten_on_the_reserve_with_the_vm_up_is_409(held, monkeypatch):
+    from core.standby import StandbyOptions, StandbyRelay
+
+    eng, _, _ = held
+    fake = StandbyRelay("http://vm.invalid", eng,
+                        StandbyOptions(check_seconds=3600, down_seconds=0, up_seconds=0, timeout_seconds=1),
+                        probe=lambda u, t: True)
+    monkeypatch.setattr(main, "relay", fake)
+    with TestClient(main.app) as client:
+        r = _post(client, "/api/bot/flatten")
+        assert r.status_code == 409 and "VM" in r.json()["detail"]
+    assert _sells(eng) == [] and eng.kill_switch is False
+
+
+def test_flatten_while_a_cycle_holds_the_lock_waits_then_409(held, monkeypatch):
+    eng, _, _ = held
+    monkeypatch.setattr(main, "FLATTEN_LOCK_TIMEOUT", 0.2)
+    assert eng._cycle_lock.acquire(blocking=False)
+    try:
+        with TestClient(main.app) as client:
+            r = _post(client, "/api/bot/flatten")
+            assert r.status_code == 409
+            assert client.get("/api/status").json()["kill_switch"] is True
+    finally:
+        eng._cycle_lock.release()
+    assert _sells(eng) == []
+
+
+def test_flatten_on_an_uncertain_symbol_does_not_sell(held):
+    eng, _, _ = held
+    eng.executor.uncertain_symbols["X"] = {"client_id": "c", "side": "BUY", "since": "t"}
+    with TestClient(main.app) as client:
+        r = _post(client, "/api/bot/flatten")
+    assert r.status_code == 200 and r.json()["order"] is None and "esito incerto" in r.json()["skipped"]
+    assert r.json()["kill_switch"] is True and _sells(eng) == []
+
+
+def test_bad_idempotency_key_is_422_like_run_once(held):
+    eng, _, _ = held
+    with TestClient(main.app) as client:
+        assert _post(client, "/api/bot/flatten", "non valida!").status_code == 422
+        assert _post(client, "/api/bot/run-once", "non valida!").status_code == 422
+    assert eng.kill_switch is False and _sells(eng) == []
