@@ -76,3 +76,32 @@ def test_pure_modules_do_not_import_network_or_config():
     r = subprocess.run([sys.executable, "-I", "-c", code], cwd=ROOT, capture_output=True, text=True,
                        env={"PATH": ""})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------ giro 2
+def test_relay_vm_true_then_false_then_down_does_not_copy_kill_switch():
+    import asyncio
+
+    from core.standby import StandbyOptions, StandbyRelay
+    from tests.test_flatten import _bot
+
+    bot = _bot()
+    answers = iter([(True, None, {"kill_switch": True}), (True, None, {"kill_switch": False}),
+                    (False, "VM giù")])
+    opts = StandbyOptions(check_seconds=3600, down_seconds=0, up_seconds=0, timeout_seconds=1)
+    relay = StandbyRelay("https://vm.example/health", bot.engine, opts, probe=lambda u, t: next(answers))
+
+    async def go():
+        for _ in range(3):
+            await relay.check_once()
+        await relay.engine.stop()
+
+    asyncio.run(go())
+    assert relay.standby.active and bot.engine.kill_switch is False
+
+
+@pytest.mark.xfail(strict=True, reason="BUG QA: client_id fino a 131 caratteri, limite 128")
+def test_flatten_client_id_fits_the_stored_limit_with_a_64_char_key_and_long_symbol():
+    from core.pipeline import make_client_id
+    cid = make_client_id("2024-01-01T00:00:00", "A" * 32, "SELL", "manual_flatten-" + "k" * 64)
+    assert len(cid) <= 128, len(cid)      # oltre 128 il broker.from_state rifiuta lo stato al riavvio
