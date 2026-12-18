@@ -65,6 +65,26 @@ Ogni riga riuscita ha le metriche di /api/backtest per quel simbolo (`metrics` e
 (mock): quelle righe restano fuori dalla media se almeno un simbolo ha dati veri (nel sito statico
 un simbolo senza snapshot usa il mock e vale la stessa regola).
 
+Contratto I24 (voce 103), `gap_study` e GET /api/backtest/gap-study (opzione `symbols`, da 1 a 6, facoltativa: senza,
+vale il `symbol` del backtest; soglie fisse 2, 4 e 6 %, nessuna opzione; solo candele giornaliere, `interval=1d`,
+altrimenti 422 GAP_DAILY_TEXT: il backtest predefinito è a 5m, quindi lo studio risponde 422 finché non si
+sceglie `interval=1d`):
+    {"symbols": [str], "thresholds": [2, 4, 6], "fee_bps", "slippage_bps", "failed_count", "mock_count",
+     "interval", "period", "note",
+     "rows": [{"symbol", "data_source", "data_warning", "error": null | str,
+               "days", "start", "end", "baseline": {"days", "positive_pct", "mean_pct", "median_pct"},
+               "rows": [{"threshold", "direction": "down" | "up", "events", "positive_pct", "mean_pct",
+                         "median_pct", "worst_pct", "mean_ci95_pct": [basso, alto] | null,
+                         "excess_mean_pct", "sample_warning"}],
+               "events": [{"date", "gap_pct", "outcome_pct"}]}],   # riga con errore: null tranne symbol ed error
+     "pooled": {"count", "mock_excluded", "thresholds", "fee_bps", "slippage_bps", "days", "baseline", "rows", "note"}
+                | null}
+Costi e slippage sono quelli del backtest (`fee_bps`, `slippage_bps`); l'esito è apertura → chiusura dello stesso
+giorno con i costi di un ingresso e di un'uscita (`research.gap_study`). `pooled` mette insieme gli eventi e la
+baseline delle righe riuscite con dati veri (solo se sono tutte simulate le usa tutte; `mock_excluded` dice quante ne
+ha lasciate fuori); null se nessuna riga è riuscita. Un simbolo che fallisce non ferma gli altri. `dataset` con
+questo studio è un 422 come per `multi`. Il bot non cambia.
+
 Contratto I15, `holdout` e GET /api/backtest/holdout con `method` (grid predefinito | genetic) e
 `seed` (0–4294967295, predefinito 12345, letto solo con genetic; con grid si ignora):
     risposta di oggi più "method": "grid" | "genetic" e "genetic": null | {
@@ -194,10 +214,18 @@ MULTI_AVG_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "sharpe_ratio": 3, "ma
                     "num_trades": 2, "win_rate_pct": 2, "exposure_pct": 2, "buy_and_hold_return_pct": 2}
 BH_DIGITS = {"total_return_pct": 2, "cagr_pct": 2, "annual_volatility_pct": 2, "sharpe_ratio": 3,
              "max_drawdown_pct": 2}
+GAP_ROW_KEYS = ("days", "start", "end", "baseline", "rows", "events")
 MULTI_UNEXPECTED_ERROR = "errore inatteso nel caricamento o nel calcolo di questo simbolo"
 MULTI_NOTE = ("media semplice delle righe riuscite: ogni simbolo ha il suo periodo, i suoi dati e il suo "
               "Buy & Hold; la media non è un portafoglio. Le righe con dati simulati (mock) restano fuori "
               "dalla media se almeno un simbolo ha dati veri")
+
+GAP_THRESHOLDS = research.GAP_THRESHOLDS_DEFAULT        # fisse: nessuna opzione in query
+GAP_DAILY_TEXT = ("Lo studio dei gap vale solo con candele giornaliere (interval=1d), ricevuto interval={interval}: "
+                  "l'ingresso è all'apertura e l'uscita alla chiusura dello stesso giorno")
+GAP_NOTE = ("numeri da verificare, non da usare; soglie fisse; apertura → chiusura dello stesso giorno con i costi "
+            "del backtest. «pooled» mette insieme i simboli con dati veri (le serie simulate restano fuori se ce n'è "
+            "di vere)")
 
 _INT = re.compile(r"[+-]?[0-9]+")
 _TRUE = {"true", "1", "yes", "on"}
@@ -470,6 +498,28 @@ def parse_multi_options(raw: dict) -> dict:
     return {"symbols": tuple(parts)}
 
 
+def check_gap_interval(interval: str) -> None:
+    """Lo studio dei gap vale solo con candele giornaliere: altrimenti ValueError GAP_DAILY_TEXT (422 nell'API)."""
+    if interval != "1d":
+        raise ValueError(GAP_DAILY_TEXT.format(interval=_echo(str(interval))))
+
+
+def parse_gap_options(raw: dict) -> dict:
+    """
+    Opzioni di /api/backtest/gap-study: `symbols` come in `parse_multi_options` (da 1 a 6 simboli, stesse regole e
+    stessi messaggi) ma facoltativa: senza, o vuota, `symbols` vale None (il chiamante usa il `symbol` del
+    backtest). `dataset` non vale (stesso 422 di `multi`). Le soglie sono fisse e non si scelgono.
+    """
+    text = _text(raw, "symbols")
+    if text:
+        return parse_multi_options(raw)
+    from web.report import DATASET_MULTI_TEXT, parse_dataset
+
+    if parse_dataset(raw.get("dataset")) is not None:
+        raise ValueError(DATASET_MULTI_TEXT)
+    return {"symbols": None}
+
+
 # --------------------------------------------------------------------- JSON pulito
 def plain(obj):
     """
@@ -685,6 +735,42 @@ def run_multi(params: StrategyParams, options: dict, load, on_error=None) -> dic
     return plain(out)
 
 
+def run_gap_study(params: StrategyParams, options: dict, load, on_error=None) -> dict:
+    """
+    Studio dei gap d'apertura su più simboli (voce 103, contratto I24): una riga per simbolo, nell'ordine chiesto,
+    con `research.gap_study` (soglie GAP_THRESHOLDS, costi `fee_bps` e `slippage_bps` di `params`) e `pooled` con
+    eventi e baseline di tutti i simboli messi insieme (`research.gap_pool`). `load(simbolo)` e `on_error` come in
+    `run_multi`. `data_warning` è vero per una riga su serie simulata (mock): `pooled` la lascia fuori se almeno una
+    riga ha dati veri (`mock_excluded`), altrimenti le usa tutte; null se nessuna riga è riuscita.
+    """
+    fee, slip = params.fee_bps, params.slippage_bps
+    rows, frames = [], []
+    for symbol in options["symbols"]:
+        try:
+            data, _bpy, source = load(symbol)
+            study = research.gap_study(data, GAP_THRESHOLDS, fee_bps=fee, slippage_bps=slip)
+            row = {"symbol": symbol.upper(), "data_source": source, "data_warning": source == "mock", "error": None,
+                   **{k: study[k] for k in GAP_ROW_KEYS}}
+            frames.append((data, row["data_warning"]))
+        except Exception as exc:  # noqa: BLE001 — un simbolo che fallisce non ferma gli altri
+            if on_error is not None and not isinstance(exc, ValueError):
+                on_error(symbol, exc)
+            row = {"symbol": symbol.upper(), "data_source": None, "data_warning": None, "error": _error_text(exc),
+                   **{k: None for k in GAP_ROW_KEYS}}
+        rows.append(row)
+    ok = [r for r in rows if r["error"] is None]
+    used = [d for d, warning in frames if not warning] or [d for d, _ in frames]
+    pooled = None
+    if used:
+        pooled = {"count": len(used), "mock_excluded": len(ok) - len(used),
+                  **research.gap_pool(used, GAP_THRESHOLDS, fee_bps=fee, slippage_bps=slip)}
+    out = {"symbols": [s.upper() for s in options["symbols"]], "thresholds": list(GAP_THRESHOLDS),
+           "fee_bps": fee, "slippage_bps": slip, "rows": rows, "pooled": pooled,
+           "failed_count": len(rows) - len(ok), "mock_count": sum(bool(r["data_warning"]) for r in ok),
+           "note": GAP_NOTE}
+    return plain(out)
+
+
 # ------------------------------------------------------------ Sito senza server
 def _static(params: dict, csv_text: str | None, parse, study, kind: str | None = None) -> dict:
     """Come gli endpoint: parametri del backtest, poi opzioni dello studio, poi dati (stesso ordine degli errori)."""
@@ -758,5 +844,47 @@ def multi(params: dict, csv_texts: dict | None) -> dict:
         return data, backtest_bars_per_year(symbol, interval, source), source
 
     out = run_multi(strat, options, load)
+    out.update({"interval": interval, "period": period})
+    return out
+
+
+def gap_symbols(params: dict) -> list[str]:
+    """
+    Simboli dello studio dei gap in maiuscolo, per la pagina che deve caricare uno snapshot per ciascuno prima di
+    chiamare `gap_study`: `symbols` se c'è, altrimenti il `symbol` del backtest. Stessi errori di `gap_study`
+    (candele non giornaliere, opzioni).
+    """
+    from web.static_api import parse_params
+
+    last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
+    symbol, _period, interval, _strat = parse_params(last)
+    check_gap_interval(interval)
+    options = parse_gap_options(check_query(params))
+    return [s.upper() for s in (options["symbols"] or (symbol,))]
+
+
+def gap_study(params: dict, csv_texts: dict | None) -> dict:
+    """
+    Come GET /api/backtest/gap-study. `csv_texts` = {simbolo: testo dello snapshot o None}, come `multi`: un
+    simbolo senza snapshot usa la serie mock e lo dichiara in `data_source`.
+    """
+    from utils.data_fetcher import backtest_bars_per_year, check_bar_count
+    from web.report import parse_dataset
+    from web.static_api import load_data, parse_params
+
+    last = {k: (v[-1] if v else None) if isinstance(v, (list, tuple)) else v for k, v in params.items()}
+    symbol, period, interval, strat = parse_params(last)
+    parse_dataset(last.get("dataset"))                     # formato prima di tutto, come BacktestRequest dell'API
+    check_gap_interval(interval)
+    options = parse_gap_options(check_query(params))
+    options = {"symbols": options["symbols"] or (symbol,)}
+    texts = {str(k).strip().upper(): v for k, v in dict(csv_texts or {}).items()}
+
+    def load(sym: str):
+        data, source = load_data(sym, period, texts.get(sym.upper()), interval)
+        check_bar_count(len(data), period, interval)
+        return data, backtest_bars_per_year(sym, interval, source), source
+
+    out = run_gap_study(strat, options, load)
     out.update({"interval": interval, "period": period})
     return out
