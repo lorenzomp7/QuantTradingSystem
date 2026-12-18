@@ -80,3 +80,11 @@ def test_data_source_is_mock_even_if_yahoo_is_exported_or_in_the_env_file(tmp_pa
 def test_data_source_is_mock_in_this_test_session():
     # Il conftest di questa sessione l'ha forzata: vale qualunque sia l'ambiente di chi lancia i test.
     assert os.environ["DATA_SOURCE"] == "mock"
+
+
+def test_bot_rules_file_is_off_even_if_exported_or_in_the_env_file(tmp_path):
+    # Un BOT_RULES_FILE nel .env o nella shell non porta il file delle regole dentro i test.
+    assert _settings_after_conftest(tmp_path, "BOT_RULES_FILE=config/bot.json\n", "s.rules_status()['file']",
+                                    BOT_RULES_FILE="config/bot.json") == "None"
+    assert _settings_after_conftest(tmp_path, "BOT_RULES_FILE=config/bot.json\n", "s.rules_status()['file']") == "None"
+    assert os.environ["BOT_RULES_FILE"] == "off"
