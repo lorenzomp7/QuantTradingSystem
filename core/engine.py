@@ -120,10 +120,11 @@ def _naive_utc(value) -> pd.Timestamp:
 
 # Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
 # invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
+SIGNAL_KEY_VERSION = 2
+
 # Voce 102: con kill_switch attivo nessun nuovo BUY (vendite, stop e uscite della strategia passano).
 KILL_SWITCH_TEXT = ("BUY non inviato: kill_switch attivo (Chiudi tutto e ferma); si toglie con "
                     "POST /api/bot/resume o «Riprendi»")
-SIGNAL_KEY_VERSION = 2
 
 # Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
 # `/api/data-health` → `quality`) ha in più:
