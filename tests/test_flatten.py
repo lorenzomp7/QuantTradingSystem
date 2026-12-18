@@ -284,3 +284,82 @@ def test_bad_idempotency_key_is_422_like_run_once(held):
         assert _post(client, "/api/bot/flatten", "non valida!").status_code == 422
         assert _post(client, "/api/bot/run-once", "non valida!").status_code == 422
     assert eng.kill_switch is False and _sells(eng) == []
+
+
+# ------------------------------------------------------------------ 35: staffetta
+import urllib.request
+
+from core import standby as standby_mod
+from core.standby import StandbyOptions, StandbyRelay
+
+_OPTS = StandbyOptions(check_seconds=3600, down_seconds=0, up_seconds=0, timeout_seconds=1)
+
+
+def _run_checks(relay, *oks):
+    async def go():
+        for _ in oks:
+            await relay.check_once()
+        await relay.engine.stop()
+
+    asyncio.run(go())
+
+
+def test_relay_take_keeps_kill_switch():
+    bot = _bot()
+    bot.engine.kill_switch = True
+    relay = StandbyRelay("https://vm.example/health", bot.engine, _OPTS, probe=lambda u, t: False)
+    _run_checks(relay, False)
+    assert relay.standby.active and bot.engine.kill_switch is True
+    signal = bot.cycle(0)
+    assert signal["order"] is None and bot.broker.orders == []
+
+
+def test_relay_copies_the_vm_kill_switch_at_take():
+    bot = _bot()
+    answers = iter([(True, None, {"kill_switch": True}), (False, "VM giù")])
+    relay = StandbyRelay("https://vm.example/health", bot.engine, _OPTS, probe=lambda u, t: next(answers))
+    _run_checks(relay, True, False)
+    assert relay.standby.active and bot.engine.kill_switch is True
+    assert bot.cycle(0)["order"] is None
+
+
+def test_relay_never_clears_a_kill_switch_from_the_vm():
+    bot = _bot()
+    bot.engine.kill_switch = True
+    answers = iter([(True, None, {"kill_switch": False}), (False, "VM giù")])
+    relay = StandbyRelay("https://vm.example/health", bot.engine, _OPTS, probe=lambda u, t: next(answers))
+    _run_checks(relay, True, False)
+    assert bot.engine.kill_switch is True
+
+
+def test_health_shows_the_kill_switch_and_the_standby_stays_as_before(monkeypatch):
+    bot = _bot()
+    monkeypatch.setattr(main, "engine", bot.engine)
+    fake = StandbyRelay("https://vm.example/health", bot.engine, _OPTS, probe=lambda u, t: True)
+    monkeypatch.setattr(main, "relay", fake)
+    with TestClient(main.app) as client:
+        assert client.get("/health").json()["kill_switch"] is False
+        bot.engine.kill_switch = True
+        h = client.get("/health").json()
+        assert h["kill_switch"] is True and set(h["standby"]) == {"active", "primary_ok"}
+
+
+@pytest.mark.parametrize("body,expected", [(b'{"status": "ok", "kill_switch": true}', True),
+                                           (b'{"status": "ok", "kill_switch": false}', False),
+                                           (b'{"status": "ok"}', None), (b"non json", None),
+                                           (b'{"kill_switch": "si"}', None)])
+def test_probe_reads_the_kill_switch_from_the_health_body(monkeypatch, body, expected):
+    class Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return body
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Resp())
+    assert standby_mod.http_check_flags("https://vm.example/health", 1) == (True, None, {"kill_switch": expected})

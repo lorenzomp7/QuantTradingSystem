@@ -235,7 +235,9 @@ async def dashboard_config() -> Response:
 
 @app.get("/health", tags=["system"])
 async def health() -> dict:
-    out = {"status": "ok", "version": __version__, "bot_running": engine.is_running}
+    out = {"status": "ok", "version": __version__, "bot_running": engine.is_running,
+           # voce 102: la staffetta di Render lo legge alla presa (fuori da `standby`, che legge la sentinella)
+           "kill_switch": bool(engine.kill_switch)}
     if relay is not None:
         # letto dalla sentinella e dalla dashboard: il bot è di Render perché la VM è giù?
         out["standby"] = {"active": relay.standby.active, "primary_ok": relay.primary_ok}
