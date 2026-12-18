@@ -1728,6 +1728,34 @@ e *Staffetta del bot su Render* (`staffetta-render.yml`) scrive `STANDBY_PRIMARY
 (servono il secret `RENDER_API_KEY`, e id e nome del servizio nei due workflow). Costo: 0 € (Render Free, minuti
 di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consumano solo durante i guasti.
 
+### Regole del bot in un file solo (`config/bot.json`)
+
+Le scelte di trading del bot (titolo, strategia e parametri, costi, capitale, dimensionamento, protezioni `RISK_*`,
+stop, filtro del consenso, `ENTRY_AFTER_NEW_CROSS`, `DATA_QUALITY_BLOCK`; 26 chiavi) si cambiano in
+`config/bot.json`: un oggetto JSON piatto con gli **stessi nomi delle variabili d'ambiente** e i valori
+predefiniti di oggi, quindi il bot non cambia finché non si modifica il file.
+
+- **Ordine di lettura**: predefinito del codice → file → variabile d'ambiente, che vince. Una variabile vuota
+  ricade sul file (eccezione come oggi: `SYMBOL`, `DATA_PERIOD`, `DATA_INTERVAL`, `ENTRY_AFTER_NEW_CROSS` e
+  `DATA_QUALITY_BLOCK`, dove una variabile presente ma vuota vince).
+- **Controlli all'avvio**: una chiave sconosciuta, un tipo sbagliato (`"SHORT_WINDOW": "20"`, `"DATA_QUALITY_BLOCK": "yes"`),
+  `NaN`/`Infinity`, una chiave doppia o un JSON non valido fermano l'avvio con il nome della chiave. I limiti dei
+  valori sono quelli di sempre (stessi messaggi); nel file si controlla solo il tipo.
+- **`BOT_RULES_FILE`**: vuota = `config/bot.json`; un percorso relativo parte dalla cartella di `config.py`;
+  `off` = nessun file (lo usano i test). Un percorso scelto che manca è un errore; il file predefinito assente
+  vale «nessuna regola».
+- **Solo ambiente** (non stanno nel file): `ENVIRONMENT`, `LOG_LEVEL`, `CONTROL_API_KEY`, `CORS_ORIGINS`,
+  `DATA_SOURCE`, `AUTO_START_BOT`, `BROKER`, `ALPACA_*`, `CCXT_*`, `STATE_DB_PATH`, `DATASET_*`, `STANDBY_*`,
+  `RENDER`, `JOBS_*`, `JOB_TIMEOUT_SECONDS`, `USA_VM`, `VM_HOST`, `BOT_ENABLED`, `BOT_SCHEDULE`, `BOT_SYMBOL`.
+- **Dove si vede**: `/api/status["rules"]` (e `state/status.json` del bot) riporta il file, l'impronta SHA-256 dei suoi
+  byte e, per ogni chiave, valore in uso e fonte (`predefinito`, `file`, `ambiente`). «Usa la configurazione del
+  bot» della dashboard legge `/api/status["params"]`, che viene dalla stessa configurazione.
+- **VM, Render e Actions**: finché `deploy/compose.yml`, i workflow e `render.yaml` impostano una variabile di
+  trading, quella vince sul file (ambiente > file). Per far valere il file bisogna togliere quelle variabili da
+  lì: non è ancora fatto (serve il via libera).
+
+Non creare `config/__init__.py`: `import config` caricherebbe la cartella al posto di `config.py`.
+
 ### Variabili d'ambiente
 
 | Variabile | Obbligatoria | Default | Descrizione |

@@ -15,6 +15,11 @@ Cloud Always Free (`Dockerfile`, `deploy/`, workflow in `.github/workflows/`), c
 - `execution/broker.py`: `PaperBroker` (predefinito); Alpaca e ccxt sono segnaposto.
 - `utils/data_fetcher.py`: Yahoo Finance con cache e serie mock deterministica (GBM).
 - `main.py`: API e dashboard (`templates/dashboard.html`); `config.py`: variabili d'ambiente.
+- `config/bot.json`: regole di trading del bot (26 chiavi, stessi nomi delle variabili d'ambiente), lette da
+  `config.py` con l'ordine predefinito → file → variabile d'ambiente (vince l'ambiente; `BOT_RULES_FILE`, `off` =
+  nessun file). Chiave sconosciuta o tipo sbagliato fermano l'avvio. Restano solo ambiente chiavi, broker,
+  archivio, staffetta, lavori e CORS. Mai `config/__init__.py` (oscurerebbe `config.py`). Su VM, Render e Actions le
+  variabili di `deploy/compose.yml`, dei workflow e di `render.yaml` vincono sul file finché non si tolgono.
 - `tests/`: pytest; `conftest.py` forza dati mock e nessuna chiamata di rete.
 
 ## Comandi
