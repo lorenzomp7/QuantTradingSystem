@@ -861,6 +861,22 @@ def _not_lower(now, before) -> bool:
     return numbers and now >= before
 
 
+def make_client_id(bar, symbol: str, side: str, rule: str) -> str:
+    """
+    Nome fisso di un ordine (voce 99): `AAAAMMGG-HHMM-SIMBOLO-lato-regola`, con data e ora UTC della
+    candela chiusa che ha dato il segnale (non l'ora del ciclo). `bar` è un testo ISO 8601 o un
+    `datetime`/`pandas.Timestamp`; senza fuso vale già UTC, con fuso si converte. Pura e senza pandas,
+    così dà lo stesso testo con pandas 2 e 3.
+    """
+    from datetime import datetime, timezone
+    if isinstance(bar, str):
+        text = bar.strip()
+        bar = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    if bar.tzinfo is not None:
+        bar = bar.astimezone(timezone.utc)
+    return f"{bar.strftime('%Y%m%d-%H%M')}-{symbol}-{str(side).lower()}-{rule}"
+
+
 class Executor:
     """
     Invia gli `OrderIntent` al broker con `place_order` (un rifiuto è un ordine

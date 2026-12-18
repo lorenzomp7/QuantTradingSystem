@@ -109,6 +109,9 @@ class Order:
     # Commissione applicata all'ordine, in punti base: resta quella di allora anche se la
     # configurazione cambia. None negli ordini salvati prima: vale quella del broker.
     fee_bps: float | None = None
+    # Nome fisso dell'ordine (voce 99): data-ora UTC della candela del segnale, simbolo, lato, regola.
+    # Order.id resta casuale. None per gli ordini senza client_id (backtest, sito senza server).
+    client_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in ORDER_STATUSES:
@@ -134,7 +137,10 @@ class Order:
         return self
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        if out.get("client_id") is None:     # voce 99: la chiave c'è solo se l'ordine ha un client_id
+            del out["client_id"]
+        return out
 
 
 class OrderRejected(ValueError):
@@ -251,6 +257,10 @@ def _state_orders(name: str, value, status: str) -> list[Order]:
                                  f"ricevuto {getattr(order, attr)!r}.")
         for attr in ("quantity", "price"):
             _state_number(f"{name}[{i}].{attr}", getattr(order, attr), strict=True)
+        cid = order.client_id
+        if cid is not None and not (isinstance(cid, str) and 1 <= len(cid) <= 128):
+            raise ValueError(f"Stato del broker non valido: {name}[{i}].client_id deve essere un testo di "
+                             f"1-128 caratteri, ricevuto {_short(cid)}.")
         # Su disco solo ordini chiusi: eseguiti nel registro, rifiutati tra i rifiutati.
         if order.status != status:
             raise ValueError(f"Stato del broker non valido: {name}[{i}].status deve essere {status!r}, "
