@@ -864,6 +864,33 @@ def _not_lower(now, before) -> bool:
     return numbers and now >= before
 
 
+def parse_uncertain_symbols(raw) -> dict[str, dict]:
+    """
+    Simboli bloccati da un esito incerto (voce 99) letti da uno stato salvato: elenco di
+    `{symbol, client_id, side, since}` (None o assente = nessuno). `ValueError` con il nome del campo
+    se la forma è sbagliata: mai una ripartenza silenziosa con il blocco tolto.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise ValueError(f"uncertain_symbols deve essere un elenco, trovato {type(raw).__name__}")
+    out: dict[str, dict] = {}
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"uncertain_symbols[{i}] deve essere un oggetto")
+        symbol, cid, side, since = (item.get(k) for k in ("symbol", "client_id", "side", "since"))
+        if not (isinstance(symbol, str) and 1 <= len(symbol) <= 32):
+            raise ValueError(f"uncertain_symbols[{i}].symbol deve essere un testo di 1-32 caratteri")
+        if not (isinstance(cid, str) and 1 <= len(cid) <= 128):
+            raise ValueError(f"uncertain_symbols[{i}].client_id deve essere un testo di 1-128 caratteri")
+        if side not in ("BUY", "SELL"):
+            raise ValueError(f"uncertain_symbols[{i}].side deve essere BUY o SELL")
+        if since is not None and not isinstance(since, str):
+            raise ValueError(f"uncertain_symbols[{i}].since deve essere un testo o null")
+        out[symbol] = {"client_id": cid, "side": side, "since": since}
+    return out
+
+
 def make_client_id(bar, symbol: str, side: str, rule: str) -> str:
     """
     Nome fisso di un ordine (voce 99): `AAAAMMGG-HHMM-SIMBOLO-lato-regola`, con data e ora UTC della

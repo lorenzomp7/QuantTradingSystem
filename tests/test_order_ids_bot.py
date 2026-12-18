@@ -151,3 +151,143 @@ def test_event_backtest_and_static_site_orders_have_no_client_id():
     mine = static_api.backtest(q, None)
     assert mine == api and api["trades"]
     assert "client_id" not in json.dumps(api) and "client_id" not in json.dumps(mine)
+
+
+# ------------------------------------------------------------------ 23-28: stato salvato
+import sqlite3
+from pathlib import Path
+
+from tests.test_state_db import _cycles, _engine
+from tools import bot_once
+
+
+def _snapshot_columns(path):
+    con = sqlite3.connect(path)
+    try:
+        return {r[1] for r in con.execute("PRAGMA table_info(snapshots)")}
+    finally:
+        con.close()
+
+
+def test_restart_from_the_archive_keeps_the_symbol_blocked(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    a, fa = _engine(path, monkeypatch, signals=[1])
+    a.broker.simulate_unknown_next(executed=False)
+    first = _cycles(a, fa, 1)[0]
+    assert first["order"] is None and a.broker.orders == []
+    a.state_store.close()
+    con = sqlite3.connect(path)
+    raw = con.execute("SELECT uncertain_symbols FROM snapshots").fetchone()[0]
+    con.close()
+    [entry] = json.loads(raw)
+    assert entry["symbol"] == "X" and entry["client_id"].endswith("-X-buy-moving_average_crossover")
+    b, fb = _engine(path, monkeypatch, signals=[1])
+    assert [e["symbol"] for e in b.controls_status()["uncertain_symbols"]] == ["X"]
+    second = _cycles(b, fb, 1)[0]
+    assert second["order"] is None and "bloccati" in second["skipped"] and b.broker.orders == []
+
+
+def test_record_controls_saves_outside_a_cycle(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    eng, fetcher = _engine(path, monkeypatch, signals=[0])
+    _cycles(eng, fetcher, 1)
+    eng.executor.uncertain_symbols["X"] = {"client_id": "c", "side": "BUY", "since": "t"}
+    assert eng._save_controls() is True
+    eng.state_store.close()
+    again, _ = _engine(path, monkeypatch, signals=[0])
+    assert again.executor.uncertain_symbols == {"X": {"client_id": "c", "side": "BUY", "since": "t"}}
+
+
+def test_bot_once_keeps_the_symbol_blocked_between_runs(tmp_path, monkeypatch):
+    for k, v in (("DATA_SOURCE", "mock"), ("SYMBOL", "BTC-USD"), ("DATA_INTERVAL", "1h"), ("DATA_PERIOD", "60d")):
+        monkeypatch.setenv(k, v)
+    env = tmp_path / "state"
+    import core.engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.MovingAverageCrossover, "latest_signal",
+                        lambda self, data: {"timestamp": "t", "close": 1.0, "signal": 1, "action": "BUY"})
+    original = PaperBroker.place_order
+
+    def unknown(self, *a, **k):
+        self.simulate_unknown_next(executed=False)
+        return original(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(PaperBroker, "place_order", unknown)
+        assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    assert [e["symbol"] for e in status["uncertain_symbols"]] == ["BTC-USD"]
+    assert status["last_signal"]["order"] is None
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    status = json.loads((env / "status.json").read_text())
+    assert status["last_signal"]["order"] is None and "bloccati" in status["last_signal"]["skipped"]
+    assert [e["symbol"] for e in status["uncertain_symbols"]] == ["BTC-USD"]
+    assert PaperBroker.from_state(json.loads((env / "broker.json").read_text())).orders == []
+
+
+@pytest.mark.parametrize("bad", ["x", {"BTC-USD": 1}, [1], [{"symbol": "", "client_id": "c", "side": "BUY"}],
+                                 [{"symbol": "X", "client_id": 5, "side": "BUY"}]])
+def test_bad_uncertain_symbols_in_status_json_stops_the_run_safely(tmp_path, monkeypatch, bad):
+    for k, v in (("DATA_SOURCE", "mock"), ("SYMBOL", "BTC-USD"), ("DATA_INTERVAL", "1h"), ("DATA_PERIOD", "60d")):
+        monkeypatch.setenv(k, v)
+    env = tmp_path / "state"
+    assert bot_once.main(["--state-dir", str(env)]) == 0
+    before = (env / "broker.json").read_bytes()
+    status = json.loads((env / "status.json").read_text())
+    (env / "status.json").write_text(json.dumps({**status, "uncertain_symbols": bad}))
+    assert bot_once.main(["--state-dir", str(env)]) == 1
+    assert (env / "broker.json").read_bytes() == before
+    assert "uncertain_symbols" in json.loads((env / "status.json").read_text())["last_error"]
+
+
+def test_relay_take_and_release_keep_the_symbol_blocked():
+    # Presa e rilascio della staffetta fermano e riavviano lo stesso motore: il blocco sta nell'Executor.
+    import asyncio
+
+    bot = _bot()
+    bot.engine.executor.uncertain_symbols["X"] = {"client_id": "c", "side": "BUY", "since": "t"}
+
+    async def go():
+        await bot.engine.start()
+        await bot.engine.stop()
+        await bot.engine.start()
+        await bot.engine.stop()
+
+    asyncio.run(go())
+    assert "X" in bot.engine.executor.uncertain_symbols
+    signal = bot.cycle(0)
+    assert signal["order"] is None and "bloccati" in signal["skipped"]
+
+
+def test_client_id_is_archived_with_the_order(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    eng, fetcher = _engine(path, monkeypatch, signals=[1])
+    _cycles(eng, fetcher, 1)
+    [order] = eng.broker.orders
+    eng.state_store.close()
+    con = sqlite3.connect(path)
+    raw = json.loads(con.execute("SELECT raw FROM orders").fetchone()[0])
+    con.close()
+    assert raw["client_id"] == order.client_id
+    again, _ = _engine(path, monkeypatch, signals=[1])
+    assert again.broker.find_order(order.client_id) is not None
+
+
+def test_old_archive_gets_the_new_columns(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    eng, fetcher = _engine(path, monkeypatch, signals=[1])
+    _cycles(eng, fetcher, 1)
+    eng.state_store.close()
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE snapshots DROP COLUMN kill_switch")
+    con.execute("ALTER TABLE snapshots DROP COLUMN uncertain_symbols")
+    con.commit()
+    con.close()
+    assert not {"kill_switch", "uncertain_symbols"} & _snapshot_columns(path)
+    again, _ = _engine(path, monkeypatch, signals=[1])
+    assert {"kill_switch", "uncertain_symbols"} <= _snapshot_columns(path)
+    assert again.cycles == 1 and again.broker.orders and again.controls_status()["uncertain_symbols"] == []
+    again.state_store.close()
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT kill_switch FROM snapshots").fetchone()[0] == 0
+    con.close()

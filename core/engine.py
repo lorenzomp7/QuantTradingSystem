@@ -57,7 +57,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     sizer_from_settings,
     target_from_signal,
 )
-from core.pipeline import make_client_id   # voce 99 (riga a parte: meno conflitti con altri branch)
+from core.pipeline import make_client_id, parse_uncertain_symbols   # voce 99 (riga a parte: meno conflitti con altri branch)
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
@@ -540,6 +540,7 @@ class TradingEngine:
             broker = PaperBroker.from_state(snap["broker_state"])
             broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
             rejection = snap["last_rejection"]
+            uncertain = parse_uncertain_symbols(snap["uncertain_symbols"])
         except (StateStoreError, ValueError, TypeError, KeyError) as exc:
             # Illeggibile, vuoto senza essere nuovo, in uso da un altro processo, cartella mancante.
             store.suspended = (f"archivio {store.name} non utilizzabile, ordini sospesi (il file resta com'è e "
@@ -549,6 +550,7 @@ class TradingEngine:
             return
         self.broker = self.executor.broker = broker
         self.executor.last_rejection = tuple(rejection) if rejection else None
+        self.executor.uncertain_symbols = uncertain          # voce 99: i simboli bloccati restano bloccati
         self.signal_history.extend(snap["signal_history"])
         self.last_signal = snap["last_signal"]
         self.cycles = snap["cycles"]
@@ -561,6 +563,26 @@ class TradingEngine:
                 logger.warning("Archivio %s: %s.", store.name, note)
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    def _save_controls(self) -> bool:
+        """
+        Salva subito nell'archivio, fuori ciclo, i campi dei comandi d'emergenza (e il conto con gli ordini
+        nuovi). True se salvato; False con archivio spento o sospeso, o se la scrittura non riesce (errore in
+        `state_db.last_error` e nei log, come per i cicli).
+        """
+        store = self.state_store
+        if store is None or store.suspended:
+            return False
+        try:
+            state = self.broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(state)))
+            store.record_controls(broker_state=state, kill_switch=False,
+                                  uncertain_symbols=self.controls_status()["uncertain_symbols"])
+        except Exception as exc:
+            store.failed(exc)
+            logger.error("Archivio %s: scrittura dei comandi non riuscita: %s", store.name, store.last_error)
+            return False
+        return True
 
     @property
     def store_block(self) -> str | None:
@@ -590,7 +612,8 @@ class TradingEngine:
                 broker_state=state, signal=signal, signal_history=list(self.signal_history),
                 risk_state=self.protection.to_state() if self.protection is not None else None,
                 last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
-                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)),
+                uncertain_symbols=self.controls_status()["uncertain_symbols"])
         except Exception as exc:
             store.failed(exc)
             logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
