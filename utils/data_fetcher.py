@@ -361,6 +361,10 @@ def _alpaca_get(url: str, params: dict, headers: dict) -> dict:
             status, _headers, body = _alpaca_request(url, params, headers)
         except OSError as exc:                    # rete assente, timeout (il messaggio non contiene header)
             raise DataFetchError(f"Alpaca: richiesta non riuscita ({type(exc).__name__})") from None
+        except DataFetchError:
+            raise
+        except Exception:                         # es. ValueError per caratteri di controllo nella chiave: il testo
+            raise DataFetchError("Alpaca: richiesta non riuscita (errore nella richiesta)") from None  # può citarla
         if status != 429:
             break
         if attempt < len(ALPACA_429_DELAYS):
@@ -433,7 +437,10 @@ def fetch_alpaca(symbol: str, period: str = "2y", interval: str = "1d", *, now: 
             index=pd.to_datetime([b["t"] for b in bars], utc=True))
     except (KeyError, TypeError, ValueError):
         raise DataFetchError("Alpaca: barre in un formato non valido") from None
-    return normalize_ohlcv(frame)
+    try:
+        return normalize_ohlcv(frame)
+    except (TypeError, ValueError):               # prezzi non numerici: mai il testo della risposta nel messaggio
+        raise DataFetchError("Alpaca: barre con prezzi non validi") from None
 
 
 def fetch_yahoo(symbol: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:

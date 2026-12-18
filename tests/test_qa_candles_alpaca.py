@@ -144,11 +144,7 @@ def test_a_token_that_never_ends_stops_at_the_page_limit(server):  # noqa: F811
 
 @pytest.mark.parametrize("body", [b"not json", b"[1, 2]", b'{"bars": [{"t": "2026-12-15T05:00:00Z"}]}',
                                   b'{"bars": [{"t": "ieri", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]}',
-                                  pytest.param(b'{"bars": [{"t": "2026-12-15T05:00:00Z", "o": 1, "h": 1, "l": 1, "c": "x", "v": 1}]}',
-                                               marks=pytest.mark.xfail(strict=True, raises=ValueError, reason=
-                                               "BUG QA (bassa): un prezzo non numerico esce da normalize_ohlcv come "
-                                               "ValueError, non come DataFetchError (il ripiego su Yahoo/mock funziona "
-                                               "lo stesso: _download prende Exception)"))])
+                                  b'{"bars": [{"t": "2026-12-15T05:00:00Z", "o": 1, "h": 1, "l": 1, "c": "x", "v": 1}]}'])
 def test_malformed_answers_are_declared_errors(server, body):  # noqa: F811
     server.always = (200, {}, body)
     with pytest.raises(DataFetchError):
@@ -207,3 +203,24 @@ def test_settings_reject_blank_keys(monkeypatch):
     monkeypatch.setenv("DATA_SOURCE", "yahoo")           # opzioni spente: le chiavi non servono
     monkeypatch.setenv("DATA_FALLBACK", "yahoo")
     assert Settings().data_source == "yahoo"
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, KeyError])
+def test_non_oserror_failures_become_a_fixed_declared_error_without_the_original_text(
+        server, caplog, monkeypatch, error):  # noqa: F811
+    # Una chiave con un a capo fa sollevare ValueError a http.client citando il valore dell'header: il testo
+    # originale non deve comparire né nel messaggio, né nei log, né in DataInfo.
+    sentinel = "SENTINEL-NEWLINE-KEY\nzz"
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("ALPACA_API_KEY_ID", sentinel)
+
+    def broken(url, params, headers, timeout=30):
+        raise error(f"Invalid header value {headers!r}")
+
+    monkeypatch.setattr(df_mod, "_alpaca_request", broken)
+    with pytest.raises(DataFetchError) as err:
+        fetch_alpaca("SPY", "1mo", "1d", now=NOW)
+    assert "SENTINEL" not in str(err.value) and "SENTINEL" not in repr(err.value)
+    assert err.value.__cause__ is None and err.value.__suppress_context__
+    data, info = MarketDataFetcher(source="alpaca").get_ohlcv_with_info("SPY", "1mo", "1d", use_cache=False)
+    assert info.fallback and "SENTINEL" not in json.dumps(info.to_dict()) and "SENTINEL" not in caplog.text
