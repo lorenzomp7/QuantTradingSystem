@@ -1827,6 +1827,23 @@ un avviso giallo, non una run rossa.
 Con il blocco acceso anche `/api/data-health` risponde 503 con il motivo: un buco recente (per esempio Yahoo che
 salta una candela crypto) fa fallire il `curl -f` del controllo dopo un deploy.
 
+*Candela anomala (voce 100).* Solo con candele **intraday** (sotto il giorno; 1d e più lunghe non si controllano:
+lì i salti grandi sono veri, i campi sono `null`) `suspicious_bars(data, window=20, k=8)` segnala una candela se il
+suo `close` dista dalla **mediana dei close delle 20 candele precedenti** più di **8 volte la MAD** di quelle stesse
+candele (MAD minima **0,1% della mediana**, per le serie piatte) **e** dista altrettanto anche dal close della
+candela precedente: così un salto vero, che resta allo stesso livello, segnala solo la prima candela. Usa solo
+candele precedenti (niente look-ahead) e le prime 20 non sono mai sospette. Il conteggio e l'ultima candela sono in
+`quality.suspicious_bars` e `quality.last_suspicious_bar` (con un avviso in `warnings`, senza toccare `ok` né
+`errors`), nelle ipotesi del backtest (`assumptions.candle_quality`, solo conteggio: i risultati non cambiano, nel
+browser come sul server). Nel bot, se l'**ultima candela chiusa** è sospetta, **nessun nuovo BUY in quel ciclo**
+(sempre, anche con `DATA_QUALITY_BLOCK` spento): `block_reasons` contiene `"suspicious_bar"`, `window.suspicious_bar`
+la candela, il motivo è in `orders_blocked` (e `/api/data-health` risponde 503 per quel ciclo) e nei log un WARNING
+una volta sola per candela. Con `DATA_QUALITY_BLOCK=true` anche le **uscite della strategia** (SELL da segnale a 0
+e `STOP_LOSS_PCT`, `TAKE_PROFIT_PCT`, `TRAILING_PCT`) aspettano la candela successiva (la sorveglianza delle uscite
+non avanza e riparte dalla candela dopo); `RISK_STOP_LOSS_PCT` passa sempre. Una candela anomala non azzera nemmeno
+l'attesa del primo incrocio (`ENTRY_AFTER_NEW_CROSS`). Cambiare `window` e `k` vuol dire cambiare le costanti
+`SUSPICIOUS_WINDOW` e `SUSPICIOUS_K` di `utils/candle_checks.py`.
+
 **Archivio facoltativo (`STATE_DB_PATH`, voce 14).** Con la variabile impostata il bot dell'API scrive
 a ogni ciclo, in una sola transazione SQLite, l'istantanea del conto (`broker.to_state()`, riscritta
 solo quando cambia), lo storico dei segnali, l'ultimo segnale, lo stato delle protezioni, la memoria del

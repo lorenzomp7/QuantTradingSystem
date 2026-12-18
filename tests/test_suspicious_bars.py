@@ -1,0 +1,294 @@
+"""
+Candela anomala (voce 100 del Piano, integrazione del punto 25): `utils.candle_checks.suspicious_bars`, il campo
+`suspicious_bars` di `validate_ohlcv` e il comportamento del bot. Candele costruite a mano o mock, nessuna rete.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+
+import numpy as np
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+from config import Settings
+from core.engine import QUALITY_BLOCK_REASONS, TradingEngine
+from core.pipeline import NoRisk
+from execution.broker import STATUS_FILLED, PaperBroker
+from strategy.lookahead import assert_no_lookahead
+from strategy.quant_model import BaseStrategy, StrategyParams
+from tests.conftest import FixedSignal
+from tests.test_event_driven import _ReplayFetcher
+from utils import candle_checks
+from utils import data_fetcher as df_mod
+from utils.candle_checks import REPORT_KEYS, report_skeleton, suspicious_bars, validate_ohlcv
+from utils.data_fetcher import generate_mock_ohlcv
+from web import static_api
+
+SPIKE = 1.15
+
+
+# ------------------------------------------------------------------ Aiuti
+def _frame(close, start="2025-01-06", freq="5min") -> pd.DataFrame:
+    close = np.asarray(close, dtype=float)
+    idx = pd.date_range(start, periods=len(close), freq=freq)
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) + 0.01, "low": np.minimum(open_, close) - 0.01,
+                         "close": close, "volume": 1_000.0}, index=idx)
+
+
+def _wave(n=60) -> np.ndarray:
+    """Close a 100 con un'oscillazione di ±0,05 (MAD sotto il minimo dello 0,1%)."""
+    return 100.0 + 0.05 * np.sin(np.arange(n))
+
+
+def _spiked(i=40, factor=SPIKE, n=60, stay=False) -> pd.DataFrame:
+    close = _wave(n)
+    if stay:
+        close[i:] *= factor
+    else:
+        close[i] *= factor
+    return _frame(close)
+
+
+# ------------------------------------------------------------------ a) la maschera e il report
+def test_mock_5m_series_with_one_spike_flags_only_that_bar():
+    data = generate_mock_ohlcv("BTC-USD", "5d", "5m")
+    assert not suspicious_bars(data).any()
+    i = len(data) - 30
+    data.iloc[i, data.columns.get_loc("close")] *= SPIKE
+    mask = suspicious_bars(data)
+    assert mask.dtype == bool and np.flatnonzero(mask).tolist() == [i]
+    report = validate_ohlcv(data, "5m", "crypto", symbol="BTC-USD")
+    assert report["suspicious_bars"] == 1 and report["last_suspicious_bar"] == data.index[i].isoformat()
+    assert any("1 candela anomala" in w and data.index[i].isoformat() in w for w in report["warnings"])
+    assert report["ok"] is True and report["errors"] == []
+
+
+def test_report_keys_and_skeleton_carry_the_new_fields():
+    assert "suspicious_bars" in REPORT_KEYS and "last_suspicious_bar" in REPORT_KEYS
+    sk = report_skeleton("5m", "crypto")
+    assert sk["suspicious_bars"] is None and sk["last_suspicious_bar"] is None
+    assert set(REPORT_KEYS) == set(validate_ohlcv(_frame(_wave()), "5m", "crypto"))
+
+
+def test_default_symbols_have_no_suspicious_bars_in_5m_and_1h_mock():
+    for symbol in ("SPY", "BTC-USD", "EURUSD=X", "QQQ", "AAPL"):
+        for interval, period in (("5m", "60d"), ("1h", "2y")):
+            data = generate_mock_ohlcv(symbol, period, interval)
+            assert not suspicious_bars(data).any(), (symbol, interval)
+
+
+# ------------------------------------------------------------------ b) salto vero che resta
+def test_a_level_that_stays_flags_only_the_first_bar():
+    mask = suspicious_bars(_spiked(40, stay=True))
+    assert np.flatnonzero(mask).tolist() == [40]
+
+
+# ------------------------------------------------------------------ c) serie piatte
+def test_flat_series_and_the_minimum_mad():
+    flat = _frame(np.full(60, 100.0))
+    assert not suspicious_bars(flat).any()
+    step = np.full(60, 100.0)
+    step[40] = 100.5                                    # +0,5%: sotto 8 × 0,1%
+    assert not suspicious_bars(_frame(step)).any()
+    step[40] = 101.0                                    # +1%: sopra la soglia minima
+    assert np.flatnonzero(suspicious_bars(_frame(step))).tolist() == [40]
+
+
+def test_first_bars_and_non_finite_closes_are_never_flagged():
+    close = _wave()
+    close[5] = 150.0                                    # dentro le prime 20 candele
+    close[30] = np.nan
+    mask = suspicious_bars(_frame(close))
+    assert not mask[:20].any() and not mask[30]
+
+
+# ------------------------------------------------------------------ d) giornaliere e più lunghe
+@pytest.mark.parametrize("interval, freq", [("1d", "D"), ("1wk", "W")])
+def test_daily_and_longer_candles_are_not_checked(interval, freq):
+    close = _wave()
+    close[40] *= SPIKE
+    report = validate_ohlcv(_frame(close, freq=freq), interval, "stocks")
+    assert report["suspicious_bars"] is None and report["last_suspicious_bar"] is None
+    assert not any("anomal" in w for w in report["warnings"])
+
+
+# ------------------------------------------------------------------ f) niente look-ahead
+def test_truncation_gives_the_same_mask_and_the_check_passes():
+    data = generate_mock_ohlcv("BTC-USD", "5d", "5m").iloc[-400:]
+    data.iloc[100, data.columns.get_loc("close")] *= SPIKE
+    data.iloc[120, data.columns.get_loc("close")] *= 0.8
+    full = suspicious_bars(data)
+    assert full.sum() == 2
+    for t in range(len(data)):
+        assert suspicious_bars(data.iloc[: t + 1])[-1] == full[t], t
+
+    class MaskSignal(BaseStrategy):
+        name = "suspicious_mask"
+
+        def generate_signals(self, d: pd.DataFrame) -> pd.DataFrame:
+            df = d.copy()
+            df["signal"] = suspicious_bars(d).astype(int)
+            df["position"] = df["signal"].diff().fillna(0).astype(int)
+            return df
+
+    assert_no_lookahead(MaskSignal(StrategyParams()), data.iloc[:150], samples=20)
+
+
+# ------------------------------------------------------------------ Il bot
+class Bot:
+    """Motore su candele da 5 minuti: `cycle(t)` = ciclo subito dopo la chiusura della candela t."""
+
+    def __init__(self, close, sig, *, low=None, **cfg_changes):
+        data = _frame(close)
+        if low is not None:
+            data["low"] = np.minimum(data["low"], low)
+        data["sig"] = np.asarray(sig, dtype=int)
+        base = dict(symbol="BTC-USD", data_source="mock", data_interval="5m", data_period="5d",
+                    initial_capital=10_000.0, fee_bps=0.0, slippage_bps=0.0, position_size_pct=100.0,
+                    trade_quantity=0.0)
+        self.cfg = replace(Settings(), **{**base, **cfg_changes})
+        self.data = data
+        self.now = {"t": data.index[0]}
+        self.fetcher = _ReplayFetcher(data, clock=lambda: self.now["t"])
+        self.broker = PaperBroker(initial_cash=10_000.0, fee_bps=0.0, slippage_bps=0.0)
+        params = StrategyParams(short_window=1, long_window=2, fee_bps=0.0, slippage_bps=0.0,
+                                stop_loss_pct=self.cfg.stop_loss_pct)
+        self.engine = TradingEngine(self.cfg, strategy=FixedSignal(params), fetcher=self.fetcher, broker=self.broker,
+                                    risk=None if self.cfg.risk_stop_loss_pct else NoRisk(),
+                                    clock=lambda: self.now["t"])
+
+    def cycle(self, t):
+        self.fetcher.t = t
+        self.now["t"] = self.data.index[t] + pd.Timedelta(minutes=7)
+        return self.engine.run_cycle()
+
+    @property
+    def sells(self):
+        return [o for o in self.broker.orders if o.side == "SELL" and o.status == STATUS_FILLED]
+
+    @property
+    def buys(self):
+        return [o for o in self.broker.orders if o.side == "BUY" and o.status == STATUS_FILLED]
+
+
+def test_a_suspicious_last_bar_blocks_the_new_buy_for_that_cycle_only(caplog):
+    close = _wave()
+    close[40] *= SPIKE
+    sig = [0] * 40 + [1] * 20
+    bot = Bot(close, sig)
+    for t in range(30, 40):
+        assert bot.cycle(t)["orders_blocked"] is None
+    with caplog.at_level(logging.WARNING, logger="core.engine"):
+        signal = bot.cycle(40)
+        bot.cycle(40)                                   # stessa candela: l'avviso non si ripete
+    assert not bot.buys and signal["action"] == "HOLD"
+    assert "candela anomala 2025-01-06T03:20:00" in signal["orders_blocked"]
+    assert "DATA_QUALITY_BLOCK" not in signal["orders_blocked"]
+    quality = bot.engine.status()["data"]["quality"]
+    assert quality["block_reasons"] == ["suspicious_bar"] and quality["window"]["suspicious_bar"] == "2025-01-06T03:20:00"
+    assert "suspicious_bar" in QUALITY_BLOCK_REASONS
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING and r.getMessage().startswith("Candela anomala")]
+    assert len(warned) == 1
+    assert bot.cycle(41)["orders_blocked"] is None and len(bot.buys) == 1
+
+
+def test_with_the_block_on_the_text_says_that_exits_wait():
+    close = _wave()
+    close[40] *= SPIKE
+    bot = Bot(close, [0] * 40 + [1] * 20, data_quality_block=True)
+    text = bot.cycle(40)["orders_blocked"]
+    assert "candela anomala" in text and "DATA_QUALITY_BLOCK" in text and "uscite" in text
+    assert TradingEngine.exits_wait(bot.engine.status()["data"]["quality"]) is True
+
+
+def _held(close, sig, **cfg):
+    """Bot con una posizione aperta alla candela 35 (segnale 1 da lì)."""
+    bot = Bot(close, sig, **cfg)
+    for t in range(30, 36):
+        bot.cycle(t)
+    assert len(bot.buys) == 1
+    return bot
+
+
+def test_signal_exit_on_a_suspicious_bar_waits_one_cycle_only_with_the_block_on():
+    close = _wave()
+    close[40] *= SPIKE
+    sig = [0] * 35 + [1] * 5 + [0] * 20
+    on = _held(close, sig, data_quality_block=True)
+    for t in range(36, 40):
+        on.cycle(t)
+    signal = on.cycle(40)
+    assert not on.sells and "candela anomala" in signal["skipped"]
+    on.cycle(41)
+    assert len(on.sells) == 1
+    off = _held(close, sig)
+    for t in range(36, 41):
+        off.cycle(t)
+    assert len(off.sells) == 1
+
+
+def test_strategy_stop_waits_one_cycle_and_the_protection_stop_does_not():
+    close = _wave()
+    close[40] *= 0.85                                   # candela anomala verso il basso
+    sig = [0] * 35 + [1] * 25
+    on = _held(close, sig, data_quality_block=True, stop_loss_pct=5.0)
+    for t in range(36, 40):
+        on.cycle(t)
+    on.cycle(40)
+    assert not on.sells
+    on.cycle(41)
+    (sell,) = on.sells
+    assert sell.reason == "stop_loss"
+    # Stop delle protezioni: passa sempre, anche sulla candela sospetta.
+    prot = _held(close, sig, data_quality_block=True, risk_stop_loss_pct=3.0)
+    for t in range(36, 40):
+        prot.cycle(t)
+    assert not prot.sells
+    prot.cycle(40)
+    (sell,) = prot.sells
+    assert sell.reason == "risk_stop_loss"
+    # Blocco spento: lo stop della strategia passa subito.
+    off = _held(close, sig, stop_loss_pct=5.0)
+    for t in range(36, 41):
+        off.cycle(t)
+    assert [o.reason for o in off.sells] == ["stop_loss"]
+
+
+# ------------------------------------------------------------------ g) backtest e sito senza server
+@pytest.fixture
+def spiked_mock(monkeypatch):
+    now = pd.Timestamp("2026-11-27 13:37:11")
+    monkeypatch.setattr(df_mod, "utc_now", lambda: now)
+    real = df_mod.generate_mock_ohlcv
+
+    def fake(*args, **kwargs):
+        data = real(*args, **kwargs)
+        if len(data) > 400:
+            data.iloc[len(data) - 200, data.columns.get_loc("close")] *= SPIKE
+        return data
+
+    monkeypatch.setattr(df_mod, "generate_mock_ohlcv", fake)
+    monkeypatch.setattr(static_api, "generate_mock_ohlcv", fake, raising=False)
+    main.engine.fetcher.clear_cache()
+    yield
+    main.engine.fetcher.clear_cache()
+
+
+def test_backtest_reports_the_count_and_keeps_the_results(spiked_mock, monkeypatch):
+    q = {"symbol": "BTC-USD", "interval": "5m", "period": "5d", "short_window": 10, "long_window": 30}
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params=q).json()
+        site = static_api.backtest(q, None)
+        quality = api["assumptions"]["candle_quality"]
+        assert quality["suspicious_bars"] == 1 and quality["last_suspicious_bar"]
+        assert site["assumptions"]["candle_quality"] == quality
+        monkeypatch.setattr(candle_checks, "suspicious_bars", lambda d, *a, **k: np.zeros(len(d), dtype=bool))
+        off = client.get("/api/backtest", params=q).json()
+    assert off["assumptions"]["candle_quality"]["suspicious_bars"] == 0
+    for key in ("metrics", "equity_curve", "trades", "round_trips"):
+        assert api[key] == off[key]

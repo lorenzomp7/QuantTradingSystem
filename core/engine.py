@@ -49,6 +49,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     RiskManager,
     Sizer,
     StrategyExits,
+    RISK_STOP_REASON,
     Target,
     account_view,
     exit_intent,
@@ -69,7 +70,7 @@ from strategy.quant_model import (
 from strategy.metrics import infer_market
 from strategy.rating import TIMEFRAME_PERIODS, last_closed, technical_rating
 from utils import data_fetcher as _data_fetcher
-from utils.candle_checks import recent_gaps, report_skeleton, validate_ohlcv
+from utils.candle_checks import SUSPICIOUS_WINDOW, recent_gaps, report_skeleton, suspicious_bars, validate_ohlcv
 from utils.data_fetcher import MarketDataFetcher, bar_age, clamp_period, interval_timedelta, order_block_reason
 from utils.logger import get_logger
 
@@ -123,7 +124,8 @@ SIGNAL_KEY_VERSION = 2
 
 # Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
 # `/api/data-health` → `quality`) ha in più:
-#   "block_reasons": [ "candle_errors" | "recent_gaps" ]   # solo con DATA_QUALITY_BLOCK=true, altrimenti []
+#   "block_reasons": [ "candle_errors" | "recent_gaps" | "suspicious_bar" ]   # le prime due solo con
+#                                    # DATA_QUALITY_BLOCK=true; "suspicious_bar" (voce 100) c'è anche con il blocco spento
 #   "blocked_since": ISO | None      # prima volta, di fila, con block_reasons non vuoto (ora del motore)
 #   "window": {..., "recent_gaps": {window_minutes, since, gaps, last} | None}
 # Una risposta senza queste chiavi (server di prima) vale «nessun calendario, nessun blocco per buchi».
@@ -132,10 +134,14 @@ SIGNAL_KEY_VERSION = 2
 # ISO senza fuso, in UTC, come l'indice dei dati.
 # `quality_alerted_at`: ultimo avviso «da più di …», oppure l'ultimo ciclo in cui l'avviso era fermo perché un'altra
 # sospensione (dati vecchi, mercato chiuso, dati insufficienti, archivio) aveva la precedenza: da lì riparte l'attesa.
-QUALITY_BLOCK_REASONS = ("candle_errors", "recent_gaps")
+QUALITY_BLOCK_REASONS = ("candle_errors", "recent_gaps", "suspicious_bar")
 # Testo del blocco per i buchi recenti (in `orders_blocked`, unito agli altri con «; »).
 RECENT_GAPS_BLOCK_TEXT = ("buchi nelle candele dell'ultima ora ({n}, ultimo da {start} a {end}): nessun nuovo "
                           "BUY (DATA_QUALITY_BLOCK; le uscite passano)")
+# Candela anomala (voce 100): se l'ultima candela chiusa è sospetta nessun nuovo BUY in quel ciclo; con DATA_QUALITY_BLOCK
+# anche le uscite della strategia (segnale a 0, StrategyExits) aspettano la candela successiva.
+SUSPICIOUS_BAR_BLOCK_TEXT = "candela anomala {bar}: nessun nuovo BUY in questo ciclo"
+SUSPICIOUS_BAR_EXITS_TEXT = " (DATA_QUALITY_BLOCK: le uscite della strategia aspettano la candela successiva)"
 # ERROR nei log (e avviso giallo nel bot senza VM) se i nuovi BUY restano sospesi a lungo: dopo
 # max(QUALITY_ALERT_AFTER, 2 candele), poi con la stessa cadenza. `{after}`: «2 ore», «2 giorni»…
 QUALITY_ALERT_AFTER = pd.Timedelta(hours=2)
@@ -473,6 +479,7 @@ class TradingEngine:
         self._quality_reasons: tuple = ()
         self._quality_alerted_at: str | None = None
         self._quality_info_at: pd.Timestamp | None = None    # ultimo INFO «sospesi» (al massimo uno all'ora)
+        self._suspicious_logged_bar: str | None = None       # ultima candela anomala già nei log (voce 100)
         self._calendar_stale_warned = False                  # WARNING delle tabelle scadute: una volta sola
         self.quality_alert: str | None = None
         # Sospensione vera dell'ultimo ciclo (dati, archivio, controllo del rischio), senza il blocco della
@@ -744,7 +751,8 @@ class TradingEngine:
 
             position = self.broker.get_position(self.symbol)
             exit_order, exit_fired, exit_skip = None, None, None
-            if self.exits is not None:
+            wait = self.exits_wait(quality)       # candela anomala + DATA_QUALITY_BLOCK: le uscite aspettano (voce 100)
+            if self.exits is not None and not wait:
                 # Uscite della strategia sulle candele chiuse, prima del controllo del rischio (che poi vede la
                 # posizione già chiusa): solo con dati veri e ordini non sospesi; qualità e «dati insufficienti» no.
                 position, exit_order, exit_fired, exit_skip = self._strategy_exits(closed, info, position)
@@ -760,7 +768,8 @@ class TradingEngine:
             hard_block = "; ".join(r for r in (short, self._store_block, decision.blocked) if r) or None
             self.last_hard_block = hard_block
             blocked = "; ".join(r for r in (short, self._store_block, quality_block, decision.blocked) if r) or None
-            if signal["signal"] == 0 and not info.fallback and not hard_block:
+            if signal["signal"] == 0 and not info.fallback and not hard_block \
+                    and not (quality.get("window") or {}).get("suspicious_bar"):
                 # Da qui un segnale a 1 è un incrocio nuovo: solo con dati veri e ordini non sospesi (il blocco della
                 # qualità delle candele sospende solo i nuovi BUY: non conta qui).
                 self._await_cross = False
@@ -822,6 +831,10 @@ class TradingEngine:
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
+            elif target is not None and target.weight == 0 and position > 0 and wait \
+                    and target.reason != RISK_STOP_REASON:
+                skipped = quality_block               # uscita da segnale rimandata alla candela successiva
+                logger.info("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
                 skipped = self._gate_reason()
                 if skipped is None:
@@ -912,6 +925,9 @@ class TradingEngine:
             reasons.append("candle_errors")
         if block and recent.get("gaps"):
             reasons.append("recent_gaps")
+        out["window"]["suspicious_bar"] = self._suspicious_last_bar(out, closed)
+        if out["window"]["suspicious_bar"]:
+            reasons.append("suspicious_bar")        # sempre, anche con DATA_QUALITY_BLOCK spento (voce 100)
         out["block_reasons"] = reasons
         out["blocked_since"] = (self._quality_blocked_since or _utc_iso(self._now())) if reasons else None
         note = "; ".join(out["errors"]) or None
@@ -930,12 +946,15 @@ class TradingEngine:
         decidono gli ordini (`window`) e per i buchi dell'ultima ora (`window.recent_gaps`), uniti con «; ».
         Le uscite passano lo stesso. Un dizionario senza `block_reasons` (prima del giro 7) vale solo per gli errori.
         """
-        if not quality or not quality.get("block"):
+        if not quality:
             return None
+        block = bool(quality.get("block"))
         window = quality.get("window") or {}
         reasons = quality.get("block_reasons")
         if reasons is None:
-            reasons = ["candle_errors"] if window.get("ok") is False else []
+            reasons = ["candle_errors"] if block and window.get("ok") is False else []
+        if not block:
+            reasons = [r for r in reasons if r == "suspicious_bar"]    # la candela anomala vale anche senza il blocco
         texts = []
         if "candle_errors" in reasons:
             texts.append(f"candele non valide fra le {window.get('bars')} che decidono gli ordini: "
@@ -944,6 +963,9 @@ class TradingEngine:
             recent = window.get("recent_gaps") or {}
             last = recent.get("last") or {}
             texts.append(RECENT_GAPS_BLOCK_TEXT.format(n=recent.get("gaps"), start=last.get("from"), end=last.get("to")))
+        if "suspicious_bar" in reasons:
+            texts.append(SUSPICIOUS_BAR_BLOCK_TEXT.format(bar=window.get("suspicious_bar"))
+                         + (SUSPICIOUS_BAR_EXITS_TEXT if block else ""))
         return "; ".join(texts) or None
 
     def _warn_stale_calendar(self, calendar: dict | None, data) -> None:
@@ -957,6 +979,28 @@ class TradingEngine:
             logger.warning("Calendario %s di %s: festività note fino al %s, dati del %s. Fuori dalle tabelle i buchi "
                            "contano solo dentro lo stesso giorno di borsa: aggiorna utils/market_calendar.py.",
                            calendar.get("name"), self.symbol, through, year)
+
+    def _suspicious_last_bar(self, report: dict, closed) -> str | None:
+        """
+        Voce 100: ISO dell'ultima candela chiusa se è anomala (`suspicious_bars`, solo intraday), altrimenti None.
+        La maschera di una candela dipende solo dalle `SUSPICIOUS_WINDOW` precedenti: bastano le ultime 21 chiuse.
+        WARNING una sola volta per candela (`_suspicious_logged_bar`).
+        """
+        if report.get("suspicious_bars") is None or closed is None or not len(closed):
+            return None
+        if not suspicious_bars(closed.iloc[-(SUSPICIOUS_WINDOW + 1):])[-1]:
+            return None
+        bar = pd.Timestamp(closed.index[-1]).isoformat()
+        if bar != self._suspicious_logged_bar:
+            logger.warning("Candela anomala su %s (%s): close lontano dalla mediana delle %d precedenti; nessun nuovo "
+                           "BUY in questo ciclo.", self.symbol, bar, SUSPICIOUS_WINDOW)
+            self._suspicious_logged_bar = bar
+        return bar
+
+    @staticmethod
+    def exits_wait(quality: dict | None) -> bool:
+        """Voce 100: con DATA_QUALITY_BLOCK e l'ultima candela chiusa anomala le uscite della strategia aspettano."""
+        return bool(quality and quality.get("block") and "suspicious_bar" in (quality.get("block_reasons") or ()))
 
     @property
     def quality_alert_after(self) -> pd.Timedelta:
