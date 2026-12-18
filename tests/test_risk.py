@@ -347,9 +347,10 @@ def test_default_settings_keep_the_bot_identical(monkeypatch):
                     "last_signal_keys"):
             _same(new[key], old[key], f"{name}/{key}")
         # In /api/status le uniche aggiunte: risk e state_db (null: spenti), strategy_params (residuo 3),
-        # rating_filter (null: filtro del consenso spento, giro 9) e strategy_exits (null: stop del bot spenti, giro 10).
+        # rating_filter (null: filtro del consenso spento, giro 9), strategy_exits (null: stop del bot spenti, giro 10)
+        # e rules (voce 101: file delle regole, impronta e fonti).
         assert set(new["status_keys"]) - set(old["status_keys"]) == {"risk", "state_db", "strategy_params",
-                                                                     "rating_filter", "strategy_exits"}
+                                                                     "rating_filter", "strategy_exits", "rules"}
         assert set(old["status_keys"]) <= set(new["status_keys"])
 
 
