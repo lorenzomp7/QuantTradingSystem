@@ -64,7 +64,8 @@ def test_defaults_are_those_of_86f6501_except_the_round_11_keys_and_endpoint(ref
     # Bot, stato, campi di prima del backtest (API e sito, costi compresi): identici all'impronta del giro 10.
     for where in (("status", "keys"), ("bot", "status_keys")):
         ref_keys, new_keys = r10.REFERENCE[where[0]][where[1]], got[where[0]][where[1]]
-        assert set(new_keys) - set(ref_keys) == {"strategy_exits"} and not set(ref_keys) - set(new_keys), where
+        extra = {"strategy_exits"} | (r10.CONTROL_STATUS_KEYS if where == ("status", "keys") else set())   # voci 99/102
+        assert set(new_keys) - set(ref_keys) == extra and not set(ref_keys) - set(new_keys), where
         got[where[0]][where[1]] = ref_keys
     r10._close(r10.REFERENCE, got)
     assert got["site"] == {k: v["digest"] for k, v in got["api"].items()}

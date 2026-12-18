@@ -57,6 +57,7 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     sizer_from_settings,
     target_from_signal,
 )
+from core.pipeline import make_client_id   # voce 99 (riga a parte: meno conflitti con altri branch)
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
@@ -607,6 +608,11 @@ class TradingEngine:
     def _last_rejection(self, value: tuple | None) -> None:
         self.executor.last_rejection = value
 
+    def controls_status(self) -> dict:
+        """Campi dei comandi d'emergenza (voci 99 e 102) per /api/status e status.json; `status()` non cambia."""
+        return {"uncertain_symbols": [{"symbol": sym, **info}
+                                      for sym, info in sorted(self.executor.uncertain_symbols.items())]}
+
     @property
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -815,18 +821,27 @@ class TradingEngine:
                     skipped = self.executor.repeated(sizing.intent, key) or self._gate_reason()
                     if skipped is None:
                         # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
-                        order = self.executor.execute(sizing.intent, key=key)
-                        if self.exits is not None and order.status == STATUS_FILLED:
+                        # Nome fisso dell'ordine (voce 99): candela chiusa del segnale, non l'ora del ciclo.
+                        sent, skipped = self.executor.send(
+                            sizing.intent, key=key, since=_now(),
+                            client_id=make_client_id(closed.index[-1], self.symbol, "BUY", self.strategy.name))
+                        if sent is not None:
+                            order = sent
+                        if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                             self.exits.open_trade(entry_bar=pd.Timestamp(data.index[-1]).isoformat(),
-                                                  entry_price=order.price, order_id=order.id)
+                                                  entry_price=sent.price, order_id=sent.id)
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
                 skipped = self._gate_reason()
                 if skipped is None:
-                    order = self.executor.execute(exit_intent(target, position, price))
-                    if self.exits is not None and order.status == STATUS_FILLED:
+                    sent, skipped = self.executor.send(
+                        exit_intent(target, position, price), since=_now(),
+                        client_id=make_client_id(closed.index[-1], self.symbol, "SELL", self.strategy.name))
+                    if sent is not None:
+                        order = sent
+                    if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                         self.exits.flat()
 
             if skipped is None and not blocked and risk_skip:
@@ -1094,7 +1109,14 @@ class TradingEngine:
             logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s, livello %.4f): %s",
                         self.symbol, hit.reason, hit.bar, hit.price, gate)
             return position, None, None, gate
-        order = self.executor.execute(OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason))
+        order, skipped = self.executor.send(
+            OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason), since=_now(),
+            client_id=make_client_id(hit.bar, self.symbol, "SELL", self.strategy.name))
+        if order is None:
+            # Già inviata o simbolo bloccato per esito incerto (voce 99): lo stato non avanza, come con il cancello.
+            logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s): %s",
+                        self.symbol, hit.reason, hit.bar, skipped)
+            return position, None, None, skipped
         if order.status != STATUS_FILLED:
             logger.error("Uscita della strategia su %s rifiutata dal broker (%s sulla candela %s): %s",
                          self.symbol, hit.reason, hit.bar, order.reason)

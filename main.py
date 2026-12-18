@@ -242,6 +242,7 @@ async def health() -> dict:
 @app.get("/api/status", tags=["bot"])
 async def get_status() -> dict:
     out = engine.status()
+    out.update(engine.controls_status())       # voci 99 e 102: simboli bloccati (e kill_switch)
     if relay is not None:
         out["standby"] = relay.status()
     return out
