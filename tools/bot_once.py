@@ -311,6 +311,13 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             warnings.append(note)
     engine.executor.uncertain_symbols = prev_uncertain
     engine.kill_switch = prev_kill
+    if engine.approvals is not None:
+        # Voce 104: ordini in attesa dal ciclo di prima (status.json); qui non c'è polling di Telegram, quindi nessun
+        # tocco può arrivare: le scadute si chiudono (e il primo ciclo lo fa), nessuna parte da sola.
+        engine.approvals.load_state(prev.get("approvals"))
+        logger.warning("BOT_MODE=approval: sul bot a GitHub Actions non c'è il polling di Telegram, quindi nessun "
+                       "nuovo ordine della strategia (BUY e vendite) viene proposto; protezioni e uscite delle "
+                       "protezioni restano attive. L'approvazione funziona solo sulla VM o su Render.")
     engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")
@@ -437,6 +444,8 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             status["risk_state"] = risk_state
     # Simboli bloccati (voce 99): sempre quelli del motore, non vanno con il conto: più blocco, mai meno.
     status.update(engine.controls_status())
+    if engine.approvals is not None:
+        status["approvals"] = engine.approvals.to_state()      # voce 104: come nell'archivio
     status.update({
         "running": enabled,
         "mode": "github-actions",
