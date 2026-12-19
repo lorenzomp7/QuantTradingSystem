@@ -211,6 +211,9 @@ class TelegramBot:
 
     async def poll_once(self) -> int:
         """Una lettura di getUpdates e la gestione degli aggiornamenti. Restituisce quanti ne ha ricevuti."""
+        expire = getattr(self.engine, "expire_approvals", None)
+        if expire is not None:                                     # le scadute si chiudono con il loro messaggio
+            await asyncio.to_thread(expire)
         try:
             updates = await asyncio.to_thread(self.client.get_updates, self._offset)
         except TelegramError as exc:
