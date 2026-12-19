@@ -155,6 +155,10 @@ def candle_quality(data: pd.DataFrame, interval: str | None, symbol: str | None)
         return None
 
 
+# Voce 104: con BOT_MODE=approval il bot aspetta un tocco su Telegram per BUY e vendite della strategia; il backtest no.
+APPROVALS_ASSUMPTION = "il backtest considera date tutte le approvazioni (BOT_MODE=approval non è simulato)"
+
+
 def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd.DataFrame,
                          engine: str = ENGINE, lens: dict | None = None) -> dict:
     """
@@ -201,6 +205,7 @@ def backtest_assumptions(result, tail: dict, bars_per_year: int | None, data: pd
         "dataset_sha256": dataset_sha256(data),
         "dataset_rows": int(len(data)),
         "candle_quality": candle_quality(data, tail.get("interval"), tail.get("symbol")),
+        "approvals": APPROVALS_ASSUMPTION,
         **({"lens": _lens_assumption(lens)} if lens else {}),
     }
 

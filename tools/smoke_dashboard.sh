@@ -333,7 +333,8 @@ if a:
     # Giro 5: qualità delle candele (I14) e riscaldamento degli indicatori (I8), se la risposta li ha.
     assert set(f) == {"data_source", "period", "data_start", "execution", "fee_bps", "slippage_bps", "sizing", "stops",
                       "annualization", "initial_capital", "engine", "dataset_sha256"} | \
-        ({"candle_quality"} if a.get("candle_quality") else set()) | ({"warmup"} if body.get("warmup") else set()), sorted(f)
+        ({"candle_quality"} if a.get("candle_quality") else set()) | ({"warmup"} if body.get("warmup") else set()) | \
+        ({"approvals"} if a.get("approvals") else set()), sorted(f)
     if a.get("candle_quality"):
         q = a["candle_quality"]
         assert ("nessun problema" in f["candle_quality"]) == (not q["errors"] and not q["warnings"]), f["candle_quality"]

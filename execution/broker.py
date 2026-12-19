@@ -109,6 +109,9 @@ class Order:
     # Commissione applicata all'ordine, in punti base: resta quella di allora anche se la
     # configurazione cambia. None negli ordini salvati prima: vale quella del broker.
     fee_bps: float | None = None
+    # Nome fisso dell'ordine (voce 99): data-ora UTC della candela del segnale, simbolo, lato, regola.
+    # Order.id resta casuale. None per gli ordini senza client_id (backtest, sito senza server).
+    client_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in ORDER_STATUSES:
@@ -134,7 +137,10 @@ class Order:
         return self
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        if out.get("client_id") is None:     # voce 99: la chiave c'è solo se l'ordine ha un client_id
+            del out["client_id"]
+        return out
 
 
 class OrderRejected(ValueError):
@@ -145,6 +151,32 @@ class OrderRejected(ValueError):
         self.order = order
 
 
+OUTCOME_UNKNOWN = "unknown"   # esito incerto (timeout o errore di rete dopo l'invio): non è uno stato d'ordine
+
+
+class OrderOutcomeUnknown(RuntimeError):
+    """
+    Esito incerto di un ordine (voce 99): non si sa se il broker lo ha ricevuto. Lo solleva un broker
+    vero dopo un timeout o un errore di rete successivo all'invio; chi lo riceve rilegge conto e ordini
+    (`find_order`) e non rinvia.
+    """
+
+    outcome = OUTCOME_UNKNOWN
+
+    def __init__(self, client_id: str | None, symbol: str, side: str, quantity: float, price: float) -> None:
+        super().__init__(f"Esito incerto dell'ordine {client_id}: {side} {quantity} {symbol} a {price}")
+        self.client_id, self.symbol, self.side = client_id, symbol, side
+        self.quantity, self.price = quantity, price
+
+
+class OrderAlreadySent(ValueError):
+    """Un ordine con questo `client_id` è già stato eseguito: non si esegue di nuovo. L'ordine è in `.order`."""
+
+    def __init__(self, order: Order) -> None:
+        super().__init__(f"ordine già inviato: {order.client_id}")
+        self.order = order
+
+
 class BaseBroker(ABC):
     name = "base"
 
@@ -152,7 +184,7 @@ class BaseBroker(ABC):
     def submit_order(self, symbol: str, side: str, quantity: float, price: float) -> Order: ...
 
     def place_order(self, symbol: str, side: str, quantity: float, price: float, *,
-                    timestamp: str | None = None) -> Order:
+                    timestamp: str | None = None, client_id: str | None = None) -> Order:
         """
         Invia l'ordine e restituisce sempre un `Order`: un rifiuto è un ordine
         con stato `rejected` e il motivo, non un'eccezione. È il metodo che usa
@@ -162,11 +194,19 @@ class BaseBroker(ABC):
         Alpaca e ccxt, i broker di prova): lo chiama e trasforma `OrderRejected`
         nel suo ordine. `timestamp` (ISO 8601) è l'ora dell'ordine per chi ha un
         orologio simulato; qui si ignora, perché `submit_order` non la riceve.
+        `client_id` (voce 99) è il nome fisso dell'ordine: qui lo si mette sull'ordine restituito.
         """
         try:
-            return self.submit_order(symbol, side, quantity, price)
+            order = self.submit_order(symbol, side, quantity, price)
         except OrderRejected as exc:
-            return exc.order
+            order = exc.order
+        if client_id is not None:
+            order.client_id = client_id
+        return order
+
+    def find_order(self, client_id: str) -> Order | None:
+        """L'ordine eseguito con questo `client_id`, o None. Predefinito: nessuno (i segnaposto non hanno ordini)."""
+        return None
 
     @abstractmethod
     def get_position(self, symbol: str) -> float: ...
@@ -251,6 +291,10 @@ def _state_orders(name: str, value, status: str) -> list[Order]:
                                  f"ricevuto {getattr(order, attr)!r}.")
         for attr in ("quantity", "price"):
             _state_number(f"{name}[{i}].{attr}", getattr(order, attr), strict=True)
+        cid = order.client_id
+        if cid is not None and not (isinstance(cid, str) and 1 <= len(cid) <= 128):
+            raise ValueError(f"Stato del broker non valido: {name}[{i}].client_id deve essere un testo di "
+                             f"1-128 caratteri, ricevuto {_short(cid)}.")
         # Su disco solo ordini chiusi: eseguiti nel registro, rifiutati tra i rifiutati.
         if order.status != status:
             raise ValueError(f"Stato del broker non valido: {name}[{i}].status deve essere {status!r}, "
@@ -326,9 +370,24 @@ class PaperBroker(BaseBroker):
         # (chiave del registro, utile realizzato, {simbolo: (quantità, costo)}): si ricalcola solo
         # quando cambiano gli ordini eseguiti; il non realizzato dipende anche dai prezzi.
         self._ledger_cache: tuple | None = None
+        # Solo per i test (voce 99): simula l'esito «unknown» dell'ordine successivo con client_id.
+        # Non è nello stato salvato né configurabile.
+        self._simulate_unknown: bool | None = None
+
+    def simulate_unknown_next(self, executed: bool) -> None:
+        """
+        Solo per i test: il prossimo ordine con `client_id` solleva `OrderOutcomeUnknown`, una volta sola.
+        Con `executed=True` l'ordine viene prima eseguito (registro, cassa, posizione); con `False` no.
+        """
+        self._simulate_unknown = bool(executed)
+
+    def find_order(self, client_id: str) -> Order | None:
+        """L'ordine eseguito con questo `client_id` (non i rifiutati: non hanno messo nulla sul mercato)."""
+        with self._lock:
+            return next((o for o in self.orders if o.client_id == client_id), None)
 
     def place_order(self, symbol: str, side: str, quantity: float, price: float, *,
-                    timestamp: str | None = None) -> Order:
+                    timestamp: str | None = None, client_id: str | None = None) -> Order:
         """
         Esegue l'ordine all'istante e restituisce sempre un `Order`: `filled`,
         oppure `rejected` con il motivo quando il mercato o il conto non lo
@@ -341,12 +400,27 @@ class PaperBroker(BaseBroker):
         `ValueError` solo per un errore di programmazione: `side` sconosciuto,
         quantità o prezzo che non sono numeri. `timestamp` (ISO 8601) è l'ora
         dell'ordine per chi ha un orologio simulato; senza, è adesso.
+
+        `client_id` (voce 99): se un ordine eseguito ha già quel nome si solleva `OrderAlreadySent`
+        senza eseguire (controllo sotto il lock, quindi atomico anche con due motori sullo stesso broker).
         """
         side = _check_side(side)
         _check_numbers(quantity, price)
         stamp = {} if timestamp is None else {"timestamp": timestamp}
+        if client_id is not None:
+            stamp["client_id"] = client_id
+        unknown_after = False
 
         with self._lock:
+            if client_id is not None:
+                done = next((o for o in self.orders if o.client_id == client_id), None)
+                if done is not None:
+                    raise OrderAlreadySent(done)
+                if self._simulate_unknown is not None:
+                    executed, self._simulate_unknown = self._simulate_unknown, None
+                    if not executed:
+                        raise OrderOutcomeUnknown(client_id, symbol, side, quantity, price)
+                    unknown_after = True
             invalid = [f"{label} {_short(value)}" for label, value in (("quantità", quantity), ("prezzo", price))
                        if not _positive_real(value)]
             if invalid:
@@ -391,6 +465,8 @@ class PaperBroker(BaseBroker):
             self.orders.append(order)
 
         _log_fill(side, quantity, symbol, fill, price, self.slippage_bps, fee)
+        if unknown_after:
+            raise OrderOutcomeUnknown(client_id, symbol, side, quantity, price)
         return order
 
     def _reject(self, order: Order, reason: str, keep: bool = True) -> Order:

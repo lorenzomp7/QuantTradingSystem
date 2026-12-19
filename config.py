@@ -297,6 +297,15 @@ class Settings:
     jobs_max_queued: int = field(default_factory=lambda: _env_strict_int("JOBS_MAX_QUEUED", 3))
     jobs_require_api_key: bool = field(default_factory=lambda: _env_strict_bool("JOBS_REQUIRE_API_KEY", False))
 
+    # --- Approvazione degli ordini da Telegram (voce 104) --------------------
+    # BOT_MODE: auto (vuota = predefinita, gli ordini partono da soli come sempre) | approval (BUY e vendite della
+    # strategia aspettano un tocco su Telegram; le protezioni partono da sole). APPROVAL_TTL_MINUTES: validità di
+    # un ordine in attesa (1-60). Token e chat solo da variabili d'ambiente: mai nei log, nei messaggi o nelle API.
+    bot_mode: str = field(default_factory=lambda: os.getenv("BOT_MODE") or "")
+    approval_ttl_minutes: int = field(default_factory=lambda: _env_limit("APPROVAL_TTL_MINUTES", 10, 1, 60))
+    telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), repr=False)
+    telegram_chat_id: str = field(default_factory=lambda: os.getenv("TELEGRAM_CHAT_ID", "").strip(), repr=False)
+
     # --- CORS ---------------------------------------------------------------
     # Origini da cui il browser può chiamare l'API (la dashboard su GitHub Pages),
     # separate da virgola. Vuoto = solo la dashboard servita dallo stesso server.
@@ -402,6 +411,15 @@ class Settings:
         if mode not in ("off", "not_sell", "buy"):
             raise ValueError(f"RATING_FILTER deve essere off, not_sell o buy (vuota = off), ricevuto {raw!r}")
         object.__setattr__(self, "rating_filter", mode)
+        # Approvazione degli ordini (voce 104): un valore sbagliato è un errore all'avvio, non «auto» in silenzio.
+        raw = self.bot_mode
+        bot_mode = (raw.strip().lower() or "auto") if isinstance(raw, str) else raw
+        if bot_mode not in ("auto", "approval"):
+            raise ValueError(f"BOT_MODE deve essere auto o approval (vuota = auto), ricevuto {raw!r}")
+        object.__setattr__(self, "bot_mode", bot_mode)
+        ttl = self.approval_ttl_minutes
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 60:
+            raise ValueError(f"APPROVAL_TTL_MINUTES deve essere un intero tra 1 e 60, ricevuto {ttl!r}")
 
 _DEFAULT_STRATEGY = "moving_average_crossover"     # = strategy.quant_model.DEFAULT_STRATEGY (un test lo controlla)
 _STRATEGY_PARAMS_TEXT = "STRATEGY_PARAMS deve essere un oggetto JSON (vuota = parametri predefiniti), ricevuto {raw}"

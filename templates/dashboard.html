@@ -188,7 +188,10 @@
       <button id="ctl-start" type="button" onclick="control('start')">▶ Avvia</button>
       <button id="ctl-stop" type="button" class="danger" onclick="control('stop')">■ Ferma</button>
       <button id="ctl-run-once" type="button" class="secondary" onclick="control('run-once')">⟳ Esegui un ciclo</button>
+      <button id="ctl-flatten" type="button" class="danger" onclick="control('flatten')">⏹ Chiudi tutto e ferma</button>
+      <button id="ctl-resume" type="button" class="secondary" onclick="control('resume')" hidden>↻ Riprendi</button>
     </div>
+    <div class="row" id="unblock-controls" hidden style="margin-top:8px;"></div>
     <div class="bt-note" id="ctl-run-once-note" hidden></div>
     <div id="static-controls" hidden style="margin-top:14px; font-size:13px; color:var(--muted);"></div>
     <div id="msg" role="status" aria-live="polite"></div>
@@ -998,6 +1001,8 @@ function assumptionRows(a, asOf, warm = null) {
     ["dataset_sha256", "Impronta dei dati (SHA-256)", `${txt(a.dataset_sha256)}` + (isNum(a.dataset_rows) ? ` · ${num(a.dataset_rows)} barre` : "")],
     // Giro 5: righe solo se la risposta le ha (contratti I14 e I8).
     ...(qualityText(a.candle_quality) ? [["candle_quality", "Qualità delle candele", qualityText(a.candle_quality)]] : []),
+    // Voce 104: il backtest non simula le approvazioni del bot (riga solo se la risposta la dice).
+    ...(typeof a.approvals === "string" && a.approvals ? [["approvals", "Approvazioni", txt(a.approvals)]] : []),
     ...(warmupText(warm) ? [["warmup", "Riscaldamento degli indicatori", warmupText(warm)]] : []),
   ];
 }
@@ -1024,6 +1029,29 @@ function stopConfirmText(s) {
   // plain(): tutte le cifre, così una posizione piccola non si legge «0».
   return `Fermare il bot? Posizioni aperte nell'ultimo stato: ${open.map(([sym, q]) => `${sym} ${plain(q)}`).join(", ")}. ` +
     "Restano aperte e nessuno le gestisce finché non riavvii il bot.";
+}
+
+// Domanda di conferma per «Chiudi tutto e ferma» (voce 102): posizioni e valore dell'ultimo stato ricevuto. Vende
+// al prezzo dell'ultimo ciclo, ferma il bot e blocca i nuovi acquisti finché non si preme «Riprendi».
+function flattenConfirmText(s) {
+  const tail = "Il bot si ferma e i nuovi acquisti restano bloccati finché non premi Riprendi.";
+  const pos = s && s.account && s.account.positions;
+  if (!pos || typeof pos !== "object" || Array.isArray(pos))
+    return `Chiudere tutto e fermare il bot? Le posizioni aperte non sono note: lo stato del bot non è disponibile. Se c'è una posizione viene venduta al prezzo dell'ultimo ciclo. ${tail}`;
+  const open = Object.entries(pos).filter(([, q]) => typeof q === "number" && Number.isFinite(q) && q !== 0);
+  if (!open.length) return `Chiudere tutto e fermare il bot? Nell'ultimo stato non ci sono posizioni aperte. ${tail}`;
+  const value = typeof s.account.market_value === "number" && Number.isFinite(s.account.market_value)
+    ? `valore ${plain(s.account.market_value)}` : "valore non noto";
+  return `Chiudere tutto e fermare il bot? Verrà venduta al prezzo dell'ultimo ciclo: ${open.map(([sym, q]) => `${sym} ${plain(q)}`).join(", ")} (${value}). ${tail}`;
+}
+
+// Simboli bloccati da un ordine dall'esito incerto (voce 99, stato.uncertain_symbols): solo gli elementi ben formati.
+function uncertainList(s) {
+  const list = s && Array.isArray(s.uncertain_symbols) ? s.uncertain_symbols : [];
+  return list.filter(e => e && typeof e === "object" && typeof e.symbol === "string" && e.symbol);
+}
+function uncertainText(list) {
+  return list.map(e => `${e.symbol} (ordine ${typeof e.client_id === "string" ? e.client_id : "?"}): nessun nuovo ordine finché non lo sblocchi`).join("; ");
 }
 
 // Riquadri richiudibili (costi e log, Piano 57): l'ultima scelta della persona in questa scheda
@@ -2489,6 +2517,9 @@ function drawStatus(s) {
     "Ultimo run": ago(s.last_run_at), "Ultimo segnale": sig.action ? `${sig.action} @ ${sig.close}` : null,
     // Un BUY dovuto ma non inviato, con il motivo; la riga non c'è se non è successo (o lo stato è di una versione precedente).
     ...(typeof sig.skipped === "string" && sig.skipped ? { "Ultimo ordine saltato": sig.skipped } : {}),
+    // Voci 99 e 102: simboli con un ordine dall'esito incerto e interruttore d'emergenza (righe solo se attivi).
+    ...(uncertainList(s).length ? { "Ordini bloccati (esito incerto)": uncertainText(uncertainList(s)) } : {}),
+    ...(s.kill_switch === true ? { "Interruttore d'emergenza": "ATTIVO: nessun nuovo BUY (vendite e stop passano); si toglie con «Riprendi»" } : {}),
     "Ordini sospesi": (s.data && s.data.orders_blocked) || null,
     // Qualità delle ultime candele (voce 25, I14 in status.data.quality): la riga c'è solo se il bot la scrive.
     ...(qualityText(s.data && s.data.quality) ? { "Qualità candele": qualityText(s.data.quality) } : {}),
@@ -2507,6 +2538,7 @@ function drawStatus(s) {
   const late = drawLate(s);
   setHtml("status", html);
   syncRunOnce(s);
+  syncEmergency(s);
   return late ? { text: actions ? "Dati vecchi." : "Bot in ritardo.",
                   when: { iso: late.at, prefix: actions ? "Stato scritto " : "Ultimo segno di vita: " } } : null;
 }
@@ -2864,8 +2896,10 @@ window.addEventListener("online", () => { showOffline(); clearFailedCommand(); r
 // «Ferma» chiede conferma. Due comandi possono essere in corso insieme («Ferma» durante un ciclo):
 // la riga #msg dice il nome del comando («Ferma: Bot fermato») e mostra solo l'ultimo premuto, così
 // l'esito di un ciclo che arriva dopo non copre «Ferma: Bot fermato».
-const CONTROL_BUSY = { start: "Avvio…", stop: "Arresto…", "run-once": "Ciclo in corso…" };
-const CONTROL_NAMES = { start: "Avvia", stop: "Ferma", "run-once": "Esegui un ciclo" };
+const CONTROL_BUSY = { start: "Avvio…", stop: "Arresto…", "run-once": "Ciclo in corso…", flatten: "Chiusura…", resume: "Riprendo…",
+  unblock: "Sblocco…" };
+const CONTROL_NAMES = { start: "Avvia", stop: "Ferma", "run-once": "Esegui un ciclo", flatten: "Chiudi tutto e ferma", resume: "Riprendi",
+  unblock: "Sblocca" };
 let controlSeq = 0;   // numero dell'ultimo comando premuto
 const CONTROL_MIN_MS = 800;
 const controlBusy = {};   // azione → true mentre il suo comando è in corso
@@ -2884,32 +2918,55 @@ function syncRunOnce(s) {
   if (note.textContent !== (runOnceLocked ? RUN_ONCE_LOCKED : "")) note.textContent = runOnceLocked ? RUN_ONCE_LOCKED : "";
   note.hidden = !runOnceLocked;
 }
-function setControlBusy(action, busy) {
-  const b = $("ctl-" + action);
+// Voci 99 e 102: «Riprendi» solo con il kill_switch attivo; «Sblocca SIMBOLO» uno per simbolo bloccato (creati qui,
+// solo se cambia l'elenco, così un pulsante in corso non si perde); nel sito senza server restano nascosti.
+let unblockKey = "";
+function syncEmergency(s) {
+  if (STATIC) return;
+  $("ctl-resume").hidden = !(s && s.kill_switch === true);
+  const list = uncertainList(s), box = $("unblock-controls"), key = list.map(e => e.symbol).join("\n");
+  if (key === unblockKey) return;
+  unblockKey = key;
+  box.textContent = "";
+  for (const e of list) {
+    const b = document.createElement("button");
+    b.id = `ctl-unblock-${e.symbol}`; b.type = "button"; b.className = "secondary"; b.textContent = `Sblocca ${e.symbol}`;
+    b.addEventListener("click", () => control("unblock", e.symbol, b));
+    box.append(b);
+  }
+  box.hidden = !list.length;
+}
+function setControlBusy(action, busy, id = action, b = $("ctl-" + action)) {
   if (b.dataset.label === undefined) b.dataset.label = b.textContent;
-  controlBusy[action] = busy;
+  controlBusy[id] = busy;
   if (busy || (action === "run-once" && runOnceLocked)) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
   b.textContent = busy ? CONTROL_BUSY[action] : b.dataset.label;
   $("controls").setAttribute("aria-busy", String(Object.values(controlBusy).some(Boolean)));
 }
-async function control(action) {
+async function control(action, arg = null, button = null) {
+  // `arg` è il simbolo di «Sblocca SIMBOLO»; per quel comando `id` distingue un pulsante dall'altro.
+  const id = arg ? `${action}-${arg}` : action;
   if (controlBusy[action]) return;   // secondo tocco: lo stesso comando è ancora in corso
+  if (arg && controlBusy[id]) return;
   if (action === "run-once" && runOnceLocked) { controlSeq++; $("msg").textContent = RUN_ONCE_LOCKED; return; }
   if (action === "stop" && !window.confirm(stopConfirmText(lastStatus))) return;
+  if (action === "flatten" && !window.confirm(flattenConfirmText(lastStatus))) return;
+  if (action === "resume" && !window.confirm("Togliere il kill_switch? I nuovi acquisti tornano possibili dal prossimo ciclo. Il bot non riparte da solo: se è fermo, premi Avvia.")) return;
+  if (action === "unblock" && !window.confirm(`Sbloccare ${arg}? Un ordine su ${arg} ha avuto un esito incerto: controlla prima sul broker se è stato eseguito. Dopo lo sblocco i nuovi ordini su ${arg} sono di nuovo possibili.`)) return;
   const started = Date.now(), seq = ++controlSeq;
-  setControlBusy(action, true);
+  setControlBusy(action, true, id, button || $("ctl-" + action));
   const latest = () => seq === controlSeq;
-  const say = (text) => { if (latest()) $("msg").textContent = `${CONTROL_NAMES[action]}: ${text}`; };
+  const say = (text) => { if (latest()) $("msg").textContent = `${CONTROL_NAMES[action]}${arg ? " " + arg : ""}: ${text}`; };
   let failed = false;
   commandFailed = false;
   say("…");
   try {
     const headers = { "X-API-Key": $("apikey").value };
-    if (action === "run-once") headers["Idempotency-Key"] = newIdempotencyKey(window.crypto);
+    if (action === "run-once" || action === "flatten") headers["Idempotency-Key"] = newIdempotencyKey(window.crypto);
     // Senza tempo massimo: Avvia e «Esegui un ciclo» aspettano un ciclo intero.
     const { r, body } = await request(async (signal) => {
       // un comando va solo al server in uso: non si ripete mai su un altro server
-      const r = await fetch(`${apiBase()}/api/bot/${action}`, { method: "POST", headers, signal });
+      const r = await fetch(`${apiBase()}/api/bot/${action}${arg ? `?symbol=${encodeURIComponent(arg)}` : ""}`, { method: "POST", headers, signal });
       return { r, body: (await readJson(r)) || {} };
     });
     const detail = typeof body.detail === "string" ? body.detail : body.detail ? JSON.stringify(body.detail) : "";
@@ -2923,7 +2980,7 @@ async function control(action) {
     if (latest()) commandFailed = failed;   // da qui in poi: il primo caricamento riuscito toglie il messaggio
     const left = CONTROL_MIN_MS - (Date.now() - started);
     if (left > 0) await new Promise(res => setTimeout(res, left));
-  } finally { setControlBusy(action, false); }
+  } finally { setControlBusy(action, false, id, button || $("ctl-" + action)); }
 }
 
 // ------------------------------------------------------------ Modulo del backtest

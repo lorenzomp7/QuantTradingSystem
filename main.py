@@ -11,6 +11,9 @@ Avvia un server FastAPI che espone:
     POST /api/bot/start       -> avvia il loop di trading        (protetto)
     POST /api/bot/stop        -> ferma il loop di trading        (protetto)
     POST /api/bot/run-once    -> esegue un singolo ciclo         (protetto; Idempotency-Key facoltativo)
+    POST /api/bot/flatten     -> vende la posizione, ferma il bot, kill_switch (protetto; Idempotency-Key facoltativo)
+    POST /api/bot/resume      -> toglie il kill_switch, non riavvia il bot (protetto)
+    POST /api/bot/unblock     -> toglie un simbolo da uncertain_symbols (?symbol=, protetto; voce 99)
     GET  /api/signals         -> storico dei segnali generati
     GET  /api/bot/equity      -> andamento del conto del bot, una riga per ciclo (limit=)
     GET  /api/bot/equity/monthly -> mesi del conto paper del bot, Buy & Hold e medie dei mesi interi (reserve)
@@ -61,6 +64,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from config import settings
 from core.engine import CycleBusy, TradingEngine
 from core.standby import StandbyOptions, StandbyRelay
+from core.telegram_bot import TelegramBot, TelegramClient   # voce 104: fuori da PY_FILES (usa la rete)
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
     resolve_position_size,
@@ -125,6 +129,29 @@ def make_relay(cfg, eng) -> StandbyRelay | None:
 
 
 relay = make_relay(settings, engine)
+
+
+def make_telegram(cfg, eng, rel) -> TelegramBot | None:
+    """
+    Canale Telegram dell'approvazione (voce 104): solo con TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID, che restano nelle
+    variabili d'ambiente (mai nei log, nei messaggi o nelle API). Collega `eng.notify`. Il polling lo avvia il
+    lifespan e lo fa solo il bot attivo (VM, o Render dopo la presa della staffetta).
+    """
+    if not (cfg.telegram_bot_token and cfg.telegram_chat_id):
+        if cfg.bot_mode == "approval":
+            logger.error("BOT_MODE=approval senza TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID: nessun nuovo ordine della "
+                         "strategia finché Telegram non è configurato (protezioni e uscite attive)")
+        elif cfg.telegram_bot_token or cfg.telegram_chat_id:
+            logger.warning("Telegram non attivo: servono insieme TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID")
+        return None
+    tg = TelegramBot(TelegramClient(cfg.telegram_bot_token), cfg.telegram_chat_id, eng, relay=rel,
+                     stop_all=lambda command_id: _flatten(command_id), ttl_minutes=cfg.approval_ttl_minutes)
+    eng.notify = tg.notify
+    logger.info("Telegram configurato (BOT_MODE=%s, scadenza %d minuti)", cfg.bot_mode, cfg.approval_ttl_minutes)
+    return tg
+
+
+telegram = make_telegram(settings, engine, relay)
 # Dati delle ultime prove per `dataset=` (voce 24, contratto I17): archivio in /tmp, non persistente.
 dataset_store = DatasetStore.from_settings(settings)
 logger.info(dataset_store.describe())
@@ -153,9 +180,13 @@ async def lifespan(app: FastAPI):
         # prima di ogni ordine una sonda fresca della VM: con la VM su l'ordine non parte (D1, giro 5)
         engine.order_gate = gated.gate
         gated.start()
+    if telegram is not None:
+        await telegram.start()
 
     yield
 
+    if telegram is not None:
+        await telegram.stop()
     if gated is not None:
         await gated.stop()
     # Calcoli in background: annulla la coda e ferma il processo figlio prima di fermare il bot.
@@ -232,18 +263,38 @@ async def dashboard_config() -> Response:
 
 @app.get("/health", tags=["system"])
 async def health() -> dict:
-    out = {"status": "ok", "version": __version__, "bot_running": engine.is_running}
+    out = {"status": "ok", "version": __version__, "bot_running": engine.is_running,
+           # voce 102: la staffetta di Render lo legge alla presa (fuori da `standby`, che legge la sentinella)
+           "kill_switch": bool(engine.kill_switch)}
     if relay is not None:
         # letto dalla sentinella e dalla dashboard: il bot è di Render perché la VM è giù?
         out["standby"] = {"active": relay.standby.active, "primary_ok": relay.primary_ok}
     return out
 
 
+def approval_block(eng, tg, cfg) -> dict | None:
+    """
+    /api/status["approval"] (voce 104): modalità, scadenza, stato di Telegram e ordini in attesa. Mai il token né
+    l'id della chat. None (chiave assente) con BOT_MODE=auto e Telegram non configurato: la risposta resta quella di sempre.
+    """
+    if eng.approvals is None and tg is None:
+        return None
+    base = eng.approval_status() or {"mode": "auto", "ttl_minutes": cfg.approval_ttl_minutes, "pending": []}
+    base["telegram"] = tg.status() if tg is not None else {
+        "configured": False, "active_reader": False, "ok": None, "last_error": None, "last_ok_at": None}
+    return {"mode": base["mode"], "ttl_minutes": base["ttl_minutes"], "telegram": base["telegram"],
+            "pending": base["pending"]}
+
+
 @app.get("/api/status", tags=["bot"])
 async def get_status() -> dict:
     out = engine.status()
+    out.update(engine.controls_status())       # voci 99 e 102: simboli bloccati (e kill_switch)
     if relay is not None:
         out["standby"] = relay.status()
+    block = approval_block(engine, telegram, settings)
+    if block is not None:                      # voce 104: solo con BOT_MODE=approval o Telegram configurato
+        out["approval"] = block
     return out
 
 
@@ -282,6 +333,25 @@ async def stop_bot() -> dict:
         detail += ("; server di riserva con la VM giù: la staffetta non lo riavvia finché non premi Avvia, "
                    "la VM torna o Render si riavvia (per esempio a ogni push su main)")
     return {"stopped": stopped, "running": engine.is_running, "detail": detail}
+
+
+_SYMBOL_PATTERN = r"^[A-Za-z0-9.^=_-]+$"
+
+
+@app.post("/api/bot/unblock", tags=["bot"], dependencies=[Depends(require_api_key)])
+async def unblock_symbol(symbol: str = Query(..., min_length=1, max_length=32, pattern=_SYMBOL_PATTERN)) -> dict:
+    """
+    Toglie `symbol` da `uncertain_symbols` (voce 99): un ordine dall'esito incerto lo aveva bloccato e chi
+    sblocca ha controllato a mano il broker. Il simbolo va nella query (non nel corpo: CORS non ammette
+    `Content-Type`). 404 se il simbolo non è bloccato.
+    """
+    _reserve_conflict()
+    try:
+        out = engine.unblock(symbol)
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"{symbol} non è bloccato per esito incerto") from None
+    return out
 
 
 # «Esegui un ciclo» a prova di doppio tocco (Piano 54). La dashboard manda un header
@@ -345,7 +415,8 @@ def _cycle_done(key: str, entry: _OnceEntry, task: asyncio.Future) -> None:
     entry.result, entry.done_at = result, _clock()
 
 
-async def _cycle_once(key: str) -> tuple[int, dict]:
+async def _cycle_once(key: str, work=_cycle) -> tuple[int, dict]:
+    """Esegue `work` (un ciclo; per «Chiudi tutto» la vendita d'emergenza) una sola volta per `key`."""
     _forget_old_keys(_clock())
     entry = _idempotency.get(key)
     if entry is not None:
@@ -355,7 +426,7 @@ async def _cycle_once(key: str) -> tuple[int, dict]:
     elif len(_idempotency) >= IDEMPOTENCY_MAX_KEYS:   # 100 cicli ancora in corso: non succede con un bot solo
         return status.HTTP_503_SERVICE_UNAVAILABLE, {"detail": "Troppi comandi in corso: riprova tra poco."}
     else:
-        task = asyncio.ensure_future(_cycle())        # staccato dalla richiesta: un annullamento non lo ferma
+        task = asyncio.ensure_future(work())          # staccato dalla richiesta: un annullamento non lo ferma
         entry = _idempotency[key] = _OnceEntry(task)
         task.add_done_callback(lambda t, k=key, e=entry: _cycle_done(k, e, t))
     try:
@@ -380,6 +451,66 @@ async def run_once(idempotency_key: str | None = Header(default=None, alias="Ide
     if code != 200:
         raise HTTPException(status_code=code, detail=body["detail"])
     return body
+
+
+FLATTEN_LOCK_TIMEOUT = 60.0     # secondi di attesa di un ciclo in corso prima di rinunciare alla vendita
+
+
+async def _flatten(command_id: str | None = None) -> tuple[int, dict]:
+    """
+    «Chiudi tutto e ferma» (voce 102) come (status HTTP, corpo): kill_switch subito, bot fermato, poi in un
+    thread la vendita (`engine.flatten`). Sul server di riserva durante il guasto vale come «Ferma».
+    """
+    if relay is not None and relay.standby.active:
+        relay.hold()
+    engine.kill_switch = True          # subito: il ciclo in corso o il prossimo non comprano
+    was_running = await engine.stop()
+    try:
+        out = await asyncio.to_thread(engine.flatten, FLATTEN_LOCK_TIMEOUT, command_id)
+    except Exception as exc:
+        logger.exception("Chiudi tutto e ferma non riuscito")
+        return status.HTTP_502_BAD_GATEWAY, {"detail": "Chiudi tutto e ferma non riuscito: il kill_switch è attivo, "
+                                                       "controlla la posizione e i log del server"}
+    if out["busy"]:
+        return status.HTTP_409_CONFLICT, {"detail": f"{out['skipped']} (kill_switch già attivo, bot fermo)"}
+    if out["order"] is not None:
+        detail = f"Venduto {out['order']['quantity']} {out['order']['symbol']}; bot fermo, kill_switch attivo"
+    else:
+        detail = f"Nessuna vendita ({out['skipped']}); bot fermo, kill_switch attivo"
+    return 200, {"stopped": was_running, "running": engine.is_running, "kill_switch": True, "order": out["order"],
+                 "skipped": out["skipped"], "saved": out["saved"], "detail": detail}
+
+
+@app.post("/api/bot/flatten", tags=["bot"], dependencies=[Depends(require_api_key)])
+async def flatten_bot(idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> dict:
+    """
+    «Chiudi tutto e ferma» (voce 102): vende l'intera posizione al prezzo dell'ultimo ciclo (motivo
+    `manual_flatten`), ferma il bot e salva kill_switch = true nello stato: nessun nuovo BUY, anche dopo un
+    riavvio o la presa della staffetta, finché POST /api/bot/resume non lo toglie. Idempotency-Key come
+    run-once (stessa memoria, chiave prefissata): un doppio tocco vende una volta. 409 sul server di riserva
+    con la VM su, o se un ciclo non finisce entro il tempo di attesa (il kill_switch resta attivo).
+    """
+    _reserve_conflict()
+    if idempotency_key is None:
+        code, body = await _flatten()
+    elif not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+        raise HTTPException(status_code=422,
+                            detail="Idempotency-Key: da 1 a 64 caratteri tra lettere, cifre e trattini.")
+    else:
+        code, body = await _cycle_once("flatten:" + idempotency_key, work=lambda: _flatten(idempotency_key))
+    if code != 200:
+        raise HTTPException(status_code=code, detail=body["detail"])
+    return body
+
+
+@app.post("/api/bot/resume", tags=["bot"], dependencies=[Depends(require_api_key)])
+async def resume_bot() -> dict:
+    """Toglie il kill_switch (voce 102): i nuovi BUY tornano possibili. Non riavvia il bot: serve Avvia."""
+    _reserve_conflict()
+    out = engine.resume_buys()
+    return {**out, "running": engine.is_running,
+            "detail": "kill_switch tolto: i nuovi BUY sono di nuovo possibili" +
+                      ("" if engine.is_running else "; il bot è fermo, premi Avvia")}
 
 
 @app.get("/api/signals", tags=["bot"])

@@ -7231,6 +7231,10 @@ def test_lens_choices_reasons_and_texts():
     assert rows["lens"] == unused["reason"]
     assert rows["stops"] == "stop loss 5% (nel bot solo se impostati: STOP_LOSS_PCT, TAKE_PROFIT_PCT, TRAILING_PCT)"
     assert "lens" not in dict((r[0], r[2]) for r in run_js("assumptionRows({})")), "senza lente chiesta nessuna riga"
+    # Voce 104: la riga «Approvazioni» c'è solo se la risposta dice che il backtest le considera date.
+    said = "il backtest considera date tutte le approvazioni (BOT_MODE=approval non è simulato)"
+    assert dict((r[0], r[2]) for r in run_js("assumptionRows(%s)" % json.dumps({"approvals": said})))["approvals"] == said
+    assert "approvals" not in dict((r[0], r[2]) for r in run_js("assumptionRows({})"))
 
 
 def test_page_strategy_menu_comes_from_the_catalog_and_ma_request_is_unchanged(page):

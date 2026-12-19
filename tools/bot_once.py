@@ -70,10 +70,11 @@ _CONFIG_ERROR: Exception | None = None
 try:
     from config import Settings  # noqa: E402
 except ValueError as _exc:
-    Settings = TradingEngine = PaperBroker = strategy_log_line = None  # type: ignore[assignment,misc]
+    Settings = TradingEngine = PaperBroker = strategy_log_line = parse_uncertain_symbols = None  # type: ignore[assignment,misc]
     _CONFIG_ERROR = _exc
 if _CONFIG_ERROR is None:
     from core.engine import TradingEngine, strategy_log_line  # noqa: E402
+    from core.pipeline import parse_uncertain_symbols  # noqa: E402
     from execution.broker import PaperBroker  # noqa: E402
 
 logger = get_logger("bot_once")
@@ -263,6 +264,11 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         except ValueError as exc:    # il contatore è solo un avviso: non deve fermare il bot
             logger.warning("%s: blocked_cycles riparte da 0.", exc)
             prev_blocked = 0
+        # Simboli bloccati da un esito incerto (voce 99): forma sbagliata = stato non valido, ciclo non eseguito.
+        prev_uncertain = parse_uncertain_symbols(prev.get("uncertain_symbols"))
+        prev_kill = prev.get("kill_switch", False)      # voce 102: assente = spento, non booleano = errore
+        if not isinstance(prev_kill, bool):
+            raise ValueError(f"status.json: kill_switch deve essere true o false, trovato {prev_kill!r}")
         prev_rejection = prev.get("last_rejection") or None
         if prev_rejection is not None and not isinstance(prev_rejection, (list, tuple)):
             raise ValueError(f"status.json: last_rejection deve essere un elenco, trovato {prev_rejection!r}")
@@ -303,6 +309,15 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
             note = f"status.json: risk_state illeggibile ({exc}): le protezioni ripartono da zero."
             logger.warning("%s", note)
             warnings.append(note)
+    engine.executor.uncertain_symbols = prev_uncertain
+    engine.kill_switch = prev_kill
+    if engine.approvals is not None:
+        # Voce 104: ordini in attesa dal ciclo di prima (status.json); qui non c'è polling di Telegram, quindi nessun
+        # tocco può arrivare: le scadute si chiudono (e il primo ciclo lo fa), nessuna parte da sola.
+        engine.approvals.load_state(prev.get("approvals"))
+        logger.warning("BOT_MODE=approval: sul bot a GitHub Actions non c'è il polling di Telegram, quindi nessun "
+                       "nuovo ordine della strategia (BUY e vendite) viene proposto; protezioni e uscite delle "
+                       "protezioni restano attive. L'approvazione funziona solo sulla VM o su Render.")
     engine.cycles = prev_cycles
     engine.started_at = prev.get("started_at") or datetime.now(timezone.utc).isoformat()
     engine.last_run_at = prev.get("last_run_at")
@@ -427,6 +442,10 @@ def run(state_dir: Path, enabled: bool, annotations: list | None = None) -> int:
         risk_state = engine.protection.to_state() if broker_state is not None else risk_prev
         if risk_state is not None:
             status["risk_state"] = risk_state
+    # Simboli bloccati (voce 99): sempre quelli del motore, non vanno con il conto: più blocco, mai meno.
+    status.update(engine.controls_status())
+    if engine.approvals is not None:
+        status["approvals"] = engine.approvals.to_state()      # voce 104: come nell'archivio
     status.update({
         "running": enabled,
         "mode": "github-actions",

@@ -1002,6 +1002,109 @@ variabile è impostata. Nella dashboard la chiave si inserisce in alto a destra.
 curl -X POST -H "X-API-Key: $CONTROL_API_KEY" https://quant.<IP-con-i-trattini>.sslip.io/api/bot/start
 ```
 
+#### Ordini con nome fisso e comandi d'emergenza (voci 99 e 102)
+
+**`client_id` (voce 99).** Ogni ordine del bot ha un `client_id` fisso, `AAAAMMGG-HHMM-SIMBOLO-lato-regola`, con
+data e ora UTC della **candela chiusa che ha dato il segnale** (non l'ora del ciclo), il lato in minuscolo
+(`buy`/`sell`) e la regola (il nome della strategia; `manual_flatten-<Idempotency-Key>` per «Chiudi tutto e ferma», legato al comando e non alla candela; senza chiave, l'ora del comando), per esempio
+`20240305-1400-BTC-USD-buy-moving_average_crossover`. `Order.id` resta casuale. Prima di inviare, l'`Executor`
+cerca il `client_id` fra gli ordini del broker: se c'è già non invia e scrive nel log «ordine già inviato» con il
+`client_id` (`signal["skipped"]` lo dice); il `PaperBroker` fa lo stesso controllo anche dentro `place_order`, sotto
+il lock, quindi due motori sullo stesso broker non mandano due ordini. Gli ordini senza `client_id` (backtest a
+eventi, sito senza server) restano com'erano: la chiave `client_id` non c'è nel loro JSON. Il `client_id` protegge due motori che vedono lo stesso broker e la stessa candela rifatta dopo un crash; due
+processi sullo stesso archivio SQLite li ferma invece il blocco dell'archivio (il secondo ha gli ordini sospesi), e
+due copie separate di `status.json` e `broker.json` sono due conti distinti. Il `client_id` sta nel
+conto salvato (`broker.json`, archivio SQLite, colonna `raw` della tabella `orders`).
+
+**Esito incerto.** Un broker vero, dopo un timeout o un errore di rete successivo all'invio, solleva
+`OrderOutcomeUnknown` (non è uno stato d'ordine: `ORDER_STATUSES` non cambia). Il motore rilegge conto e ordini:
+se c'è un ordine con quel `client_id` usa quello (posizione aggiornata, nessun secondo invio); se non c'è, nessun
+nuovo invio, il simbolo entra in `uncertain_symbols`, avviso nel log (ERROR) e in `/api/status`, e i nuovi ordini
+su quel simbolo (anche le vendite) sono saltati con il motivo in `signal["skipped"]` (non è `orders_blocked`). Il
+blocco si toglie solo a mano: `POST /api/bot/unblock?symbol=SPY` (protetto; il simbolo è nella query, non nel corpo,
+perché CORS ammette solo `X-API-Key` e `Idempotency-Key`; 404 se non è bloccato, 422 se il simbolo non è valido) o il
+pulsante «Sblocca SIMBOLO» (con conferma). Il `PaperBroker` non produce mai un esito incerto: l'opzione
+`simulate_unknown_next` serve solo ai test e non è raggiungibile da configurazione o API. Alpaca e ccxt restano
+segnaposto, il broker predefinito resta `paper`.
+
+**«Chiudi tutto e ferma» e `kill_switch` (voce 102).** `POST /api/bot/flatten` (protetto, `Idempotency-Key`
+facoltativo come per `run-once`: un doppio tocco con la stessa chiave vende una volta) salva `kill_switch = true`,
+ferma il bot e vende l'intera posizione al prezzo dell'ultimo ciclo (`last_prices`, slippage del broker come per
+ogni vendita) con motivo `manual_flatten`. Con `kill_switch` attivo nessun nuovo BUY (anche dopo un riavvio o la
+presa della staffetta); vendite, stop delle protezioni e uscite della strategia passano. `POST /api/bot/resume`
+(protetto) lo toglie, ma non riavvia il bot: serve «Avvia». Senza posizione: solo fermo e `kill_switch`. Sul server
+di riserva con la VM su `flatten` risponde 409 come `run-once`; se un ciclo non finisce entro 60 s risponde 409 senza
+vendere (il `kill_switch` resta attivo). Il `kill_switch` è il campo dello stato che la voce 43 chiamava così
+(non è una variabile d'ambiente). Dopo «Riprendi» un BUY con lo stesso `client_id` di uno già eseguito nella stessa
+candela resta «già inviato»: il BUY torna possibile dalla candela successiva.
+
+**Dove restano `kill_switch` e `uncertain_symbols`.** `/api/status` e `status.json` li riportano (`kill_switch`
+booleano, `uncertain_symbols` elenco di `{symbol, client_id, side, since}`; `engine.status()` non cambia). Si
+ricaricano da: archivio SQLite (`STATE_DB_PATH`, colonne `snapshots.kill_switch` e `snapshots.uncertain_symbols`,
+aggiunte da sole agli archivi vecchi) e `status.json` del branch `bot-state` (un valore di forma sbagliata ferma
+la run con l'errore in pagina: mai una ripartenza con il blocco tolto). Limiti:
+
+- **VM:** il blocco resta dopo un riavvio solo se `STATE_DB_PATH` è acceso, e oggi sulla VM non lo è (serve la
+  variabile e un volume in `deploy/compose.yml`): senza archivio un riavvio riparte da un conto nuovo con
+  `kill_switch` spento, come già succede al conto. Accenderlo è una voce a parte.
+- **Staffetta su Render:** la VM espone `kill_switch` in `/health` (fuori da `standby`, che legge la sentinella);
+  la sonda lo legge e, alla presa del bot, Render lo copia nel suo motore (solo da spento ad acceso, mai il
+  contrario). Se Render si riavvia mentre la VM è già giù, non lo sa. Premuto su Render, vale su Render finché non
+  si riavvia (come lo stop a mano).
+- **Salvataggio:** `uncertain_symbols` si salva a fine ciclo; un crash proprio lì lo perde, ma il `client_id`
+  protegge comunque la stessa candela. Il `kill_switch` si salva prima e dopo la vendita d'emergenza.
+- I pulsanti «Chiudi tutto e ferma», «Riprendi» e «Sblocca» non ci sono nel sito senza server; le righe
+  «Interruttore d'emergenza» e «Ordini bloccati (esito incerto)» sì, da `status.json`.
+
+### Approvazione su Telegram (voce 104)
+
+Con `BOT_MODE=approval` il bot non invia da solo gli ordini della strategia: li prepara e chiede un tocco su
+Telegram. Con `BOT_MODE=auto` (predefinita, anche se vuota) tutto resta com'è: gli ordini partono da soli.
+
+- **Variabili** (solo d'ambiente, mai nei file, nei log, nei messaggi, in `/api/status` o nella dashboard):
+  `BOT_MODE` (`auto` | `approval`; altro = errore all'avvio), `APPROVAL_TTL_MINUTES` (predefinito 10, da 1 a 60),
+  `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID` (servono insieme). Con `BOT_MODE=approval` senza token e chat l'avvio
+  scrive un ERROR e nessun nuovo ordine della strategia parte; protezioni e uscite delle protezioni restano attive.
+- **Il giro.** Segnale, protezioni e dimensionamento come oggi, poi l'ordine è *preparato* (stato `pending_approval`,
+  nome fisso della voce 99, scadenza) e arrivano due messaggi in testo semplice: i dettagli (simbolo, lato,
+  quantità, prezzo della candela, motivo, protezioni, stato del conto e la scritta SIMULAZIONE finché il broker è
+  `paper`), poi una riga con l'ora di scadenza e i tasti «✅ Procedi» e «❌ Lascia stare».
+- **«Procedi»** entro la scadenza: ricontrollo di protezioni (su una copia del loro stato), kill_switch e budget
+  sui prezzi di adesso; se passano l'ordine parte con lo stesso nome fisso, altrimenti un messaggio dice il motivo.
+  La quantità preparata non si ridimensiona: se non è più pagabile l'ordine è rifiutato. Dopo la scadenza, su un
+  ordine già chiuso o con un secondo tocco la risposta è «scaduta» e nessun ordine parte (il passaggio da attesa a
+  invio è atomico: un doppio tocco fa un solo ordine). «Lascia stare» annulla; la stessa proposta non si rifà
+  finché il segnale non cambia lato o non scrivi `/riproponi`.
+- **Comandi** (solo dalla chat `TELEGRAM_CHAT_ID`; altre chat sono ignorate e scritte nel log senza il contenuto
+  né l'id; comandi più vecchi della scadenza ignorati): `/stato`, `/riproponi` (ricontrolla il segnale sui prezzi
+  di adesso e, se vale, fa una preparazione nuova con un nome fisso nuovo), `/stop` (Chiudi tutto e ferma della
+  voce 102, con un tasto di conferma valido per la scadenza) e `/riprendi`.
+- **Protezioni e uscite.** `RISK_STOP_LOSS_PCT` (e, dopo la PR #16, i limiti giornalieri) e «Chiudi tutto e ferma»
+  partono senza approvazione e vengono solo notificate. Le vendite della strategia, i BUY e le uscite di
+  `STOP_LOSS_PCT`/`TAKE_PROFIT_PCT`/`TRAILING_PCT` chiedono l'approvazione: per queste ultime lo stato delle
+  uscite non avanza finché non si decide, la candela si ricontrolla a ogni ciclo e la vendita approvata avviene al
+  prezzo di adesso, non al livello dello stop (nel backtest è al livello: differenza nota, vedi `tests/test_bot_exits.py`).
+- **Lettura.** Long polling (`getUpdates`), niente webhook, e solo dal bot attivo (la VM, oppure Render dopo la
+  presa della staffetta; con la VM su Render non interroga Telegram). Due lettori sullo stesso bot danno HTTP 409,
+  segnalato in `/api/status`. Se Telegram non risponde: nessun ordine nuovo in approvazione, posizioni
+  sorvegliate e protezioni attive, avviso nei log e in `/api/status["approval"]["telegram"]` (`ok`, `last_error`,
+  `last_ok_at`); nessun errore ferma il bot.
+- **Riavvio.** Gli ordini in attesa si salvano nello stato (archivio SQLite, colonna `snapshots.approvals`, e
+  `status.json`); dopo un riavvio quelli scaduti si chiudono con un messaggio e nessuno parte da solo.
+- **Notifiche** (anche con `BOT_MODE=auto`, se Telegram è configurato): ordini eseguiti o rifiutati, errore del
+  ciclo (solo se il testo cambia) e dati non affidabili (e quando tornano buoni).
+- **Il backtest non simula le approvazioni**: le considera tutte date (riga «Approvazioni» nelle ipotesi di
+  `/api/backtest`, nel sito statico e nella dashboard).
+
+Limiti noti: `deploy/compose.yml`, `render.yaml` e i workflow non passano `TELEGRAM_*`, `BOT_MODE` e
+`APPROVAL_TTL_MINUTES` (come per Alpaca: vanno aggiunti da chi distribuisce, e a `config/bot.json` dopo l'unione
+della PR #19); sul bot orario di GitHub Actions non c'è polling, quindi `approval` funziona solo con la VM o con
+Render (lì `bot_once.py` non propone nulla, chiude le scadute e lo scrive nei log); un'attesa preparata sulla VM
+non esiste su Render (tocco → «scaduta»); i limiti giornalieri e il budget della voce 98 stanno nella PR #16 e vanno
+aggiunti al ricontrollo di «Procedi» dopo l'unione; i prezzi di «Procedi» vengono dal fetcher con cache fino a
+`min(LOOP_INTERVAL_SECONDS, 300)` secondi; chiudendo il server la lettura in corso di `getUpdates` può durare fino a
+35 secondi prima di finire.
+
 ### Esecuzione locale
 
 ```bash
@@ -1737,6 +1840,8 @@ di Actions gratuiti per la repo pubblica); le 750 ore al mese di Render si consu
 | `STANDBY_PRIMARY_URL` | no | — | Solo su Render: `/health` della VM per la staffetta del bot (con `AUTO_START_BOT=false`). Contiene l'IP: la scrive `staffetta-render.yml` |
 | `STANDBY_CHECK_SECONDS` / `STANDBY_DOWN_SECONDS` / `STANDBY_UP_SECONDS` | no | `60` / `180` / `120` | Ogni quanto si controlla la VM, dopo quanto il bot parte su Render, dopo quanto si ferma |
 | `RENDER` | no | — | La imposta Render (`true`): con `AUTO_START_BOT=false` e senza `STANDBY_PRIMARY_URL` l'avvio scrive un avviso |
+| `BOT_MODE` / `APPROVAL_TTL_MINUTES` | no | `auto` / `10` | Voce 104: `auto` = ordini da soli; `approval` = BUY e vendite della strategia aspettano un tocco su Telegram. Scadenza dell'ordine in attesa, da 1 a 60 minuti (fuori limiti = errore all'avvio) |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | no | — | Bot e chat di Telegram per l'approvazione e le notifiche (voce 104). Solo da variabili d'ambiente: mai nei file, nei log o nelle API |
 | `DATA_SOURCE` | no | `yahoo` | `yahoo` o `mock` |
 | `SYMBOL` | no | `BTC-USD` | Ticker da tradare (es. `ETH-USD`, `SPY`, `AAPL`) |
 | `DATA_PERIOD` / `DATA_INTERVAL` | no | `5d` / `5m` | Storico e durata candele. Intraday: Yahoo consente max `60d` (il periodo viene ridotto in automatico). Azioni giornaliere: `2y` / `1d` |

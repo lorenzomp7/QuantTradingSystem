@@ -57,6 +57,9 @@ from core.pipeline import (  # noqa: F401  (fit_quantity e _MAX_FIT_STEPS: nomi 
     sizer_from_settings,
     target_from_signal,
 )
+from core.pipeline import _ORDER_REASONS, BOT_EXIT_REASONS, MANUAL_FLATTEN_REASON, RISK_STOP_REASON, make_client_id, parse_uncertain_symbols   # voci 99 e 102 (riga a parte: meno conflitti con altri branch)
+from core import approval as _approval                                                      # voce 104 (riga a parte: meno conflitti con altri branch)
+from core.approval import Approvals                                                          # voce 104
 from execution.broker import STATUS_FILLED, BaseBroker, PaperBroker, create_broker
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
@@ -120,6 +123,16 @@ def _naive_utc(value) -> pd.Timestamp:
 # Versione delle regole del motore che decidono il segnale (candele chiuse, chiave): cambiarla
 # invalida le chiavi salvate. Il codice della strategia ha la sua impronta (`_code_fingerprint`).
 SIGNAL_KEY_VERSION = 2
+
+# Voce 102: con kill_switch attivo nessun nuovo BUY (vendite, stop e uscite della strategia passano).
+KILL_SWITCH_TEXT = ("BUY non inviato: kill_switch attivo (Chiudi tutto e ferma); si toglie con "
+                    "POST /api/bot/resume o «Riprendi»")
+
+# Voce 104: «Procedi» aspetta al massimo questo tempo un ciclo in corso; poi l'ordine torna in attesa («ritocca»).
+APPROVE_LOCK_TIMEOUT = 15.0
+CYCLE_BUSY_TEXT = "ciclo in corso, ritocca"
+NO_TELEGRAM_TEXT = ("BOT_MODE=approval ma Telegram non è configurato (TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID): "
+                    "nessun nuovo ordine della strategia")
 
 # Qualità delle candele, giro 7 (contratto I18, estensione di I14). `status.data.quality` (e
 # `/api/data-health` → `quality`) ha in più:
@@ -497,6 +510,19 @@ class TradingEngine:
         # protezioni); se restituisce un motivo l'ordine non parte e il motivo va in signal["skipped"].
         # Sul server di riserva è StandbyRelay.gate (lo collega il lifespan di main.py); altrove None.
         self.order_gate: Callable[[], str | None] | None = None
+        # Interruttore d'emergenza (voce 102, il «kill_switch» della voce 43): campo dello stato, non una
+        # variabile d'ambiente. Con True nessun nuovo BUY; presa e rilascio della staffetta non lo toccano.
+        self.kill_switch = False
+        # Approvazione degli ordini da Telegram (voce 104): None con BOT_MODE=auto (il ciclo non cambia di un byte).
+        # `notify(testo, buttons=None) -> bool` lo collega main.py (core/telegram_bot.py); None = Telegram spento.
+        self.approvals: Approvals | None = (Approvals(int(cfg.approval_ttl_minutes))
+                                            if getattr(cfg, "bot_mode", "auto") == "approval" else None)
+        self.notify: Callable[..., bool] | None = None
+        self._last_error_notified: str | None = None   # ultimo errore del ciclo già avvisato su Telegram
+        self._data_bad_notified = False                # dati non affidabili già avvisati (e poi di nuovo buoni)
+        self._no_telegram_logged = False
+        self._repropose_rule: str | None = None        # /riproponi: nome fisso nuovo per la preparazione
+        self._exit_wants_sell = False                  # uscita della strategia in attesa di approvazione, questo ciclo
         # ENTRY_AFTER_NEW_CROSS: True finché, dopo l'avvio, non si è visto un segnale a 0 (niente BUY fino ad allora).
         self._await_cross = bool(getattr(cfg, "entry_after_new_cross", False))
         self._last_risk_note: str | None = None     # ultima nota delle protezioni (per il livello del log)
@@ -539,6 +565,8 @@ class TradingEngine:
             broker = PaperBroker.from_state(snap["broker_state"])
             broker.set_costs(fee_bps=self.cfg.fee_bps, slippage_bps=self.cfg.slippage_bps)
             rejection = snap["last_rejection"]
+            uncertain = parse_uncertain_symbols(snap["uncertain_symbols"])
+            approvals_state = snap.get("approvals")
         except (StateStoreError, ValueError, TypeError, KeyError) as exc:
             # Illeggibile, vuoto senza essere nuovo, in uso da un altro processo, cartella mancante.
             store.suspended = (f"archivio {store.name} non utilizzabile, ordini sospesi (il file resta com'è e "
@@ -548,6 +576,10 @@ class TradingEngine:
             return
         self.broker = self.executor.broker = broker
         self.executor.last_rejection = tuple(rejection) if rejection else None
+        self.executor.uncertain_symbols = uncertain          # voce 99: i simboli bloccati restano bloccati
+        self.kill_switch = bool(snap["kill_switch"])         # voce 102: e il kill_switch resta attivo
+        if self.approvals is not None:
+            self._restore_approvals(approvals_state)
         self.signal_history.extend(snap["signal_history"])
         self.last_signal = snap["last_signal"]
         self.cycles = snap["cycles"]
@@ -560,6 +592,104 @@ class TradingEngine:
                 logger.warning("Archivio %s: %s.", store.name, note)
         store.loaded, store.loaded_cycles = True, snap["cycles"]
         logger.info("Archivio %s caricato: %d cicli, %d ordini eseguiti.", store.name, self.cycles, len(broker.orders))
+
+    def flatten(self, timeout: float = 60.0, command_id: str | None = None) -> dict:
+        """
+        «Chiudi tutto e ferma» (voce 102, POST /api/bot/flatten): kill_switch = True (salvato prima della
+        vendita), poi con il lock del ciclo (attesa al massimo `timeout` secondi) vende l'intera posizione al
+        prezzo dell'ultimo ciclo con motivo `manual_flatten` e salva di nuovo. Il nome fisso dell'ordine è legato al
+        comando (`command_id`: l'Idempotency-Key, o l'ora del comando se manca), non alla candela: due «Chiudi
+        tutto» in momenti diversi sulla stessa candela non si scambiano per lo stesso ordine. Non ferma il loop: lo fa chi
+        chiama. Restituisce {order, skipped, busy, saved, kill_switch}: `busy` se un ciclo teneva il lock (nessuna
+        vendita, ma il kill_switch resta attivo); `skipped` è il motivo se non si è venduto.
+        """
+        self.kill_switch = True
+        logger.warning("Chiudi tutto e ferma su %s: kill_switch attivo, nessun nuovo BUY finché non si preme Riprendi.",
+                       self.symbol)
+        if self.approvals is not None:
+            for item in self.approvals.cancel_all():
+                self._notify(f"Proposta {item.side} {item.symbol} annullata: Chiudi tutto e ferma")
+        self._save_controls()
+        if not self._cycle_lock.acquire(timeout=timeout):
+            logger.error("Chiudi tutto e ferma su %s: un ciclo è ancora in corso dopo %.0f s, posizione non venduta "
+                         "(kill_switch attivo).", self.symbol, timeout)
+            return {"order": None, "skipped": "un ciclo è ancora in corso: posizione non venduta, riprova",
+                    "busy": True, "saved": False, "kill_switch": True}
+        try:
+            order, skipped = None, None
+            position = self.broker.get_position(self.symbol)
+            if not position or position <= 0:
+                skipped = f"nessuna posizione da vendere su {self.symbol}"
+            else:
+                skipped = self._gate_reason()
+            if skipped is None:
+                last = getattr(self.broker, "last_prices", {}).get(self.symbol)
+                if last is None and isinstance(self.last_signal, dict):
+                    last = self.last_signal.get("close")
+                if not (isinstance(last, (int, float)) and last > 0):
+                    skipped = f"prezzo dell'ultimo ciclo non disponibile per {self.symbol}: posizione non venduta"
+                else:
+                    stamp = (self.last_signal or {}).get("timestamp") if isinstance(self.last_signal, dict) else None
+                    stamp = stamp or _now()[:16]
+                    command = command_id or datetime.now(timezone.utc).strftime("%H%M%S%f")
+                    order, skipped = self.executor.send(
+                        OrderIntent(self.symbol, "SELL", position, float(last), MANUAL_FLATTEN_REASON),
+                        client_id=make_client_id(stamp, self.symbol, "SELL", f"{MANUAL_FLATTEN_REASON}-{command}"),
+                        since=_now())
+                    if order is not None and order.status == STATUS_FILLED and self.exits is not None:
+                        self.exits.flat()
+            if order is not None:
+                self._notify_order(order, "Chiudi tutto e ferma")
+                logger.warning("Chiudi tutto e ferma su %s: %s %s eseguito a %.4f (%s)", self.symbol, order.side,
+                               order.quantity, order.price, order.status)
+            elif skipped:
+                logger.warning("Chiudi tutto e ferma su %s: nessuna vendita (%s)", self.symbol, skipped)
+        finally:
+            self._cycle_lock.release()
+        saved = self._save_controls()
+        return {"order": order.to_dict() if order is not None else None, "skipped": skipped, "busy": False,
+                "saved": saved, "kill_switch": True}
+
+    def resume_buys(self) -> dict:
+        """«Riprendi» (voce 102, POST /api/bot/resume): toglie il kill_switch. Non riavvia il bot."""
+        was = self.kill_switch
+        self.kill_switch = False
+        logger.warning("Riprendi su %s: kill_switch tolto (era %s), i nuovi BUY tornano possibili dal prossimo "
+                       "ciclo; il bot non è stato riavviato.", self.symbol, "attivo" if was else "già spento")
+        return {"kill_switch": False, "was_active": was, "saved": self._save_controls()}
+
+    def unblock(self, symbol: str) -> dict:
+        """
+        Toglie `symbol` da `uncertain_symbols` (voce 99, POST /api/bot/unblock) e salva subito nell'archivio.
+        `KeyError` se non è bloccato. Il blocco si toglie solo a mano: nessuna risoluzione automatica.
+        """
+        blocked = self.executor.uncertain_symbols.pop(symbol)
+        logger.warning("Simbolo %s sbloccato a mano (ordine %s con esito incerto): nuovi ordini di nuovo possibili.",
+                       symbol, blocked.get("client_id"))
+        saved = self._save_controls()
+        return {"symbol": symbol, "uncertain_symbols": self.controls_status()["uncertain_symbols"],
+                "saved": saved, "detail": f"{symbol} sbloccato: i nuovi ordini sono di nuovo possibili"}
+
+    def _save_controls(self) -> bool:
+        """
+        Salva subito nell'archivio, fuori ciclo, i campi dei comandi d'emergenza (e il conto con gli ordini
+        nuovi). True se salvato; False con archivio spento o sospeso, o se la scrittura non riesce (errore in
+        `state_db.last_error` e nei log, come per i cicli).
+        """
+        store = self.state_store
+        if store is None or store.suspended:
+            return False
+        try:
+            state = self.broker.to_state()
+            PaperBroker.from_state(json.loads(json.dumps(state)))
+            store.record_controls(broker_state=state, kill_switch=self.kill_switch,
+                                  uncertain_symbols=self.controls_status()["uncertain_symbols"],
+                                  **self._approvals_kwargs())
+        except Exception as exc:
+            store.failed(exc)
+            logger.error("Archivio %s: scrittura dei comandi non riuscita: %s", store.name, store.last_error)
+            return False
+        return True
 
     @property
     def store_block(self) -> str | None:
@@ -589,7 +719,9 @@ class TradingEngine:
                 broker_state=state, signal=signal, signal_history=list(self.signal_history),
                 risk_state=self.protection.to_state() if self.protection is not None else None,
                 last_rejection=self.executor.last_rejection, cycles=self.cycles, symbol=self.symbol,
-                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)))
+                account=self.broker.get_account(), equity_row=not bool(getattr(info, "fallback", False)),
+                kill_switch=self.kill_switch, uncertain_symbols=self.controls_status()["uncertain_symbols"],
+                **self._approvals_kwargs())
         except Exception as exc:
             store.failed(exc)
             logger.error("Archivio %s: scrittura del ciclo non riuscita (il ciclo resta valido): %s",
@@ -606,6 +738,12 @@ class TradingEngine:
     @_last_rejection.setter
     def _last_rejection(self, value: tuple | None) -> None:
         self.executor.last_rejection = value
+
+    def controls_status(self) -> dict:
+        """Campi dei comandi d'emergenza (voci 99 e 102) per /api/status e status.json; `status()` non cambia."""
+        return {"kill_switch": bool(self.kill_switch),
+                "uncertain_symbols": [{"symbol": sym, **info}
+                                      for sym, info in sorted(self.executor.uncertain_symbols.items())]}
 
     @property
     def is_running(self) -> bool:
@@ -699,6 +837,8 @@ class TradingEngine:
         if not self._cycle_lock.acquire(blocking=False):
             raise CycleBusy("Un ciclo è già in esecuzione.")
         try:
+            self._exit_wants_sell = False
+            self.expire_approvals()
             data, info = self.fetcher.get_ohlcv_with_info(
                 self.symbol, self.cfg.data_period, self.cfg.data_interval
             )
@@ -771,6 +911,18 @@ class TradingEngine:
             risk_skip = decision.note if (decision.target is None and decision.note and target is not None
                                           and target.weight > 0 and position <= 0) else None
             target = None if short else decision.target
+            if self.approvals is not None:
+                # La proposta lasciata cadere (scaduta o «Lascia stare») si rifà solo se il segnale cambia lato.
+                wanted = None
+                if self._exit_wants_sell:
+                    wanted = "SELL"
+                elif target is not None and target.weight > 0 and position <= 0:
+                    wanted = "BUY"
+                elif target is not None and target.weight == 0 and position > 0:
+                    wanted = "SELL"
+                self.approvals.sync_declined(self.symbol, wanted)
+            if self.notify is not None:
+                self._notify_data_trust(decision.blocked)
             if decision.note:
                 # WARNING quando la nota cambia (pausa iniziata, stop), INFO quando si ripete a ogni ciclo.
                 level = logger.warning if decision.note != self._last_risk_note else logger.info
@@ -789,6 +941,9 @@ class TradingEngine:
                 logger.warning("Ordini sospesi su %s: %s", self.symbol, blocked)
             if hard_block:
                 pass
+            elif target is not None and target.weight > 0 and position <= 0 and self.kill_switch:
+                skipped = KILL_SWITCH_TEXT             # solo BUY: SELL, stop delle protezioni e uscite passano
+                logger.info("%s", skipped)
             elif target is not None and target.weight > 0 and position <= 0 and quality_block:
                 pass                                   # nuovo BUY sospeso: il motivo è in orders_blocked
             elif target is not None and target.weight > 0 and position <= 0 and self.exits is not None \
@@ -813,22 +968,44 @@ class TradingEngine:
                     # ripeterlo a ogni ciclo.
                     key = self.executor.rejection_key(sizing.intent)
                     skipped = self.executor.repeated(sizing.intent, key) or self._gate_reason()
-                    if skipped is None:
+                    if skipped is None and self.approvals is not None:
+                        # BOT_MODE=approval (voce 104): ordine preparato e proposto su Telegram, non inviato.
+                        skipped = self._prepare_approval(
+                            sizing.intent, bar=closed.index[-1], reason=sizing.intent.reason,
+                            client_id=make_client_id(closed.index[-1], self.symbol, "BUY", self._approval_rule()))
+                    elif skipped is None:
                         # Rifiutato: resta tra i rifiutati del broker e nella memoria dell'Executor.
-                        order = self.executor.execute(sizing.intent, key=key)
-                        if self.exits is not None and order.status == STATUS_FILLED:
+                        # Nome fisso dell'ordine (voce 99): candela chiusa del segnale, non l'ora del ciclo.
+                        sent, skipped = self.executor.send(
+                            sizing.intent, key=key, since=_now(),
+                            client_id=make_client_id(closed.index[-1], self.symbol, "BUY", self.strategy.name))
+                        if sent is not None:
+                            order = sent
+                        if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                             self.exits.open_trade(entry_bar=pd.Timestamp(data.index[-1]).isoformat(),
-                                                  entry_price=order.price, order_id=order.id)
+                                                  entry_price=sent.price, order_id=sent.id)
                 else:
                     skipped = sizing.skipped or f"BUY saltato: quantità nulla per {self.symbol}"
                     logger.warning("%s", skipped)
             elif target is not None and target.weight == 0 and position > 0:
                 skipped = self._gate_reason()
-                if skipped is None:
-                    order = self.executor.execute(exit_intent(target, position, price))
-                    if self.exits is not None and order.status == STATUS_FILLED:
+                if skipped is None and self.approvals is not None and not self._protection_exit(target):
+                    # Vendita della strategia: chiede l'approvazione; le uscite delle protezioni partono da sole.
+                    intent = exit_intent(target, position, price)
+                    skipped = self._prepare_approval(
+                        intent, bar=closed.index[-1], reason=intent.reason,
+                        client_id=make_client_id(closed.index[-1], self.symbol, "SELL", self._approval_rule()))
+                elif skipped is None:
+                    sent, skipped = self.executor.send(
+                        exit_intent(target, position, price), since=_now(),
+                        client_id=make_client_id(closed.index[-1], self.symbol, "SELL", self.strategy.name))
+                    if sent is not None:
+                        order = sent
+                    if self.exits is not None and sent is not None and sent.status == STATUS_FILLED:
                         self.exits.flat()
 
+            if order is not None and self.notify is not None:
+                self._notify_order(order)
             if skipped is None and not blocked and risk_skip:
                 skipped = risk_skip
             # `crossover` = evento sull'ultima barra; `action` = ciò che il bot ha fatto davvero.
@@ -856,6 +1033,7 @@ class TradingEngine:
             self.signal_history.append(signal)
             self.last_run_at = signal["evaluated_at"]
             self.last_error = None
+            self._last_error_notified = None
             self.cycles += 1
             self._archive(signal, info)
             self._record_equity(signal, info)
@@ -868,9 +1046,311 @@ class TradingEngine:
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             logger.exception("Errore durante il ciclo di trading")
+            self._notify_cycle_error(exc)
             raise
         finally:
             self._cycle_lock.release()
+
+    # ------------------------------------------------ Approvazione da Telegram (voce 104)
+    @staticmethod
+    def _protection_exit(target) -> bool:
+        """
+        Uscita delle protezioni (RISK_STOP_LOSS_PCT e, dopo la PR #16, i limiti giornalieri): parte senza
+        approvazione e viene solo notificata. STOP_LOSS_PCT/TAKE_PROFIT_PCT/TRAILING_PCT della strategia no.
+        """
+        import core.pipeline as pipeline
+        reasons = (RISK_STOP_REASON,) + tuple(getattr(pipeline, "RISK_DAILY_REASONS", ()))
+        return target is not None and target.weight == 0 and target.reason in reasons
+
+    def _approval_rule(self) -> str:
+        """Regola del nome fisso dell'ordine: la strategia; con /riproponi un suffisso nuovo (altro nome)."""
+        return self.strategy.name + (f"-{self._repropose_rule}" if self._repropose_rule else "")
+
+    def _notify(self, text: str, buttons: list | None = None) -> bool:
+        """Messaggio su Telegram, se configurato. Mai un'eccezione; True se inviato."""
+        send = self.notify
+        if send is None:
+            return False
+        try:
+            return bool(send(text, buttons=buttons) if buttons else send(text))
+        except Exception as exc:                  # noqa: BLE001 - la notifica non ferma né il ciclo né un ordine
+            logger.warning("Notifica Telegram non inviata (%s)", type(exc).__name__)
+            return False
+
+    def _sim_suffix(self) -> str:
+        return f" ({_approval.SIMULATION_TEXT})" if isinstance(self.broker, PaperBroker) else ""
+
+    def _notify_order(self, order, label: str | None = None) -> None:
+        """Esito di un ordine (eseguito o rifiutato), in tutte le modalità, se Telegram è configurato."""
+        if self.notify is None:
+            return
+        what = f"{order.side} {order.quantity:g} {order.symbol} a {order.price:.4f}"
+        if order.status == STATUS_FILLED:
+            text = f"Ordine eseguito: {what}"
+            if getattr(order, "reason", None):
+                text += f" (motivo: {order.reason})"
+        else:
+            text = f"Ordine rifiutato dal broker: {what}: {getattr(order, 'reason', None) or order.status}"
+        if label:
+            text = f"{label}. {text}"
+        self._notify(text + self._sim_suffix())
+
+    def _notify_cycle_error(self, exc: BaseException) -> None:
+        if self.notify is None:
+            return
+        text = f"{type(exc).__name__}: {exc}"
+        if text == self._last_error_notified:
+            return
+        self._last_error_notified = text
+        self._notify(f"Errore del ciclo di trading: {text[:300]}")
+
+    def _notify_data_trust(self, blocked: str | None) -> None:
+        if blocked and not self._data_bad_notified:
+            self._data_bad_notified = True
+            self._notify(f"Dati non affidabili su {self.symbol}: ordini sospesi ({blocked[:300]})")
+        elif not blocked and self._data_bad_notified:
+            self._data_bad_notified = False
+            self._notify(f"Dati di nuovo affidabili su {self.symbol}: ordini di nuovo possibili")
+
+    def _approvals_kwargs(self) -> dict:
+        return {"approvals": self.approvals.to_state()} if self.approvals is not None else {}
+
+    def _restore_approvals(self, state) -> None:
+        """Ordini in attesa dall'archivio: restano approvabili se non scaduti; le scadute le chiude il primo giro."""
+        loaded = self.approvals.load_state(state)
+        if loaded:
+            logger.warning("Archivio: %d ordini in attesa di approvazione ripresi (nessuno parte da solo; "
+                           "le scadute si chiudono al primo giro).", len(loaded))
+
+    def _protections_text(self) -> str:
+        parts = []
+        if self.protection is not None:
+            st = self.protection.status()
+            if st["stop_loss_pct"] > 0:
+                parts.append(f"stop {st['stop_loss_pct']:g}%")
+            if st["max_drawdown_pct"] > 0:
+                parts.append(f"drawdown massimo {st['max_drawdown_pct']:g}%")
+            if st["paused"]:
+                parts.append("in pausa")
+        if self.exits is not None and self.exits.enabled:
+            parts.append("stop e target della strategia")
+        if self.kill_switch:
+            parts.append("kill_switch attivo")
+        return ", ".join(parts) or "nessuna attiva"
+
+    def _account_text(self) -> str:
+        try:
+            account = self.broker.get_account()
+            return (f"liquidità {float(account['cash']):.2f}, posizione {self.broker.get_position(self.symbol):g} "
+                    f"{self.symbol}, equity {float(account['equity']):.2f}")
+        except Exception:                               # noqa: BLE001 - un conto non leggibile non blocca la proposta
+            return "non disponibile"
+
+    def _prepare_approval(self, intent: OrderIntent, *, bar, reason: str, client_id: str) -> str:
+        """
+        Ordine dimensionato e protetto come sempre, ma non inviato: preparato in attesa (stato pending_approval) e
+        proposto su Telegram con due messaggi (dettagli; riga corta con i tasti). Restituisce il motivo di «non
+        inviato» che va in signal["skipped"]. Telegram non risponde o non è configurato: nessuna proposta.
+        """
+        ap = self.approvals
+        if self.notify is None:
+            if not self._no_telegram_logged:
+                self._no_telegram_logged = True
+                logger.error("%s", NO_TELEGRAM_TEXT)
+            return NO_TELEGRAM_TEXT
+        waiting = ap.waiting(intent.symbol)
+        if waiting is not None:
+            return f"{waiting.side} in attesa di approvazione su Telegram ({waiting.id})"
+        item = ap.prepare(symbol=intent.symbol, side=intent.side, quantity=intent.quantity,
+                          bar_price=intent.reference_price, bar=pd.Timestamp(bar).isoformat(), reason=reason,
+                          client_id=client_id, now=self._now(), simulation=isinstance(self.broker, PaperBroker))
+        if item is None:
+            return (f"{intent.side} già proposto e non confermato: si rifà se il segnale cambia lato o con "
+                    "/riproponi su Telegram")
+        sent = self._notify(_approval.details_text(item, protections=self._protections_text(),
+                                                   account=self._account_text()))
+        sent = sent and self._notify(_approval.short_text(item), buttons=[
+            ("✅ Procedi", f"ok:{item.id}"), ("❌ Lascia stare", f"no:{item.id}")])
+        if not sent:
+            ap.close(item.id, _approval.CANCELED)
+            logger.warning("Telegram non risponde: ordine %s %s non proposto, nessun ordine nuovo in approvazione "
+                           "(posizioni sorvegliate e protezioni attive)", intent.side, intent.symbol)
+            return "ordine non proposto: Telegram non risponde, nessun ordine nuovo in approvazione"
+        self._save_controls()
+        logger.info("Ordine %s %s %s preparato in attesa di approvazione (%s, scade %s)", intent.side, intent.quantity,
+                    intent.symbol, item.id, item.expires_at)
+        return f"{intent.side} in attesa di approvazione su Telegram ({item.id})"
+
+    def expire_approvals(self) -> None:
+        """Chiude le attese scadute con un messaggio «scaduta»: nessun ordine parte."""
+        ap = self.approvals
+        if ap is None:
+            return
+        expired = ap.expire(self._now())
+        for item in expired:
+            logger.info("Ordine in attesa %s (%s %s) scaduto: nessun ordine", item.id, item.side, item.symbol)
+            self._notify(f"Scaduta: {item.side} {item.symbol} non eseguito, nessun ordine. "
+                         "/riproponi per ricontrollare il segnale.")
+        if expired:
+            self._save_controls()
+
+    def approve(self, approval_id: str) -> str:
+        """
+        «✅ Procedi» (voce 104): entro la scadenza e una volta sola (`claim`), ricontrolla protezioni e budget sui
+        prezzi di adesso; se passano l'ordine parte con lo stesso nome fisso, altrimenti messaggio col motivo.
+        Dopo la scadenza o su un ordine già chiuso: nessun ordine e risposta «scaduta». Restituisce la risposta
+        breve del tasto.
+        """
+        ap = self.approvals
+        if ap is None:
+            return "approvazioni spente (BOT_MODE=auto)"
+        item, why = ap.claim(approval_id, self._now())
+        if why is not None:
+            if item is not None:
+                self._notify(f"Scaduta: {item.side} {item.symbol} non eseguito, nessun ordine.")
+                self._save_controls()
+            logger.info("«Procedi» su un ordine non più valido (%s): nessun ordine", why)
+            return why
+        if not self._cycle_lock.acquire(timeout=APPROVE_LOCK_TIMEOUT):
+            ap.release(item.id)
+            return CYCLE_BUSY_TEXT
+        try:
+            status, text = self._execute_approved(item)
+        except Exception as exc:                     # noqa: BLE001 - mai un ordine a metà senza saperlo
+            logger.exception("Esecuzione dell'ordine approvato %s non riuscita", item.id)
+            status, text = _approval.REFUSED, f"errore ({type(exc).__name__}): controlla i log, ordine non confermato"
+        finally:
+            self._cycle_lock.release()
+        ap.close(item.id, status)
+        self._save_controls()
+        if status == _approval.REFUSED:
+            self._notify(f"{item.side} {item.symbol} non eseguito: {text}")
+        return text[:180]
+
+    def _execute_approved(self, item) -> tuple[str, str]:
+        """Ricontrollo sui prezzi di adesso e invio; (stato finale, testo). Con il lock del ciclo."""
+        symbol, side = item.symbol, item.side
+        data, info = self.fetcher.get_ohlcv_with_info(symbol, self.cfg.data_period, self.cfg.data_interval)
+        data, info = _check_index(data), _naive_info(info)
+        price = float(data["close"].iloc[-1])
+        if not (math.isfinite(price) and price > 0):
+            return _approval.REFUSED, f"prezzo di adesso non valido ({price!r})"
+        if getattr(info, "fallback", False):
+            return _approval.REFUSED, "dati di ripiego: ordine non inviato"
+        blocked = self._block_reason(info) or self._store_block
+        if blocked:
+            return _approval.REFUSED, f"ordini sospesi: {blocked}"
+        closed, short = self.data_readiness(data, info)
+        if short:
+            return _approval.REFUSED, short
+        if isinstance(self.broker, PaperBroker):
+            self.broker.mark_price(symbol, price)
+        position = self.broker.get_position(symbol)
+        if side == "BUY":
+            if self.kill_switch:
+                return _approval.REFUSED, KILL_SWITCH_TEXT
+            quality = self.quality_block(self.candle_quality(data, closed))
+            if quality:
+                return _approval.REFUSED, quality
+            if position > 0:
+                return _approval.REFUSED, f"posizione già aperta su {symbol}: BUY non più valido"
+            quantity = item.quantity
+        else:
+            if position <= 0:
+                return _approval.REFUSED, f"nessuna posizione da vendere su {symbol}: SELL non più valido"
+            quantity = min(item.quantity, position)
+        if self.protection is not None:
+            # Solo le protezioni, su una copia: la revisione aggiorna lo stato (picco, pausa) e non va fatta due volte.
+            target = Target(symbol, 1.0 if side == "BUY" else 0.0, "signal" if side == "BUY" else item.reason)
+            decision = copy.deepcopy(self.protection).review(target, self._risk_context(info, price, position, closed))
+            if decision.target is None:
+                return _approval.REFUSED, decision.note or "bloccato dalle protezioni"
+        if side == "BUY":
+            cash = self.executor.cash()
+            if cash is None:
+                return _approval.REFUSED, "liquidità non disponibile"
+            fee = float(getattr(self.broker, "fee_bps", self.strategy.params.fee_bps))
+            fill = price * (1 + float(getattr(self.broker, "slippage_bps", self.cfg.slippage_bps)) / 10_000)
+            if _fit(quantity, fill, fee, cash) < quantity:
+                return _approval.REFUSED, (f"budget insufficiente: {quantity:g} {symbol} a {fill:.4f} (fee {fee:g} "
+                                           f"bps) non entrano in {cash:.2f} di liquidità")
+        gate = self._gate_reason()
+        if gate:
+            return _approval.REFUSED, gate
+        reason = item.reason if item.reason in ("signal",) + tuple(_ORDER_REASONS) else "signal"
+        order, skipped = self.executor.send(OrderIntent(symbol, side, quantity, price, reason),
+                                            client_id=item.client_id, since=_now())
+        if order is None:
+            return _approval.REFUSED, skipped or "ordine non inviato"
+        self._notify_order(order, "Approvato")
+        if order.status != STATUS_FILLED:
+            return _approval.REJECTED, f"rifiutato dal broker: {order.reason or order.status}"
+        if self.exits is not None:
+            if side == "BUY":
+                self.exits.open_trade(entry_bar=pd.Timestamp(data.index[-1]).isoformat(), entry_price=order.price,
+                                      order_id=order.id)
+            else:
+                scan = self.exits.scan(closed) if reason in BOT_EXIT_REASONS else None
+                if scan is not None and scan.hit is not None:
+                    self.exits.commit_exit(scan, order)
+                else:
+                    self.exits.flat()
+        return _approval.SENT, f"eseguito: {order.side} {order.quantity:g} {symbol} a {order.price:.4f}"
+
+    def decline(self, approval_id: str) -> str:
+        """«❌ Lascia stare»: ordine annullato; la stessa proposta non si rifà finché il segnale non cambia lato."""
+        ap = self.approvals
+        item = ap.decline(approval_id) if ap is not None else None
+        if item is None:
+            return _approval.EXPIRED_TEXT
+        logger.info("Ordine in attesa %s (%s %s) annullato dall'utente", item.id, item.side, item.symbol)
+        self._save_controls()
+        return "annullato"
+
+    def repropose(self) -> str:
+        """
+        /riproponi: ricontrolla il segnale sui prezzi di adesso (un ciclo) e, se vale ancora, rifà il giro con una
+        preparazione nuova e un nome fisso nuovo; la proposta lasciata cadere torna possibile.
+        """
+        ap = self.approvals
+        if ap is None:
+            return "approvazioni spente (BOT_MODE=auto)"
+        if ap.waiting(self.symbol) is not None:
+            return "c'è già un ordine in attesa: toccalo oppure aspetta la scadenza"
+        ap.forget_declined(self.symbol)
+        self._repropose_rule = "rip" + datetime.now(timezone.utc).strftime("%H%M%S%f")
+        try:
+            signal = self.run_cycle()
+        except CycleBusy:
+            return "ciclo in corso, riprova tra poco"
+        except Exception as exc:                     # noqa: BLE001
+            return f"errore del ciclo ({type(exc).__name__}): vedi i log"
+        finally:
+            self._repropose_rule = None
+        if ap.waiting(self.symbol) is not None:
+            return "Segnale ancora valido: nuova proposta inviata."
+        return f"Niente da riproporre: {signal.get('skipped') or 'il segnale non chiede un ordine'}"
+
+    def approval_status(self) -> dict | None:
+        """Per /api/status["approval"]: modalità, scadenza e ordini in attesa; None con BOT_MODE=auto."""
+        ap = self.approvals
+        if ap is None:
+            return None
+        return {"mode": "approval", "ttl_minutes": ap.ttl_minutes, "pending": ap.snapshot()}
+
+    def approval_text(self) -> str:
+        """Risposta di /stato."""
+        ap = self.approvals
+        lines = [f"Modalità: {'approval' if ap is not None else 'auto'}{self._sim_suffix()}",
+                 f"Simbolo: {self.symbol}, posizione {self.broker.get_position(self.symbol):g}",
+                 f"kill_switch: {'attivo' if self.kill_switch else 'spento'}",
+                 f"Bot: {'attivo' if self.is_running else 'fermo'}"]
+        if ap is not None:
+            pend = ap.snapshot()
+            lines.append("In attesa: " + ("; ".join(f"{p['side']} {p['quantity']:g} {p['symbol']} ({p['id']}, "
+                                                    f"scade {p['expires_at'][11:16]} UTC)" for p in pend)
+                                          if pend else "nessuno"))
+        return "\n".join(lines)
 
     # ------------------------------------------------ Qualità delle candele (voce 25)
     def candle_quality(self, data, closed=None) -> dict:
@@ -1094,7 +1574,22 @@ class TradingEngine:
             logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s, livello %.4f): %s",
                         self.symbol, hit.reason, hit.bar, hit.price, gate)
             return position, None, None, gate
-        order = self.executor.execute(OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason))
+        if self.approvals is not None:
+            # Voce 104: stop e target della strategia non sono «protezioni»: chiedono l'approvazione. Lo stato delle
+            # uscite non avanza (come con il cancello): la candela si ricontrolla finché non si decide.
+            self._exit_wants_sell = True
+            held = self._prepare_approval(
+                OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason), bar=hit.bar, reason=hit.reason,
+                client_id=make_client_id(hit.bar, self.symbol, "SELL", self.strategy.name))
+            return position, None, None, held
+        order, skipped = self.executor.send(
+            OrderIntent(self.symbol, "SELL", position, hit.price, hit.reason), since=_now(),
+            client_id=make_client_id(hit.bar, self.symbol, "SELL", self.strategy.name))
+        if order is None:
+            # Già inviata o simbolo bloccato per esito incerto (voce 99): lo stato non avanza, come con il cancello.
+            logger.info("Uscita della strategia su %s in attesa (%s sulla candela %s): %s",
+                        self.symbol, hit.reason, hit.bar, skipped)
+            return position, None, None, skipped
         if order.status != STATUS_FILLED:
             logger.error("Uscita della strategia su %s rifiutata dal broker (%s sulla candela %s): %s",
                          self.symbol, hit.reason, hit.bar, order.reason)
