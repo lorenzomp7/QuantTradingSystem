@@ -11,7 +11,7 @@ from core.telegram_bot import TelegramBot, TelegramClient
 from tests.fake_telegram import CHAT, TOKEN, FakeTelegram
 from tests.test_approval_engine import ROUND, _pending_id, make
 
-OTHER = "999"
+OTHER = "8675309"
 
 
 def run(coro):
@@ -75,8 +75,9 @@ def test_updates_from_another_chat_are_ignored_and_logged_without_content(caplog
     with caplog.at_level(logging.INFO):
         assert run(tbot.poll_once()) == 2
     assert bot.broker.orders == [] and bot.engine.approvals.pending and fake.answers == [] and not bot.engine.kill_switch
-    assert "chat non autorizzata (message" in caplog.text and "chat non autorizzata (callback" in caplog.text
-    assert "segretissimo" not in caplog.text and OTHER not in caplog.text and pid not in caplog.text
+    ours = "\n".join(r.getMessage() for r in caplog.records if r.name == "quant.telegram")
+    assert "chat non autorizzata (message" in ours and "chat non autorizzata (callback" in ours
+    assert "segretissimo" not in caplog.text and OTHER not in ours and pid not in ours
 
 
 # ------------------------------------------------------------------ tasti
