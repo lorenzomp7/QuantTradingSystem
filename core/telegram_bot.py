@@ -98,8 +98,9 @@ class TelegramClient:
                 code = data.get("error_code") if isinstance(data, dict) else None
                 raise TelegramError(f"HTTP {code}" if code else "risposta non valida", code)
         except TelegramError as exc:
-            self._fail(_redact(exc, self._token), exc.code)
-            raise
+            text = _redact(exc, self._token)
+            self._fail(text, exc.code)
+            raise TelegramError(text, exc.code) from None
         except Exception as exc:                                  # noqa: BLE001 - un trasporto iniettato che solleva
             self._fail(type(exc).__name__, None)
             raise TelegramError(type(exc).__name__) from None
