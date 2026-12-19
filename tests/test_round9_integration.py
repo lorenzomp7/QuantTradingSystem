@@ -570,10 +570,12 @@ def test_defaults_backtest_api_is_the_same_as_before_round_9(ref_now, name, q):
             "num_trades", "round_trips", "win_rate_pct", "exposure_pct", "buy_and_hold_return_pct")
     with TestClient(main.app) as client:
         body = client.get("/api/backtest", params={**REF_QUERY, **q}).json()
-    # Unica differenza ammessa (contratto I19): assumptions.sizing ha in più «sizer».
+    # Differenze ammesse: assumptions.sizing ha in più «sizer» (contratto I19) e assumptions ha «approvals» (voce 104).
     sizing = dict(body["assumptions"]["sizing"])
     assert sizing.pop("sizer") == ("fixed" if name == "fixed" else "percent")
-    got = {"metrics": {k: body["metrics"].get(k) for k in keys}, "assumptions": {**body["assumptions"], "sizing": sizing},
+    assumptions = {k: v for k, v in body["assumptions"].items() if k != "approvals"}
+    assert "approvals" in body["assumptions"]
+    got = {"metrics": {k: body["metrics"].get(k) for k in keys}, "assumptions": {**assumptions, "sizing": sizing},
            "trades_count": len(body["trades"]), "trades_ends": [body["trades"][0], body["trades"][-1]]}
     _close(REFERENCE["api"][name], got, name)
 

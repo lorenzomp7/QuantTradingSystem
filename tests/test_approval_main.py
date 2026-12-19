@@ -73,3 +73,17 @@ def test_status_api_shows_the_approval_block_and_lifespan_starts_and_stops_polli
         assert body["approval"]["mode"] == "approval" and body["approval"]["telegram"]["ok"] is True
         assert TOKEN not in json.dumps(body) and CHAT not in json.dumps(body)
     assert tg._task is None                                 # arrestato con il lifespan
+
+
+# ------------------------------------------------------------------ ipotesi del backtest e sito statico
+def test_backtest_assumptions_say_the_approvals_are_all_given_on_the_api():
+    from web.report import APPROVALS_ASSUMPTION
+    with TestClient(main.app) as client:
+        api = client.get("/api/backtest", params={"symbol": "SPY", "interval": "1d", "period": "1y"}).json()
+    assert api["assumptions"]["approvals"] == APPROVALS_ASSUMPTION
+    assert "date tutte le approvazioni" in APPROVALS_ASSUMPTION
+
+
+def test_static_site_serves_no_telegram_module():
+    from tools.build_static_site import PY_FILES
+    assert not [f for f in PY_FILES if "telegram" in f or "approval" in f]

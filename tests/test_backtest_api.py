@@ -637,7 +637,7 @@ def test_symbol_spaces_are_handled_the_same_way(symbol, status):
 # ------------------------------------------- Ipotesi del backtest e impronta dei dati (Piano 20 e 24)
 ASSUMPTION_KEYS = {"data_source", "data_warning", "period_start", "period_end", "data_start", "warmup_bars", "bars",
                    "execution", "fee_bps", "slippage_bps", "sizing", "stops", "annualization", "initial_capital",
-                   "engine", "dataset_sha256", "dataset_rows", "candle_quality"}
+                   "engine", "dataset_sha256", "dataset_rows", "candle_quality", "approvals"}
 
 
 def _hand_ohlcv(unit: str = "ns") -> pd.DataFrame:

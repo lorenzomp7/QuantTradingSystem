@@ -1001,6 +1001,8 @@ function assumptionRows(a, asOf, warm = null) {
     ["dataset_sha256", "Impronta dei dati (SHA-256)", `${txt(a.dataset_sha256)}` + (isNum(a.dataset_rows) ? ` · ${num(a.dataset_rows)} barre` : "")],
     // Giro 5: righe solo se la risposta le ha (contratti I14 e I8).
     ...(qualityText(a.candle_quality) ? [["candle_quality", "Qualità delle candele", qualityText(a.candle_quality)]] : []),
+    // Voce 104: il backtest non simula le approvazioni del bot (riga solo se la risposta la dice).
+    ...(typeof a.approvals === "string" && a.approvals ? [["approvals", "Approvazioni", txt(a.approvals)]] : []),
     ...(warmupText(warm) ? [["warmup", "Riscaldamento degli indicatori", warmupText(warm)]] : []),
   ];
 }
