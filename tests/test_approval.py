@@ -119,3 +119,43 @@ def test_messages_show_simulation_and_expiry():
     assert "SIMULAZIONE" in text and "BUY 0.5 BTC-USD" in text and "stop 3%" in text and "cassa 1000" in text
     assert "SIMULAZIONE" not in details_text(_prep(Approvals(), simulation=False), protections="-", account="-")
     assert "10:10" in short_text(p) and p.id in short_text(p)
+
+
+# ------------------------------------------------------------------ archivio (voce 104)
+def _store(path):
+    from core.state_store import StateStore
+    store = StateStore(str(path))
+    store.open()
+    return store
+
+
+def test_state_store_saves_and_loads_approvals_and_migrates_an_old_archive(tmp_path):
+    import sqlite3
+
+    from execution.broker import PaperBroker
+
+    a = Approvals()
+    p = _prep(a)
+    a.declined["ETH-USD"] = "SELL"
+    path = tmp_path / "s.db"
+    store = _store(path)
+    store.record_controls(broker_state=PaperBroker().to_state(), kill_switch=False, uncertain_symbols=[],
+                          approvals=a.to_state())
+    store.close()
+    store = _store(path)
+    snap = store.load()
+    assert snap["approvals"]["pending"][0]["id"] == p.id and snap["approvals"]["declined"] == {"ETH-USD": "SELL"}
+    store.close()
+    # archivio di prima della voce 104: senza la colonna `approvals`
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE snapshots DROP COLUMN approvals")
+    con.commit()
+    con.close()
+    store = _store(path)
+    assert store.load()["approvals"] is None
+    store.close()
+    # con BOT_MODE=auto (approvals=None) la colonna resta com'è
+    store = _store(path)
+    store.record_controls(broker_state=PaperBroker().to_state(), kill_switch=True, uncertain_symbols=[])
+    assert store.load()["approvals"] is None
+    store.close()

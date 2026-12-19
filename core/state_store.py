@@ -81,7 +81,8 @@ _SCHEMA = (
         last_rejection TEXT,
         cycles INTEGER NOT NULL,
         kill_switch INTEGER NOT NULL DEFAULT 0,
-        uncertain_symbols TEXT)""",
+        uncertain_symbols TEXT,
+        approvals TEXT)""",
     """CREATE TABLE IF NOT EXISTS orders (
         id TEXT PRIMARY KEY,
         timestamp TEXT, symbol TEXT, side TEXT, quantity REAL, price REAL, status TEXT,
@@ -160,6 +161,15 @@ def _loads(name: str, raw: Any, kind: type | tuple | None = None) -> Any:
     if kind is not None and value is not None and not isinstance(value, kind):
         raise StateStoreError(f"{name} di tipo {type(value).__name__}")
     return value
+
+
+def _lenient_loads(raw: Any) -> Any:
+    """JSON di un campo non essenziale (ordini in attesa, voce 104): illeggibile = assente, mai un archivio sospeso."""
+    try:
+        return json.loads(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        logger.warning("approvals dell'archivio illeggibile: scartato")
+        return None
 
 
 # Errori del lock che vogliono dire «occupato» (gli altri: il filesystem non lo supporta, ENOLCK...).
@@ -319,6 +329,9 @@ class StateStore:
                     con.execute("ALTER TABLE snapshots ADD COLUMN kill_switch INTEGER NOT NULL DEFAULT 0")
                 if "snapshots" in tables and "uncertain_symbols" not in snap_cols:
                     con.execute("ALTER TABLE snapshots ADD COLUMN uncertain_symbols TEXT")
+                # Archivi di prima della voce 104: colonna approvals (ordini in attesa), vuota nelle righe di prima.
+                if "snapshots" in tables and "approvals" not in snap_cols:
+                    con.execute("ALTER TABLE snapshots ADD COLUMN approvals TEXT")
             if tables and "equity_snapshots" in tables:
                 # Archivio del giro 4: colonna order_reason aggiunta (vuota nelle righe di prima).
                 columns = {r[1] for r in con.execute("PRAGMA table_info(equity_snapshots)")}
@@ -365,7 +378,7 @@ class StateStore:
         try:
             row = self._con.execute(
                 "SELECT broker_state, signal_history, last_signal, risk_state, last_rejection, cycles, saved_at, "
-                "kill_switch, uncertain_symbols FROM snapshots WHERE id = 1").fetchone()
+                "kill_switch, uncertain_symbols, approvals FROM snapshots WHERE id = 1").fetchone()
             history = {t: self._con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in _HISTORY_TABLES}
             known = {r[0] for r in self._con.execute("SELECT id FROM orders")}
         except sqlite3.Error as exc:
@@ -376,7 +389,7 @@ class StateStore:
                                       f"({', '.join(f'{t}: {n}' for t, n in history.items())}): non è un archivio "
                                       "nuovo")
             return None
-        broker_state, hist, last_signal, risk_state, rejection, cycles, saved_at, kill_switch, uncertain = row
+        broker_state, hist, last_signal, risk_state, rejection, cycles, saved_at, kill_switch, uncertain, approvals = row
         if isinstance(cycles, bool) or not isinstance(cycles, int) or cycles < 0:
             raise StateStoreError(f"archivio illeggibile: cycles={cycles!r}")
         if kill_switch not in (0, 1) or isinstance(kill_switch, bool):
@@ -392,6 +405,7 @@ class StateStore:
                 "saved_at": saved_at,
                 "kill_switch": bool(kill_switch),
                 "uncertain_symbols": _loads("uncertain_symbols", uncertain, list) or [],
+                "approvals": _lenient_loads(approvals),               # voce 104: None se mai scritto o illeggibile
             }
         except StateStoreError as exc:
             raise StateStoreError(f"archivio illeggibile: {exc}") from exc
@@ -424,7 +438,8 @@ class StateStore:
 
     def record_cycle(self, *, broker_state: dict, signal: dict, signal_history: list, risk_state: dict | None,
                      last_rejection: tuple | None, cycles: int, symbol: str, account: dict | None,
-                     equity_row: bool, kill_switch: bool = False, uncertain_symbols: list | None = None) -> None:
+                     equity_row: bool, kill_switch: bool = False, uncertain_symbols: list | None = None,
+                     approvals: dict | None = None) -> None:
         """
         Scrive un ciclo in una transazione: istantanea (il conto solo se è cambiato), ordini non
         ancora archiviati, equity (se `equity_row`: solo su dati veri) e segnale (se è cambiato).
@@ -445,6 +460,7 @@ class StateStore:
                 self._write_snapshot(con, None if broker_json == self._last_broker_json else broker_json,
                                      signal_history, signal, risk_state, last_rejection, cycles,
                                      kill_switch, uncertain_symbols)
+                self._write_approvals(con, approvals)
                 for order in orders:
                     self._insert_order(con, order)
                 if equity_row and account is not None:
@@ -469,7 +485,8 @@ class StateStore:
         self.last_write_at = _now()
         self.last_error = None
 
-    def record_controls(self, *, broker_state: dict, kill_switch: bool, uncertain_symbols: list) -> None:
+    def record_controls(self, *, broker_state: dict, kill_switch: bool, uncertain_symbols: list,
+                        approvals: dict | None = None) -> None:
         """
         Scrittura fuori ciclo (voci 99 e 102: sblocco, vendita d'emergenza, riprendi): aggiorna in una
         transazione `kill_switch` e `uncertain_symbols` dell'istantanea e, se è cambiato, il conto con gli
@@ -497,6 +514,7 @@ class StateStore:
                 else:
                     con.execute("UPDATE snapshots SET saved_at = ?, kill_switch = ?, uncertain_symbols = ? "
                                 "WHERE id = 1", (_now(),) + flags)
+                self._write_approvals(con, approvals)
                 for order in orders:
                     self._insert_order(con, order)
                 con.execute("COMMIT")
@@ -511,6 +529,12 @@ class StateStore:
         self.writes += 1
         self.last_write_at = _now()
         self.last_error = None
+
+    @staticmethod
+    def _write_approvals(con, approvals: dict | None) -> None:
+        """Ordini in attesa (voce 104), nella stessa transazione; con BOT_MODE=auto (None) la colonna non si tocca."""
+        if approvals is not None:
+            con.execute("UPDATE snapshots SET approvals = ? WHERE id = 1", (_dumps(approvals),))
 
     @staticmethod
     def _has_snapshot(con) -> bool:
