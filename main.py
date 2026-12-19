@@ -64,6 +64,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from config import settings
 from core.engine import CycleBusy, TradingEngine
 from core.standby import StandbyOptions, StandbyRelay
+from core.telegram_bot import TelegramBot, TelegramClient   # voce 104: fuori da PY_FILES (usa la rete)
 from strategy.quant_model import (
     DEFAULT_STRATEGY,
     resolve_position_size,
@@ -128,6 +129,29 @@ def make_relay(cfg, eng) -> StandbyRelay | None:
 
 
 relay = make_relay(settings, engine)
+
+
+def make_telegram(cfg, eng, rel) -> TelegramBot | None:
+    """
+    Canale Telegram dell'approvazione (voce 104): solo con TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID, che restano nelle
+    variabili d'ambiente (mai nei log, nei messaggi o nelle API). Collega `eng.notify`. Il polling lo avvia il
+    lifespan e lo fa solo il bot attivo (VM, o Render dopo la presa della staffetta).
+    """
+    if not (cfg.telegram_bot_token and cfg.telegram_chat_id):
+        if cfg.bot_mode == "approval":
+            logger.error("BOT_MODE=approval senza TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID: nessun nuovo ordine della "
+                         "strategia finché Telegram non è configurato (protezioni e uscite attive)")
+        elif cfg.telegram_bot_token or cfg.telegram_chat_id:
+            logger.warning("Telegram non attivo: servono insieme TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID")
+        return None
+    tg = TelegramBot(TelegramClient(cfg.telegram_bot_token), cfg.telegram_chat_id, eng, relay=rel,
+                     stop_all=lambda command_id: _flatten(command_id), ttl_minutes=cfg.approval_ttl_minutes)
+    eng.notify = tg.notify
+    logger.info("Telegram configurato (BOT_MODE=%s, scadenza %d minuti)", cfg.bot_mode, cfg.approval_ttl_minutes)
+    return tg
+
+
+telegram = make_telegram(settings, engine, relay)
 # Dati delle ultime prove per `dataset=` (voce 24, contratto I17): archivio in /tmp, non persistente.
 dataset_store = DatasetStore.from_settings(settings)
 logger.info(dataset_store.describe())
@@ -156,9 +180,13 @@ async def lifespan(app: FastAPI):
         # prima di ogni ordine una sonda fresca della VM: con la VM su l'ordine non parte (D1, giro 5)
         engine.order_gate = gated.gate
         gated.start()
+    if telegram is not None:
+        await telegram.start()
 
     yield
 
+    if telegram is not None:
+        await telegram.stop()
     if gated is not None:
         await gated.stop()
     # Calcoli in background: annulla la coda e ferma il processo figlio prima di fermare il bot.
@@ -244,12 +272,29 @@ async def health() -> dict:
     return out
 
 
+def approval_block(eng, tg, cfg) -> dict | None:
+    """
+    /api/status["approval"] (voce 104): modalità, scadenza, stato di Telegram e ordini in attesa. Mai il token né
+    l'id della chat. None (chiave assente) con BOT_MODE=auto e Telegram non configurato: la risposta resta quella di sempre.
+    """
+    if eng.approvals is None and tg is None:
+        return None
+    base = eng.approval_status() or {"mode": "auto", "ttl_minutes": cfg.approval_ttl_minutes, "pending": []}
+    base["telegram"] = tg.status() if tg is not None else {
+        "configured": False, "active_reader": False, "ok": None, "last_error": None, "last_ok_at": None}
+    return {"mode": base["mode"], "ttl_minutes": base["ttl_minutes"], "telegram": base["telegram"],
+            "pending": base["pending"]}
+
+
 @app.get("/api/status", tags=["bot"])
 async def get_status() -> dict:
     out = engine.status()
     out.update(engine.controls_status())       # voci 99 e 102: simboli bloccati (e kill_switch)
     if relay is not None:
         out["standby"] = relay.status()
+    block = approval_block(engine, telegram, settings)
+    if block is not None:                      # voce 104: solo con BOT_MODE=approval o Telegram configurato
+        out["approval"] = block
     return out
 
 
